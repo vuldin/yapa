@@ -6,7 +6,8 @@
  * so every pattern needs a distinctive shape (a known key prefix, a PEM
  * header, a URL with an inline password, or a long high-entropy value
  * assigned to a credential-named key). Placeholders such as `<password>`,
- * `${PG_PASS}` or `changeme` are not secrets.
+ * `${PG_PASS}`, `${secrets.PG_PASS}`, `{{ .Values.pass }}` or `changeme` are
+ * not secrets.
  *
  * Dependency-free so the client (josh-312) can run the same check before
  * pushing. Only the pattern NAME is ever reported or logged, never the match.
@@ -16,7 +17,7 @@ export interface SecretFinding {
   pattern: string;
 }
 
-const PLACEHOLDER = /^(?:<[^>]*>|\[[^\]]*\]|\{[^}]*\}|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|%[A-Za-z_][A-Za-z0-9_]*%|\*+|x+|\.{3,}|_+|-+|password|passwd|pass|pwd|secret|token|changeme|redacted|example|your[-_a-z]*|my[-_a-z]*|placeholder|none|null|undefined)$/i;
+const PLACEHOLDER = /^(?:<[^>]*>|\[[^\]]*\]|\{[^}]*\}|\$\{[A-Za-z_][\w.-]*\}|\$[A-Za-z_]\w*|\$?\{\{[^}]*\}\}|%[A-Za-z_][A-Za-z0-9_]*%|\*+|x+|\.{3,}|_+|-+|password|passwd|pass|pwd|secret|token|changeme|redacted|example|your[-_a-z]*|my[-_a-z]*|placeholder|none|null|undefined)$/i;
 
 export function isPlaceholder(v: string): boolean {
   return PLACEHOLDER.test(v);
