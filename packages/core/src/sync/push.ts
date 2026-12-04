@@ -11,7 +11,7 @@ import { getDeviceId } from './device.js';
 
 import { isSyncableCollection as isSyncable, isDeletedUpstream, isReadOnlyDoc } from './syncable.js';
 import { HARVEST_DEVICE_KEY, isSessionSummary, normalizeSummaries } from '../memory/summaries.js';
-import { clearRepushHoldIfDone, heldForRepush, REPUSH_HELD_SINCE_KEY } from './repush-hold.js';
+import { heldForRepush, HELD_SINCE_KEY, SEEN_ON_REMOTE_KEY } from './repush-hold.js';
 
 export interface PushStats {
   pushed: number;
@@ -33,14 +33,14 @@ export function emptyPushStats(): PushStats {
 }
 
 /** Local-only keys that stay on the local copy after a push (stripped from the payload only). */
-const KEPT_ON_WRITE_BACK = [HARVEST_DEVICE_KEY, REPUSH_HELD_SINCE_KEY];
+const KEPT_ON_WRITE_BACK = [HARVEST_DEVICE_KEY, SEEN_ON_REMOTE_KEY];
 const keptLocal = (m: Record<string, any>) => Object.fromEntries(KEPT_ON_WRITE_BACK.filter(k => m[k] != null).map(k => [k, m[k]]));
 
 /** Docs one collection pushes per cycle at most. */
 const PUSH_BATCH = 500;
 
 /** Local bookkeeping that never leaves this machine. */
-const LOCAL_ONLY_KEYS = ['sync_rejected', 'sync_rejected_fp', 'sync_rejected_message', 'claim_unshared', HARVEST_DEVICE_KEY, REPUSH_HELD_SINCE_KEY];
+const LOCAL_ONLY_KEYS = ['sync_rejected', 'sync_rejected_fp', 'sync_rejected_message', 'claim_unshared', HARVEST_DEVICE_KEY, SEEN_ON_REMOTE_KEY, HELD_SINCE_KEY];
 
 /**
  * Fingerprint of a doc's syncable state. A rejected doc is retried only when
@@ -237,8 +237,6 @@ async function pushAll(): Promise<PushStats> {
 
   // Step 3: Push unsynced documents and auto-subscribe pushed collections
   const pushedCollections: string[] = [];
-  let heldTotal = 0;
-  let complete = true;
 
   for (const collection of collections) {
     if (!isSyncable(collection.name)) continue;
@@ -248,8 +246,8 @@ async function pushAll(): Promise<PushStats> {
       // must not fill the batch and starve the rest.
       const pushable = (await normalizeSummaries(collection.name, await getDocumentsByFilter(collection.name, { is_synced: false }, 100_000)))
         .filter(isPushable);
+      // A teammate's doc goes only to a remote known to have its row (repush-hold.ts).
       const sendable = await heldForRepush(backend, pushable, collection.name);
-      heldTotal += pushable.length - sendable.length;
       const unsyncedDocs = sendable.slice(0, PUSH_BATCH);
       const before = stats.pushed + stats.linked;
       const batch: Array<{ doc: DocumentResult; upsert: UpsertDoc }> = [];
@@ -273,11 +271,9 @@ async function pushAll(): Promise<PushStats> {
       process.stderr.write(`[yapa-sync] Push error for collection ${collection.name}: ${e}\n`);
       noteSyncError(e);
       stats.errors++;
-      complete = false;
       if (isCycleFatal(e)) break;
     }
   }
-  if (complete) await clearRepushHoldIfDone(heldTotal);
 
   // Auto-subscribe collections that were successfully pushed
   if (pushedCollections.length > 0) {

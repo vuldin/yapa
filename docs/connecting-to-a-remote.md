@@ -181,14 +181,15 @@ The next pull then reads the new remote from the start and follows every
 collection you wrote to there. It leaves out `global`, `private-*` and
 `local-*` collections, journal drafts, read-only docs, teammates' docs (each
 teammate repushes their own) and raw session summaries (unless
-`YAPA_SYNC_SESSION_SUMMARIES`). A teammate's doc you edited is held back,
-from the repush and from every later push, until that teammate's copy exists
-on the new remote; the repush lists what it held (`held`), and `sync status`
-shows it while it waits. Pushing it first would insert it under your name.
-After 14 days the remote is no longer asked about it every cycle: `sync
-status` marks it as needing a decision (ask its owner to repush, or copy
-your edit into a doc of your own). The hold ends by itself once nothing is
-held. `--dry-run` prints what it would send per
+`YAPA_SYNC_SESSION_SUMMARIES`). A teammate's doc you edited is pushed only
+to a remote known to have its row: one a pull from it delivered, or that the
+remote confirms. Pushing it first would insert it under your name, for good.
+After a repush nothing is known to be on the new remote, so such a doc waits
+until the owner's copy arrives, then goes out as an edit. The repush lists
+what it held (`held`), and `sync status` shows it while it waits. After 14
+days the remote is no longer asked about it every cycle: `sync status` marks
+it as needing a decision (ask its owner to repush, or copy your edit into a
+doc of your own). `--dry-run` prints what it would send per
 collection. `--collection C` limits it to one collection, and then only that
 collection is read again from the start on the next pull (the pull point of
 the others is kept). It refuses while

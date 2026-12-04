@@ -169,10 +169,14 @@ export async function normalizeAllSummaries(opts: { force?: boolean } = {}): Pro
     if (sentinel?.metadata.mark === mark) return undefined;
   }
   let n = 0;
-  for (const c of (await listCollections().catch(() => [])).map(x => x.name)) {
-    const docs = await getDocumentsByFilter(c, { type: 'memory' }, 100_000).catch((): DocumentResult[] => []);
+  let complete = true;
+  const collections = await listCollections().catch(() => { complete = false; return []; });
+  for (const c of collections.map(x => x.name)) {
+    const docs = await getDocumentsByFilter(c, { type: 'memory' }, 100_000).catch((): DocumentResult[] => { complete = false; return []; });
     n += (await normalizeSummaries(c, docs)).filter(d => d.metadata.source === 'compaction').length;
   }
+  // A collection that couldn't be read is tried again next start.
+  if (!complete) return n;
   await getOrCreateCollection('global');
   await addDocument('global', NORMALIZE_SENTINEL_ID, 'summary normalization', { type: 'summary_normalize', mark, at: Math.floor(Date.now() / 1000) });
   return n;

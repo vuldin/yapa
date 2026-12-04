@@ -269,14 +269,32 @@ describe('applying a reviewed plan', () => {
     }
   });
 
-  it('drops a near-identical repeat of what this apply already wrote, without a model', async () => {
+  it('stores facts that differ only in a sign or a version (no embedding gate), and ignores keys saved in the file', async () => {
     const a = await summary(FIXTURE, { harvest: 'backlog' });
     const b = await summary(`${FIXTURE}\nB`, { harvest: 'backlog' });
-    const r = await applyHarvestPlan(plan([a.id, b.id], [
-      entry(a.id, 'The acme staging cluster runs three brokers.'),
-      entry(b.id, 'The acme staging cluster runs three brokers!'),
-    ]));
-    expect(r).toMatchObject({ stored: 1, duplicates: 1, done: [a.id, b.id] });
+    const facts = [
+      'The acme consumer starts at offset is -1.', 'The acme consumer starts at offset is 1.',
+      'The acme cluster runs Kafka 3.6.', 'The acme cluster runs Kafka 3.7.',
+      'The acme gateway timeout is >= 30s.', 'The acme gateway timeout is <= 30s.',
+    ];
+    const entries = facts.map((f, i) => ({ ...entry(i % 2 ? b.id : a.id, f), key: 'stale-key-from-an-old-plan' }));
+    const r = await applyHarvestPlan(plan([a.id, b.id], entries));
+    expect(r).toMatchObject({ stored: 6, duplicates: 0 });
+    expect((await harvested()).map(d => d.content).sort()).toEqual([...facts].sort());
+  });
+
+  it('retries once within a smaller token limit when the provider refuses 8192', async () => {
+    const { extractSummaryMemories } = await import('./extractor.js');
+    const asked: number[] = [];
+    const call = async (o: LLMRequestOptions) => {
+      asked.push(o.max_tokens!);
+      if (o.max_tokens! > 4096) throw new Error('LLM API error: 400 {"error":"max_tokens: 8192 > 4096, which is the maximum allowed"}');
+      return JSON.stringify([durable[1]]);
+    };
+    expect(await extractSummaryMemories({ collection: C, text: 'x', part: 1, parts: 1 }, { call })).toHaveLength(1);
+    expect(asked).toEqual([8192, 4096]);
+    const other = async () => { throw new Error('LLM API error: 500 overloaded'); };
+    await expect(extractSummaryMemories({ collection: C, text: 'x', part: 1, parts: 1 }, { call: other })).rejects.toThrow('overloaded');
   });
 
   it('keeps punctuation and symbols in the repeat key', async () => {

@@ -137,7 +137,8 @@ export async function harvestBacklog(opts: { collection?: string } = {}): Promis
   const auto = here.filter(g => harvestsAutomatically(g.state));
   const review = here.length - auto.length;
   const purged = groups.filter(g => g.purged).length;
-  const elsewhere = groups.filter(g => !g.mine && !g.purged).length;
+  // Archived (retention) copies held for their own machine no longer need a mention.
+  const elsewhere = groups.filter(g => !g.mine && !g.purged && !g.docs.every(x => x.metadata.archived === true)).length;
   return {
     count: auto.length, ...(auto.length ? { oldest: auto[0].created_at } : {}),
     ...(review ? { review } : {}), ...(elsewhere ? { elsewhere } : {}), ...(purged ? { purged } : {}),

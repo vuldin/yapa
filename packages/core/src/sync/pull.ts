@@ -1,5 +1,6 @@
 import { awaitingIds, awaitsHarvest } from '../memory/summary-state.js';
 import { localHarvestState, normalizeSummaries } from '../memory/summaries.js';
+import { SEEN_ON_REMOTE_KEY, seenOn } from './repush-hold.js';
 import { withDocLock } from '../doc-lock.js';
 import { getConfig } from '../config.js';
 import { listCollections, addDocument, deleteDocument, getOrCreateCollection, getDocumentsByIds, getDocumentsByFilter, queryDocuments, updateDocument, patchDocument } from '../store/index.js';
@@ -284,13 +285,13 @@ function localMetadataFor(remoteDoc: RemoteDocument): Record<string, any> {
 }
 
 /** This id's copies in OTHER local collections (normally none). */
-async function copiesElsewhere(id: string, except: string): Promise<Array<{ collection: string; dirty: boolean }>> {
-  const out: Array<{ collection: string; dirty: boolean }> = [];
+async function copiesElsewhere(id: string, except: string): Promise<Array<{ collection: string; dirty: boolean; metadata: Record<string, any> }>> {
+  const out: Array<{ collection: string; dirty: boolean; metadata: Record<string, any> }> = [];
   for (const col of await listCollections()) {
     // A private copy is personal: a shared row moving never relocates it.
     if (col.name === except || !isSyncable(col.name)) continue;
     const [doc] = await getDocumentsByIds(col.name, [id]).catch(() => []);
-    if (doc) out.push({ collection: col.name, dirty: doc.metadata.is_synced === false });
+    if (doc) out.push({ collection: col.name, dirty: doc.metadata.is_synced === false, metadata: doc.metadata });
   }
   return out;
 }
@@ -344,7 +345,8 @@ async function applyRemoteDocLocked(backend: SyncBackend, collectionName: string
     }
     if (elsewhere.length > 0) {
       for (const c of elsewhere) await deleteDocument(c.collection, remoteDoc.id);
-      await addDocument(collectionName, remoteDoc.id, remoteDoc.content, localMetadataFor(remoteDoc));
+      // The moved copy keeps what is this machine's: a summary's harvest state and marker.
+      await addDocument(collectionName, remoteDoc.id, remoteDoc.content, { ...localMetadataFor(remoteDoc), ...seenOn(backend), ...localHarvestState(elsewhere[0].metadata) });
       stats.moved++;
       return;
     }
@@ -361,9 +363,11 @@ async function applyRemoteDocLocked(backend: SyncBackend, collectionName: string
     const localUpdated = toUnixSeconds(existing.metadata.updated_at ?? existing.metadata.created_at);
     if (upstreamGone || (!localDirty && toUnixSeconds(remoteDoc.updated_at) > localUpdated)) {
       // A summary's harvest state is this machine's (never pushed, or only changed here).
-      await addDocument(collectionName, remoteDoc.id, remoteDoc.content, { ...localMetadataFor(remoteDoc), ...localHarvestState(existing.metadata) });
+      await addDocument(collectionName, remoteDoc.id, remoteDoc.content, { ...localMetadataFor(remoteDoc), ...seenOn(backend), ...localHarvestState(existing.metadata) });
       stats.updated++;
     } else {
+      // Not applied (local edits win), but the remote has the row: a teammate's edited doc may now push.
+      if (existing.metadata[SEEN_ON_REMOTE_KEY] !== backend.target) await patchDocument(collectionName, remoteDoc.id, seenOn(backend));
       stats.skipped++;
     }
     return;
@@ -395,6 +399,6 @@ async function applyRemoteDocLocked(backend: SyncBackend, collectionName: string
     // Query failed (e.g., empty collection) — proceed with insert
   }
 
-  await addDocument(collectionName, remoteDoc.id, remoteDoc.content, localMetadataFor(remoteDoc));
+  await addDocument(collectionName, remoteDoc.id, remoteDoc.content, { ...localMetadataFor(remoteDoc), ...seenOn(backend) });
   stats.pulled++;
 }

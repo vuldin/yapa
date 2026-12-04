@@ -219,6 +219,10 @@ export function buildSummaryExtractorUserPrompt(input: SummaryExtractorInput): s
   ].join('\n');
 }
 
+export const SUMMARY_MAX_TOKENS = 8192;
+export const SUMMARY_FALLBACK_MAX_TOKENS = 4096;
+const TOKEN_LIMIT_ERROR = /max_tokens|max_output_tokens|maximum (output )?tokens|max tokens/i;
+
 /** Extract memory candidates from one window of a session summary. */
 export async function extractSummaryMemories(
   input: SummaryExtractorInput,
@@ -226,16 +230,24 @@ export async function extractSummaryMemories(
 ): Promise<ExtractedMemory[]> {
   if (!input.text.trim()) return [];
   const caller = options.call ?? callCurationLLM;
-  const raw = await caller({
+  const ask = (max_tokens: number) => caller({
     messages: [
       { role: 'system', content: SUMMARY_EXTRACTOR_SYSTEM_PROMPT },
       { role: 'user', content: buildSummaryExtractorUserPrompt(input) },
     ],
     temperature: 0,
-    // Room for 15 candidates; a reply cut short anyway is split and retried (harvest.ts).
-    max_tokens: 8192,
+    max_tokens,
     json_mode: true,
   });
+  let raw: string;
+  try {
+    // Room for 15 candidates; a reply cut short anyway is split and retried (harvest.ts).
+    raw = await ask(SUMMARY_MAX_TOKENS);
+  } catch (e) {
+    // A model or provider with a smaller output limit refuses the request: once more within it.
+    if (!TOKEN_LIMIT_ERROR.test(String(e instanceof Error ? e.message : e))) throw e;
+    raw = await ask(SUMMARY_FALLBACK_MAX_TOKENS);
+  }
   return parseExtractorResponse(raw).slice(0, Math.max(0, options.maxMemories ?? 8));
 }
 

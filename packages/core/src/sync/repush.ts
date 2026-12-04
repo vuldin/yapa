@@ -12,8 +12,8 @@
  * (theirs to push), and raw session summaries unless SYNC_SESSION_SUMMARIES.
  * A session summary not harvested yet never reaches the new remote, so a
  * repush is refused while one awaits its harvest, unless allowed (or raw
- * summaries sync). Teammates' docs you edited are held back afterwards until
- * their owners' copies exist on the new remote (repush-hold.ts).
+ * summaries sync). Teammates' docs you edited are held back until their
+ * owners' copies exist on the new remote (repush-hold.ts).
  *
  * @module @yapa/core/sync/repush
  */
@@ -25,7 +25,7 @@ import { getSyncBackend } from './backend.js';
 import { isDeletedUpstream, isReadOnlyDoc, isSyncableCollection } from './syncable.js';
 import { addPendingBackfill, updateSyncPullTimestamp } from './sentinel.js';
 import { countUnpushed, emptyPushStats, isPushable, type PushStats } from './push.js';
-import { heldIds, isOwnDoc, setRepushHold } from './repush-hold.js';
+import { heldIds, isOwnDoc, SEEN_ON_REMOTE_KEY } from './repush-hold.js';
 import { pushNow } from './index.js';
 
 export interface RepushCollection {
@@ -113,8 +113,14 @@ export async function repush(opts: { collection?: string; dryRun?: boolean; allo
   if (opts.collection) await addPendingBackfill(opts.collection);
   else await updateSyncPullTimestamp(0);
   result.pull_reset = true;
-  // Teammates' edited docs wait for their owners' copies (repush-hold.ts).
-  await setRepushHold();
+  // Nothing is known to be on the new remote yet: teammates' edited docs
+  // wait until it delivers or confirms their rows (repush-hold.ts).
+  for (const p of plans) {
+    const known = (await getDocumentsByFilter(p.collection, {}, 100_000).catch((): DocumentResult[] => [])).filter(d => d.metadata[SEEN_ON_REMOTE_KEY] != null);
+    for (let i = 0; i < known.length; i += 500) {
+      await patchDocuments(p.collection, known.slice(i, i + 500).map(d => ({ id: d.id, patch: { [SEEN_ON_REMOTE_KEY]: null } })));
+    }
+  }
 
   const total = emptyPushStats();
   for (let round = 0; round < MAX_PUSH_ROUNDS; round++) {

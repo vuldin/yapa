@@ -163,15 +163,20 @@ was written. Which machine that is lives in a local marker
 that rewrites the last writer's device can't change it. A summary of yours
 without the marker counts as this machine's only when this copy was written
 here; when that can't be told, it is held for its own machine: protected
-here, counted on its own line, and harvested here only if you name it
-(`yapa memory harvest-summaries --ids ...`).
+from deletes here, counted on its own line, and harvested here only if you
+name it (`yapa memory harvest-summaries --ids ...`). It is a copy of a
+remote row, not the only copy, so the retention sweep archives it (never
+deletes it) like a harvested one, and it is no longer counted after that.
 
 A summary purged upstream (on another of your machines; usually a leaked
 secret) is kept here, archived, so nothing is lost, but it is never
 harvested on its own: not by the hook, the job or a plain
 `harvest-summaries --apply`. Status lines count it ("N purged upstream, kept
 locally, not harvested"); harvest one on purpose with `--ids`, and it is
-removed once its harvest is done. Turn harvesting off with the `summary_harvest_enabled` plugin
+removed once its harvest is done. Harvesting it can store, as a memory that
+syncs, whatever it was purged for. YAPA has no secret check of its own: the
+HTTP sync service refuses documents that hold a secret, but a direct
+Postgres remote doesn't, so read the dry run before applying. Turn harvesting off with the `summary_harvest_enabled` plugin
 option (`YAPA_SUMMARY_HARVEST_ENABLED=false`).
 
 **Nothing drops a summary before its harvest.** Until a summary is `done`

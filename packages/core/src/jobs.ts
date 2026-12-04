@@ -107,11 +107,8 @@ export function tryAcquireFileLock(
 export function refreshFileLock(lockPath: string, now: number = Date.now()): void {
   const held = readJson<LockFile>(lockPath);
   if (!held || held.pid !== process.pid) return;
-  try {
-    writeFileSync(lockPath, JSON.stringify({ ...held, refreshed_at: now }), { mode: 0o600 });
-  } catch {
-    // best effort
-  }
+  // Temp file + rename: a taker reading mid-write must never see a partial lock and call it stale.
+  writeJson(lockPath, { ...held, refreshed_at: now });
 }
 
 function storeKey(config: YapaConfig): string {

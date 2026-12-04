@@ -7,7 +7,7 @@ import { setStore, resetStore, createLocalStore, getStore, getDocumentsByIds, pa
 import { setSyncBackend, type SyncBackend } from './backend.js';
 import { pushToRemote } from './push.js';
 import { repush } from './repush.js';
-import { heldDocsLine, listHeldDocs, repushHoldActive, REPUSH_HOLD_LIMIT_DAYS } from './repush-hold.js';
+import { heldDocsLine, listHeldDocs, HOLD_LIMIT_DAYS } from './repush-hold.js';
 import { storeMemory } from '../memory/store.js';
 import { normalizeAllSummaries, normalizeSummaries } from '../memory/summaries.js';
 import { harvestBacklog, harvestKeptLines, summariesAwaitingHarvest, harvestableHere } from '../memory/summary-state.js';
@@ -20,10 +20,11 @@ let dir: string;
 let upserts: Array<{ id: string; metadata: Record<string, any> }> = [];
 let ownerCalls: string[][] = [];
 let remoteRows = new Set<string>();
+let pullFeed: any[] = [];
 
 const stub = (): SyncBackend => ({
   kind: 'service', target: 'stub',
-  pull: async () => ({ documents: [], deletions: [], hasMore: false }) as any,
+  pull: async () => ({ documents: pullFeed, deletions: [], hasMore: false }) as any,
   upsertMany: async (docs: Array<{ id: string; metadata: Record<string, any> }>) => {
     upserts.push(...docs.map(d => ({ id: d.id, metadata: d.metadata })));
     return docs.map(() => ({ ok: true, similar: [] }));
@@ -47,6 +48,7 @@ beforeEach(async () => {
   upserts = [];
   ownerCalls = [];
   remoteRows = new Set();
+  pullFeed = [];
   for (const c of [C, 'project-other', 'global']) await getStore().createCollection(c);
 });
 afterEach(() => {
@@ -70,28 +72,95 @@ describe('push keeps local markers on the local copy', () => {
   });
 });
 
-describe('the repush hold lifts and expires', () => {
-  it('records when a doc was first held, stops asking after the limit, reports it, and ends once nothing is held', async () => {
+describe('teammates\' docs go only to a remote known to have them', () => {
+  it('records when a doc was first held, stops asking after the limit, and reports it', async () => {
     await getStore().addDocument(C, 'mem-theirs', 'theirs, edited here', { type: 'memory', origin_user: 'dana', username: 'dana', is_synced: false, created_at: 1 });
     await repush();
-    const since = (await doc('mem-theirs')).metadata.repush_held_since;
+    const since = (await doc('mem-theirs')).metadata.push_held_since;
     expect(since).toBeGreaterThan(0);
-    expect(await repushHoldActive()).toBe(true);
     const held = await listHeldDocs();
     expect(held).toMatchObject([{ id: 'mem-theirs', owner: 'dana', overdue: false }]);
-    expect(heldDocsLine(held)).toMatch(/^1 teammate doc\(s\) you edited held back since a repush/);
+    expect(heldDocsLine(held)).toMatch(/^1 teammate doc\(s\) you edited held back until their owners' copies reach this remote/);
 
-    await patchDocument(C, 'mem-theirs', { repush_held_since: since - (REPUSH_HOLD_LIMIT_DAYS + 1) * 86400 });
+    await patchDocument(C, 'mem-theirs', { push_held_since: since - (HOLD_LIMIT_DAYS + 1) * 86400 });
     ownerCalls = [];
     await pushToRemote();
     expect(ownerCalls.flat()).not.toContain('mem-theirs');
     expect(upserts.map(u => u.id)).not.toContain('mem-theirs');
     expect(heldDocsLine(await listHeldDocs())).toMatch(/1 waiting over 14 days need a decision/);
+  });
 
-    await getStore().deleteDocument(C, 'mem-theirs');
+  it('after a repush and a push that held nothing, a teammate\'s doc edited later is still held until the remote delivers it', async () => {
+    await getStore().addDocument(C, 'mem-mine', 'mine', { type: 'memory', username: 'tester', is_synced: true, created_at: 1 });
+    await getStore().addDocument(C, 'mem-theirs', 'theirs', { type: 'memory', origin_user: 'dana', username: 'dana', is_synced: true, created_at: 1, seen_on_remote: 'stub' });
+    await repush();
+    await pushToRemote(); // holds nothing
+    expect((await doc('mem-theirs')).metadata.seen_on_remote).toBeUndefined();
+    await getStore().addDocument(C, 'mem-theirs', 'theirs, edited here later', { ...(await doc('mem-theirs')).metadata, is_synced: false, updated_at: 2_000_000_000 });
+    upserts = [];
     await pushToRemote();
-    expect(await repushHoldActive()).toBe(false);
-    expect(await listHeldDocs()).toEqual([]);
+    expect(upserts.map(u => u.id)).toEqual([]);
+
+    const { pullCollection } = await import('./pull.js');
+    pullFeed = [{ id: 'mem-theirs', collection: C, content: 'theirs', metadata: { type: 'memory', username: 'dana' }, origin_user: 'dana', related_ids: [], synced_at: 1, created_at: 1, updated_at: 1 }];
+    await pullCollection(C, 0);
+    expect((await doc('mem-theirs')).metadata).toMatchObject({ seen_on_remote: 'stub', is_synced: false });
+    await pushToRemote();
+    expect(upserts.map(u => u.id)).toEqual(['mem-theirs']);
+    expect(upserts[0].metadata).not.toHaveProperty('seen_on_remote');
+    expect((await doc('mem-theirs')).metadata).toMatchObject({ seen_on_remote: 'stub', is_synced: true });
+  });
+});
+
+describe('round 3', () => {
+  it('a pulled move into another collection keeps the summary\'s harvest state and marker', async () => {
+    const { pullCollection } = await import('./pull.js');
+    await getStore().addDocument('project-other', 'mem-s', `${HEADER}x`, summaryMeta({ harvest: 'failed', harvest_attempts: 2, harvest_device: 'dev-A', is_synced: true }));
+    pullFeed = [{ id: 'mem-s', collection: C, content: `${HEADER}x`, metadata: summaryMeta({ origin_device: 'dev-B' }), origin_user: 'tester', related_ids: [], synced_at: 1, created_at: 1, updated_at: 1 }];
+    await pullCollection(C, 0);
+    expect(await doc('mem-s', 'project-other')).toBeUndefined();
+    expect((await doc('mem-s')).metadata).toMatchObject({ harvest: 'failed', harvest_attempts: 2, harvest_device: 'dev-A' });
+  });
+
+  it('retention archives (never deletes) a copy held for another machine, which then stops being counted', async () => {
+    const { sweepSessionSummaries } = await import('../memory/summary-retention.js');
+    await getStore().addDocument(C, 'mem-elsewhere', `${HEADER}other machine`, summaryMeta({ harvest: 'backlog', origin_user: 'tester', origin_device: 'dev-B', created_at: 1 }));
+    await getStore().addDocument(C, 'mem-mine', `${HEADER}mine`, summaryMeta({ harvest: 'backlog', created_at: 1 }));
+    expect((await harvestBacklog()).elsewhere).toBe(1);
+    expect(await sweepSessionSummaries(Math.floor(Date.now() / 1000))).toBe(1);
+    expect((await doc('mem-elsewhere')).metadata.archived).toBe(true);
+    expect((await doc('mem-mine')).metadata.archived).toBeUndefined();
+    expect((await harvestBacklog()).elsewhere).toBeUndefined();
+  });
+
+  it('refreshes a lock by replacing the file whole', async () => {
+    const { readdirSync, readFileSync } = await import('node:fs');
+    const lock = join(dir, 'locks2', 'job.lock');
+    const release = tryAcquireFileLock(lock, 1000, { now: 0 })!;
+    refreshFileLock(lock, 5000);
+    expect(JSON.parse(readFileSync(lock, 'utf8'))).toMatchObject({ pid: process.pid, started_at: 0, refreshed_at: 5000 });
+    expect(readdirSync(join(dir, 'locks2'))).toEqual(['job.lock']);
+    release();
+    expect(readdirSync(join(dir, 'locks2'))).toEqual([]);
+  });
+
+  it('records the normalization marker only when every collection was read', async () => {
+    await getStore().addDocument(C, 'mem-s', `${HEADER}x`, summaryMeta());
+    const store = getStore();
+    const real = store.getDocumentsByFilter.bind(store);
+    let fail = true;
+    (store as any).getDocumentsByFilter = async (c: string, f: any, n?: number) => {
+      if (fail && c === 'project-other' && f?.type === 'memory') throw new Error('unreadable');
+      return real(c, f, n);
+    };
+    try {
+      expect(await normalizeAllSummaries()).toBe(1);
+      fail = false;
+      expect(await normalizeAllSummaries()).toBe(1); // not recorded: runs again
+      expect(await normalizeAllSummaries()).toBeUndefined();
+    } finally {
+      (store as any).getDocumentsByFilter = real;
+    }
   });
 });
 

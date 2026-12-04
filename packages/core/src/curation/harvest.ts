@@ -189,7 +189,8 @@ async function extractWindow(d: HarvestDeps, collection: string, text: string, p
 export function dedupePlan(entries: HarvestPlanEntry[]): HarvestPlanEntry[] {
   const seen = new Set<string>();
   return entries.filter(e => {
-    const k = `${e.collection}\u0000${e.key ?? entryKey(e.candidate_content ?? e.content)}`;
+    // Recomputed from the text, never read from the file: a plan saved by an older version carries older keys.
+    const k = `${e.collection}\u0000${entryKey(e.content ?? e.candidate_content ?? '')}`;
     if (seen.has(k)) return false;
     seen.add(k);
     return true;
@@ -357,28 +358,20 @@ export interface ApplyPlanResult {
  * nothing to keep). The file is authoritative: an `add` is stored as it is
  * (a `skip` turned into `add` included), a `supersede` replaces its
  * `target_id` and only then, and `skip` is not written. No model is asked.
- * An entry is left out only as a repeat: the same text (case and spacing
- * aside) already stored from a summary, or near-identical (a strict
- * embedding gate) to something this apply already wrote. Entries stored by
+ * An entry is left out only as an exact repeat: the same text (case and
+ * spacing aside) already stored from a summary or by this apply. Entries stored by
  * an earlier, partly failed apply are skipped, so applying the file again is
  * safe.
  */
 export async function applyHarvestPlan(
   plan: HarvestPlanFile,
-  deps: Partial<Pick<HarvestDeps, 'storeMemory' | 'markHarvest' | 'queryDocuments' | 'log'>> = {},
+  deps: Partial<Pick<HarvestDeps, 'storeMemory' | 'markHarvest' | 'log'>> = {},
   opts: { now?: number; onSummary?: () => void } = {},
 ): Promise<ApplyPlanResult> {
   const d = { ...defaultDeps, ...deps };
   const now = opts.now ?? Math.floor(Date.now() / 1000);
   const config = getConfig();
   const out: ApplyPlanResult = { done: [], skipped: [], stored: 0, superseded: 0, duplicates: 0, written: [], errors: [] };
-  const writtenHere = new Map<string, Set<string>>();
-  const nearWritten = async (collection: string, content: string) => {
-    const mine = writtenHere.get(collection);
-    if (!mine?.size) return false;
-    const hits = await d.queryDocuments(collection, content, 5, { type: 'memory' }).catch(() => []);
-    return hits.some(h => mine.has(h.id) && h.distance < config.CAPTURE_DEDUPE_DISTANCE / 2);
-  };
   for (const s of plan.summaries ?? []) {
     opts.onSummary?.();
     if (s.error) {
@@ -402,11 +395,13 @@ export async function applyHarvestPlan(
     let failed: string | undefined;
     for (const e of dedupePlan((plan.candidates ?? []).filter(c => c.summary_id === s.id && c.collection === s.collection))) {
       if (e.decision?.action === 'skip' || !e.content?.trim()) continue;
+      // Exact repeats only (case and spacing aside): "offset is -1" and
+      // "offset is 1" embed almost alike but are different facts.
       const key = entryKey(e.content);
-      const keys = [...new Set([key, ...(e.key ? [e.key] : [])])];
+      const keys = [...new Set([key, ...(e.candidate_content ? [entryKey(e.candidate_content)] : [])])];
       let repeat = false;
       for (const k of keys) if (applied.has(k) || await keyStored(s.collection, k)) repeat = true;
-      if (repeat || await nearWritten(s.collection, e.content)) {
+      if (repeat) {
         out.duplicates++;
         continue;
       }
@@ -430,9 +425,6 @@ export async function applyHarvestPlan(
         const r = await d.storeMemory(e.content, options);
         for (const k of keys) applied.add(k);
         ids.push(...r.ids);
-        const here = writtenHere.get(s.collection) ?? new Set<string>();
-        for (const id of r.ids) here.add(id);
-        writtenHere.set(s.collection, here);
         for (const id of [...r.ids, ...(options.supersedes ? [options.supersedes] : [])]) out.written.push({ collection: s.collection, id });
         out.stored++;
         if (options.supersedes) out.superseded++;
