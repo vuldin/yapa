@@ -56,13 +56,14 @@ When sync is enabled, YAPA runs a background push/pull cycle every 5 minutes (co
 
 The cycle itself:
 
-1. **Push** — Local documents flagged as unsynced are uploaded, stamped with this machine's `origin_device`. Collections you push to are automatically subscribed for pull. Journal drafts stay local; only consolidated journals sync.
+1. **Push** — Local documents flagged as unsynced are uploaded, stamped with this machine's `origin_device`. Collections you push to are automatically subscribed for pull. Journal drafts stay local; only consolidated journals sync. Raw session summaries stay local too (unless `YAPA_SYNC_SESSION_SUMMARIES=true`): their durable facts sync as harvested memories ([Session summaries](memory.md#session-summaries)).
 2. **Pull** — Documents from subscribed collections are downloaded, skipping only rows **last written by this device** (so your other machines still receive your work). A newly subscribed collection backfills its full history. The stored pull point is the cycle *start* minus an overlap window, so a document pushed while a pull is running is never skipped.
 3. **Updates** — When a remote document is newer than the local copy and the local copy has no unpushed edits, the remote version replaces it (a teammate completing a task, a corrected memory). A local copy with unpushed edits wins and is pushed on the next cycle.
 
 ## Multi-user semantics
 
 - **Attribution** — documents keep their original author (`origin_user`); injected context marks teammates' items `by <user>`.
+- **What never syncs** — `global`, `private-*` and `local-*` collections, journal drafts, and raw session summaries (unless `YAPA_SYNC_SESSION_SUMMARIES`). A summary an older version already pushed stays on the remote; nothing deletes it.
 - **`global` is local-only** — like `private-`/`local-` collections it never leaves your machine (not even to your other devices). Put team-wide knowledge in a shared collection such as `project-cs-team`.
 - **Same user, several machines**: sign in to the remote as the same person everywhere (direct database: use the same `YAPA_USERNAME`); each install has its own device id.
 - **Access control**: a remote checks every request against who you signed in as; with a direct database, everyone with the URL can read every shared collection. Either way, use `private-`/`local-` collections for anything that must not leave your machine.

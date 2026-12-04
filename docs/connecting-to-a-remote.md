@@ -168,12 +168,27 @@ A remote may keep deleted documents longer than 30 days, redact instead of delet
 
 ## Switching from another remote
 
-The local store remembers its last pull point and which docs are already
-synced, and both belong to the remote it synced with before. After switching
-URLs, docs already synced to the old remote are not re-sent, and collections
-you already follow do not backfill the new remote's older documents. To start
-clean against the new remote, use a fresh data directory (above) and let the
-first pull rebuild it.
+The local store remembers its last pull point, which docs are already
+synced and their links to similar remote docs, and all of it belongs to the
+remote it synced with before. After switching URLs, docs already synced to
+the old remote are not re-sent, and collections you already follow do not
+backfill the new remote's older documents.
+
+`yapa sync repush` fixes that once the new remote is configured. It marks
+every doc of yours in shared collections unsynced, drops the old remote's
+links and refusals, resets the pull point, and pushes until nothing is left.
+The next pull then reads the new remote from the start and follows every
+collection you wrote to there. It leaves out `global`, `private-*` and
+`local-*` collections, journal drafts, read-only docs, teammates' docs (each
+teammate repushes their own) and raw session summaries (unless
+`YAPA_SYNC_SESSION_SUMMARIES`). `--dry-run` prints what it would send per
+collection, and `--collection C` limits it to one collection. It refuses while
+a session summary in a shared collection is not harvested yet, since its
+facts would never reach the new remote: run `yapa memory harvest-summaries
+--apply` first, or pass `--allow-unharvested`.
+
+To start clean instead, use a fresh data directory (above) and let the first
+pull rebuild it.
 
 ## Disconnecting
 
