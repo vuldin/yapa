@@ -20,7 +20,7 @@
 import { getConfig } from '../config.js';
 import { getDocumentsByFilter, listCollections, patchDocuments, type DocumentResult } from '../store/index.js';
 import { isSessionSummary, normalizeSummaries } from '../memory/summaries.js';
-import { groupAwaiting } from '../memory/summary-state.js';
+import { groupAwaiting, harvestableHere } from '../memory/summary-state.js';
 import { getSyncBackend } from './backend.js';
 import { isDeletedUpstream, isReadOnlyDoc, isSyncableCollection } from './syncable.js';
 import { addPendingBackfill, updateSyncPullTimestamp } from './sentinel.js';
@@ -78,7 +78,7 @@ export async function repush(opts: { collection?: string; dryRun?: boolean; allo
   const plans: Array<RepushCollection & { ids: string[] }> = [];
   for (const collection of names) {
     const docs = (await normalizeSummaries(collection, await getDocumentsByFilter(collection, {}, 100_000).catch((): DocumentResult[] => []))).filter(eligible);
-    const p = { collection, docs: 0, others: 0, summaries: 0, unharvested: groupAwaiting(collection, docs).length, ids: [] as string[] };
+    const p = { collection, docs: 0, others: 0, summaries: 0, unharvested: groupAwaiting(collection, docs).filter(harvestableHere).length, ids: [] as string[] };
     for (const d of docs) {
       if (isSessionSummary(d.metadata, d.content) && !syncSummaries) p.summaries++;
       else if (!mine(d.metadata)) p.others++;
@@ -126,7 +126,7 @@ export async function repush(opts: { collection?: string; dryRun?: boolean; allo
   const held: NonNullable<RepushResult['held']> = [];
   for (const p of plans) {
     const dirty = (await getDocumentsByFilter(p.collection, { is_synced: false }, 100_000).catch((): DocumentResult[] => [])).filter(isPushable);
-    const ids = await heldIds(backend, dirty);
+    const ids = await heldIds(backend, dirty.map(d => ({ ...d, collection: p.collection })));
     for (const d of dirty) if (ids.has(d.id)) held.push({ collection: p.collection, id: d.id, owner: String(d.metadata.origin_user ?? d.metadata.username ?? '') });
   }
   if (held.length) result.held = held;

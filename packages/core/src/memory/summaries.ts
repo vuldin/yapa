@@ -14,14 +14,17 @@
  * (memory/summary-state.ts).
  *
  * Whose harvest a summary is: `harvest_device`, a local-only marker (never
- * pushed, kept across pulls) naming the machine that wrote it. Summaries
- * from before it existed fall back to the author and `origin_device`.
+ * pushed, kept across pulls) naming the machine that wrote it. Without the
+ * marker, only a copy written here counts: one with no `origin_user` (pull
+ * always sets it, local writes never do), or a pulled echo of this device's
+ * own row. Anything else of yours is held for its own machine: protected
+ * here, but harvested only on explicit request.
  *
  * @module @yapa/core/memory/summaries
  */
 import { getConfig } from '../config.js';
 import { metadataList } from '../metadata-adapter.js';
-import { getDocumentsByFilter, getDocumentsByIds, listCollections, patchDocuments, type DocumentResult } from '../store/index.js';
+import { addDocument, getDocumentsByFilter, getDocumentsByIds, getOrCreateCollection, listCollections, patchDocuments, type DocumentResult } from '../store/index.js';
 import { isOwnAuthor } from '../sync/backend.js';
 import { getDeviceId } from '../sync/device.js';
 import { isReadOnlyDoc } from '../sync/syncable.js';
@@ -43,11 +46,12 @@ export function isSessionSummary(metadata: Record<string, any> | undefined | nul
   return metadataList(metadata.tags).includes('compaction') && content.startsWith(SUMMARY_HEADER);
 }
 
-/** Whether this machine harvests the summary: it wrote it, as you. */
+/** Whether this machine harvests the summary: it wrote it, as you. When unsure, no. */
 export function harvestIsMine(metadata: Record<string, any>): boolean {
-  if (isReadOnlyDoc(metadata)) return false;
+  if (isReadOnlyDoc(metadata) || !isOwnAuthor(metadata)) return false;
   if (metadata[HARVEST_DEVICE_KEY]) return metadata[HARVEST_DEVICE_KEY] === getDeviceId();
-  return isOwnAuthor(metadata) && (!metadata.origin_device || metadata.origin_device === getDeviceId());
+  if (metadata.origin_user == null) return true;
+  return metadata.origin_device === getDeviceId();
 }
 
 /**
@@ -79,16 +83,27 @@ const maybeLegacy = (d: DocumentResult) => d.metadata.source !== 'compaction' &&
 export async function normalizeSummaries<T extends DocumentResult>(collection: string, docs: T[]): Promise<T[]> {
   const sourced = await stampLegacySource(collection, docs);
   const patches = new Map<string, Record<string, unknown>>();
+  const syncing = getConfig().SYNC_SESSION_SUMMARIES;
   for (const d of sourced) {
     if (d.metadata.source !== 'compaction') continue;
     const patch: Record<string, unknown> = {};
     if (d.metadata.harvest == null) patch.harvest = 'backlog';
+    // A raw summary sits marked for push only while summaries sync (pushMark):
+    // drop a stale mark, or mark a never-pushed one when syncing is turned on.
+    if (!syncing && d.metadata.is_synced === false) patch.is_synced = null;
+    if (syncing && d.metadata.is_synced == null) patch.is_synced = false;
     if (!d.metadata[HARVEST_DEVICE_KEY] && d.metadata.harvest !== 'done' && harvestIsMine(d.metadata)) patch[HARVEST_DEVICE_KEY] = getDeviceId();
     if (Object.keys(patch).length) patches.set(d.id, patch);
   }
   if (!patches.size) return sourced;
   await patchDocuments(collection, [...patches].map(([id, patch]) => ({ id, patch }))).catch(() => undefined);
-  return sourced.map(d => (patches.has(d.id) ? { ...d, metadata: { ...d.metadata, ...patches.get(d.id) } } : d));
+  return sourced.map(d => {
+    const patch = patches.get(d.id);
+    if (!patch) return d;
+    const metadata: Record<string, any> = { ...d.metadata, ...patch };
+    for (const [k, v] of Object.entries(patch)) if (v === null) delete metadata[k];
+    return { ...d, metadata };
+  });
 }
 
 async function stampLegacySource<T extends DocumentResult>(collection: string, docs: T[]): Promise<T[]> {
@@ -136,12 +151,29 @@ export async function withoutSessionSummaries<T extends DocumentResult & { colle
   return docs.filter(d => !isSessionSummary((stamped.get(d) ?? d).metadata, d.content));
 }
 
-/** Normalize every summary in the store (MCP server start, in the background). Returns the summaries seen. */
-export async function normalizeAllSummaries(): Promise<number> {
+/** Bump when what normalization stamps changes: the full pass then runs once more on every store. */
+export const SUMMARY_NORMALIZE_VERSION = 'v2';
+const NORMALIZE_SENTINEL_ID = '__summary_normalize__';
+
+/**
+ * Normalize every summary in the store, once per SUMMARY_NORMALIZE_VERSION
+ * (and per SYNC_SESSION_SUMMARIES setting) per store: the MCP server and DSH
+ * call it in the background at start; push, the job and the sweeps
+ * normalize what they read in the meantime. Returns the summaries seen, or
+ * undefined when it had already run.
+ */
+export async function normalizeAllSummaries(opts: { force?: boolean } = {}): Promise<number | undefined> {
+  const mark = `${SUMMARY_NORMALIZE_VERSION}:${getConfig().SYNC_SESSION_SUMMARIES ? 'sync' : 'local'}`;
+  if (!opts.force) {
+    const [sentinel] = await getDocumentsByIds('global', [NORMALIZE_SENTINEL_ID]).catch(() => []);
+    if (sentinel?.metadata.mark === mark) return undefined;
+  }
   let n = 0;
   for (const c of (await listCollections().catch(() => [])).map(x => x.name)) {
     const docs = await getDocumentsByFilter(c, { type: 'memory' }, 100_000).catch((): DocumentResult[] => []);
     n += (await normalizeSummaries(c, docs)).filter(d => d.metadata.source === 'compaction').length;
   }
+  await getOrCreateCollection('global');
+  await addDocument('global', NORMALIZE_SENTINEL_ID, 'summary normalization', { type: 'summary_normalize', mark, at: Math.floor(Date.now() / 1000) });
   return n;
 }

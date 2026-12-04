@@ -17,7 +17,7 @@ import {
 } from '../store/index.js';
 import { isSyncableCollection, isReadOnlyDoc } from '../sync/syncable.js';
 import { groupAwaiting } from '../memory/summary-state.js';
-import { normalizeSummaries } from '../memory/summaries.js';
+import { normalizeSummaries, pushMark } from '../memory/summaries.js';
 import { isSyncConfigured, remoteDataRules } from '../sync/backend.js';
 
 export interface CollectionInfo {
@@ -316,7 +316,7 @@ export async function mergeCollections(from: string, into: string, opts: { dryRu
     const before = await getCollectionCount(into);
     for (let i = 0; i < docs.length; i += MERGE_BATCH) {
       await addDocumentsBatch(into, docs.slice(i, i + MERGE_BATCH).map(d => {
-        const metadata: Record<string, any> = { ...d.metadata, is_synced: false };
+        const metadata: Record<string, any> = { ...d.metadata, ...pushMark(d.metadata) };
         // A doc landing in a private collection gets its shared copy checked afresh.
         delete metadata.remote_checked_at;
         return { id: d.id, content: d.content, metadata };
@@ -335,7 +335,7 @@ export async function mergeCollections(from: string, into: string, opts: { dryRu
       await withDocLock(from, id, async () => {
         const [cur] = await getDocumentsByIds(from, [id]);
         if (cur && JSON.stringify([cur.content, cur.metadata]) !== copied.get(id)) {
-          const metadata: Record<string, any> = { ...cur.metadata, is_synced: false };
+          const metadata: Record<string, any> = { ...cur.metadata, ...pushMark(cur.metadata) };
           delete metadata.remote_checked_at;
           await addDocument(into, id, cur.content, metadata);
         }

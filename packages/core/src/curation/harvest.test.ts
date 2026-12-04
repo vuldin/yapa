@@ -114,7 +114,7 @@ describe('harvestSummary', () => {
     const docs = await harvested();
     expect(docs.map(d => d.content).sort()).toEqual(durable.map(d => d.content).sort());
     for (const d of docs) {
-      expect(d.metadata).toMatchObject({ source: 'summary-harvest', harvested_from: s.id, session_id: 'sess-1', extractor_prompt_version: 'summary-v1', is_synced: false });
+      expect(d.metadata).toMatchObject({ source: 'summary-harvest', harvested_from: s.id, session_id: 'sess-1', extractor_prompt_version: 'summary-v2', is_synced: false });
       expect(d.metadata.tags).toContain('auto-capture');
       expect(d.metadata.salience).toBeLessThanOrEqual(2); // clamped to CAPTURE_MAX_SALIENCE
       expect(d.content).not.toMatch(/user said|scratch|search tool|importer\.ts/);
@@ -122,7 +122,7 @@ describe('harvestSummary', () => {
     expect(docs.find(d => d.content.includes('stalls'))!.metadata.kind).toBe('finding');
 
     const [sum] = await getDocumentsByIds(C, [s.id]);
-    expect(sum.metadata).toMatchObject({ harvest: 'done', harvest_attempts: 1, harvest_prompt_version: 'summary-v1' });
+    expect(sum.metadata).toMatchObject({ harvest: 'done', harvest_attempts: 1, harvest_prompt_version: 'summary-v2' });
     expect(sum.metadata.harvested_ids.sort()).toEqual(docs.map(d => d.id).sort());
     expect(typeof sum.metadata.harvested_at).toBe('number');
 
@@ -246,13 +246,72 @@ describe('applying a reviewed plan', () => {
     expect((await harvested()).map(d => d.content)).toEqual([fact]);
   });
 
-  it('decides each entry against the live store again (a near duplicate goes to the resolver)', async () => {
-    await storeMemory('The acme staging cluster has three brokers.', { collection: C });
+  it('the file decides: a skip turned into add is stored, an add never supersedes, and no model is asked', async () => {
+    const { setHostLLMCaller } = await import('./provider.js');
+    let asked = 0;
+    setHostLLMCaller(async () => { asked++; return '{"action":"skip","rationale":"same"}'; });
+    try {
+      const { ids: [old] } = await storeMemory('The acme staging cluster has three brokers.', { collection: C });
+      const a = await summary(FIXTURE, { harvest: 'backlog' });
+      const flipped = { ...entry(a.id, 'The acme staging cluster runs three brokers.'), decision: { action: 'add' as const, rationale: 'was skip: same as an existing memory' } };
+      const r = await applyHarvestPlan(plan([a.id], [flipped]));
+      expect(r).toMatchObject({ done: [a.id], stored: 1, superseded: 0, duplicates: 0 });
+      expect((await getDocumentsByIds(C, [old]))[0].metadata.archived).not.toBe(true);
+      expect(asked).toBe(0);
+
+      const b = await summary(`${FIXTURE}\nB`, { harvest: 'backlog' });
+      const sup = { ...entry(b.id, 'The acme staging cluster now runs five brokers.'), decision: { action: 'supersede' as const, target_id: old } };
+      expect(await applyHarvestPlan(plan([b.id], [sup]))).toMatchObject({ stored: 1, superseded: 1 });
+      expect((await getDocumentsByIds(C, [old]))[0].metadata).toMatchObject({ archived: true });
+      expect(asked).toBe(0);
+    } finally {
+      setHostLLMCaller(undefined);
+    }
+  });
+
+  it('drops a near-identical repeat of what this apply already wrote, without a model', async () => {
     const a = await summary(FIXTURE, { harvest: 'backlog' });
-    const m = model(() => [], () => ({ action: 'skip', rationale: 'same fact' }));
-    const r = await applyHarvestPlan(plan([a.id], [entry(a.id, 'The acme staging cluster runs three brokers.')]), {}, { call: m.call });
-    expect(r).toMatchObject({ done: [a.id], stored: 0, duplicates: 1 });
-    expect(m.calls).toHaveLength(1);
+    const b = await summary(`${FIXTURE}\nB`, { harvest: 'backlog' });
+    const r = await applyHarvestPlan(plan([a.id, b.id], [
+      entry(a.id, 'The acme staging cluster runs three brokers.'),
+      entry(b.id, 'The acme staging cluster runs three brokers!'),
+    ]));
+    expect(r).toMatchObject({ stored: 1, duplicates: 1, done: [a.id, b.id] });
+  });
+
+  it('keeps punctuation and symbols in the repeat key', async () => {
+    const { entryKey } = await import('./harvest.js');
+    for (const [x, y] of [['offset is -1', 'offset is 1'], ['timeout >= 30s', 'timeout <= 30s'], ['written in C++', 'written in C']]) {
+      expect(entryKey(x)).not.toBe(entryKey(y));
+    }
+    expect(entryKey('Acme  runs\nthree brokers')).toBe(entryKey('acme runs three brokers'));
+  });
+
+  it('retries a window whose reply comes back cut short on its two halves', async () => {
+    const long = Array.from({ length: 6 }, (_, i) => `${i + 1}. Section ${i}:\n${`Acme fact ${i}. `.repeat(60)}\n`).join('\n');
+    const a = await summary(long);
+    const sizes: number[] = [];
+    const call = async (o: LLMRequestOptions) => {
+      if (o.messages[0].content !== SUMMARY_EXTRACTOR_SYSTEM_PROMPT) return '{"action":"add","rationale":"x"}';
+      const text = o.messages[1].content;
+      sizes.push(text.length);
+      if (text.length > 4000) return '[{"content": "Acme fact cut sho';
+      return JSON.stringify([{ content: `Acme window fact ${sizes.length}`, tags: [], sector: 'semantic', salience: 1, rationale: 'r' }]);
+    };
+    const r = await harvestSummary(C, a.id, { call });
+    expect(r.state).toBe('done');
+    expect(sizes.length).toBeGreaterThan(2);
+    expect(r.stored).toBe(sizes.filter(n => n <= 4000).length);
+
+    const b = await summary(`${long}\nB`);
+    const never = async (o: LLMRequestOptions) => (o.messages[0].content === SUMMARY_EXTRACTOR_SYSTEM_PROMPT ? 'not json' : '{}');
+    expect((await harvestSummary(C, b.id, { call: never })).state).toBe('failed');
+  });
+
+  it('the summary prompt asks for up to 15 candidates (prompt version summary-v2)', async () => {
+    const { SUMMARY_EXTRACTOR_PROMPT_VERSION } = await import('./extractor.js');
+    expect(SUMMARY_EXTRACTOR_SYSTEM_PROMPT).toContain('Return 0 to 15 candidates');
+    expect(SUMMARY_EXTRACTOR_PROMPT_VERSION).toBe('summary-v2');
   });
 
   it('is safe to apply again after a partial failure, and a failed backlog summary stays in the review queue', async () => {

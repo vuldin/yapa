@@ -122,7 +122,8 @@ harvests it:
   decisions and commitments with their owners, and leaves out quoted
   messages, tool and parameter mistakes, local paths, session bookkeeping
   (pending tasks, current work, next steps) and workflow instructions. It
-  never copies a credential;
+  never copies a credential. A reply that can't be read (cut short, say) is
+  retried on the window split in two;
 - each candidate goes through the same retrieve-then-decide as the capture
   after each turn: a fact an existing memory already holds is skipped, a
   changed one supersedes the stale memory. The raw summary itself (or any
@@ -159,7 +160,18 @@ a day). Only your own summaries written on this machine are harvested here:
 a teammate's, or one pulled from your other machine, is harvested where it
 was written. Which machine that is lives in a local marker
 (`harvest_device`) that is never pushed and survives pulls, so a remote
-that rewrites the last writer's device can't change it. Turn harvesting off with the `summary_harvest_enabled` plugin
+that rewrites the last writer's device can't change it. A summary of yours
+without the marker counts as this machine's only when this copy was written
+here; when that can't be told, it is held for its own machine: protected
+here, counted on its own line, and harvested here only if you name it
+(`yapa memory harvest-summaries --ids ...`).
+
+A summary purged upstream (on another of your machines; usually a leaked
+secret) is kept here, archived, so nothing is lost, but it is never
+harvested on its own: not by the hook, the job or a plain
+`harvest-summaries --apply`. Status lines count it ("N purged upstream, kept
+locally, not harvested"); harvest one on purpose with `--ids`, and it is
+removed once its harvest is done. Turn harvesting off with the `summary_harvest_enabled` plugin
 option (`YAPA_SUMMARY_HARVEST_ENABLED=false`).
 
 **Nothing drops a summary before its harvest.** Until a summary is `done`
@@ -168,8 +180,8 @@ option (`YAPA_SUMMARY_HARVEST_ENABLED=false`).
   leave it alone, and `trash purge` skips it;
 - `collection_delete` refuses the collection without `confirm`, and
   `yapa sync repush` refuses (unless raw summaries sync);
-- `memory_forget` and `task_delete` need `force: true`
-  (`yapa memory forget ID --force`);
+- `memory_forget` needs `force: true` (`yapa memory forget ID --force`), and
+  `task_delete` refuses it (it takes no `force`: use `memory_forget`);
 - a pull that brings a purge or delete of it from your other machine keeps
   it here, archived as deleted upstream, until it is harvested (a purged one
   is then removed); one whose remote row moved to a collection you don't
@@ -185,19 +197,24 @@ yet: "N session summaries not yet harvested (oldest D days)". The backlog is
 counted on its own line.
 
 **Backfill and review.** `yapa memory harvest-summaries [--collection C]
-[--limit N]` is a dry run: for each summary not harvested yet (backlog,
-pending or failed) it lists the
+[--ids a,b] [--limit N]` is a dry run: for each summary this machine
+harvests that is not harvested yet (backlog, pending or failed; `--ids` for
+any other) it lists the
 candidates, what the resolver decided and the nearest existing memory, and
 `--save FILE` writes them as JSON. Edit the file (change a candidate's
 `content`, drop entries, set a `decision.action` of `skip` to `add`, or drop a
 summary from `summaries` to leave it unharvested), then `--apply --from FILE`
 writes exactly what is left and marks every summary the file names
 harvested, including one whose candidates you all removed (reviewed, nothing
-to keep). Each entry is decided again against the store when it is
-applied, what this apply already wrote included, so a fact repeated across
-summaries is stored once, and applying a file twice (say after a failure
-partway) never stores an entry twice. A backlog summary whose apply failed
-stays in the review queue, with the error. `--apply` alone harvests in one
+to keep). The file decides, and no model is asked: an `add` is stored as
+written (one you turned from `skip` to `add` too), a `supersede` replaces its
+`target_id` (and nothing else ever does), a `skip` is left out. An entry is
+dropped only as a repeat: the same text, case and spacing aside, already
+stored from a summary, or near-identical to something this apply already
+wrote. So a fact repeated across summaries is stored once, and applying a
+file twice (say after a failure partway) never stores an entry twice. A
+backlog summary whose apply failed stays in the review queue, with the
+error. `--apply` alone harvests in one
 step, as the background job does; a summary the post-compact hook stored in
 the last 15 minutes is left to the hook unless `--force`. Both take the
 harvest job's lock, so they never run alongside it.

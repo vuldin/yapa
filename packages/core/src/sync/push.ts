@@ -11,7 +11,7 @@ import { getDeviceId } from './device.js';
 
 import { isSyncableCollection as isSyncable, isDeletedUpstream, isReadOnlyDoc } from './syncable.js';
 import { HARVEST_DEVICE_KEY, isSessionSummary, normalizeSummaries } from '../memory/summaries.js';
-import { heldForRepush } from './repush-hold.js';
+import { clearRepushHoldIfDone, heldForRepush, REPUSH_HELD_SINCE_KEY } from './repush-hold.js';
 
 export interface PushStats {
   pushed: number;
@@ -32,11 +32,15 @@ export function emptyPushStats(): PushStats {
   return { pushed: 0, linked: 0, deleted: 0, purged: 0, retracted: 0, rejected: 0, renamed: 0, errors: 0 };
 }
 
+/** Local-only keys that stay on the local copy after a push (stripped from the payload only). */
+const KEPT_ON_WRITE_BACK = [HARVEST_DEVICE_KEY, REPUSH_HELD_SINCE_KEY];
+const keptLocal = (m: Record<string, any>) => Object.fromEntries(KEPT_ON_WRITE_BACK.filter(k => m[k] != null).map(k => [k, m[k]]));
+
 /** Docs one collection pushes per cycle at most. */
 const PUSH_BATCH = 500;
 
 /** Local bookkeeping that never leaves this machine. */
-const LOCAL_ONLY_KEYS = ['sync_rejected', 'sync_rejected_fp', 'sync_rejected_message', 'claim_unshared', HARVEST_DEVICE_KEY];
+const LOCAL_ONLY_KEYS = ['sync_rejected', 'sync_rejected_fp', 'sync_rejected_message', 'claim_unshared', HARVEST_DEVICE_KEY, REPUSH_HELD_SINCE_KEY];
 
 /**
  * Fingerprint of a doc's syncable state. A rejected doc is retried only when
@@ -120,7 +124,7 @@ export function pushDocsNow(collection: string, ids: string[]): Promise<{ pushed
     const backend = await getSyncBackend();
     if (!backend) return out;
     await resolveSyncUsername();
-    const docs = await heldForRepush(backend, (await normalizeSummaries(collection, await getDocumentsByIds(collection, ids))).filter(isPushable));
+    const docs = await heldForRepush(backend, (await normalizeSummaries(collection, await getDocumentsByIds(collection, ids))).filter(isPushable), collection);
     const stats = emptyPushStats();
     const batch: Array<{ doc: DocumentResult; upsert: UpsertDoc }> = [];
     for (const unsynced of docs) {
@@ -233,6 +237,8 @@ async function pushAll(): Promise<PushStats> {
 
   // Step 3: Push unsynced documents and auto-subscribe pushed collections
   const pushedCollections: string[] = [];
+  let heldTotal = 0;
+  let complete = true;
 
   for (const collection of collections) {
     if (!isSyncable(collection.name)) continue;
@@ -242,7 +248,9 @@ async function pushAll(): Promise<PushStats> {
       // must not fill the batch and starve the rest.
       const pushable = (await normalizeSummaries(collection.name, await getDocumentsByFilter(collection.name, { is_synced: false }, 100_000)))
         .filter(isPushable);
-      const unsyncedDocs = (await heldForRepush(backend, pushable)).slice(0, PUSH_BATCH);
+      const sendable = await heldForRepush(backend, pushable, collection.name);
+      heldTotal += pushable.length - sendable.length;
+      const unsyncedDocs = sendable.slice(0, PUSH_BATCH);
       const before = stats.pushed + stats.linked;
       const batch: Array<{ doc: DocumentResult; upsert: UpsertDoc }> = [];
 
@@ -265,9 +273,11 @@ async function pushAll(): Promise<PushStats> {
       process.stderr.write(`[yapa-sync] Push error for collection ${collection.name}: ${e}\n`);
       noteSyncError(e);
       stats.errors++;
+      complete = false;
       if (isCycleFatal(e)) break;
     }
   }
+  if (complete) await clearRepushHoldIfDone(heldTotal);
 
   // Auto-subscribe collections that were successfully pushed
   if (pushedCollections.length > 0) {
@@ -358,7 +368,7 @@ async function applyPushed(
   const match = similar.find(s => s.id !== doc.id);
   if (!match) {
     // Edited meanwhile: not counted, it goes out on the next push.
-    if (await writeIfUnchanged(collection, doc, cur => ({ ...stripLocalOnly(cur), is_synced: true }))) stats.pushed++;
+    if (await writeIfUnchanged(collection, doc, cur => ({ ...stripLocalOnly(cur), ...keptLocal(cur), is_synced: true }))) stats.pushed++;
     return;
   }
   // Found a similar doc: link both ways (both are kept; the link records the relationship).
@@ -371,7 +381,7 @@ async function applyPushed(
   await writeIfUnchanged(collection, doc, cur => {
     const related = Array.isArray(cur.related_ids) ? [...cur.related_ids] : [];
     if (!related.includes(match.id)) related.push(match.id);
-    return { ...stripLocalOnly(cur), related_ids: related, is_synced: true };
+    return { ...stripLocalOnly(cur), ...keptLocal(cur), related_ids: related, is_synced: true };
   });
   stats.linked++;
 }

@@ -3,7 +3,7 @@
  * have fared, from capture-health.json. One JSON object on stdout (--text: a
  * short summary). Exit: 0, or 2 for bad arguments.
  */
-import { captureHealthFile, harvestBacklogLine, harvestReviewLine, readCaptureHealth, readSummaryHarvestRecord, summarizeCapture, type HarvestBacklog } from '@yapa/core';
+import { captureHealthFile, harvestBacklogLine, harvestKeptLines, harvestReviewLine, readCaptureHealth, readSummaryHarvestRecord, summarizeCapture, type HarvestBacklog } from '@yapa/core';
 
 export const CAPTURE_USAGE = 'Usage: yapa capture status [--days N] [--text]\n';
 
@@ -36,10 +36,12 @@ export function runCapture(sub: string | undefined, args: string[], now = Date.n
 function harvestLines(backlog: HarvestBacklog | undefined, now: number): string[] {
   const review = backlog && harvestReviewLine(backlog);
   const line = backlog && harvestBacklogLine(backlog, Math.floor(now / 1000));
-  if (!line) return review ? [review] : [];
+  const kept = backlog ? harvestKeptLines(backlog) : [];
+  if (!line) return [...(review ? [review] : []), ...kept];
   const job = readSummaryHarvestRecord();
   return [
     ...(review ? [review] : []),
+    ...kept,
     `${line}: \`yapa memory harvest-summaries --apply\` harvests them now`,
     ...(job?.result ? [`Last harvest job: ${when(job.finished_at, now)}, ${job.result.harvested} of ${job.result.attempted} harvested${job.result.errors[0] ? `, last error: ${job.result.errors[0].error}` : ''}`] : []),
   ];

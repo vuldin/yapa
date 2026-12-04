@@ -11,8 +11,8 @@
  * @module @yapa/core/curation/harvest-schedule
  */
 import { getConfig } from '../config.js';
-import { jobDue, jobFiles, readJobRecord, recordJob, tryAcquireJob, type JobRecord } from '../jobs.js';
-import { harvestsAutomatically, summariesAwaitingHarvest, type SummaryGroup } from '../memory/summary-state.js';
+import { jobDue, jobFiles, readJobRecord, recordJob, refreshJobLock, tryAcquireJob, type JobRecord } from '../jobs.js';
+import { harvestableHere, harvestsAutomatically, summariesAwaitingHarvest, type SummaryGroup } from '../memory/summary-state.js';
 import { harvestSummary } from './harvest.js';
 import { HOOK_CHILD_ENV, useSubscriptionModelIfNoKey, type HostLLMCaller } from './provider.js';
 
@@ -78,12 +78,13 @@ export async function runSummaryHarvestIfDue(opts: SummaryHarvestRunOptions = {}
   try {
     if (!opts.force && !jobDue(SUMMARY_HARVEST_JOB, SUMMARY_HARVEST_INTERVAL_MS, now)) return undefined;
     const nowS = Math.floor(now / 1000);
-    const awaiting = (await summariesAwaitingHarvest()).filter(g => harvestsAutomatically(g.state, config));
+    const awaiting = (await summariesAwaitingHarvest()).filter(g => harvestableHere(g) && harvestsAutomatically(g.state, config));
     const due = awaiting.filter(g => opts.force || harvestRetryDue(g, nowS)).slice(0, opts.maxPerRun ?? config.SUMMARY_HARVEST_MAX_PER_RUN);
     const result: SummaryHarvestRunResult = { attempted: due.length, harvested: 0, failed: 0, stored: 0, remaining: awaiting.length, errors: [] };
     const written: Array<{ collection: string; id: string }> = [];
     if (due.length && !opts.call) useSubscriptionModelIfNoKey();
     for (const g of due) {
+      refreshJobLock(SUMMARY_HARVEST_JOB);
       try {
         const r = await harvestSummary(g.collection, g.id, { now: nowS, ...(opts.call ? { call: opts.call } : {}) });
         result.stored += r.stored;

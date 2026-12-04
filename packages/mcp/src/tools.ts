@@ -47,6 +47,9 @@ import {
   harvestBacklog,
   harvestBacklogLine,
   harvestReviewLine,
+  harvestKeptLines,
+  heldDocsLine,
+  listHeldDocs,
   formatDuration,
   formatTaskDate,
   getAdapter,
@@ -1709,6 +1712,9 @@ export function registerTools(server: McpServer): void {
             const b = await harvestBacklog();
             const review = harvestReviewLine(b);
             if (review) lines.push(review);
+            lines.push(...harvestKeptLines(b));
+            const held = heldDocsLine(await listHeldDocs());
+            if (held) lines.push(held);
             const backlog = harvestBacklogLine(b);
             if (backlog) lines.push(`${backlog}; raw summaries stay on this machine${getConfig().SYNC_SESSION_SUMMARIES ? ' unless SYNC_SESSION_SUMMARIES (on here)' : ''}, only their harvested facts sync`);
           } catch {

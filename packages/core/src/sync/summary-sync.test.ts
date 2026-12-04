@@ -59,8 +59,9 @@ describe('raw session summaries stay local', () => {
     expect(await countUnpushed()).toBe(2);
     await pushToRemote();
     expect(pushed.sort()).toEqual(['mem-fact', 'mem-tagged']);
+    // Not left marked for push either (pushMark): normalization drops the stale flag.
     const [sum] = await getDocumentsByIds(C, ['mem-sum']);
-    expect(sum.metadata.is_synced).toBe(false);
+    expect(sum.metadata.is_synced).toBeUndefined();
   });
 
   it('pushes them when SYNC_SESSION_SUMMARIES is on', async () => {

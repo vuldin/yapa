@@ -138,7 +138,15 @@ export async function extractMemories(
   return parsed.slice(0, Math.max(0, max));
 }
 
-export const SUMMARY_EXTRACTOR_PROMPT_VERSION = 'summary-v1';
+/** The model's reply could not be read as a candidate list (cut short, or not JSON). */
+export class ExtractorParseError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ExtractorParseError';
+  }
+}
+
+export const SUMMARY_EXTRACTOR_PROMPT_VERSION = 'summary-v2';
 
 export const SUMMARY_EXTRACTOR_SYSTEM_PROMPT = `You are a memory extractor for a long-term memory system shared by a team. You are given ONE PART of a summary of a long working session, written when the session's context was compacted. The raw summary never leaves this machine, so the durable knowledge in it must be pulled out now or it is lost to the team.
 
@@ -162,7 +170,7 @@ DO NOT STORE:
 NEVER copy a credential: no password, token, API key, secret or private key, not even part of one. Say where a credential is kept instead, if that matters.
 
 RULES
-- Return 0 to 8 candidates for this part. Zero is correct when the part holds nothing durable.
+- Return 0 to 15 candidates for this part. Zero is correct when the part holds nothing durable.
 - Each candidate must be SELF-CONTAINED: understandable months later without the session. Include the specific names and values that make it useful.
 - Write statements of fact, not narration ("The acme cluster runs three brokers", not "We found that the cluster runs three brokers").
 - One candidate per fact; merge overlapping ones.
@@ -224,7 +232,8 @@ export async function extractSummaryMemories(
       { role: 'user', content: buildSummaryExtractorUserPrompt(input) },
     ],
     temperature: 0,
-    max_tokens: 3072,
+    // Room for 15 candidates; a reply cut short anyway is split and retried (harvest.ts).
+    max_tokens: 8192,
     json_mode: true,
   });
   return parseExtractorResponse(raw).slice(0, Math.max(0, options.maxMemories ?? 8));
@@ -238,7 +247,7 @@ export async function extractSummaryMemories(
 export function parseExtractorResponse(raw: string): ExtractedMemory[] {
   const parsed = extractJsonArray(raw);
   if (!Array.isArray(parsed)) {
-    throw new Error(`Extractor response was not a JSON array: ${raw.slice(0, 200)}`);
+    throw new ExtractorParseError(`Extractor response was not a JSON array: ${raw.slice(0, 200)}`);
   }
 
   const results: ExtractedMemory[] = [];
@@ -308,5 +317,5 @@ function extractJsonArray(raw: string): unknown {
     }
   }
 
-  throw new Error(`Could not extract JSON array from extractor response: ${raw.slice(0, 200)}`);
+  throw new ExtractorParseError(`Could not extract JSON array from extractor response: ${raw.slice(0, 200)}`);
 }

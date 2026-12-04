@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setConfig, resetConfig, createConfig } from '../config.js';
 import { setStore, resetStore, createLocalStore, getStore, getDocumentsByIds } from '../store/index.js';
-import { isSessionSummary, normalizeSummaries } from './summaries.js';
+import { harvestIsMine, isSessionSummary, normalizeSummaries } from './summaries.js';
 import { awaitsHarvest, harvestBacklog, harvestBacklogLine, harvestReviewLine, summariesAwaitingHarvest } from './summary-state.js';
 import { sweepExpiredMemories } from './expiry.js';
 import { isCuratable } from './curatable.js';
@@ -84,7 +84,8 @@ describe('nothing drops a summary before its harvest', () => {
     expect(awaitsHarvest({ source: 'compaction', username: 'tester', harvest: 'failed' })).toBe(true);
     expect(awaitsHarvest({ source: 'compaction', username: 'tester', harvest: 'done' })).toBe(false);
     expect(awaitsHarvest({ source: 'compaction', origin_user: 'dana' })).toBe(false);
-    expect(awaitsHarvest({ source: 'compaction', username: 'tester', origin_device: 'dev-B' })).toBe(false);
+    expect(awaitsHarvest({ source: 'compaction', origin_user: 'tester', origin_device: 'dev-B' })).toBe(true); // protected, held for its own machine
+    expect(harvestIsMine({ source: 'compaction', origin_user: 'tester', origin_device: 'dev-B' })).toBe(false);
     expect(awaitsHarvest({ source: 'compaction', username: 'tester', read_only: true })).toBe(false);
     expect(awaitsHarvest({ source: 'compaction', username: 'tester', harvest: 'backlog' })).toBe(true);
     await summary('mem-s1', { harvest: 'pending' });
@@ -163,10 +164,14 @@ describe('review fixes: delete paths, ownership, legacy neighbours', () => {
   });
 
   it('ownership follows the local harvest_device marker, not the origin_device the service rewrites', async () => {
-    expect(awaitsHarvest({ source: 'compaction', username: 'tester', origin_device: 'dev-B', harvest_device: 'dev-A' })).toBe(true);
-    expect(awaitsHarvest({ source: 'compaction', username: 'tester', harvest_device: 'dev-B' })).toBe(false);
+    expect(harvestIsMine({ source: 'compaction', username: 'tester', origin_user: 'tester', origin_device: 'dev-B', harvest_device: 'dev-A' })).toBe(true);
+    expect(harvestIsMine({ source: 'compaction', username: 'tester', harvest_device: 'dev-B' })).toBe(false);
+    // No marker: written here (no origin_user: pull always sets one) is ours; a pulled copy only as our own device's echo.
+    expect(harvestIsMine({ source: 'compaction', username: 'tester' })).toBe(true);
+    expect(harvestIsMine({ source: 'compaction', username: 'tester', origin_user: 'tester', origin_device: 'dev-A' })).toBe(true);
+    expect(harvestIsMine({ source: 'compaction', username: 'tester', origin_user: 'tester' })).toBe(false);
     await summary('mem-s1');
-    await summary('mem-s2', { origin_device: 'dev-B' });
+    await summary('mem-s2', { origin_user: 'tester', origin_device: 'dev-B' });
     await normalizeSummaries(C, await getDocumentsByIds(C, ['mem-s1', 'mem-s2']));
     const [a, b] = await getDocumentsByIds(C, ['mem-s1', 'mem-s2']);
     expect(a.metadata.harvest_device).toBe('dev-A');

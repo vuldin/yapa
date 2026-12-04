@@ -21,7 +21,7 @@ import { docGroupIn, joinChunks } from '../memory/chunks.js';
 import { isSessionSummary, normalizeSummaries, SUMMARY_HEADER } from '../memory/summaries.js';
 import { harvestState, harvestsAutomatically, markHarvest, type HarvestState } from '../memory/summary-state.js';
 import { isMemoryKind } from '../memory/kinds.js';
-import { extractSummaryMemories, SUMMARY_EXTRACTOR_PROMPT_VERSION, type ExtractedMemory } from './extractor.js';
+import { ExtractorParseError, extractSummaryMemories, SUMMARY_EXTRACTOR_PROMPT_VERSION, type ExtractedMemory } from './extractor.js';
 import { resolveConflict } from './resolver.js';
 import { candidateStoreOptions, decideCandidate, type CandidateDecision } from './candidates.js';
 import { MAX_EXTRACT_CHARS } from './capture.js';
@@ -156,10 +156,33 @@ const provenance = (summaryId: string, sessionId: unknown) => ({
   ...(sessionId ? { session_id: String(sessionId) } : {}),
 });
 
-/** A candidate's stable key: its text, normalized (case, spacing, punctuation). */
+/**
+ * A candidate's stable key: its text with case and spacing normalized only.
+ * Punctuation and symbols stay: "offset is -1" and "offset is 1" are
+ * different facts.
+ */
 export function entryKey(content: string): string {
-  const norm = content.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  const norm = content.toLowerCase().replace(/\s+/g, ' ').trim();
   return createHash('sha256').update(norm).digest('hex').slice(0, 16);
+}
+
+/**
+ * Extract one window. A reply that can't be read (cut short at the token
+ * limit, or not JSON) is retried on the window split in two, twice at most,
+ * so a dense window never fails its summary forever.
+ */
+async function extractWindow(d: HarvestDeps, collection: string, text: string, part: number, parts: number, depth = 0): Promise<ExtractedMemory[]> {
+  try {
+    return await d.extractSummaryMemories({ collection, text, part, parts }, { maxMemories: SUMMARY_MAX_CANDIDATES });
+  } catch (e) {
+    if (!(e instanceof ExtractorParseError) || depth >= 2) throw e;
+    const halves = splitSummaryWindows(text, Math.ceil(text.length / 2));
+    if (halves.length < 2) throw e;
+    d.log(`Summary window ${part} of ${parts} in ${collection} came back unreadable: retrying it in ${halves.length} parts`);
+    const out: ExtractedMemory[] = [];
+    for (const h of halves) out.push(...await extractWindow(d, collection, h, part, parts, depth + 1));
+    return out;
+  }
 }
 
 /** Plan entries without repeats of the same fact (same key, in the same collection), first kept. */
@@ -236,7 +259,7 @@ export async function harvestSummary(
   let storeError: unknown;
   try {
     for (let i = 0; i < windows.length; i++) {
-      const candidates = await d.extractSummaryMemories({ collection, text: windows[i], part: i + 1, parts: windows.length }, { maxMemories: SUMMARY_MAX_CANDIDATES });
+      const candidates = await extractWindow(d, collection, windows[i], i + 1, windows.length);
       result.candidates += candidates.length;
       for (const candidate of candidates) {
         const key = entryKey(candidate.content);
@@ -330,23 +353,34 @@ export interface ApplyPlanResult {
 
 /**
  * Write the entries of a reviewed plan (only those still in it, as edited)
- * and mark its summaries done. An entry whose action is `skip` is not
- * written; change it to `add` to keep it. Each entry is decided again
- * against the store as it is now, what this apply already wrote included,
- * so a fact repeated across summaries is stored once. Entries stored by an
- * earlier, partly failed apply are skipped, so applying the file again is
+ * and mark its summaries done, even one with no entry left (reviewed,
+ * nothing to keep). The file is authoritative: an `add` is stored as it is
+ * (a `skip` turned into `add` included), a `supersede` replaces its
+ * `target_id` and only then, and `skip` is not written. No model is asked.
+ * An entry is left out only as a repeat: the same text (case and spacing
+ * aside) already stored from a summary, or near-identical (a strict
+ * embedding gate) to something this apply already wrote. Entries stored by
+ * an earlier, partly failed apply are skipped, so applying the file again is
  * safe.
  */
 export async function applyHarvestPlan(
   plan: HarvestPlanFile,
-  deps: Partial<HarvestDeps> = {},
-  opts: { now?: number; call?: HostLLMCaller } = {},
+  deps: Partial<Pick<HarvestDeps, 'storeMemory' | 'markHarvest' | 'queryDocuments' | 'log'>> = {},
+  opts: { now?: number; onSummary?: () => void } = {},
 ): Promise<ApplyPlanResult> {
-  const d = withCall({ ...defaultDeps, ...deps }, opts.call, deps);
+  const d = { ...defaultDeps, ...deps };
   const now = opts.now ?? Math.floor(Date.now() / 1000);
   const config = getConfig();
   const out: ApplyPlanResult = { done: [], skipped: [], stored: 0, superseded: 0, duplicates: 0, written: [], errors: [] };
+  const writtenHere = new Map<string, Set<string>>();
+  const nearWritten = async (collection: string, content: string) => {
+    const mine = writtenHere.get(collection);
+    if (!mine?.size) return false;
+    const hits = await d.queryDocuments(collection, content, 5, { type: 'memory' }).catch(() => []);
+    return hits.some(h => mine.has(h.id) && h.distance < config.CAPTURE_DEDUPE_DISTANCE / 2);
+  };
   for (const s of plan.summaries ?? []) {
+    opts.onSummary?.();
     if (s.error) {
       out.skipped.push({ id: s.id, reason: `the dry run failed: ${s.error}` });
       continue;
@@ -368,8 +402,11 @@ export async function applyHarvestPlan(
     let failed: string | undefined;
     for (const e of dedupePlan((plan.candidates ?? []).filter(c => c.summary_id === s.id && c.collection === s.collection))) {
       if (e.decision?.action === 'skip' || !e.content?.trim()) continue;
-      const key = e.key ?? entryKey(e.candidate_content ?? e.content);
-      if (applied.has(key) || await keyStored(s.collection, key)) {
+      const key = entryKey(e.content);
+      const keys = [...new Set([key, ...(e.key ? [e.key] : [])])];
+      let repeat = false;
+      for (const k of keys) if (applied.has(k) || await keyStored(s.collection, k)) repeat = true;
+      if (repeat || await nearWritten(s.collection, e.content)) {
         out.duplicates++;
         continue;
       }
@@ -377,24 +414,13 @@ export async function applyHarvestPlan(
         content: e.content, tags: Array.isArray(e.tags) ? e.tags : [], sector: e.sector === 'episodic' ? 'episodic' : 'semantic',
         salience: Number(e.salience) || 1, rationale: e.rationale ?? '', ...(e.kind ? { kind: e.kind } : {}), ...(e.owner ? { owner: e.owner } : {}),
       };
-      let decision: CandidateDecision;
-      try {
-        decision = await decideCandidate(s.collection, candidate, config.CAPTURE_DEDUPE_DISTANCE, d);
-      } catch (err) {
-        failed = err instanceof Error ? err.message : String(err);
-        out.errors.push(`${s.id}: ${failed}`);
-        continue;
+      let decision: CandidateDecision = { action: 'add', content: e.content };
+      if (e.decision?.action === 'supersede' && e.decision.target_id) {
+        const [target] = await getDocumentsByIds(s.collection, [e.decision.target_id]).catch(() => []);
+        if (target && target.metadata.archived !== true && !isMemoryKind(target.metadata.kind)) {
+          decision = { action: 'supersede', content: e.content, supersedes: e.decision.target_id, rationale: e.decision.rationale };
+        }
       }
-      if (decision.action === 'skip') {
-        out.duplicates++;
-        continue;
-      }
-      // The reviewer's wording wins over a merged rewrite; a supersede still archives the stale memory.
-      if (decision.action === 'supersede') {
-        const [target] = await getDocumentsByIds(s.collection, [decision.supersedes!]).catch(() => []);
-        if (!target || target.metadata.archived === true || isMemoryKind(target.metadata.kind)) decision = { action: 'add', content: e.content };
-      }
-      decision = { ...decision, content: e.content };
       const options = candidateStoreOptions(candidate, decision, {
         collection: s.collection, maxSalience: config.CAPTURE_MAX_SALIENCE,
         extractorPromptVersion: SUMMARY_EXTRACTOR_PROMPT_VERSION,
@@ -402,8 +428,11 @@ export async function applyHarvestPlan(
       });
       try {
         const r = await d.storeMemory(e.content, options);
-        applied.add(key);
+        for (const k of keys) applied.add(k);
         ids.push(...r.ids);
+        const here = writtenHere.get(s.collection) ?? new Set<string>();
+        for (const id of r.ids) here.add(id);
+        writtenHere.set(s.collection, here);
         for (const id of [...r.ids, ...(options.supersedes ? [options.supersedes] : [])]) out.written.push({ collection: s.collection, id });
         out.stored++;
         if (options.supersedes) out.superseded++;

@@ -75,8 +75,9 @@ Each context compaction's summary is harvested once: about three Haiku calls
 for a typical summary (one per 12,000-character window, each with the 3.9KB
 summary extractor prompt), plus one resolver call for each candidate that has
 a near neighbor. Summaries stored before 1.21 cost nothing until you run
-`yapa memory harvest-summaries`, which costs the same per summary (its dry run
-makes the same calls, so applying a saved review costs nothing more). With
+`yapa memory harvest-summaries`, which costs the same per summary. Its dry
+run makes the calls; applying the reviewed file (`--apply --from FILE`)
+asks no model at all. With
 `summary_harvest_backlog: auto` the hourly job works them off instead, at
 most five a run. The `summary_harvest_enabled` option turns harvesting off.
 

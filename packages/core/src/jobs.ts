@@ -32,6 +32,8 @@ export interface JobRecord<T = unknown> {
 interface LockFile {
   pid: number;
   started_at: number;
+  /** Epoch ms of the holder's last sign of life (refreshFileLock); staleness counts from it. */
+  refreshed_at?: number;
   version?: string;
 }
 
@@ -88,12 +90,28 @@ export function tryAcquireFileLock(
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'EEXIST') return () => {};
       const held = readJson<LockFile>(lockPath);
-      const stale = !held || !alive(held.pid) || now - held.started_at > staleAfterMs || held.started_at > now + 60_000;
+      const last = held ? Math.max(held.started_at, Number(held.refreshed_at) || 0) : 0;
+      const stale = !held || !alive(held.pid) || now - last > staleAfterMs || held.started_at > now + 60_000;
       if (!stale || attempt > 0) return undefined;
       rmSync(lockPath, { force: true }); // two takers may both get here: both run, which is harmless
     }
   }
   return undefined;
+}
+
+/**
+ * Tell other takers this process still holds `lockPath` (a long run would
+ * otherwise look stale after `staleAfterMs`). Only the holder's own lock is
+ * touched; anything else is left as it is.
+ */
+export function refreshFileLock(lockPath: string, now: number = Date.now()): void {
+  const held = readJson<LockFile>(lockPath);
+  if (!held || held.pid !== process.pid) return;
+  try {
+    writeFileSync(lockPath, JSON.stringify({ ...held, refreshed_at: now }), { mode: 0o600 });
+  } catch {
+    // best effort
+  }
 }
 
 function storeKey(config: YapaConfig): string {
@@ -132,6 +150,12 @@ export function tryAcquireJob(
   const f = jobFiles(name, config);
   if (!f) return () => {};
   return tryAcquireFileLock(f.lock, staleAfterMs, opts);
+}
+
+/** Refresh this process's lock on job `name` (refreshFileLock). */
+export function refreshJobLock(name: string, now: number = Date.now(), config: YapaConfig = getConfig()): void {
+  const f = jobFiles(name, config);
+  if (f) refreshFileLock(f.lock, now);
 }
 
 export function recordJob<T>(

@@ -8,6 +8,7 @@ import { normalizeTyped, type TypedFields } from './kinds.js';
 import { linkMemoryToTasks } from './links.js';
 import { resolveWriteCollection } from '../sync/sentinel.js';
 import { keepsRecordsElsewhere, typedForCollection } from './records-elsewhere.js';
+import { pushMark } from './summaries.js';
 
 export interface StoreOptions {
   tags?: string[];
@@ -168,7 +169,8 @@ export async function storeMemory(
       accessed_at: now,
     };
     if (options.supersedes) metadata.supersedes = options.supersedes;
-    metadata.is_synced = false;
+    // A raw session summary is marked for push only while summaries sync.
+    Object.assign(metadata, pushMark(metadata));
     await addDocument(collection, id, content, metadata);
     if (options.supersedes) await archiveSuperseded(collection, options.supersedes, id);
     if (typed.task_ids?.length) await linkMemoryToTasks(id, typed.task_ids);
@@ -194,7 +196,7 @@ export async function storeMemory(
       parent_id: baseId,
     };
     if (options.supersedes) chunkMeta.supersedes = options.supersedes;
-    chunkMeta.is_synced = false;
+    Object.assign(chunkMeta, pushMark(chunkMeta));
     return {
       id: `${baseId}-${chunk.index}`,
       content: chunk.content,

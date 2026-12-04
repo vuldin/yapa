@@ -183,8 +183,12 @@ collection you wrote to there. It leaves out `global`, `private-*` and
 teammate repushes their own) and raw session summaries (unless
 `YAPA_SYNC_SESSION_SUMMARIES`). A teammate's doc you edited is held back,
 from the repush and from every later push, until that teammate's copy exists
-on the new remote; the repush lists what it held (`held`). Pushing it first
-would insert it under your name. `--dry-run` prints what it would send per
+on the new remote; the repush lists what it held (`held`), and `sync status`
+shows it while it waits. Pushing it first would insert it under your name.
+After 14 days the remote is no longer asked about it every cycle: `sync
+status` marks it as needing a decision (ask its owner to repush, or copy
+your edit into a doc of your own). The hold ends by itself once nothing is
+held. `--dry-run` prints what it would send per
 collection. `--collection C` limits it to one collection, and then only that
 collection is read again from the start on the next pull (the pull point of
 the others is kept). It refuses while

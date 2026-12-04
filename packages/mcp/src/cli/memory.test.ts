@@ -171,4 +171,27 @@ describe('yapa memory harvest-summaries and forget', () => {
       setHostLLMCaller(undefined);
     }
   });
+
+  it('leaves a summary purged upstream out unless named with --ids', async () => {
+    const P = 'project-purged-cli';
+    const { SUMMARY_EXTRACTOR_SYSTEM_PROMPT } = await import('@yapa/core');
+    const seen: string[] = [];
+    setHostLLMCaller(async o => { if (o.messages[0].content === SUMMARY_EXTRACTOR_SYSTEM_PROMPT) seen.push(o.messages[1].content); return '[]'; });
+    try {
+      const { ids: [p] } = await storeMemory('# Conversation compaction summary\n\nThe old token was here.', {
+        collection: P, tags: ['compaction', 'journal'],
+        metadata: { source: 'compaction', harvest: 'pending', archived: true, deleted_upstream: true, deleted_upstream_reason: 'purge', deleted_upstream_at: 1 },
+      });
+      let r = await runMemory('harvest-summaries', ['--collection', P, '--apply', '--force']);
+      expect(r.text).toMatch(/^0 of 0 session summaries harvested/);
+      expect(r.text).toContain('1 session summary purged upstream, kept locally, not harvested');
+      expect(seen).toEqual([]);
+      r = await runMemory('harvest-summaries', ['--collection', P, '--apply', '--ids', p]);
+      expect(r.text).toMatch(/^1 of 1 session summary harvested/);
+      expect(seen).toHaveLength(1);
+      expect(await getDocumentsByIds(P, [p])).toEqual([]); // harvested on purpose, then dropped as purged
+    } finally {
+      setHostLLMCaller(undefined);
+    }
+  });
 });
