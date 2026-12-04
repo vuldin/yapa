@@ -117,6 +117,16 @@
       "description": "After each context compaction, a small model (claude -p haiku, or your configured curation provider) pulls the summary's durable facts out into ordinary memories, which sync; the raw summary stays on this machine. An hourly job retries summaries not harvested yet, up to 5 a run. Off: only yapa memory harvest-summaries harvests them, and unharvested summaries are kept indefinitely.",
       "default": true
     },
+    "summary_harvest_backlog": {
+      "type": "string",
+      "title": "Session summaries from before 1.21",
+      "description": "'review' (default): summaries stored before harvesting existed wait until you run yapa memory harvest-summaries (preview with --save FILE, then --apply --from FILE); they are kept until then. 'auto': the hourly job harvests them too, up to 5 a run.",
+      "options": [
+        "review",
+        "auto"
+      ],
+      "default": "review"
+    },
     "sync_session_summaries": {
       "type": "boolean",
       "title": "Sync raw session summaries",

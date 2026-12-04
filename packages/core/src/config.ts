@@ -221,6 +221,8 @@ export interface YapaConfig {
   SUMMARY_HARVEST_ENABLED: boolean;
   /** Summaries the background harvest job retries per run. */
   SUMMARY_HARVEST_MAX_PER_RUN: number;
+  /** Summaries from before harvesting existed: `review` waits for `yapa memory harvest-summaries`; `auto` lets the job harvest them. */
+  SUMMARY_HARVEST_BACKLOG: 'review' | 'auto';
   /** Push raw session summaries to the sync remote (off: they stay on this machine). */
   SYNC_SESSION_SUMMARIES: boolean;
 }
@@ -373,6 +375,7 @@ export function createConfig(env: Record<string, string | undefined> = process.e
     CAPTURE_COMPACTION: get(env, 'CAPTURE_COMPACTION', 'true') === 'true',
     SUMMARY_HARVEST_ENABLED: get(env, 'SUMMARY_HARVEST_ENABLED', 'true') !== 'false',
     SUMMARY_HARVEST_MAX_PER_RUN: Math.max(1, parseInt(get(env, 'SUMMARY_HARVEST_MAX_PER_RUN', '5'), 10) || 5),
+    SUMMARY_HARVEST_BACKLOG: get(env, 'SUMMARY_HARVEST_BACKLOG', 'review').trim() === 'auto' ? 'auto' : 'review',
     SYNC_SESSION_SUMMARIES: get(env, 'SYNC_SESSION_SUMMARIES', 'false') === 'true',
   };
 }

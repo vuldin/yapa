@@ -52,7 +52,7 @@ export interface RepushResult {
 export class RepushRefusedError extends Error {
   readonly code = 'summaries_not_harvested';
   constructor(readonly unharvested: number) {
-    super(`${unharvested} session ${unharvested === 1 ? 'summary' : 'summaries'} in shared collections ${unharvested === 1 ? 'is' : 'are'} not harvested yet: ${unharvested === 1 ? 'its' : 'their'} facts would not reach the new remote. Run \`yapa memory harvest-summaries --apply\` first, or pass --allow-unharvested.`);
+    super(`${unharvested} session ${unharvested === 1 ? 'summary' : 'summaries'} in shared collections ${unharvested === 1 ? 'is' : 'are'} not harvested yet: ${unharvested === 1 ? 'its' : 'their'} facts would not reach the new remote. Harvest them first with \`yapa memory harvest-summaries\` (--save FILE to review, then --apply --from FILE; or --apply), or pass --allow-unharvested.`);
     this.name = 'RepushRefusedError';
   }
 }

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { setConfig, resetConfig, createConfig } from '../config.js';
 import { setStore, resetStore, createLocalStore, getStore, getDocumentsByIds } from '../store/index.js';
 import { isSessionSummary, normalizeSummaries } from './summaries.js';
-import { awaitsHarvest, harvestBacklog, harvestBacklogLine, summariesAwaitingHarvest } from './summary-state.js';
+import { awaitsHarvest, harvestBacklog, harvestBacklogLine, harvestReviewLine, summariesAwaitingHarvest } from './summary-state.js';
 import { sweepExpiredMemories } from './expiry.js';
 import { isCuratable } from './curatable.js';
 import { sweepDeletedUpstream, purgeDocuments } from './trash.js';
@@ -61,9 +61,23 @@ describe('what a session summary is', () => {
     const groups = await summariesAwaitingHarvest();
     expect(groups.map(g => g.id)).toEqual(['mem-old']);
     expect(groups[0].docs).toHaveLength(3);
+    expect(groups[0].state).toBe('backlog');
+    const chunks = await getDocumentsByIds(C, ['mem-old-0', 'mem-old-1', 'mem-old-2']);
+    expect(chunks.map(c => c.metadata.harvest)).toEqual(['backlog', 'backlog', 'backlog']);
+    expect((await getDocumentsByIds(C, ['mem-note']))[0].metadata.harvest).toBeUndefined();
+  });
+
+  it('marks a summary with no harvest state as backlog, never one 1.21 stored as pending', async () => {
+    await summary('mem-before');
+    await summary('mem-after', { harvest: 'pending' });
+    await normalizeSummaries(C, await getDocumentsByIds(C, ['mem-before', 'mem-after']));
+    const [before, after] = await getDocumentsByIds(C, ['mem-before', 'mem-after']);
+    expect(before.metadata.harvest).toBe('backlog');
+    expect(after.metadata.harvest).toBe('pending');
   });
 });
 
+// Summaries without a harvest state below are backlog (from before harvesting): they get every protection a pending one gets.
 describe('nothing drops a summary before its harvest', () => {
   it('awaits harvest: yours, from this machine, not done; counts it for the status lines', async () => {
     expect(awaitsHarvest({ source: 'compaction', username: 'tester' })).toBe(true);
@@ -72,12 +86,17 @@ describe('nothing drops a summary before its harvest', () => {
     expect(awaitsHarvest({ source: 'compaction', origin_user: 'dana' })).toBe(false);
     expect(awaitsHarvest({ source: 'compaction', username: 'tester', origin_device: 'dev-B' })).toBe(false);
     expect(awaitsHarvest({ source: 'compaction', username: 'tester', read_only: true })).toBe(false);
-    await summary('mem-s1');
-    await summary('mem-s2', { created_at: OLD + DAY });
+    expect(awaitsHarvest({ source: 'compaction', username: 'tester', harvest: 'backlog' })).toBe(true);
+    await summary('mem-s1', { harvest: 'pending' });
+    await summary('mem-s2', { created_at: OLD + DAY, harvest: 'failed' });
+    await summary('mem-s3');
+    await summary('mem-s4', { harvest: 'backlog' });
     const b = await harvestBacklog();
-    expect(b).toEqual({ count: 2, oldest: OLD });
+    expect(b).toEqual({ count: 2, oldest: OLD, review: 2 });
     expect(harvestBacklogLine(b, NOW)).toBe('2 session summaries not yet harvested (oldest 400 days)');
+    expect(harvestReviewLine(b)).toMatch(/^2 session summaries from before 1\.21 are waiting for review: run `yapa memory harvest-summaries --save FILE`/);
     expect(harvestBacklogLine({ count: 0 }, NOW)).toBeUndefined();
+    expect(harvestReviewLine({ count: 3 })).toBeUndefined();
   });
 
   it('expiry and the janitor never touch a summary', async () => {

@@ -8,7 +8,10 @@
  * SUMMARY_HEADER. The tag alone proves nothing: notes about log or storage
  * compaction carry it too, so without the source the first chunk's content
  * decides. `normalizeSummaries` stamps `source` on every chunk of such a
- * legacy summary, so later checks need only the metadata.
+ * legacy summary, so later checks need only the metadata, and stamps
+ * `harvest: 'backlog'` on a summary with no harvest state: one written before
+ * harvesting existed, which waits for the user's review
+ * (memory/summary-state.ts).
  *
  * @module @yapa/core/memory/summaries
  */
@@ -35,11 +38,20 @@ const maybeLegacy = (d: DocumentResult) => d.metadata.source !== 'compaction' &&
 /**
  * Stamp `source: 'compaction'` on the legacy summaries among `docs` (one
  * collection's), looking up a chunked summary's first chunk when `docs`
- * lacks it, and return `docs` with the stamp applied. Local bookkeeping:
+ * lacks it, and `harvest: 'backlog'` on summaries with no harvest state;
+ * return `docs` with the stamps applied. Local bookkeeping:
  * the docs' sync state is left as it is. Best effort: a failed write still
  * returns the stamped copies.
  */
 export async function normalizeSummaries(collection: string, docs: DocumentResult[]): Promise<DocumentResult[]> {
+  const sourced = await stampLegacySource(collection, docs);
+  const unmarked = new Set(sourced.filter(d => d.metadata.source === 'compaction' && d.metadata.harvest == null).map(d => d.id));
+  if (!unmarked.size) return sourced;
+  await patchDocuments(collection, [...unmarked].map(id => ({ id, patch: { harvest: 'backlog' } }))).catch(() => undefined);
+  return sourced.map(d => (unmarked.has(d.id) ? { ...d, metadata: { ...d.metadata, harvest: 'backlog' } } : d));
+}
+
+async function stampLegacySource(collection: string, docs: DocumentResult[]): Promise<DocumentResult[]> {
   const candidates = docs.filter(maybeLegacy);
   if (!candidates.length) return docs;
   const byId = new Map(docs.map(d => [d.id, d]));

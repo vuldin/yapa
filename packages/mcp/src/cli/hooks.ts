@@ -40,6 +40,7 @@ import {
   harvestSummary,
   harvestBacklog,
   harvestBacklogLine,
+  harvestReviewLine,
   consolidateStaleDrafts,
   type CollectionDetection,
   isSyncableCollection,
@@ -204,10 +205,17 @@ export async function freshenFromRemote(collection: string, opts: { gate?: boole
 
 // --- Sync health (status line) -----------------------------------------------
 
-/** One context line when a session summary has awaited its harvest for over a day. */
+/**
+ * Session start's line on session summaries: the ones from before
+ * harvesting waiting for the user's review, else the ones that have awaited
+ * their automatic harvest for over a day.
+ */
 export async function harvestPendingLine(now: number = Math.floor(Date.now() / 1000)): Promise<string | undefined> {
   const b = await withTimeout(harvestBacklog().catch(() => undefined), HARVEST_BACKLOG_BUDGET_MS);
-  if (!b?.count || !b.oldest || now - b.oldest < 86400) return undefined;
+  if (!b) return undefined;
+  const review = harvestReviewLine(b);
+  if (review) return `_${review}. Until then they are kept as they are._`;
+  if (!b.count || !b.oldest || now - b.oldest < 86400) return undefined;
   return `_${harvestBacklogLine(b, now)}: \`yapa memory harvest-summaries --apply\` harvests them now; \`yapa capture status\` has more._`;
 }
 

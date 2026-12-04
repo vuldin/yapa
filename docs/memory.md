@@ -128,12 +128,24 @@ harvests it:
 
 Every chunk of the summary records the outcome: `harvest` (`pending`, `done`
 or `failed`), `harvest_attempts`, `harvested_at`, `harvest_prompt_version`
-and `harvested_ids`. A summary from before harvesting has no `harvest` key
-and counts as pending. A summary is done only when every window was judged
-and every kept fact was stored.
+and `harvested_ids`. A summary is done only when every window was judged and
+every kept fact was stored.
+
+**Summaries from before 1.21 wait for your review.** A summary with no
+`harvest` state was stored before harvesting existed. YAPA marks it
+`harvest: "backlog"` (at session start, in the hourly job or the daily
+sweep) and leaves it for you: neither the hook nor the job harvests it, and
+it is kept as it is meanwhile. Harvest it once with
+`yapa memory harvest-summaries` (see Backfill and review below). Session
+start, `yapa capture status` and `sync status` say how many are waiting:
+"N session summaries from before 1.21 are waiting for review". To let the
+hourly job harvest them instead, set the `summary_harvest_backlog` plugin
+option to `auto` (`YAPA_SUMMARY_HARVEST_BACKLOG=auto`; default `review`).
 
 The hook has four minutes. Whatever doesn't finish there (time ran out, the
-model was down, a store failed) is retried by a background job: hourly,
+model was down, a store failed) is retried by a background job (summaries
+stored since harvesting existed, and the backlog only with
+`summary_harvest_backlog: auto`): hourly,
 across all sessions on the machine (one run at a time, like the janitor), up
 to `YAPA_SUMMARY_HARVEST_MAX_PER_RUN` (5) summaries a run, oldest first. A
 summary that failed waits longer after each attempt (1 hour, 2, 4, ... up to
@@ -142,23 +154,28 @@ a teammate's, or one pulled from your other machine, is harvested where it
 was written. Turn harvesting off with the `summary_harvest_enabled` plugin
 option (`YAPA_SUMMARY_HARVEST_ENABLED=false`).
 
-**Nothing drops a summary before its harvest.** Until a summary is `done`,
+**Nothing drops a summary before its harvest.** Until a summary is `done`
+(pending, failed or backlog),
 the retention sweep, expiry, compaction, the janitor and the trash sweep
 leave it alone, `trash purge` skips it, `collection_delete` refuses the
 collection without `confirm`, `yapa sync repush` refuses, and
 `memory_forget` needs `force: true` (`yapa memory forget ID --force`).
 
 `yapa capture status`, `sync status` and (once one has waited over a day)
-session start say how many summaries are not harvested yet:
-"N session summaries not yet harvested (oldest D days)".
+session start say how many summaries the hook and job have not harvested
+yet: "N session summaries not yet harvested (oldest D days)". The backlog is
+counted on its own line.
 
 **Backfill and review.** `yapa memory harvest-summaries [--collection C]
-[--limit N]` is a dry run: for each summary not harvested yet it lists the
+[--limit N]` is a dry run: for each summary not harvested yet (backlog,
+pending or failed) it lists the
 candidates, what the resolver decided and the nearest existing memory, and
 `--save FILE` writes them as JSON. Edit the file (change a candidate's
 `content`, drop entries, set a `decision.action` of `skip` to `add`, or drop a
-summary from `summaries` to leave it pending), then `--apply --from FILE`
-writes exactly what is left and marks those summaries harvested. `--apply`
+summary from `summaries` to leave it unharvested), then `--apply --from FILE`
+writes exactly what is left and marks every summary the file names
+harvested, including one whose candidates you all removed (reviewed, nothing
+to keep). `--apply`
 alone harvests in one step, as the background job does.
 
 A summary older than `YAPA_SESSION_SUMMARY_RETENTION_DAYS` (90) is archived

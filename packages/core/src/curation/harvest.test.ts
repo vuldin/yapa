@@ -207,6 +207,17 @@ describe('harvestSummary', () => {
     expect((await applyHarvestPlan(plan)).skipped).toEqual([{ id: s.id, reason: 'already harvested' }]);
   });
 
+  it('a reviewed plan marks a summary done even when the user removed every candidate (nothing to keep)', async () => {
+    const s = await summary(FIXTURE, { harvest: 'backlog' });
+    const m = model(() => durable);
+    const dry = await harvestSummary(C, s.id, { call: m.call, dryRun: true });
+    expect(dry.state).toBe('backlog');
+    const r = await applyHarvestPlan({ version: 1, created_at: 0, summaries: [{ collection: C, id: s.id, windows: 1 }], candidates: [] });
+    expect(r).toMatchObject({ done: [s.id], stored: 0 });
+    expect((await getDocumentsByIds(C, [s.id]))[0].metadata).toMatchObject({ harvest: 'done', harvested_ids: [] });
+    expect(await harvested()).toEqual([]);
+  });
+
   it('recognizes a legacy summary without a source, but not a note that is only tagged compaction', async () => {
     const { ids: [legacy] } = await storeMemory('# Conversation compaction summary\n\nAcme runs three brokers.', { collection: C, tags: ['compaction', 'journal'] });
     const { ids: [note] } = await storeMemory('Log compaction in tiered storage is on the roadmap.', { collection: C, tags: ['tiered-storage', 'compaction', 'roadmap'] });

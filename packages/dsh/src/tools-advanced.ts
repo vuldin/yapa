@@ -35,6 +35,7 @@ import {
   getPendingDeletes,
   harvestBacklog,
   harvestBacklogLine,
+  harvestReviewLine,
   getSyncPullTimestamp,
   getSyncState,
   getSyncSubscriptions,
@@ -813,8 +814,8 @@ export function registerAdvancedTools(ctx: Context, getResolved: () => ResolvedC
             if (pending.length > 0) lines.push(`Pending deletes: ${pending.length}`);
           } catch { /* ignore */ }
           try {
-            const backlog = harvestBacklogLine(await harvestBacklog());
-            if (backlog) lines.push(backlog);
+            const b = await harvestBacklog();
+            for (const line of [harvestReviewLine(b), harvestBacklogLine(b)]) if (line) lines.push(line);
           } catch { /* ignore */ }
           try {
             const state = getSyncState();

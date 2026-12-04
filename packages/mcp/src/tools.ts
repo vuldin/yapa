@@ -46,6 +46,7 @@ import {
   UnharvestedSummaryError,
   harvestBacklog,
   harvestBacklogLine,
+  harvestReviewLine,
   formatDuration,
   formatTaskDate,
   getAdapter,
@@ -1705,7 +1706,10 @@ export function registerTools(server: McpServer): void {
             // ignore
           }
           try {
-            const backlog = harvestBacklogLine(await harvestBacklog());
+            const b = await harvestBacklog();
+            const review = harvestReviewLine(b);
+            if (review) lines.push(review);
+            const backlog = harvestBacklogLine(b);
             if (backlog) lines.push(`${backlog}; raw summaries stay on this machine${getConfig().SYNC_SESSION_SUMMARIES ? ' unless SYNC_SESSION_SUMMARIES (on here)' : ''}, only their harvested facts sync`);
           } catch {
             // ignore

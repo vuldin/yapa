@@ -37,7 +37,8 @@ export const MEMORY_USAGE =
   '  records elsewhere (yapa scope records-elsewhere add C): copies made before it was marked. --dry-run lists them.\n' +
   'expire lists your ordinary notes the daily sweep archives for age: not recalled or changed for YAPA_MEMORY_EXPIRY_DAYS\n' +
   '  (default 180) and below salience YAPA_MEMORY_EXPIRY_MAX_SALIENCE (0.2). --apply archives them now.\n' +
-  'harvest-summaries pulls the durable facts out of your session summaries not harvested yet, oldest first (raw\n' +
+  'harvest-summaries pulls the durable facts out of your session summaries not harvested yet (those from before\n' +
+  '  1.21 included, which wait for this review), oldest first (raw\n' +
   '  summaries stay on this machine; the facts are stored as memories, which sync). Without --apply it is a dry run:\n' +
   '  each candidate, what the resolver decided and the nearest memory (--save FILE keeps them for review). --apply\n' +
   '  --from FILE writes only the entries left in the file, as edited, and marks its summaries harvested; --apply alone\n' +

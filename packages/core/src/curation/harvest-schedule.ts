@@ -2,7 +2,9 @@
  * The summary harvest as an hourly background job, shared by every session
  * on the machine (a record and a lock, like the janitor): it retries the
  * session summaries still awaiting their harvest, oldest first, at most
- * SUMMARY_HARVEST_MAX_PER_RUN a run. A summary that failed waits longer after
+ * SUMMARY_HARVEST_MAX_PER_RUN a run. Summaries from before harvesting
+ * (`backlog`) wait for the user's review unless SUMMARY_HARVEST_BACKLOG is
+ * `auto`. A summary that failed waits longer after
  * each attempt (1 h, 2 h, 4 h, ... up to a day); one the post-compact hook
  * just stored is left to the hook for HOOK_GRACE_SECONDS.
  *
@@ -10,7 +12,7 @@
  */
 import { getConfig } from '../config.js';
 import { jobDue, jobFiles, readJobRecord, recordJob, tryAcquireJob, type JobRecord } from '../jobs.js';
-import { summariesAwaitingHarvest, type SummaryGroup } from '../memory/summary-state.js';
+import { harvestsAutomatically, summariesAwaitingHarvest, type SummaryGroup } from '../memory/summary-state.js';
 import { harvestSummary } from './harvest.js';
 import { HOOK_CHILD_ENV, useSubscriptionModelIfNoKey, type HostLLMCaller } from './provider.js';
 
@@ -26,7 +28,7 @@ export interface SummaryHarvestRunResult {
   failed: number;
   /** Memories written across the run. */
   stored: number;
-  /** Summaries still awaiting their harvest after the run. */
+  /** Summaries the job harvests still awaiting their harvest after the run (backlog waiting for review not counted). */
   remaining: number;
   errors: Array<{ collection: string; id: string; error: string }>;
 }
@@ -74,7 +76,7 @@ export async function runSummaryHarvestIfDue(opts: SummaryHarvestRunOptions = {}
   try {
     if (!opts.force && !jobDue(SUMMARY_HARVEST_JOB, SUMMARY_HARVEST_INTERVAL_MS, now)) return undefined;
     const nowS = Math.floor(now / 1000);
-    const awaiting = await summariesAwaitingHarvest();
+    const awaiting = (await summariesAwaitingHarvest()).filter(g => harvestsAutomatically(g.state, config));
     const due = awaiting.filter(g => opts.force || harvestRetryDue(g, nowS)).slice(0, opts.maxPerRun ?? config.SUMMARY_HARVEST_MAX_PER_RUN);
     const result: SummaryHarvestRunResult = { attempted: due.length, harvested: 0, failed: 0, stored: 0, remaining: awaiting.length, errors: [] };
     const written: Array<{ collection: string; id: string }> = [];

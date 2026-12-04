@@ -59,9 +59,9 @@ describe('harvestRetryDue', () => {
 
 describe('runSummaryHarvestIfDue', () => {
   it('harvests the oldest summaries first, at most the cap a run, once per interval, and records the run', async () => {
-    await add('mem-c', S0 - 3 * 86400);
-    await add('mem-a', S0 - 5 * 86400);
-    await add('mem-b', S0 - 4 * 86400, { harvest: 'pending', harvest_attempts: 0 });
+    await add('mem-c', S0 - 3 * 86400, { harvest: 'pending', harvest_attempts: 0 });
+    await add('mem-a', S0 - 5 * 86400, { harvest: 'pending', harvest_attempts: 0 });
+    await add('mem-b', S0 - 4 * 86400, { harvest: 'failed', harvest_attempts: 1, harvest_attempted_at: S0 - 4 * 86400 });
     await add('mem-new', S0 - 60, { harvest: 'pending', harvest_attempts: 0 }); // the hook's to harvest for now
     await add('mem-done', S0 - 9 * 86400, { harvest: 'done' });
 
@@ -70,7 +70,7 @@ describe('runSummaryHarvestIfDue', () => {
     const state = async (id: string) => (await getDocumentsByIds(C, [id]))[0].metadata.harvest;
     expect(await state('mem-a')).toBe('done');
     expect(await state('mem-b')).toBe('done');
-    expect(await state('mem-c')).toBeUndefined();
+    expect(await state('mem-c')).toBe('pending');
     expect(readSummaryHarvestRecord()?.result).toMatchObject({ harvested: 2 });
 
     expect(await runSummaryHarvestIfDue({ now: T0 + HOUR / 2, call })).toBeUndefined();
@@ -80,8 +80,29 @@ describe('runSummaryHarvestIfDue', () => {
     expect(await state('mem-new')).toBe('done');
   });
 
+  it('leaves summaries from before harvesting (no state, legacy shape included) for review, marked as backlog', async () => {
+    await add('mem-old', S0 - 30 * 86400);
+    await getStore().addDocument(C, 'mem-legacy', '# Conversation compaction summary\n\nA legacy session.', { type: 'memory', username: 'tester', tags: 'compaction,journal', created_at: S0 - 40 * 86400 });
+    await add('mem-new', S0 - 3600, { harvest: 'pending', harvest_attempts: 0 });
+    const r = await runSummaryHarvestIfDue({ now: T0, call });
+    expect(r).toMatchObject({ attempted: 1, harvested: 1, remaining: 0 });
+    const meta = async (id: string) => (await getDocumentsByIds(C, [id]))[0].metadata;
+    expect(await meta('mem-old')).toMatchObject({ harvest: 'backlog' });
+    expect(await meta('mem-legacy')).toMatchObject({ harvest: 'backlog', source: 'compaction' });
+    expect(extracted).toBe(1);
+  });
+
+  it('harvests the backlog too with SUMMARY_HARVEST_BACKLOG=auto', async () => {
+    setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_DEVICE_ID: 'dev-A', YAPA_SYNC_HEALTH_FILE: join(dir, 'state', 'sync-health.json'), YAPA_SUMMARY_HARVEST_BACKLOG: 'auto' }));
+    expect(createConfig({}).SUMMARY_HARVEST_BACKLOG).toBe('review');
+    await add('mem-old', S0 - 30 * 86400);
+    const r = await runSummaryHarvestIfDue({ now: T0, call });
+    expect(r).toMatchObject({ attempted: 1, harvested: 1 });
+    expect((await getDocumentsByIds(C, ['mem-old']))[0].metadata.harvest).toBe('done');
+  });
+
   it('retries a failed summary only after its backoff', async () => {
-    await add('mem-a', S0 - 86400);
+    await add('mem-a', S0 - 86400, { harvest: 'pending' });
     failing = true;
     expect(await runSummaryHarvestIfDue({ now: T0, call })).toMatchObject({ attempted: 1, failed: 1, harvested: 0 });
     failing = false;
@@ -91,7 +112,7 @@ describe('runSummaryHarvestIfDue', () => {
   });
 
   it('skips while another live process holds the lock, when turned off, and in a hook\'s aux child', async () => {
-    await add('mem-a', S0 - 86400);
+    await add('mem-a', S0 - 86400, { harvest: 'pending' });
     const f = jobFiles('summary-harvest')!;
     mkdirSync(join(dir, 'state'), { recursive: true });
     writeFileSync(f.lock, JSON.stringify({ pid: process.pid, started_at: T0 }));
@@ -106,8 +127,8 @@ describe('runSummaryHarvestIfDue', () => {
   });
 
   it('leaves teammates\' summaries, and copies from your other machine, to them', async () => {
-    await add('mem-theirs', S0 - 86400, { origin_user: 'dana' });
-    await add('mem-other-device', S0 - 86400, { origin_user: 'tester', origin_device: 'dev-B' });
+    await add('mem-theirs', S0 - 86400, { origin_user: 'dana', harvest: 'pending' });
+    await add('mem-other-device', S0 - 86400, { origin_user: 'tester', origin_device: 'dev-B', harvest: 'pending' });
     expect(await runSummaryHarvestIfDue({ now: T0, call })).toMatchObject({ attempted: 0, remaining: 0 });
   });
 });

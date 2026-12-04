@@ -183,9 +183,10 @@ collection you wrote to there. It leaves out `global`, `private-*` and
 teammate repushes their own) and raw session summaries (unless
 `YAPA_SYNC_SESSION_SUMMARIES`). `--dry-run` prints what it would send per
 collection, and `--collection C` limits it to one collection. It refuses while
-a session summary in a shared collection is not harvested yet, since its
-facts would never reach the new remote: run `yapa memory harvest-summaries
---apply` first, or pass `--allow-unharvested`.
+a session summary in a shared collection is not harvested yet (summaries
+from before 1.21 included), since its facts would never reach the new
+remote: harvest them with `yapa memory harvest-summaries` first, or pass
+`--allow-unharvested`.
 
 To start clean instead, use a fresh data directory (above) and let the first
 pull rebuild it.

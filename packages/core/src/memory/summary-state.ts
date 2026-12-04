@@ -1,9 +1,14 @@
 /**
  * Where each session summary stands with its harvest (curation/harvest.ts).
  * A summary is decided as a whole: every chunk carries the same `harvest`
- * ('pending' | 'done' | 'failed'), `harvest_attempts`, `harvest_attempted_at`,
- * `harvested_at`, `harvest_prompt_version` and `harvested_ids`. One with no
- * `harvest` key predates harvesting and counts as pending.
+ * ('backlog' | 'pending' | 'done' | 'failed'), `harvest_attempts`,
+ * `harvest_attempted_at`, `harvested_at`, `harvest_prompt_version` and
+ * `harvested_ids`.
+ *
+ * `pending` and `failed` summaries were written since harvesting existed,
+ * and the hook and the hourly job harvest them. A summary with no state (or
+ * `backlog`) was written before: it waits for the user to review it with
+ * `yapa memory harvest-summaries`, unless SUMMARY_HARVEST_BACKLOG is `auto`.
  *
  * Raw summaries never sync by default, so until a summary is harvested its
  * facts exist only here: retention, expiry, compaction, the janitor, the
@@ -17,13 +22,20 @@ import { isOwnAuthor } from '../sync/backend.js';
 import { getDeviceId } from '../sync/device.js';
 import { isReadOnlyDoc } from '../sync/syncable.js';
 import { isSessionSummary, normalizeSummaries } from './summaries.js';
+import { getConfig, type YapaConfig } from '../config.js';
 
-export type HarvestState = 'pending' | 'done' | 'failed';
+export type HarvestState = 'backlog' | 'pending' | 'done' | 'failed';
 
 const DAY = 86400;
 
 export function harvestState(metadata: Record<string, any> | undefined | null): HarvestState {
-  return metadata?.harvest === 'done' ? 'done' : metadata?.harvest === 'failed' ? 'failed' : 'pending';
+  const h = metadata?.harvest;
+  return h === 'done' || h === 'failed' || h === 'pending' ? h : 'backlog';
+}
+
+/** Whether the hook and the background job may harvest a summary in this state on their own. */
+export function harvestsAutomatically(state: HarvestState, config: Pick<YapaConfig, 'SUMMARY_HARVEST_BACKLOG'> = getConfig()): boolean {
+  return state === 'pending' || state === 'failed' || (state === 'backlog' && config.SUMMARY_HARVEST_BACKLOG === 'auto');
 }
 
 /**
@@ -95,14 +107,19 @@ export function awaitingIds(docs: DocumentResult[]): Set<string> {
 }
 
 export interface HarvestBacklog {
+  /** Summaries the hook and the job harvest on their own, not harvested yet. */
   count: number;
-  /** Unix seconds the oldest was written. */
+  /** Unix seconds the oldest of those was written. */
   oldest?: number;
+  /** Summaries from before harvesting, waiting for the user's review. */
+  review?: number;
 }
 
 export async function harvestBacklog(opts: { collection?: string } = {}): Promise<HarvestBacklog> {
   const groups = await summariesAwaitingHarvest(opts);
-  return { count: groups.length, ...(groups.length ? { oldest: groups[0].created_at } : {}) };
+  const auto = groups.filter(g => harvestsAutomatically(g.state));
+  const review = groups.length - auto.length;
+  return { count: auto.length, ...(auto.length ? { oldest: auto[0].created_at } : {}), ...(review ? { review } : {}) };
 }
 
 /** "N session summaries not yet harvested (oldest D days)", or undefined with none. */
@@ -110,6 +127,12 @@ export function harvestBacklogLine(b: HarvestBacklog, now: number = Math.floor(D
   if (!b.count) return undefined;
   const days = b.oldest ? Math.max(0, Math.floor((now - b.oldest) / DAY)) : 0;
   return `${b.count} session ${b.count === 1 ? 'summary' : 'summaries'} not yet harvested (oldest ${days} day${days === 1 ? '' : 's'})`;
+}
+
+/** "N session summaries from before 1.21 are waiting for review: ...", or undefined with none. */
+export function harvestReviewLine(b: HarvestBacklog): string | undefined {
+  if (!b.review) return undefined;
+  return `${b.review} session ${b.review === 1 ? 'summary' : 'summaries'} from before 1.21 ${b.review === 1 ? 'is' : 'are'} waiting for review: run \`yapa memory harvest-summaries --save FILE\`, check the file, then \`--apply --from FILE\` (or \`--apply\` to keep everything it finds)`;
 }
 
 /** Set harvest fields on every chunk of a summary (undefined removes a field). */

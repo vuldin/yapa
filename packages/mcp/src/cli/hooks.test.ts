@@ -146,7 +146,7 @@ describe('userPromptSubmit', () => {
 
   it('leaves compaction summaries of past sessions out of prompt recall', async () => {
     await storeMemory('# Conversation compaction summary\n\nWe looked at when gamma prod maintenance happens and moved the gamma window.', {
-      collection: 'project-gamma', tags: ['compaction', 'journal'], metadata: { source: 'compaction' },
+      collection: 'project-gamma', tags: ['compaction', 'journal'], metadata: { source: 'compaction', harvest: 'done' },
     });
     await storeMemory('gamma prod maintenance is Tuesdays 04:00 UTC', { collection: 'project-gamma', salience: 2 });
     capture();
@@ -519,6 +519,16 @@ describe('postCompact / sessionEnd', () => {
     const now = Math.floor(Date.now() / 1000);
     expect(await harvestPendingLine(now)).toBeUndefined();
     expect(await harvestPendingLine(now + 3 * 86400)).toMatch(/session summar(y|ies) not yet harvested \(oldest 3 days\): `yapa memory harvest-summaries --apply`/);
+  });
+
+  it('harvests only the summary it just stored, never one waiting for review; session start names the review backlog', async () => {
+    const { ids: [old] } = await storeMemory('# Conversation compaction summary\n\nAn older session.', { collection: 'project-acme', tags: ['compaction', 'journal'], metadata: { source: 'compaction' } });
+    await postCompact({ session_id: 's12', cwd: join(dir, 'proj', 'acme'), compact_summary: 'Decided: acme uses TLS everywhere.', trigger: 'auto' });
+    expect(harvestSummary).toHaveBeenCalledTimes(1);
+    expect(harvestSummary.mock.calls[0][1]).not.toBe(old);
+    expect(await harvestPendingLine()).toMatch(/^_1 session summary from before 1\.21 is waiting for review: run `yapa memory harvest-summaries --save FILE`/);
+    const { forgetMemory } = await import('@yapa/core');
+    await forgetMemory(old, { force: true });
   });
 
   it('a harvest that fails leaves the stored summary for the background job', async () => {

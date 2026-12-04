@@ -20,6 +20,7 @@ Set at install (`claude plugin install yapa@yapa --config key=value`, repeatable
 | `response_capture` | on | After each turn: capture durable findings (typed: finding, decision made, limitation, question, idea) and record what the turn settles in open decisions, questions and findings (see hooks below) |
 | `janitor_enabled` | on | Once a day, judge up to 20 pairs of your near-duplicate memories and archive or merge the duplicates ([The janitor](memory.md#the-janitor)) |
 | `summary_harvest_enabled` | on | After each context compaction, harvest the summary's durable facts into ordinary memories, which sync; an hourly job retries what didn't finish ([Session summaries](memory.md#session-summaries)) |
+| `summary_harvest_backlog` | `review` | Session summaries stored before 1.21: `review` waits for `yapa memory harvest-summaries` (they are kept until then); `auto` lets the hourly job harvest them ([Session summaries](memory.md#session-summaries)) |
 | `sync_session_summaries` | off | Also push the raw compaction summaries to the sync remote (they hold your messages, local paths and tool errors) |
 
 ## Environment variables
@@ -43,6 +44,7 @@ All options use the `YAPA_` prefix and are set as environment variables in your 
 | `YAPA_MEMORY_EXPIRY_MAX_SALIENCE` | Expiry only takes notes whose salience has decayed below this | `0.2` |
 | `YAPA_SUMMARY_HARVEST_ENABLED` | Harvest each session summary's durable facts into ordinary memories, in the post-compact hook and an hourly retry job. See [Session summaries](memory.md#session-summaries) | `true` |
 | `YAPA_SUMMARY_HARVEST_MAX_PER_RUN` | Summaries the hourly harvest job retries per run | `5` |
+| `YAPA_SUMMARY_HARVEST_BACKLOG` | `review`: summaries stored before 1.21 wait for `yapa memory harvest-summaries`; `auto`: the hourly job harvests them too | `review` |
 | `YAPA_SYNC_SESSION_SUMMARIES` | Push raw session summaries to the sync remote. Off: they stay on this machine and only their harvested facts sync | `false` |
 | `YAPA_TRAINING_PIPELINE` | Expose the 18 ML-ops tools (curation/buckets/training/eval/adapter) | `false` |
 | `YAPA_SYNC_ENABLED` | Enable remote sync | `false` |

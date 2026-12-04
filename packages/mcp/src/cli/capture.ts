@@ -3,7 +3,7 @@
  * have fared, from capture-health.json. One JSON object on stdout (--text: a
  * short summary). Exit: 0, or 2 for bad arguments.
  */
-import { captureHealthFile, harvestBacklogLine, readCaptureHealth, readSummaryHarvestRecord, summarizeCapture, type HarvestBacklog } from '@yapa/core';
+import { captureHealthFile, harvestBacklogLine, harvestReviewLine, readCaptureHealth, readSummaryHarvestRecord, summarizeCapture, type HarvestBacklog } from '@yapa/core';
 
 export const CAPTURE_USAGE = 'Usage: yapa capture status [--days N] [--text]\n';
 
@@ -30,14 +30,16 @@ export function runCapture(sub: string | undefined, args: string[], now = Date.n
     ...harvestLines(backlog, now),
     ...(file ? [] : ['(no health file: SYNC_HEALTH_FILE is off)']),
   ];
-  return { exit: 0, json: { ok: true, file: file || null, ...s, ...(backlog ? { summaries_not_harvested: backlog.count, oldest_not_harvested: backlog.oldest ?? null } : {}) }, text: lines.join('\n') };
+  return { exit: 0, json: { ok: true, file: file || null, ...s, ...(backlog ? { summaries_not_harvested: backlog.count, oldest_not_harvested: backlog.oldest ?? null, summaries_awaiting_review: backlog.review ?? 0 } : {}) }, text: lines.join('\n') };
 }
 
 function harvestLines(backlog: HarvestBacklog | undefined, now: number): string[] {
+  const review = backlog && harvestReviewLine(backlog);
   const line = backlog && harvestBacklogLine(backlog, Math.floor(now / 1000));
-  if (!line) return [];
+  if (!line) return review ? [review] : [];
   const job = readSummaryHarvestRecord();
   return [
+    ...(review ? [review] : []),
     `${line}: \`yapa memory harvest-summaries --apply\` harvests them now`,
     ...(job?.result ? [`Last harvest job: ${when(job.finished_at, now)}, ${job.result.harvested} of ${job.result.attempted} harvested${job.result.errors[0] ? `, last error: ${job.result.errors[0].error}` : ''}`] : []),
   ];

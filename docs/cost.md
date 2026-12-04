@@ -74,10 +74,11 @@ Measured once: an extractor call on 6.2KB of turn text, plus its 3.3KB system pr
 Each context compaction's summary is harvested once: about three Haiku calls
 for a typical summary (one per 12,000-character window, each with the 3.9KB
 summary extractor prompt), plus one resolver call for each candidate that has
-a near neighbor. Summaries from before harvesting are worked off by the
-hourly job, at most five a run, so a large backlog costs the same per summary
-spread over hours; `yapa memory harvest-summaries` shows what it would do
-first, and the `summary_harvest_enabled` option turns it off.
+a near neighbor. Summaries stored before 1.21 cost nothing until you run
+`yapa memory harvest-summaries`, which costs the same per summary (its dry run
+makes the same calls, so applying a saved review costs nothing more). With
+`summary_harvest_backlog: auto` the hourly job works them off instead, at
+most five a run. The `summary_harvest_enabled` option turns harvesting off.
 
 ## The janitor
 

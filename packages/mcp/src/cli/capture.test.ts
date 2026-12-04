@@ -34,6 +34,9 @@ describe('yapa capture status', () => {
     expect(r.text).toContain('3 session summaries not yet harvested (oldest 4 days): `yapa memory harvest-summaries --apply` harvests them now');
     expect(r.json).toMatchObject({ summaries_not_harvested: 3 });
     expect(runCapture('status', [], now, { count: 0 }).text).not.toContain('not yet harvested');
+    const review = runCapture('status', [], now, { count: 0, review: 76 });
+    expect(review.text).toContain('76 session summaries from before 1.21 are waiting for review: run `yapa memory harvest-summaries --save FILE`');
+    expect(review.json).toMatchObject({ summaries_awaiting_review: 76 });
   });
 
   it('refuses unknown subcommands and bad --days', () => {
