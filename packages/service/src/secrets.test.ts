@@ -27,6 +27,7 @@ describe('detectSecret: positives', () => {
     ['credential_assignment', `export API_KEY="${RANDOM}"`],
     ['credential_assignment', `token: ${RANDOM}`],
     ['credential_assignment', `client_secret = '${RANDOM}'`],
+    ['credential_assignment', j('password=${secrets.x}', RANDOM)],
   ];
   for (const [pattern, text] of cases) {
     it(`${pattern}: ${text.slice(0, 24)}...`, () => {
@@ -50,6 +51,8 @@ describe('detectSecret: negatives (conservative)', () => {
     'client_secret=${env.OAUTH_CLIENT_SECRET_VALUE}',
     'password: {{.Values.broker.saslPassword}}',
     'token: ${{secrets.CLOUD_API_TOKEN}}',
+    'postgres://yapa:${secrets.PG_PASS}@db.example.internal:5432/yapa',
+    'postgres://yapa:{{.Values.dbPassword}}@db.example.internal:5432/yapa',
     'max_tokens: 4096 and token_budget=200000',
     'api_key = <your-api-key-here>',
     'secret: retrieved-from-vault-at-runtime',
