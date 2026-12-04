@@ -1,4 +1,4 @@
-import { isSessionSummary } from './filters.js';
+import { isSessionSummary, normalizeSummaries } from './summaries.js';
 import { isReadOnlyDoc } from '../sync/syncable.js';
 import { getConfig } from '../config.js';
 import { archivedMetadata } from './archive.js';
@@ -6,6 +6,7 @@ import { getDocumentsByFilter, getDocumentsByIds, metadataDelta, patchDocument, 
 
 import { storeMemory } from './store.js';
 import { isCuratable, isPinned } from './curatable.js';
+import { awaitsHarvest } from './summary-state.js';
 import { resolveWriteCollection } from '../sync/sentinel.js';
 
 export interface CompactionGroup {
@@ -23,7 +24,7 @@ export interface CompactionGroup {
 export async function collectionSize(collection: string): Promise<number> {
   try {
     const docs = await getDocumentsByFilter(collection, { type: 'memory' }, 10000);
-    return docs.filter(d => d.metadata.archived !== true && !isSessionSummary(d.metadata)).length;
+    return docs.filter(d => d.metadata.archived !== true && !isSessionSummary(d.metadata, d.content)).length;
   } catch {
     return 0;
   }
@@ -49,8 +50,8 @@ function intersect(a: string[], b: string[]): string[] {
 export async function suggestCompaction(collection: string): Promise<CompactionGroup[]> {
   // Typed memories (findings, decisions, ...) keep their own identity and
   // status: a decision folded into a summary could no longer be waited on.
-  const all = (await getDocumentsByFilter(collection, { type: 'memory' }, 10000))
-    .filter(d => isCuratable(d.metadata));
+  const all = (await normalizeSummaries(collection, await getDocumentsByFilter(collection, { type: 'memory' }, 10000)))
+    .filter(d => isCuratable(d.metadata, d.content));
 
   if (all.length < getConfig().COMPACTION_MIN_GROUP_SIZE) return [];
 
@@ -66,7 +67,7 @@ export async function suggestCompaction(collection: string): Promise<CompactionG
     const matches = neighbors.filter(n =>
       n.id !== seed.id &&
       !consumed.has(n.id) &&
-      isCuratable(n.metadata) &&
+      isCuratable(n.metadata, n.content) &&
       n.distance < getConfig().COMPACTION_SIMILARITY_DISTANCE,
     );
 
@@ -127,8 +128,8 @@ export async function applyCompaction(input: ApplyCompactionInput): Promise<Appl
   const archivedIds: string[] = [];
   for (const id of input.member_ids) {
     try {
-      const existing = await getDocumentsByIds(input.collection, [id]);
-      if (!existing.length || isReadOnlyDoc(existing[0].metadata) || isPinned(existing[0].metadata)) continue;
+      const existing = await normalizeSummaries(input.collection, await getDocumentsByIds(input.collection, [id]));
+      if (!existing.length || isReadOnlyDoc(existing[0].metadata) || isPinned(existing[0].metadata) || awaitsHarvest(existing[0].metadata)) continue;
       await patchDocument(input.collection, id, metadataDelta(existing[0].metadata, archivedMetadata(existing[0].metadata, { compacted_into: summaryId })));
       archivedIds.push(id);
     } catch (e) {

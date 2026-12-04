@@ -3,16 +3,17 @@ import { mkdtempSync, rmSync, existsSync, readdirSync, readFileSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const { pullCollection, captureTurn, heartbeatIfDue, pushDocsNow } = vi.hoisted(() => ({
+const { pullCollection, captureTurn, heartbeatIfDue, pushDocsNow, harvestSummary } = vi.hoisted(() => ({
   pullCollection: vi.fn(),
   captureTurn: vi.fn(),
   heartbeatIfDue: vi.fn(),
   pushDocsNow: vi.fn(),
+  harvestSummary: vi.fn(),
 }));
-vi.mock('@yapa/core', async importOriginal => ({ ...(await importOriginal<any>()), pullCollection, captureTurn, heartbeatIfDue, pushDocsNow }));
+vi.mock('@yapa/core', async importOriginal => ({ ...(await importOriginal<any>()), pullCollection, captureTurn, heartbeatIfDue, pushDocsNow, harvestSummary }));
 
 import { setConfig, createConfig, resetConfig, setStore, resetStore, createLocalStore, storeMemory, listMemories, createTask, deleteCollection, updateMemory } from '@yapa/core';
-import { userPromptSubmit, userText, sessionStart, stop, postCompact, sessionEnd, freshenFromRemote, attribution, presenceLines, syncDownLine, prepareStatusLine, waitingLines, pushWritten, fitContext } from './hooks.js';
+import { userPromptSubmit, userText, sessionStart, stop, postCompact, sessionEnd, freshenFromRemote, attribution, presenceLines, syncDownLine, prepareStatusLine, waitingLines, pushWritten, fitContext, harvestPendingLine } from './hooks.js';
 
 let dir: string;
 let out = '';
@@ -63,6 +64,8 @@ beforeEach(() => {
   pushDocsNow.mockResolvedValue({ pushed: [], renamed: {}, errors: 0 });
   heartbeatIfDue.mockReset();
   heartbeatIfDue.mockResolvedValue(0);
+  harvestSummary.mockReset();
+  harvestSummary.mockResolvedValue({ state: 'done', written: [], stored: 0 });
 });
 
 describe('freshenFromRemote', () => {
@@ -143,7 +146,7 @@ describe('userPromptSubmit', () => {
 
   it('leaves compaction summaries of past sessions out of prompt recall', async () => {
     await storeMemory('# Conversation compaction summary\n\nWe looked at when gamma prod maintenance happens and moved the gamma window.', {
-      collection: 'project-gamma', tags: ['compaction', 'journal'], metadata: { source: 'compaction' },
+      collection: 'project-gamma', tags: ['compaction', 'journal'], metadata: { source: 'compaction', harvest: 'done' },
     });
     await storeMemory('gamma prod maintenance is Tuesdays 04:00 UTC', { collection: 'project-gamma', salience: 2 });
     capture();
@@ -493,6 +496,46 @@ describe('postCompact / sessionEnd', () => {
     const summary = all.find(m => m.content.includes('mTLS in Q1'));
     expect(summary?.metadata.sector).toBe('episodic');
     expect(String(summary?.metadata.tags)).toContain('compaction');
+    expect(summary?.metadata).toMatchObject({ source: 'compaction', harvest: 'pending', harvest_attempts: 0 });
+    expect(harvestSummary).toHaveBeenCalledWith('project-acme', summary?.id);
+  });
+
+  it('harvests the summary in the hook and pushes what the harvest wrote; with harvesting off it only stores it', async () => {
+    harvestSummary.mockResolvedValueOnce({ state: 'done', stored: 1, written: [{ collection: 'project-acme', id: 'mem-fact' }, { collection: 'project-acme', id: 'mem-stale' }] });
+    await postCompact({ session_id: 's8', cwd: join(dir, 'proj', 'acme'), compact_summary: 'Decided: acme keeps three brokers.', trigger: 'auto' });
+    expect(pushDocsNow).toHaveBeenCalledTimes(2);
+    expect(pushDocsNow.mock.calls[1]).toEqual(['project-acme', ['mem-fact', 'mem-stale']]);
+
+    pushDocsNow.mockClear();
+    harvestSummary.mockClear();
+    configure({ YAPA_SUMMARY_HARVEST_ENABLED: 'false' });
+    await postCompact({ session_id: 's9', cwd: join(dir, 'proj', 'acme'), compact_summary: 'Decided: acme keeps the old port.', trigger: 'auto' });
+    expect(harvestSummary).not.toHaveBeenCalled();
+    expect(pushDocsNow).toHaveBeenCalledTimes(1);
+  });
+
+  it('session start mentions summaries that have waited over a day for their harvest', async () => {
+    await postCompact({ session_id: 's11', cwd: join(dir, 'proj', 'acme'), compact_summary: 'Decided: acme pins its client version.', trigger: 'auto' });
+    const now = Math.floor(Date.now() / 1000);
+    expect(await harvestPendingLine(now)).toBeUndefined();
+    expect(await harvestPendingLine(now + 3 * 86400)).toMatch(/session summar(y|ies) not yet harvested \(oldest 3 days\): `yapa memory harvest-summaries --apply`/);
+  });
+
+  it('harvests only the summary it just stored, never one waiting for review; session start names the review backlog', async () => {
+    const { ids: [old] } = await storeMemory('# Conversation compaction summary\n\nAn older session.', { collection: 'project-acme', tags: ['compaction', 'journal'], metadata: { source: 'compaction' } });
+    await postCompact({ session_id: 's12', cwd: join(dir, 'proj', 'acme'), compact_summary: 'Decided: acme uses TLS everywhere.', trigger: 'auto' });
+    expect(harvestSummary).toHaveBeenCalledTimes(1);
+    expect(harvestSummary.mock.calls[0][1]).not.toBe(old);
+    expect(await harvestPendingLine()).toMatch(/^_1 session summary from before 1\.21 is waiting for review: run `yapa memory harvest-summaries --save FILE`/);
+    const { forgetMemory } = await import('@yapa/core');
+    await forgetMemory(old, { force: true });
+  });
+
+  it('a harvest that fails leaves the stored summary for the background job', async () => {
+    harvestSummary.mockRejectedValueOnce(new Error('model down'));
+    await postCompact({ session_id: 's10', cwd: join(dir, 'proj', 'acme'), compact_summary: 'Decided: acme moves to a new region.', trigger: 'auto' });
+    const all = await listMemories({ collection: 'project-acme', limit: 50 });
+    expect(all.find(m => m.content.includes('new region'))?.metadata.harvest).toBe('pending');
   });
 
   it('records compaction captures in capture health, and session start says when capture is failing', async () => {

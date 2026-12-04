@@ -10,6 +10,8 @@ import { addSyncSubscriptions, getSyncSubscriptions, updateSyncSubscriptions, ge
 import { getDeviceId } from './device.js';
 
 import { isSyncableCollection as isSyncable, isDeletedUpstream, isReadOnlyDoc } from './syncable.js';
+import { HARVEST_DEVICE_KEY, isSessionSummary, normalizeSummaries } from '../memory/summaries.js';
+import { heldForRepush, HELD_REASON_KEY, HELD_SINCE_KEY, SEEN_ON_REMOTE_KEY } from './repush-hold.js';
 
 export interface PushStats {
   pushed: number;
@@ -30,8 +32,15 @@ export function emptyPushStats(): PushStats {
   return { pushed: 0, linked: 0, deleted: 0, purged: 0, retracted: 0, rejected: 0, renamed: 0, errors: 0 };
 }
 
+/** Local-only keys that stay on the local copy after a push (stripped from the payload only). */
+const KEPT_ON_WRITE_BACK = [HARVEST_DEVICE_KEY, SEEN_ON_REMOTE_KEY];
+const keptLocal = (m: Record<string, any>) => Object.fromEntries(KEPT_ON_WRITE_BACK.filter(k => m[k] != null).map(k => [k, m[k]]));
+
+/** Docs one collection pushes per cycle at most. */
+const PUSH_BATCH = 500;
+
 /** Local bookkeeping that never leaves this machine. */
-const LOCAL_ONLY_KEYS = ['sync_rejected', 'sync_rejected_fp', 'sync_rejected_message', 'claim_unshared'];
+const LOCAL_ONLY_KEYS = ['sync_rejected', 'sync_rejected_fp', 'sync_rejected_message', 'claim_unshared', HARVEST_DEVICE_KEY, SEEN_ON_REMOTE_KEY, HELD_SINCE_KEY, HELD_REASON_KEY];
 
 /**
  * Fingerprint of a doc's syncable state. A rejected doc is retried only when
@@ -66,13 +75,15 @@ export function isRejectedUnchanged(doc: DocumentResult): boolean {
 
 /**
  * Would a push send this doc? Unsynced, and not skipped for good: sentinels,
- * journal drafts (per-session scratch), docs the remote owns (read_only),
- * copies kept after their owner deleted them upstream, and docs it refused
- * that are unchanged since. One rule for every push path and
- * for anything that asks "is this only on this machine?".
+ * journal drafts (per-session scratch), raw session summaries (unless
+ * SYNC_SESSION_SUMMARIES: their facts sync as harvested memories), docs the
+ * remote owns (read_only), copies kept after their owner deleted them
+ * upstream, and docs it refused that are unchanged since. One rule for every
+ * push path and for anything that asks "is this only on this machine?".
  */
 export function isPushable(doc: DocumentResult): boolean {
   return doc.metadata.is_synced === false && !doc.id.startsWith('__') && doc.metadata.type !== 'journal_draft'
+    && (!isSessionSummary(doc.metadata, doc.content) || getConfig().SYNC_SESSION_SUMMARIES)
     && !isReadOnlyDoc(doc.metadata) && !isDeletedUpstream(doc.metadata) && !isRejectedUnchanged(doc);
 }
 
@@ -113,7 +124,7 @@ export function pushDocsNow(collection: string, ids: string[]): Promise<{ pushed
     const backend = await getSyncBackend();
     if (!backend) return out;
     await resolveSyncUsername();
-    const docs = (await getDocumentsByIds(collection, ids)).filter(isPushable);
+    const docs = await heldForRepush(backend, (await normalizeSummaries(collection, await getDocumentsByIds(collection, ids))).filter(isPushable), collection);
     const stats = emptyPushStats();
     const batch: Array<{ doc: DocumentResult; upsert: UpsertDoc }> = [];
     for (const unsynced of docs) {
@@ -231,13 +242,17 @@ async function pushAll(): Promise<PushStats> {
     if (!isSyncable(collection.name)) continue;
 
     try {
-      const unsyncedDocs = await getDocumentsByFilter(collection.name, { is_synced: false }, 500);
+      // Filter before capping: docs that never push (summaries, refused ones)
+      // must not fill the batch and starve the rest.
+      const pushable = (await normalizeSummaries(collection.name, await getDocumentsByFilter(collection.name, { is_synced: false }, 100_000)))
+        .filter(isPushable);
+      // A teammate's doc goes only to a remote known to have its row (repush-hold.ts).
+      const sendable = await heldForRepush(backend, pushable, collection.name);
+      const unsyncedDocs = sendable.slice(0, PUSH_BATCH);
       const before = stats.pushed + stats.linked;
       const batch: Array<{ doc: DocumentResult; upsert: UpsertDoc }> = [];
 
       for (const unsynced of unsyncedDocs) {
-        // Sentinels, journal drafts, read-only docs, copies deleted upstream, refused-and-unchanged docs (isPushable).
-        if (!isPushable(unsynced)) continue;
         // Stamp the last writer's device: pull on this device skips its own
         // echoes, while the same user's other devices still receive the row.
         const doc: DocumentResult = { ...unsynced, metadata: { ...unsynced.metadata, origin_device: getDeviceId() } };
@@ -349,7 +364,7 @@ async function applyPushed(
   const match = similar.find(s => s.id !== doc.id);
   if (!match) {
     // Edited meanwhile: not counted, it goes out on the next push.
-    if (await writeIfUnchanged(collection, doc, cur => ({ ...stripLocalOnly(cur), is_synced: true }))) stats.pushed++;
+    if (await writeIfUnchanged(collection, doc, cur => ({ ...stripLocalOnly(cur), ...keptLocal(cur), is_synced: true }))) stats.pushed++;
     return;
   }
   // Found a similar doc: link both ways (both are kept; the link records the relationship).
@@ -362,7 +377,7 @@ async function applyPushed(
   await writeIfUnchanged(collection, doc, cur => {
     const related = Array.isArray(cur.related_ids) ? [...cur.related_ids] : [];
     if (!related.includes(match.id)) related.push(match.id);
-    return { ...stripLocalOnly(cur), related_ids: related, is_synced: true };
+    return { ...stripLocalOnly(cur), ...keptLocal(cur), related_ids: related, is_synced: true };
   });
   stats.linked++;
 }
@@ -387,7 +402,7 @@ export async function countUnpushed(): Promise<number> {
   let n = 0;
   for (const col of await listCollections()) {
     if (!isSyncable(col.name)) continue;
-    const docs = await getDocumentsByFilter(col.name, { is_synced: false }, 100_000).catch(() => []);
+    const docs = await normalizeSummaries(col.name, await getDocumentsByFilter(col.name, { is_synced: false }, 100_000).catch(() => []));
     for (const d of docs) if (isPushable(d)) n++;
   }
   return n;

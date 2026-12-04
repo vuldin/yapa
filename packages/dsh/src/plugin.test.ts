@@ -22,6 +22,13 @@ describe('resolveConfig', () => {
     expect(r).toMatchObject(PLUGIN_DEFAULTS);
   });
 
+  it('maps the session-summary settings onto core config', () => {
+    const d = resolveConfig({}).core;
+    expect(d).toMatchObject({ SUMMARY_HARVEST_ENABLED: true, SUMMARY_HARVEST_BACKLOG: 'review', SYNC_SESSION_SUMMARIES: false });
+    const r = resolveConfig({ summaryHarvestEnabled: false, summaryHarvestBacklog: 'auto', syncSessionSummaries: true }).core;
+    expect(r).toMatchObject({ SUMMARY_HARVEST_ENABLED: false, SUMMARY_HARVEST_BACKLOG: 'auto', SYNC_SESSION_SUMMARIES: true });
+  });
+
   it('defaults storage to the embedded local store', () => {
     delete process.env.YAPA_STORAGE;
     expect(resolveConfig({}).core.STORAGE).toBe('local');

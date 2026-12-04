@@ -26,7 +26,7 @@ async function summary(text: string, opts: { createdAt?: number; meta?: Record<s
     collection: C, tags: ['compaction', 'journal'], sector: 'episodic', metadata: { source: 'compaction' },
   });
   const base = ids.length > 1 ? ids[0].replace(/-0$/, '') : ids[0];
-  const patch = { created_at: opts.createdAt ?? OLD, ...opts.meta };
+  const patch = { created_at: opts.createdAt ?? OLD, harvest: 'done', ...opts.meta };
   for (const id of ids) await patchDocument(C, id, patch);
   return base;
 }
@@ -60,6 +60,19 @@ describe('session summary retention', () => {
 
     expect((await listMemories({ collection: C, limit: 50 })).map(m => m.id)).not.toContain(old);
     expect((await listMemories({ collection: C, limit: 50, include_archived: true })).map(m => m.id)).toContain(old);
+  });
+
+  it('keeps a summary not harvested yet, pending, failed or from before harvesting, and a legacy one without a source', async () => {
+    const pending = await summary('Old session, harvest pending.', { meta: { harvest: 'pending' } });
+    const failed = await summary('Old session, harvest failed.', { meta: { harvest: 'failed', harvest_attempts: 3 } });
+    const before = await summary('Old session from before harvesting.', { meta: { harvest: null } });
+    const { ids: [legacy] } = await storeMemory('# Conversation compaction summary\n\nA legacy session, tags only.', { collection: C, tags: ['compaction', 'journal'] });
+    await patchDocument(C, legacy, { created_at: OLD });
+    const done = await summary('Old session, harvested.');
+    expect(await sweepSessionSummaries(NOW)).toBe(1);
+    expect(await archived(done)).toEqual([true]);
+    for (const id of [pending, failed, before, legacy]) expect(await archived(id)).toEqual([false]);
+    expect((await getDocumentsByIds(C, [legacy]))[0].metadata.source).toBe('compaction');
   });
 
   it('treats a summary stored under the configured name as yours after the server\'s username replaces it', async () => {

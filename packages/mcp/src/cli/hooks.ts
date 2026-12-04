@@ -37,6 +37,13 @@ import {
   resolveSyncUsername,
   captureTurn,
   storeMemory,
+  harvestSummary,
+  SUMMARY_HARVEST_BUDGET_MS,
+  HARVEST_DEVICE_KEY,
+  getDeviceId,
+  harvestBacklog,
+  harvestBacklogLine,
+  harvestReviewLine,
   consolidateStaleDrafts,
   type CollectionDetection,
   isSyncableCollection,
@@ -103,6 +110,8 @@ const STALE_JOURNAL_BUDGET_MS = 2000;
 /** Budgets for lease presence (session start) and the automatic heartbeat (prompt path). */
 const LEASE_LIST_BUDGET_MS = 1500;
 const HEARTBEAT_BUDGET_MS = 1500;
+/** Session start's check for summaries still awaiting their harvest. */
+const HARVEST_BACKLOG_BUDGET_MS = 1500;
 
 function emit(payload: Record<string, unknown>): void {
   process.stdout.write(JSON.stringify(payload));
@@ -196,6 +205,20 @@ export async function freshenFromRemote(collection: string, opts: { gate?: boole
 }
 
 // --- Sync health (status line) -----------------------------------------------
+
+/**
+ * Session start's line on session summaries: the ones from before
+ * harvesting waiting for the user's review, else the ones that have awaited
+ * their automatic harvest for over a day.
+ */
+export async function harvestPendingLine(now: number = Math.floor(Date.now() / 1000)): Promise<string | undefined> {
+  const b = await withTimeout(harvestBacklog().catch(() => undefined), HARVEST_BACKLOG_BUDGET_MS);
+  if (!b) return undefined;
+  const review = harvestReviewLine(b);
+  if (review) return `_${review}. Until then they are kept as they are._`;
+  if (!b.count || !b.oldest || now - b.oldest < 86400) return undefined;
+  return `_${harvestBacklogLine(b, now)}: \`yapa memory harvest-summaries --apply\` harvests them now; \`yapa capture status\` has more._`;
+}
 
 /**
  * One context line while sync is down, so Claude knows writes are not
@@ -554,6 +577,8 @@ export async function sessionStart(input: SessionStartInput): Promise<void> {
   if (down) head.push(down);
   const captureDown = captureDownLine();
   if (captureDown) head.push(captureDown);
+  const harvest = await harvestPendingLine();
+  if (harvest) head.push(harvest);
   const hint = prepareStatusLine();
   if (hint) head.push(hint);
   const update = updateLine();
@@ -604,7 +629,7 @@ export async function sessionStart(input: SessionStartInput): Promise<void> {
   }
 
   try {
-    const memories = (await listMemories({ collection, limit: 25 })).filter(r => !isSessionSummary(r.metadata)).slice(0, 5);
+    const memories = (await listMemories({ collection, limit: 25 })).filter(r => !isSessionSummary(r.metadata, r.content)).slice(0, 5);
     if (memories.length) {
       const list = (n: number, chars: number) => ['', '## Top memories (by salience)', ...memories.slice(0, n).map(r =>
         `- **${r.id}** (salience ${r.metadata.salience?.toFixed(2) ?? '?'}${attribution(r.metadata)}): ${clip(r.content, chars)}`)];
@@ -763,28 +788,49 @@ export async function stop(input: StopInput): Promise<void> {
 
 /**
  * Context compaction already distilled the conversation; keep that summary
- * as an episodic memory so it outlives the context window.
+ * as an episodic memory so it outlives the context window. The raw summary
+ * stays on this machine (it never syncs unless SYNC_SESSION_SUMMARIES), so
+ * its durable facts are harvested into ordinary memories right here, within
+ * a budget; whatever doesn't finish is left pending for the background job.
  */
 export async function postCompact(input: PostCompactInput): Promise<void> {
   emit({});
   clearRecalled(input.session_id);
   const summary = (input.compact_summary ?? '').trim();
-  if (!getConfig().CAPTURE_COMPACTION || !summary) return;
+  const config = getConfig();
+  if (!config.CAPTURE_COMPACTION || !summary) return;
+  let collection: string;
+  let ids: string[];
   try {
-    const { collection } = await detectCollection(input.cwd);
+    collection = (await detectCollection(input.cwd)).collection;
     const written = await storeMemory(`# Conversation compaction summary\n\n${summary}`, {
       collection,
       tags: ['compaction', 'journal'],
       salience: 1.5,
       sector: 'episodic',
-      metadata: { source: 'compaction', session_id: input.session_id, trigger: input.trigger },
+      metadata: { source: 'compaction', session_id: input.session_id, trigger: input.trigger, harvest: 'pending', harvest_attempts: 0, [HARVEST_DEVICE_KEY]: getDeviceId() },
     });
+    ids = written.ids;
     recordCapture({ kind: 'compaction' });
     await pushWritten(collection, written.ids);
   } catch (e) {
     if (e instanceof CollectionLeftError) return;
     recordCapture({ kind: 'compaction', error: e });
     process.stderr.write(`[yapa-hook] compaction capture failed (non-fatal): ${e}\n`);
+    return;
+  }
+  if (!config.SUMMARY_HARVEST_ENABLED || !ids.length) return;
+  try {
+    useSubscriptionModelIfNoKey();
+    // The hook timeout (install-hooks.ts, 300 s) leaves room to push after.
+    const r = await withTimeout(harvestSummary(collection, ids[0]), SUMMARY_HARVEST_BUDGET_MS);
+    if (!r) {
+      process.stderr.write('[yapa-hook] summary harvest ran out of time: left pending for the background job\n');
+      return;
+    }
+    if (r.written.length) await pushWritten(collection, [...new Set(r.written.map(w => w.id))]);
+  } catch (e) {
+    process.stderr.write(`[yapa-hook] summary harvest failed (non-fatal, retried later): ${e}\n`);
   }
 }
 

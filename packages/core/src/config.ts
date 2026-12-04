@@ -217,6 +217,14 @@ export interface YapaConfig {
   CAPTURE_DEDUPE_DISTANCE: number;
   /** Store the harness's context-compaction summary as an episodic memory. */
   CAPTURE_COMPACTION: boolean;
+  /** Harvest each session summary's durable facts into ordinary memories (curation/harvest.ts). */
+  SUMMARY_HARVEST_ENABLED: boolean;
+  /** Summaries the background harvest job retries per run. */
+  SUMMARY_HARVEST_MAX_PER_RUN: number;
+  /** Summaries from before harvesting existed: `review` waits for `yapa memory harvest-summaries`; `auto` lets the job harvest them. */
+  SUMMARY_HARVEST_BACKLOG: 'review' | 'auto';
+  /** Push raw session summaries to the sync remote (off: they stay on this machine). */
+  SYNC_SESSION_SUMMARIES: boolean;
 }
 
 /** Split a comma/colon separated list, dropping blanks. */
@@ -365,6 +373,10 @@ export function createConfig(env: Record<string, string | undefined> = process.e
     CAPTURE_MAX_SALIENCE: parseFloat(get(env, 'CAPTURE_MAX_SALIENCE', '2.0')),
     CAPTURE_DEDUPE_DISTANCE: parseFloat(get(env, 'CAPTURE_DEDUPE_DISTANCE', '0.25')),
     CAPTURE_COMPACTION: get(env, 'CAPTURE_COMPACTION', 'true') === 'true',
+    SUMMARY_HARVEST_ENABLED: get(env, 'SUMMARY_HARVEST_ENABLED', 'true') !== 'false',
+    SUMMARY_HARVEST_MAX_PER_RUN: Math.max(1, parseInt(get(env, 'SUMMARY_HARVEST_MAX_PER_RUN', '5'), 10) || 5),
+    SUMMARY_HARVEST_BACKLOG: get(env, 'SUMMARY_HARVEST_BACKLOG', 'review').trim() === 'auto' ? 'auto' : 'review',
+    SYNC_SESSION_SUMMARIES: get(env, 'SYNC_SESSION_SUMMARIES', 'false') === 'true',
   };
 }
 

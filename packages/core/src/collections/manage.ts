@@ -16,6 +16,8 @@ import {
   getCollectionCount,
 } from '../store/index.js';
 import { isSyncableCollection, isReadOnlyDoc } from '../sync/syncable.js';
+import { groupAwaiting } from '../memory/summary-state.js';
+import { normalizeSummaries, pushMark } from '../memory/summaries.js';
 import { isSyncConfigured, remoteDataRules } from '../sync/backend.js';
 
 export interface CollectionInfo {
@@ -124,6 +126,10 @@ export async function removeCollection(name: string, opts: RemoveCollectionOptio
   };
   const n = `${docs.length} document${docs.length === 1 ? '' : 's'}`;
 
+  const unharvested = groupAwaiting(name, await normalizeSummaries(name, docs)).length;
+  if (unharvested && !confirmed) {
+    refuse(`${unharvested} session ${unharvested === 1 ? 'summary' : 'summaries'} in "${name}" ${unharvested === 1 ? 'is' : 'are'} not harvested yet, and raw summaries don't sync: their facts may exist only on this machine. Harvest them first with \`yapa memory harvest-summaries --collection ${name}\` (--save FILE to review, or --apply).`);
+  }
   if (docs.length > 0 && !confirmed) {
     if (!shared) refuse(`"${name}" is local only, with ${n} and no copy anywhere else: deleting it is permanent.`);
     if (!syncOn) refuse(`"${name}" has ${n} and sync is off, so this machine holds the only copy: deleting it is permanent.`);
@@ -144,7 +150,7 @@ export async function removeCollection(name: string, opts: RemoveCollectionOptio
     // Everything else only this machine has reaches the team copy first:
     // your new docs, and your edits to teammates' docs (the service keeps
     // the owner and records you as the last editor).
-    const unpushed = docs.filter(isPushable).map(d => d.id);
+    const unpushed = (await normalizeSummaries(name, docs)).filter(isPushable).map(d => d.id);
     if (unpushed.length) {
       const r = await pushDocsNow(name, unpushed).catch(() => ({ pushed: [] as string[], errors: unpushed.length }));
       result.pushed = r.pushed.length;
@@ -310,7 +316,7 @@ export async function mergeCollections(from: string, into: string, opts: { dryRu
     const before = await getCollectionCount(into);
     for (let i = 0; i < docs.length; i += MERGE_BATCH) {
       await addDocumentsBatch(into, docs.slice(i, i + MERGE_BATCH).map(d => {
-        const metadata: Record<string, any> = { ...d.metadata, is_synced: false };
+        const metadata: Record<string, any> = { ...d.metadata, ...pushMark(d.metadata) };
         // A doc landing in a private collection gets its shared copy checked afresh.
         delete metadata.remote_checked_at;
         return { id: d.id, content: d.content, metadata };
@@ -329,7 +335,7 @@ export async function mergeCollections(from: string, into: string, opts: { dryRu
       await withDocLock(from, id, async () => {
         const [cur] = await getDocumentsByIds(from, [id]);
         if (cur && JSON.stringify([cur.content, cur.metadata]) !== copied.get(id)) {
-          const metadata: Record<string, any> = { ...cur.metadata, is_synced: false };
+          const metadata: Record<string, any> = { ...cur.metadata, ...pushMark(cur.metadata) };
           delete metadata.remote_checked_at;
           await addDocument(into, id, cur.content, metadata);
         }

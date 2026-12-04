@@ -3,7 +3,7 @@
  * have fared, from capture-health.json. One JSON object on stdout (--text: a
  * short summary). Exit: 0, or 2 for bad arguments.
  */
-import { captureHealthFile, readCaptureHealth, summarizeCapture } from '@yapa/core';
+import { captureHealthFile, harvestBacklogLine, harvestKeptLines, harvestReviewLine, readCaptureHealth, readSummaryHarvestRecord, summarizeCapture, type HarvestBacklog } from '@yapa/core';
 
 export const CAPTURE_USAGE = 'Usage: yapa capture status [--days N] [--text]\n';
 
@@ -13,7 +13,8 @@ function when(ms: number | undefined, now: number): string {
   return min < 1 ? 'just now' : min < 120 ? `${min} min ago` : `${Math.round(min / 60)} h ago`;
 }
 
-export function runCapture(sub: string | undefined, args: string[], now = Date.now()): { exit: number; json: Record<string, unknown>; text: string } {
+/** `backlog`: the session summaries awaiting their harvest (harvestBacklog), when the caller looked. */
+export function runCapture(sub: string | undefined, args: string[], now = Date.now(), backlog?: HarvestBacklog): { exit: number; json: Record<string, unknown>; text: string } {
   if (sub !== 'status') return { exit: 2, json: { ok: false, error: CAPTURE_USAGE.trim() }, text: CAPTURE_USAGE.trim() };
   const i = args.indexOf('--days');
   const days = i >= 0 ? Number(args[i + 1]) : 7;
@@ -26,7 +27,22 @@ export function runCapture(sub: string | undefined, args: string[], now = Date.n
     `Last success: ${when(s.last_ok_at, now)}`,
     ...(s.last_error ? [`Last error (${s.last_error.stage}, ${when(s.last_error.at, now)}): ${s.last_error.message}`] : []),
     ...(s.failing ? ['Status: FAILING'] : []),
+    ...harvestLines(backlog, now),
     ...(file ? [] : ['(no health file: SYNC_HEALTH_FILE is off)']),
   ];
-  return { exit: 0, json: { ok: true, file: file || null, ...s }, text: lines.join('\n') };
+  return { exit: 0, json: { ok: true, file: file || null, ...s, ...(backlog ? { summaries_not_harvested: backlog.count, oldest_not_harvested: backlog.oldest ?? null, summaries_awaiting_review: backlog.review ?? 0 } : {}) }, text: lines.join('\n') };
+}
+
+function harvestLines(backlog: HarvestBacklog | undefined, now: number): string[] {
+  const review = backlog && harvestReviewLine(backlog);
+  const line = backlog && harvestBacklogLine(backlog, Math.floor(now / 1000));
+  const kept = backlog ? harvestKeptLines(backlog) : [];
+  if (!line) return [...(review ? [review] : []), ...kept];
+  const job = readSummaryHarvestRecord();
+  return [
+    ...(review ? [review] : []),
+    ...kept,
+    `${line}: \`yapa memory harvest-summaries --apply\` harvests them now`,
+    ...(job?.result ? [`Last harvest job: ${when(job.finished_at, now)}, ${job.result.harvested} of ${job.result.attempted} harvested${job.result.errors[0] ? `, last error: ${job.result.errors[0].error}` : ''}`] : []),
+  ];
 }

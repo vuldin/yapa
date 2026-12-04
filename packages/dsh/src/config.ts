@@ -79,6 +79,12 @@ export interface Config {
   trainingPipeline?: boolean;
   /** Max duplicate pairs judged per janitor sweep. */
   janitorMaxPairs?: number;
+  /** Harvest each session summary's durable facts into memories (YAPA_SUMMARY_HARVEST_ENABLED). */
+  summaryHarvestEnabled?: boolean;
+  /** Summaries from before harvesting: 'review' (default) or 'auto' (YAPA_SUMMARY_HARVEST_BACKLOG). */
+  summaryHarvestBacklog?: 'review' | 'auto';
+  /** Push raw session summaries to the sync remote (YAPA_SYNC_SESSION_SUMMARIES). */
+  syncSessionSummaries?: boolean;
   /** Render promoted system-prompt memories as a live prompt section. */
   promotedSection?: boolean;
   /** Register the `yapa-standup` skill. */
@@ -129,6 +135,9 @@ export const Config: z<Config> = z.object({
   janitorEnabled: z.boolean(),
   trainingPipeline: z.boolean(),
   janitorMaxPairs: z.number(),
+  summaryHarvestEnabled: z.boolean(),
+  summaryHarvestBacklog: z.union([z.const('review'), z.const('auto')]),
+  syncSessionSummaries: z.boolean(),
   promotedSection: z.boolean(),
   standupSkill: z.boolean(),
   approvalGate: z.boolean(),
@@ -218,6 +227,9 @@ export function resolveConfig(plugin: Config, settings?: Partial<Config>): Resol
     ...(merged.syncMcpTool !== undefined && { SYNC_MCP_TOOL: merged.syncMcpTool.trim() }),
     ...(merged.syncIntervalMs !== undefined && { SYNC_INTERVAL_MS: merged.syncIntervalMs }),
     ...(merged.trainingPipeline !== undefined && { TRAINING_PIPELINE: merged.trainingPipeline }),
+    ...(merged.summaryHarvestEnabled !== undefined && { SUMMARY_HARVEST_ENABLED: merged.summaryHarvestEnabled }),
+    ...(merged.summaryHarvestBacklog !== undefined && { SUMMARY_HARVEST_BACKLOG: merged.summaryHarvestBacklog === 'auto' ? 'auto' as const : 'review' as const }),
+    ...(merged.syncSessionSummaries !== undefined && { SYNC_SESSION_SUMMARIES: merged.syncSessionSummaries }),
   };
   return {
     core,

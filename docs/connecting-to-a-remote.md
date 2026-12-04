@@ -168,12 +168,43 @@ A remote may keep deleted documents longer than 30 days, redact instead of delet
 
 ## Switching from another remote
 
-The local store remembers its last pull point and which docs are already
-synced, and both belong to the remote it synced with before. After switching
-URLs, docs already synced to the old remote are not re-sent, and collections
-you already follow do not backfill the new remote's older documents. To start
-clean against the new remote, use a fresh data directory (above) and let the
-first pull rebuild it.
+The local store remembers its last pull point, which docs are already
+synced and their links to similar remote docs, and all of it belongs to the
+remote it synced with before. After switching URLs, docs already synced to
+the old remote are not re-sent, and collections you already follow do not
+backfill the new remote's older documents.
+
+`yapa sync repush` fixes that once the new remote is configured. It marks
+every doc of yours in shared collections unsynced, drops the old remote's
+links and refusals, resets the pull point, and pushes until nothing is left.
+The next pull then reads the new remote from the start and follows every
+collection you wrote to there. It leaves out `global`, `private-*` and
+`local-*` collections, journal drafts, read-only docs, teammates' docs (each
+teammate repushes their own) and raw session summaries (unless
+`YAPA_SYNC_SESSION_SUMMARIES`). A teammate's doc you edited is pushed only
+to a remote known to have its row: one a pull from it delivered, or that the
+remote confirms. Pushing it first would insert it under your name, for good.
+After a repush nothing is known to be on the new remote, so such a doc waits
+until the owner's copy arrives, then goes out as an edit. The repush lists
+what it held (`held`), and `sync status` shows it while it waits. After 14
+days the remote is no longer asked about it every cycle: `sync status` marks
+it as needing a decision (ask its owner to repush, or copy your edit into a
+doc of your own).
+
+Run `yapa sync repush` also after the remote was reset or wiped behind the
+same URL. The local store remembers which teammates' docs that URL had;
+until the repush clears that, an edit to one of them would be inserted on
+the reset remote as yours. `--dry-run` prints what it would send per
+collection. `--collection C` limits it to one collection, and then only that
+collection is read again from the start on the next pull (the pull point of
+the others is kept). It refuses while
+a session summary in a shared collection is not harvested yet (summaries
+from before 1.21 included), since its facts would never reach the new
+remote: harvest them with `yapa memory harvest-summaries` first, or pass
+`--allow-unharvested`.
+
+To start clean instead, use a fresh data directory (above) and let the first
+pull rebuild it.
 
 ## Disconnecting
 

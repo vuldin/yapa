@@ -19,6 +19,9 @@ Set at install (`claude plugin install yapa@yapa --config key=value`, repeatable
 | `status_label` | _(empty)_ | Deprecated: use `remote_name` (still read when that is empty) |
 | `response_capture` | on | After each turn: capture durable findings (typed: finding, decision made, limitation, question, idea) and record what the turn settles in open decisions, questions and findings (see hooks below) |
 | `janitor_enabled` | on | Once a day, judge up to 20 pairs of your near-duplicate memories and archive or merge the duplicates ([The janitor](memory.md#the-janitor)) |
+| `summary_harvest_enabled` | on | After each context compaction, harvest the summary's durable facts into ordinary memories, which sync; an hourly job retries what didn't finish ([Session summaries](memory.md#session-summaries)) |
+| `summary_harvest_backlog` | `review` | Session summaries stored before 1.21: `review` waits for `yapa memory harvest-summaries` (they are kept until then); `auto` lets the hourly job harvest them ([Session summaries](memory.md#session-summaries)) |
+| `sync_session_summaries` | off | Also push the raw compaction summaries to the sync remote (they hold your messages, local paths and tool errors) |
 
 ## Environment variables
 
@@ -36,9 +39,13 @@ All options use the `YAPA_` prefix and are set as environment variables in your 
 | `YAPA_SALIENCE_RANKING_WEIGHT` | How much salience influences retrieval ranking (0.0 = pure distance, higher = salience-dominant) | `0.15` |
 | `YAPA_SALIENCE_BOOST_MAX_DISTANCE` | Recall hits closer than this cosine distance count as a use and boost salience | `0.5` |
 | `YAPA_SALIENCE_MAX_BOOSTS_PER_DAY` | Max boosts per memory per UTC day | `3` |
-| `YAPA_SESSION_SUMMARY_RETENTION_DAYS` | Days your own compaction summaries are kept; the daily decay sweep archives older ones (still reachable with `memory_list` `include_archived`, or `memory_recall` with `include_archived` and `include_sessions`). `0` keeps them forever. "Your own" means written under your username: set `YAPA_USERNAME` to the name the sync service gives you | `90` |
+| `YAPA_SESSION_SUMMARY_RETENTION_DAYS` | Days your own compaction summaries are kept; the daily decay sweep archives older ones (still reachable with `memory_list` `include_archived`, or `memory_recall` with `include_archived` and `include_sessions`). `0` keeps them forever. A summary not harvested yet is kept until it is. "Your own" means written under your username: set `YAPA_USERNAME` to the name the sync service gives you | `90` |
 | `YAPA_MEMORY_EXPIRY_DAYS` | Days without a recall or change after which the daily decay sweep archives your own ordinary notes, once their salience is below `YAPA_MEMORY_EXPIRY_MAX_SALIENCE`. Typed, pinned and read-only memories, session summaries, teammates' memories and notes an open task links to are kept. `0` turns it off. See [Expiry](memory.md#expiry) | `180` |
 | `YAPA_MEMORY_EXPIRY_MAX_SALIENCE` | Expiry only takes notes whose salience has decayed below this | `0.2` |
+| `YAPA_SUMMARY_HARVEST_ENABLED` | Harvest each session summary's durable facts into ordinary memories, in the post-compact hook and an hourly retry job. See [Session summaries](memory.md#session-summaries) | `true` |
+| `YAPA_SUMMARY_HARVEST_MAX_PER_RUN` | Summaries the hourly harvest job retries per run | `5` |
+| `YAPA_SUMMARY_HARVEST_BACKLOG` | `review`: summaries stored before 1.21 wait for `yapa memory harvest-summaries`; `auto`: the hourly job harvests them too | `review` |
+| `YAPA_SYNC_SESSION_SUMMARIES` | Push raw session summaries to the sync remote. Off: they stay on this machine and only their harvested facts sync | `false` |
 | `YAPA_TRAINING_PIPELINE` | Expose the 18 ML-ops tools (curation/buckets/training/eval/adapter) | `false` |
 | `YAPA_SYNC_ENABLED` | Enable remote sync | `false` |
 | `YAPA_SYNC_SERVICE_URL` | YAPA sync service URL (wins over the database URL) | _(none)_ |

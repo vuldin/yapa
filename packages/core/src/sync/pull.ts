@@ -1,3 +1,6 @@
+import { awaitingIds, awaitsHarvest } from '../memory/summary-state.js';
+import { localHarvestState, normalizeSummaries } from '../memory/summaries.js';
+import { isOwnDoc, SEEN_ON_REMOTE_KEY, seenOn } from './repush-hold.js';
 import { withDocLock } from '../doc-lock.js';
 import { getConfig } from '../config.js';
 import { listCollections, addDocument, deleteDocument, getOrCreateCollection, getDocumentsByIds, getDocumentsByFilter, queryDocuments, updateDocument, patchDocument } from '../store/index.js';
@@ -220,6 +223,21 @@ async function applyRemoteDeletion(collectionName: string, del: RemoteDeletion, 
   await withDocLock(collectionName, del.id, async () => {
     const [existing] = await getDocumentsByIds(collectionName, [del.id]).catch(() => []);
     if (!existing) return;
+    // A summary of ours still awaiting its harvest exists nowhere else with
+    // its facts: keep it, archived as deleted upstream (never pushed again),
+    // until its harvest is done (curation/harvest.ts then drops a purged one).
+    const [summary] = await normalizeSummaries(collectionName, [existing]);
+    if ((del.purged || del.reason === 'retract') && awaitsHarvest(summary.metadata, summary.content)) {
+      if (!isDeletedUpstream(existing.metadata)) {
+        await patchDocument(collectionName, del.id, {
+          archived: true, deleted_upstream: true, deleted_upstream_by: del.deleted_by,
+          deleted_upstream_at: Number(del.deleted_at) || Math.floor(Date.now() / 1000),
+          deleted_upstream_reason: del.purged ? 'purge' : del.reason ?? 'delete',
+        });
+        stats.archived++;
+      }
+      return;
+    }
     if (del.purged) {
       await deleteDocument(collectionName, del.id);
       stats.deleted++;
@@ -228,7 +246,13 @@ async function applyRemoteDeletion(collectionName: string, del: RemoteDeletion, 
     }
     if (existing.metadata.is_synced === false && !isDeletedUpstream(existing.metadata)) {
       stats.keptDirty++;
-      process.stderr.write(`[yapa-sync] ${del.id} was deleted remotely by ${del.deleted_by}, but this copy has unpushed edits: kept (it will be pushed again)\n`);
+      if (isOwnDoc(existing.metadata)) {
+        process.stderr.write(`[yapa-sync] ${del.id} was deleted remotely by ${del.deleted_by}, but this copy has unpushed edits: kept (it will be pushed again)\n`);
+      } else {
+        // The remote no longer has the teammate's row: held, never re-inserted under your name.
+        if (existing.metadata[SEEN_ON_REMOTE_KEY] != null) await patchDocument(collectionName, del.id, { [SEEN_ON_REMOTE_KEY]: null });
+        process.stderr.write(`[yapa-sync] ${del.id} was deleted remotely by ${del.deleted_by}, but this copy has your unpushed edits: kept here and held back from push (\`sync status\` lists it)\n`);
+      }
       return;
     }
     if (del.reason === 'retract' && del.deleted_by !== getConfig().USERNAME) {
@@ -267,13 +291,13 @@ function localMetadataFor(remoteDoc: RemoteDocument): Record<string, any> {
 }
 
 /** This id's copies in OTHER local collections (normally none). */
-async function copiesElsewhere(id: string, except: string): Promise<Array<{ collection: string; dirty: boolean }>> {
-  const out: Array<{ collection: string; dirty: boolean }> = [];
+async function copiesElsewhere(id: string, except: string): Promise<Array<{ collection: string; dirty: boolean; metadata: Record<string, any> }>> {
+  const out: Array<{ collection: string; dirty: boolean; metadata: Record<string, any> }> = [];
   for (const col of await listCollections()) {
     // A private copy is personal: a shared row moving never relocates it.
     if (col.name === except || !isSyncable(col.name)) continue;
     const [doc] = await getDocumentsByIds(col.name, [id]).catch(() => []);
-    if (doc) out.push({ collection: col.name, dirty: doc.metadata.is_synced === false });
+    if (doc) out.push({ collection: col.name, dirty: doc.metadata.is_synced === false, metadata: doc.metadata });
   }
   return out;
 }
@@ -290,9 +314,12 @@ async function dropMovedOut(backend: SyncBackend, collectionName: string, follow
     .filter(d => !d.id.startsWith('__') && d.metadata.type !== 'journal_draft' && d.metadata.is_synced !== false);
   if (local.length === 0) return;
   const remote = await backend.collectionsByIds(local.map(d => d.id));
+  const unharvested = awaitingIds(await normalizeSummaries(collectionName, local));
   for (const doc of local) {
     const now = remote.get(doc.id);
     if (!now || now === collectionName || followed.has(now)) continue;
+    // Kept here while it awaits its harvest; the next pull after it drops it.
+    if (unharvested.has(doc.id)) continue;
     await deleteDocument(collectionName, doc.id);
     stats.moved++;
   }
@@ -324,7 +351,8 @@ async function applyRemoteDocLocked(backend: SyncBackend, collectionName: string
     }
     if (elsewhere.length > 0) {
       for (const c of elsewhere) await deleteDocument(c.collection, remoteDoc.id);
-      await addDocument(collectionName, remoteDoc.id, remoteDoc.content, localMetadataFor(remoteDoc));
+      // The moved copy keeps what is this machine's: a summary's harvest state and marker.
+      await addDocument(collectionName, remoteDoc.id, remoteDoc.content, { ...localMetadataFor(remoteDoc), ...seenOn(backend), ...localHarvestState(elsewhere[0].metadata) });
       stats.moved++;
       return;
     }
@@ -340,9 +368,12 @@ async function applyRemoteDocLocked(backend: SyncBackend, collectionName: string
     const localDirty = existing.metadata.is_synced === false && !upstreamGone;
     const localUpdated = toUnixSeconds(existing.metadata.updated_at ?? existing.metadata.created_at);
     if (upstreamGone || (!localDirty && toUnixSeconds(remoteDoc.updated_at) > localUpdated)) {
-      await addDocument(collectionName, remoteDoc.id, remoteDoc.content, localMetadataFor(remoteDoc));
+      // A summary's harvest state is this machine's (never pushed, or only changed here).
+      await addDocument(collectionName, remoteDoc.id, remoteDoc.content, { ...localMetadataFor(remoteDoc), ...seenOn(backend), ...localHarvestState(existing.metadata) });
       stats.updated++;
     } else {
+      // Not applied (local edits win), but the remote has the row: a teammate's edited doc may now push.
+      if (existing.metadata[SEEN_ON_REMOTE_KEY] !== backend.target) await patchDocument(collectionName, remoteDoc.id, seenOn(backend));
       stats.skipped++;
     }
     return;
@@ -374,6 +405,6 @@ async function applyRemoteDocLocked(backend: SyncBackend, collectionName: string
     // Query failed (e.g., empty collection) — proceed with insert
   }
 
-  await addDocument(collectionName, remoteDoc.id, remoteDoc.content, localMetadataFor(remoteDoc));
+  await addDocument(collectionName, remoteDoc.id, remoteDoc.content, { ...localMetadataFor(remoteDoc), ...seenOn(backend) });
   stats.pulled++;
 }

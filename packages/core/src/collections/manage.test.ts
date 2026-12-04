@@ -99,7 +99,13 @@ describe('mergeCollections', () => {
   it('the next push relocates each moved doc remotely under its id (upsert into the target, no deletes)', async () => {
     vi.mocked(upsertRemoteDocument).mockClear();
     vi.mocked(deleteRemoteDocuments).mockClear();
-    await pushToRemote();
+    // The remote has the teammate's row (in the old collection): their moved doc may go out.
+    vi.mocked(getRemoteOwnersByIds).mockImplementation(async (ids: string[]) => new Map(ids.filter(i => i === 'mem-2').map(i => [i, { owner: 'teammate', createdAt: 1_800_000_100 }])) as any);
+    try {
+      await pushToRemote();
+    } finally {
+      vi.mocked(getRemoteOwnersByIds).mockImplementation(async () => new Map());
+    }
     const pushed = vi.mocked(upsertRemoteDocument).mock.calls.map(c => c[0] as any);
     expect(pushed.map(p => p.id).sort()).toEqual(['jrnl-1', 'mem-1', 'mem-2', 'tester-7']);
     expect(pushed.every(p => p.collection === 'customer-new')).toBe(true);
@@ -267,7 +273,13 @@ describe('removeCollection', () => {
     await getStore().addDocument('project-edits', 'mate-dec', 'Which retry policy?', { type: 'memory', origin_user: 'teammate', is_synced: true, created_at: 1_800_000_000 });
     await updateMemory('mate-dec', { note: 'answered: go with option B' }, 'project-edits');
     vi.mocked(upsertRemoteDocument).mockClear();
-    const r = await removeCollection('project-edits');
+    vi.mocked(getRemoteOwnersByIds).mockImplementation(async (ids: string[]) => new Map(ids.filter(i => i === 'mate-dec').map(i => [i, { owner: 'teammate', createdAt: 1_800_000_000 }])) as any);
+    let r;
+    try {
+      r = await removeCollection('project-edits');
+    } finally {
+      vi.mocked(getRemoteOwnersByIds).mockImplementation(async () => new Map());
+    }
     expect(r.pushed).toBe(1);
     expect(vi.mocked(upsertRemoteDocument).mock.calls.some(c => (c[0] as any).id === 'mate-dec')).toBe(true);
   });

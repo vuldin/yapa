@@ -5,6 +5,7 @@
  *
  * @module @yapa/core/memory/chunks
  */
+import { CHUNK_OVERLAP } from '../config.js';
 import { getDocumentsByFilter, getDocumentsByIds, listCollections, type DocumentResult } from '../store/index.js';
 
 export interface DocGroup {
@@ -34,4 +35,9 @@ export async function findDocGroup(id: string, collections?: string[]): Promise<
     if (g) return g;
   }
   return undefined;
+}
+
+/** The original text of a memory from its chunks (any order): chunking overlaps them by CHUNK_OVERLAP. */
+export function joinChunks(docs: DocumentResult[]): string {
+  return [...docs].sort(byChunk).map((d, i) => (i ? d.content.slice(CHUNK_OVERLAP) : d.content)).join('');
 }

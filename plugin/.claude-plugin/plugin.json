@@ -110,6 +110,28 @@
       "title": "Daily duplicate janitor",
       "description": "Once a day, a small model (claude -p haiku, or your configured curation provider) judges up to 20 pairs of your near-duplicate memories: same fact twice archives the weaker copy, an update replaces the older one, distinct facts stay. Only your own memories change, and archived ones can be restored. Off: run it only with the janitor_now tool.",
       "default": true
+    },
+    "summary_harvest_enabled": {
+      "type": "boolean",
+      "title": "Harvest session summaries",
+      "description": "After each context compaction, a small model (claude -p haiku, or your configured curation provider) pulls the summary's durable facts out into ordinary memories, which sync; the raw summary stays on this machine. An hourly job retries summaries not harvested yet, up to 5 a run. Off: only yapa memory harvest-summaries harvests them, and unharvested summaries are kept indefinitely.",
+      "default": true
+    },
+    "summary_harvest_backlog": {
+      "type": "string",
+      "title": "Session summaries from before 1.21",
+      "description": "'review' (default): summaries stored before harvesting existed wait until you run yapa memory harvest-summaries (preview with --save FILE, then --apply --from FILE); they are kept until then. 'auto': the hourly job harvests them too, up to 5 a run.",
+      "options": [
+        "review",
+        "auto"
+      ],
+      "default": "review"
+    },
+    "sync_session_summaries": {
+      "type": "boolean",
+      "title": "Sync raw session summaries",
+      "description": "Also push the raw compaction summaries to the sync remote. They hold your messages, local paths and tool errors from the session, so this is off by default: only their harvested facts sync.",
+      "default": false
     }
   }
 }

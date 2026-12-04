@@ -17,7 +17,7 @@ Not all memories are equally important. YAPA scores each memory by salience (0.0
 The daily decay sweep also archives your own ordinary notes that are no longer used: nobody has recalled or changed them for `YAPA_MEMORY_EXPIRY_DAYS` (default 180) and their salience has decayed below `YAPA_MEMORY_EXPIRY_MAX_SALIENCE` (default 0.2). An episodic note starting at 1.0 gets there after about 80 days of decay, a semantic one after about 160. These are kept:
 - typed memories (findings, decisions, limitations, questions, ideas);
 - pinned ones;
-- session summaries, which have their own retention (`YAPA_SESSION_SUMMARY_RETENTION_DAYS`);
+- session summaries, which have their own retention (`YAPA_SESSION_SUMMARY_RETENTION_DAYS`, see [Session summaries](#session-summaries));
 - read-only memories, and teammates' memories;
 - notes an open task links to (`memory_ids` or `waits_on`).
 
@@ -90,6 +90,148 @@ Tunables:
 | `YAPA_JANITOR_ENABLED` | `true` | Run the janitor daily in the background |
 | `YAPA_JANITOR_MAX_PAIRS` | `20` | Pairs the janitor judges per run |
 | `YAPA_JANITOR_INTERVAL_MS` | `86400000` | Time between janitor runs (at least an hour) |
+
+## Session summaries
+
+When Claude Code or DSH compacts a conversation, YAPA stores the compaction
+summary as an episodic memory (`source: "compaction"`, tags `compaction` and
+`journal`) in the session's collection. Recall and session start's top
+memories leave summaries out unless asked (`memory_recall` with
+`include_sessions: true`).
+
+**Raw summaries stay on this machine.** A summary holds your own messages,
+local file paths and tool errors, so it is never pushed to the sync remote,
+not even in a shared collection. Set `YAPA_SYNC_SESSION_SUMMARIES=true`
+(plugin option `sync_session_summaries`) to push them anyway. A summary
+already pushed by an older version stays on the remote as it is: nothing here
+deletes it, and pulling one from a teammate's older version is harmless.
+Harvest state and retention never mark a raw summary for push, so one
+already on the remote stays in step with it. After upgrading, restart every
+Claude Code session: a server still running an older version keeps pushing
+raw summaries.
+
+**Harvesting.** The per-turn capture only judges the prompt and the final
+reply, so a summary often holds facts found nowhere else. Right after it
+stores a summary, the post-compact hook (under DSH, the compaction capture)
+harvests it:
+- the summary is split into windows of up to 12,000 characters, at section
+  headings, then paragraphs, then lines;
+- a small model reads each window with a prompt of its own (up to 15
+  candidates a window): it keeps durable
+  facts about customers, projects and systems, root causes, settings,
+  decisions and commitments with their owners, and leaves out quoted
+  messages, tool and parameter mistakes, local paths, session bookkeeping
+  (pending tasks, current work, next steps) and workflow instructions. It
+  never copies a credential. A reply that can't be read (cut short, say) is
+  retried on the window split in two;
+- each candidate goes through the same retrieve-then-decide as the capture
+  after each turn: a fact an existing memory already holds is skipped, a
+  changed one supersedes the stale memory. The raw summary itself (or any
+  other summary, legacy chunks included) is never a neighbor, and the same
+  candidate is never stored twice for one summary;
+- what is kept is stored as an ordinary memory (tag `auto-capture`,
+  `source: "summary-harvest"`, `harvested_from: <summary id>`, salience at
+  most `YAPA_CAPTURE_MAX_SALIENCE`), which syncs like any other.
+
+Every chunk of the summary records the outcome: `harvest` (`pending`, `done`
+or `failed`), `harvest_attempts`, `harvested_at`, `harvest_prompt_version`
+and `harvested_ids`. A summary is done only when every window was judged and
+every kept fact was stored.
+
+**Summaries from before 1.21 wait for your review.** A summary with no
+`harvest` state was stored before harvesting existed. YAPA marks it
+`harvest: "backlog"` (at session start, in the hourly job or the daily
+sweep) and leaves it for you: neither the hook nor the job harvests it, and
+it is kept as it is meanwhile. Harvest it once with
+`yapa memory harvest-summaries` (see Backfill and review below). Session
+start, `yapa capture status` and `sync status` say how many are waiting:
+"N session summaries from before 1.21 are waiting for review". To let the
+hourly job harvest them instead, set the `summary_harvest_backlog` plugin
+option to `auto` (`YAPA_SUMMARY_HARVEST_BACKLOG=auto`; default `review`).
+
+The hook has four minutes. Whatever doesn't finish there (time ran out, the
+model was down, a store failed) is retried by a background job (summaries
+stored since harvesting existed, and the backlog only with
+`summary_harvest_backlog: auto`): hourly,
+across all sessions on the machine (one run at a time, like the janitor), up
+to `YAPA_SUMMARY_HARVEST_MAX_PER_RUN` (5) summaries a run, oldest first. A
+summary that failed waits longer after each attempt (1 hour, 2, 4, ... up to
+a day). Only your own summaries written on this machine are harvested here:
+a teammate's, or one pulled from your other machine, is harvested where it
+was written. Which machine that is lives in a local marker
+(`harvest_device`) that is never pushed and survives pulls, so a remote
+that rewrites the last writer's device can't change it. A summary of yours
+without the marker counts as this machine's only when this copy was written
+here; when that can't be told, it is held for its own machine: protected
+from deletes here, counted on its own line, and harvested here only if you
+name it (`yapa memory harvest-summaries --ids ...`). It is a copy of a
+remote row, not the only copy, so the retention sweep archives it (never
+deletes it) like a harvested one, and it is no longer counted after that.
+
+A summary purged upstream (on another of your machines; usually a leaked
+secret) is kept here, archived, so nothing is lost, but it is never
+harvested on its own: not by the hook, the job or a plain
+`harvest-summaries --apply`. Status lines count it ("N purged upstream, kept
+locally, not harvested"); harvest one on purpose with `--ids`, and it is
+removed once its harvest is done. Harvesting it can store, as a memory that
+syncs, whatever it was purged for. YAPA has no secret check of its own: the
+HTTP sync service refuses documents that hold a secret, but a direct
+Postgres remote doesn't, so read the dry run before applying. Turn harvesting off with the `summary_harvest_enabled` plugin
+option (`YAPA_SUMMARY_HARVEST_ENABLED=false`).
+
+**Nothing drops a summary before its harvest.** Until a summary is `done`
+(pending, failed or backlog):
+- the retention sweep, expiry, compaction, the janitor and the trash sweep
+  leave it alone, and `trash purge` skips it;
+- `collection_delete` refuses the collection without `confirm`, and
+  `yapa sync repush` refuses (unless raw summaries sync);
+- `memory_forget` needs `force: true` (`yapa memory forget ID --force`), and
+  `task_delete` refuses it (it takes no `force`: use `memory_forget`);
+- a pull that brings a purge or delete of it from your other machine keeps
+  it here, archived as deleted upstream, until it is harvested (a purged one
+  is then removed); one whose remote row moved to a collection you don't
+  follow stays until it is harvested.
+
+The exceptions are the ones you ask for: `force`, `confirm`,
+`--allow-unharvested`, or turning harvesting off, which keeps summaries
+unharvested (and kept) indefinitely.
+
+`yapa capture status`, `sync status` and (once one has waited over a day)
+session start say how many summaries the hook and job have not harvested
+yet: "N session summaries not yet harvested (oldest D days)". The backlog is
+counted on its own line.
+
+**Backfill and review.** `yapa memory harvest-summaries [--collection C]
+[--ids a,b] [--limit N]` is a dry run: for each summary this machine
+harvests that is not harvested yet (backlog, pending or failed; `--ids` for
+any other) it lists the
+candidates, what the resolver decided and the nearest existing memory, and
+`--save FILE` writes them as JSON. Edit the file (change a candidate's
+`content`, drop entries, set a `decision.action` of `skip` to `add`, or drop a
+summary from `summaries` to leave it unharvested), then `--apply --from FILE`
+writes exactly what is left and marks every summary the file names
+harvested, including one whose candidates you all removed (reviewed, nothing
+to keep). The file decides, and no model is asked: an `add` is stored as
+written (one you turned from `skip` to `add` too), a `supersede` replaces its
+`target_id` (and nothing else ever does), a `skip` is left out. An entry is
+dropped only as a repeat: the same text, case and spacing aside, already
+stored from a summary, or near-identical to something this apply already
+wrote. So a fact repeated across summaries is stored once, and applying a
+file twice (say after a failure partway) never stores an entry twice. A
+backlog summary whose apply failed stays in the review queue, with the
+error. `--apply` alone harvests in one
+step, as the background job does; a summary the post-compact hook stored in
+the last 15 minutes is left to the hook unless `--force`. Both take the
+harvest job's lock, so they never run alongside it.
+
+A summary older than `YAPA_SESSION_SUMMARY_RETENTION_DAYS` (90) is archived
+by the daily decay sweep once it is harvested.
+
+Older versions stored some summaries with only the tags. One counts as a
+summary when it has `source: "compaction"`, or a `compaction` tag and
+content starting with `# Conversation compaction summary`; YAPA then marks
+every chunk with the source. The tag alone isn't enough: notes about log or
+storage compaction carry it too.
 
 ## End-of-session journal
 

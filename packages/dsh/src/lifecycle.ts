@@ -11,6 +11,8 @@ import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/cordis-plugin-timer';
 import {
   runJanitorIfDue,
+  runSummaryHarvestIfDue,
+  normalizeAllSummaries,
   journalConsolidate,
   markDecayRun,
   runDecaySweep,
@@ -23,6 +25,7 @@ import type { ResolvedConfig } from './config.js';
 
 const DECAY_CHECK_INTERVAL_MS = 60 * 60 * 1000; // hourly due-check
 const JANITOR_CHECK_INTERVAL_MS = 60 * 60 * 1000; // hourly due-check; one run a day across processes
+const SUMMARY_HARVEST_CHECK_INTERVAL_MS = 60 * 60 * 1000;
 
 const log = (msg: string) => process.stderr.write(`[yapa] ${msg}\n`);
 
@@ -84,6 +87,27 @@ export function registerLifecycle(ctx: Context, getResolved: () => ResolvedConfi
     }
   };
   ctx.interval(() => void runJanitor(), JANITOR_CHECK_INTERVAL_MS);
+
+  // --- Session-summary harvest -------------------------------------------------
+  // Retries summaries whose facts aren't harvested yet (compaction-capture
+  // harvests each one as it's stored), a few per hourly run under core's lock.
+  let harvestRunning = false;
+  const runHarvest = async () => {
+    const cfg = getResolved();
+    if (!cfg.core.SUMMARY_HARVEST_ENABLED || harvestRunning) return;
+    harvestRunning = true;
+    try {
+      const r = await runSummaryHarvestIfDue({ enabled: true });
+      if (r?.attempted) log(`Summary harvest: ${r.harvested} of ${r.attempted} summaries harvested, ${r.stored} memories stored, ${r.remaining} still pending`);
+    } catch (e) {
+      log(`Summary harvest skipped: ${e}`);
+    } finally {
+      harvestRunning = false;
+    }
+  };
+  ctx.interval(() => void runHarvest(), SUMMARY_HARVEST_CHECK_INTERVAL_MS);
+  // Legacy summaries stamped in the background, soon after start.
+  void normalizeAllSummaries().catch(e => log(`Summary normalization skipped: ${e}`));
 
   // --- Background sync ---------------------------------------------------------
   // Core's startSync/stopSync own the interval; we scope start/stop to this

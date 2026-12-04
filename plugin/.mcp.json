@@ -21,6 +21,9 @@
         "YAPA_STATUSLINE": "${user_config.statusline}",
         "YAPA_RESPONSE_CAPTURE": "${user_config.response_capture}",
         "YAPA_JANITOR_ENABLED": "${user_config.janitor_enabled}",
+        "YAPA_SUMMARY_HARVEST_ENABLED": "${user_config.summary_harvest_enabled}",
+        "YAPA_SUMMARY_HARVEST_BACKLOG": "${user_config.summary_harvest_backlog}",
+        "YAPA_SYNC_SESSION_SUMMARIES": "${user_config.sync_session_summaries}",
         "YAPA_MODEL_CACHE_DIR": "${CLAUDE_PLUGIN_DATA}/models"
       }
     }

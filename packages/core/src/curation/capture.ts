@@ -5,10 +5,9 @@
  * hand the finished turn here.
  *
  * Pipeline: one aux-LLM extraction call, then retrieve-then-decide per
- * candidate. Near neighbors (cosine gate) go to the conservative resolver,
- * which picks skip / add / supersede — so a CHANGED fact replaces the stale
- * memory instead of being lost to dedup, and a fact the agent already stored
- * mid-turn dedupes to a skip.
+ * candidate (candidates.ts): a CHANGED fact replaces the stale memory instead
+ * of being lost to dedup, and a fact the agent already stored mid-turn
+ * dedupes to a skip.
  *
  * Auto-captured memories are deliberately weaker than agent-curated ones:
  * salience clamped to `maxSalience`, tagged `auto-capture`, carrying
@@ -18,12 +17,12 @@
  */
 import { queryDocuments } from '../store/index.js';
 import { storeMemory } from '../memory/store.js';
-import { isMemoryKind } from '../memory/kinds.js';
 import { followThrough } from './follow-through.js';
 import { recordCapture, type CaptureEvent } from './health.js';
 import { CollectionLeftError, resolveWriteCollection } from '../sync/sentinel.js';
 import { extractMemories, EXTRACTOR_PROMPT_VERSION } from './extractor.js';
-import { resolveConflict, RESOLVER_PROMPT_VERSION } from './resolver.js';
+import { resolveConflict } from './resolver.js';
+import { candidateStoreOptions, decideCandidate } from './candidates.js';
 
 /** Bound the extractor input so a monster turn can't blow up aux cost. */
 export const MAX_EXTRACT_CHARS = 12_000;
@@ -155,84 +154,28 @@ async function runCapture(
   let superseded = 0;
   const written: Array<{ collection: string; id: string }> = [...settledWritten];
   for (const candidate of candidates) {
-    const neighbors = await d.queryDocuments(collection, candidate.content, 3, { type: 'memory' })
-      .then(results => results.filter(r => r.distance < options.dedupeDistance && r.metadata?.archived !== true))
-      .catch(() => []); // collection may not exist yet → nothing to conflict with
-
-    let content = candidate.content;
-    let supersedes: string | undefined;
-    let resolverRationale: string | undefined;
-
-    if (neighbors.length > 0) {
-      let decision;
-      try {
-        decision = await d.resolveConflict(
-          candidate.content,
-          neighbors.map(n => ({ id: n.id, content: n.content, distance: n.distance, salience: n.metadata?.salience })),
-        );
-      } catch (e) {
-        // Never blind-store on resolver failure: that double-stores a fact the
-        // agent already captured mid-turn. Fall back to a STRICT distance gate.
-        d.log(`Resolver failed for a candidate in ${collection}: ${e}`);
-        const strictThreshold = options.dedupeDistance / 2;
-        if (neighbors.some(n => n.distance < strictThreshold)) {
-          skipped++;
-          continue;
-        }
-        decision = { action: 'add' as const, rationale: 'resolver error, passed strict distance gate' };
-      }
-
-      if (decision.action === 'skip') {
-        skipped++;
-        continue;
-      }
-      // A typed memory (a finding, a decision, ...) was recorded on purpose
-      // and may be waited on: a restatement of it is a duplicate, never a
-      // replacement.
-      if (decision.action === 'supersede' && decision.targetId && isMemoryKind(neighbors.find(n => n.id === decision.targetId)?.metadata?.kind)) {
-        skipped++;
-        continue;
-      }
-      if (decision.action === 'supersede' && decision.targetId) {
-        supersedes = decision.targetId;
-        content = decision.mergedContent ?? candidate.content;
-        resolverRationale = decision.rationale;
-      }
+    const decision = await decideCandidate(collection, candidate, options.dedupeDistance, d);
+    if (decision.action === 'skip') {
+      skipped++;
+      continue;
     }
-
-    // A decision the extractor sees was made (never one still needed: that
-    // puts a person on the hook, so only an explicit call records it).
-    const typed = candidate.kind
-      ? { kind: candidate.kind, ...(candidate.kind === 'decision' ? { status: 'accepted' } : {}), ...(candidate.owner ? { owner: candidate.owner } : {}), ...(options.taskIds?.length ? { task_ids: options.taskIds } : {}) }
-      : undefined;
+    const opts = candidateStoreOptions(candidate, decision, {
+      collection,
+      maxSalience: options.maxSalience,
+      taskIds: options.taskIds,
+      extractorPromptVersion: EXTRACTOR_PROMPT_VERSION,
+      provenance: { source: 'auto-capture', session_id: sessionId, turn },
+    });
     try {
-      const r = await d.storeMemory(content, {
-        collection,
-        ...(typed ? { typed } : {}),
-        tags: [...new Set([...candidate.tags, 'auto-capture'])],
-        salience: Math.min(candidate.salience, options.maxSalience),
-        sector: candidate.sector,
-        supersedes,
-        metadata: {
-          source: 'auto-capture',
-          session_id: sessionId,
-          turn,
-          extractor_prompt_version: EXTRACTOR_PROMPT_VERSION,
-          rationale: candidate.rationale,
-          ...(resolverRationale !== undefined && {
-            resolver_prompt_version: RESOLVER_PROMPT_VERSION,
-            resolver_rationale: resolverRationale,
-          }),
-        },
-      });
-      for (const id of [...(r?.ids ?? []), ...(supersedes ? [supersedes] : [])]) written.push({ collection, id });
+      const r = await d.storeMemory(decision.content, opts);
+      for (const id of [...(r?.ids ?? []), ...(opts.supersedes ? [opts.supersedes] : [])]) written.push({ collection, id });
     } catch (e) {
       state.storeError = e;
       d.log(`Storing a captured memory failed in ${collection}: ${e}`);
       continue;
     }
     stored++;
-    if (supersedes) superseded++;
+    if (opts.supersedes) superseded++;
   }
 
   let notice: string | undefined;

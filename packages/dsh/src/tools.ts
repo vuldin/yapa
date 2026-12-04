@@ -523,6 +523,7 @@ export function registerTools(ctx: Context): void {
     description: 'Delete a memory by ID (searches across all collections). One of yours in a shared collection is deleted for teammates too, restorable (`yapa_trash` restore) for the retention period; to remove a leaked secret for good, use `yapa_trash` purge.',
     parameters: {
       id: { type: 'string', required: true, description: 'Memory document ID to delete' },
+      force: { type: 'boolean', description: 'Also delete a session summary not yet harvested (its facts are lost)' },
     },
     output: {
       schema: {
@@ -536,7 +537,7 @@ export function registerTools(ctx: Context): void {
       render: (_args, v) => text(`Deleted ${v.id} from collection "${v.collection}"`),
     },
     async execute(args) {
-      const collection = await forgetMemory(args.id);
+      const collection = await forgetMemory(args.id, { force: args.force === true });
       return { id: args.id, collection };
     },
     presentCall: args => ({ card: 'generic', title: `Forget memory ${args.id}`, kind: 'delete' }),
@@ -552,6 +553,7 @@ export function registerTools(ctx: Context): void {
       collection: { type: 'string', description: 'list: only this collection; keep: the copy\'s collection' },
       ids: { type: 'array', items: { type: 'string' }, description: 'restore / purge: document ids' },
       id: { type: 'string', description: 'keep: the copy to keep' },
+      force: { type: 'boolean', description: 'purge: also a session summary not yet harvested' },
     },
     output: {
       schema: { type: 'object', additionalProperties: false, properties: { report: { type: 'string', required: true } } },
@@ -579,8 +581,8 @@ export function registerTools(ctx: Context): void {
         const results = await restoreDeleted(ids);
         return { report: results.map(r => `${r.id}: ${r.status}`).join('\n') };
       }
-      const r = await purgeDocuments(ids);
-      return { report: [`queued for purge on the next sync (retried until the service purges them): ${r.queued.join(', ') || 'none'}`, `removed (local only): ${r.local.join(', ') || 'none'}`, `not yours: ${r.refused.map(x => x.id).join(', ') || 'none'}`].join('\n') };
+      const r = await purgeDocuments(ids, { force: args.force === true });
+      return { report: [`queued for purge on the next sync (retried until the service purges them): ${r.queued.join(', ') || 'none'}`, `removed (local only): ${r.local.join(', ') || 'none'}`, `not yours: ${r.refused.map(x => x.id).join(', ') || 'none'}`, ...(r.unharvested.length ? [`not purged, session summaries not harvested yet (pass force): ${r.unharvested.map(x => x.id).join(', ')}`] : [])].join('\n') };
     },
     presentCall: args => ({ card: 'generic', title: `Trash ${args.action}${args.ids ? ` ${args.ids.join(', ')}` : ''}`, kind: args.action === 'purge' ? 'delete' : 'read' }),
   }));

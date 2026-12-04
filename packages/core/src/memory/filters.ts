@@ -56,10 +56,5 @@ export function rankScore(distance: number, salience: number | undefined): numbe
   return distance - getConfig().SALIENCE_RANKING_WEIGHT * normalizedSalience(salience);
 }
 
-/** A compaction summary of a past session: long, episodic, and recalled only on request. */
-export function isSessionSummary(metadata: Record<string, any> | undefined | null): boolean {
-  if (!metadata) return false;
-  if (metadata.source === 'compaction') return true;
-  const tags = Array.isArray(metadata.tags) ? metadata.tags.map(String) : String(metadata.tags ?? '').split(',').map(t => t.trim());
-  return tags.includes('compaction') && tags.includes('journal');
-}
+// One rule for what a session summary is (summaries.ts).
+export { isSessionSummary } from './summaries.js';

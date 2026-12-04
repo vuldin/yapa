@@ -15,7 +15,11 @@ import { deleteDocument, getDocumentsByFilter, getDocumentsByIds, listCollection
 import { isDeletedUpstream, isSyncableCollection } from '../sync/syncable.js';
 import { getSyncBackend, isSyncConfigured, remoteDataRules, UnsupportedByRemoteError, type DataRules, type DeletedDocument, type RestoreResult } from '../sync/backend.js';
 import { getPendingPurges, queueSyncPurges } from '../sync/deletes.js';
-import { findDocGroup } from './chunks.js';
+import { findDocGroup, joinChunks } from './chunks.js';
+import { HARVEST_DEVICE_KEY, isSessionSummary, localHarvestState } from './summaries.js';
+import { getDeviceId } from '../sync/device.js';
+import { awaitingIds, awaitsHarvest, harvestState } from './summary-state.js';
+import { normalizeSummaries } from './summaries.js';
 import { storeMemory } from './store.js';
 import { createTask } from '../tasks/create.js';
 
@@ -59,13 +63,18 @@ export async function listDeletedUpstream(collection?: string): Promise<TrashedC
   return out.sort((a, b) => b.deleted_at - a.deleted_at);
 }
 
-/** Remove copies deleted upstream longer than DELETED_RETENTION_DAYS ago. Returns how many. */
+/**
+ * Remove copies deleted upstream longer than DELETED_RETENTION_DAYS ago,
+ * except a session summary of yours not yet harvested. Returns how many.
+ */
 export async function sweepDeletedUpstream(now: number = Math.floor(Date.now() / 1000)): Promise<number> {
   const cutoff = now - getConfig().DELETED_RETENTION_DAYS * DAY;
   let n = 0;
   for (const c of (await listCollections().catch(() => [])).map(x => x.name)) {
-    for (const d of await getDocumentsByFilter(c, { deleted_upstream: true }, 100_000).catch(() => [])) {
-      if (!isDeletedUpstream(d.metadata) || Number(d.metadata.deleted_upstream_at) > cutoff) continue;
+    const docs = await normalizeSummaries(c, await getDocumentsByFilter(c, { deleted_upstream: true }, 100_000).catch(() => []));
+    const unharvested = awaitingIds(docs);
+    for (const d of docs) {
+      if (!isDeletedUpstream(d.metadata) || Number(d.metadata.deleted_upstream_at) > cutoff || unharvested.has(d.id)) continue;
       await deleteDocument(c, d.id).catch(() => undefined);
       n++;
     }
@@ -93,7 +102,11 @@ export async function keepDeletedUpstream(id: string, collection: string): Promi
       const chunks = m.parent_id
         ? (await getDocumentsByFilter(collection, { parent_id: base }, 1000)).sort((a, b) => (a.metadata.chunk_index ?? 0) - (b.metadata.chunk_index ?? 0))
         : [d];
-      newId = (await storeMemory(chunks.map(c => c.content).join('\n'), { collection, tags, salience: m.salience })).ids[0];
+      // A session summary stays one, with its harvest state, and becomes this machine's to harvest.
+      const summary = isSessionSummary(chunks[0].metadata, chunks[0].content)
+        ? { source: 'compaction', ...localHarvestState(chunks[0].metadata), harvest: harvestState(chunks[0].metadata), [HARVEST_DEVICE_KEY]: getDeviceId() }
+        : undefined;
+      newId = (await storeMemory(joinChunks(chunks), { collection, tags, salience: m.salience, ...(summary ? { sector: 'episodic' as const, metadata: summary } : {}) })).ids[0];
       for (const c of chunks) if (c.id !== id) await deleteDocument(collection, c.id);
     }
     await deleteDocument(collection, id);
@@ -150,6 +163,8 @@ export interface PurgeQueued {
   local: string[];
   /** Not yours: only the owner can purge a document. */
   refused: Array<{ id: string; collection: string; owner: string }>;
+  /** Session summaries not yet harvested, left alone (pass `force` to purge them anyway). */
+  unharvested: Array<{ id: string; collection: string }>;
 }
 
 /**
@@ -169,11 +184,12 @@ async function remoteGroup(id: string, deleted: DeletedDocument[] | undefined): 
  * is removed here at once (a chunked memory with all its chunks, by its base
  * id or any chunk's id) and, in a shared collection, queued for a purge on
  * the next push. Ids not found here are queued too, expanded to their chunks
- * when the service lists them as your deleted rows.
+ * when the service lists them as your deleted rows. A session summary not yet
+ * harvested is left alone unless `force`.
  */
-export async function purgeDocuments(ids: string[]): Promise<PurgeQueued> {
+export async function purgeDocuments(ids: string[], opts: { force?: boolean } = {}): Promise<PurgeQueued> {
   const me = getConfig().USERNAME;
-  const out: PurgeQueued = { queued: [], local: [], refused: [] };
+  const out: PurgeQueued = { queued: [], local: [], refused: [], unharvested: [] };
   const collections = (await listCollections().catch(() => [])).map(c => c.name);
   let deleted: DeletedDocument[] | undefined | null = null;
   const queue = (xs: string[]) => { for (const x of xs) if (!out.queued.includes(x)) out.queued.push(x); };
@@ -195,6 +211,10 @@ export async function purgeDocuments(ids: string[]): Promise<PurgeQueued> {
     const theirs = group.docs.find(d => d.metadata.origin_user && d.metadata.origin_user !== me);
     if (theirs) {
       out.refused.push({ id, collection: group.collection, owner: String(theirs.metadata.origin_user) });
+      continue;
+    }
+    if (!opts.force && (await normalizeSummaries(group.collection, group.docs)).some(d => awaitsHarvest(d.metadata, d.content))) {
+      out.unharvested.push({ id, collection: group.collection });
       continue;
     }
     await withDocLock(group.collection, group.baseId, async () => {

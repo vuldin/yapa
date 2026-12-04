@@ -66,7 +66,7 @@ export async function sweepExpiredMemories(now: number = Math.floor(Date.now() /
     const expired: typeof docs = [];
     for (const [id, chunks] of groups) {
       if (linked.has(id) || chunks.some(c => linked.has(c.id))) continue;
-      if (!chunks.every(c => isCuratable(c.metadata) && isOwnAuthor(c.metadata))) continue;
+      if (!chunks.every(c => isCuratable(c.metadata, c.content) && isOwnAuthor(c.metadata))) continue;
       const lastActive = Math.max(...chunks.flatMap(c => [num(c.metadata.created_at), num(c.metadata.updated_at), num(c.metadata.accessed_at)]));
       if (!lastActive || lastActive > cutoff) continue;
       const salience = Math.max(...chunks.map(c => num(c.metadata.salience ?? 1)));
