@@ -27,6 +27,7 @@ describe('detectSecret: positives', () => {
     ['credential_assignment', `export API_KEY="${RANDOM}"`],
     ['credential_assignment', `token: ${RANDOM}`],
     ['credential_assignment', `client_secret = '${RANDOM}'`],
+    ['credential_assignment', j('password=${secrets.x}', RANDOM)],
   ];
   for (const [pattern, text] of cases) {
     it(`${pattern}: ${text.slice(0, 24)}...`, () => {
@@ -46,6 +47,12 @@ describe('detectSecret: negatives (conservative)', () => {
     'The password is stored in Secret Manager, not here.',
     'password: changeme',
     'token=${GITHUB_TOKEN}',
+    'password=${secrets.db_password_prod}',
+    'client_secret=${env.OAUTH_CLIENT_SECRET_VALUE}',
+    'password: {{.Values.broker.saslPassword}}',
+    'token: ${{secrets.CLOUD_API_TOKEN}}',
+    'postgres://yapa:${secrets.PG_PASS}@db.example.internal:5432/yapa',
+    'postgres://yapa:{{.Values.dbPassword}}@db.example.internal:5432/yapa',
     'max_tokens: 4096 and token_budget=200000',
     'api_key = <your-api-key-here>',
     'secret: retrieved-from-vault-at-runtime',
@@ -65,10 +72,12 @@ describe('detectSecret: negatives (conservative)', () => {
 
 describe('helpers', () => {
   it('placeholders', () => {
-    for (const p of ['<password>', '${PG_PASS}', '$PG_PASS', '***', 'xxxx', 'changeme', '[YOUR-PASSWORD]', '%PASS%']) {
+    for (const p of ['<password>', '${PG_PASS}', '$PG_PASS', '***', 'xxxx', 'changeme', '[YOUR-PASSWORD]', '%PASS%', '${secrets.PG_PASS}', '${file.db-pass}', '{{ .Values.pass }}', '${{ secrets.TOKEN }}']) {
       expect(isPlaceholder(p)).toBe(true);
     }
     expect(isPlaceholder('S3cr3tPassw0rd')).toBe(false);
+    expect(isPlaceholder('${a b}')).toBe(false);
+    expect(isPlaceholder('$9abcdefghijklmnop')).toBe(false);
   });
 
   it('entropy and randomness', () => {
