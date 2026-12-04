@@ -132,7 +132,11 @@ function createConfig(env = process.env) {
     CAPTURE_MAX_MEMORIES: parseInt(get(env, "CAPTURE_MAX_MEMORIES", "3"), 10),
     CAPTURE_MAX_SALIENCE: parseFloat(get(env, "CAPTURE_MAX_SALIENCE", "2.0")),
     CAPTURE_DEDUPE_DISTANCE: parseFloat(get(env, "CAPTURE_DEDUPE_DISTANCE", "0.25")),
-    CAPTURE_COMPACTION: get(env, "CAPTURE_COMPACTION", "true") === "true"
+    CAPTURE_COMPACTION: get(env, "CAPTURE_COMPACTION", "true") === "true",
+    SUMMARY_HARVEST_ENABLED: get(env, "SUMMARY_HARVEST_ENABLED", "true") !== "false",
+    SUMMARY_HARVEST_MAX_PER_RUN: Math.max(1, parseInt(get(env, "SUMMARY_HARVEST_MAX_PER_RUN", "5"), 10) || 5),
+    SUMMARY_HARVEST_BACKLOG: get(env, "SUMMARY_HARVEST_BACKLOG", "review").trim() === "auto" ? "auto" : "review",
+    SYNC_SESSION_SUMMARIES: get(env, "SYNC_SESSION_SUMMARIES", "false") === "true"
   };
 }
 function getConfig() {
@@ -245,7 +249,7 @@ var ARRAY_FIELDS, TEXT_FIELDS, metadataList;
 var init_metadata_adapter = __esm({
   "packages/core/src/metadata-adapter.ts"() {
     "use strict";
-    ARRAY_FIELDS = /* @__PURE__ */ new Set(["tags", "depends_on", "blocks", "related_ids", "claim_scope", "task_ids", "memory_ids", "waits_on", "options", "disposition_ids"]);
+    ARRAY_FIELDS = /* @__PURE__ */ new Set(["tags", "depends_on", "blocks", "related_ids", "claim_scope", "task_ids", "memory_ids", "waits_on", "options", "disposition_ids", "harvested_ids"]);
     TEXT_FIELDS = /* @__PURE__ */ new Set([
       "title",
       "notes",
@@ -264,7 +268,9 @@ var init_metadata_adapter = __esm({
       "project",
       "source",
       "session_id",
-      "recurrence_tz"
+      "recurrence_tz",
+      "harvest_error",
+      "harvested_from"
     ]);
     metadataList = (v) => (Array.isArray(v) ? v : typeof v === "string" && v ? v.split(",") : []).map(String).map((s) => s.trim()).filter(Boolean);
   }
@@ -1727,12 +1733,12 @@ function docLockPath(collection, id) {
 }
 async function withDocLock(collection, id, fn) {
   const path2 = docLockPath(collection, id);
-  const mine = (held.getStore() ?? []).filter((h) => h.active);
-  if (mine.some((h) => h.paths.has(path2))) return fn();
+  const mine2 = (held.getStore() ?? []).filter((h) => h.active);
+  if (mine2.some((h) => h.paths.has(path2))) return fn();
   return withFileLock(path2, async () => {
     const me = { paths: /* @__PURE__ */ new Set([path2]), active: true };
     try {
-      return await held.run([...mine, me], fn);
+      return await held.run([...mine2, me], fn);
     } finally {
       me.active = false;
     }
@@ -2075,764 +2081,6 @@ var init_scope = __esm({
     init_store();
     init_sentinel();
     init_syncable();
-  }
-});
-
-// packages/core/src/memory/archive.ts
-function archivedMetadata(metadata, extra, now = Math.floor(Date.now() / 1e3)) {
-  return { ...metadata, ...extra, archived: true, updated_at: now, is_synced: false };
-}
-var ARCHIVE_REASON_KEYS;
-var init_archive = __esm({
-  "packages/core/src/memory/archive.ts"() {
-    "use strict";
-    ARCHIVE_REASON_KEYS = ["archived", "superseded_by", "compacted_into", "duplicate_of", "expired"];
-  }
-});
-
-// packages/core/src/memory/kinds.ts
-function isMemoryKind(k) {
-  return typeof k === "string" && MEMORY_KINDS.includes(k);
-}
-function normalizeTyped(fields, current = {}) {
-  const out = {};
-  for (const k of TYPED_KEYS) {
-    const v = fields[k];
-    if (v === void 0) continue;
-    out[k] = k === "task_ids" || k === "options" || k === "disposition_ids" ? metadataList(v) : typeof v === "string" ? v.trim() : v;
-  }
-  if (!Object.keys(out).length) return out;
-  const curKind = isMemoryKind(current.kind) ? current.kind : void 0;
-  if (out.kind !== void 0 && !isMemoryKind(out.kind)) {
-    throw new TypedMemoryError(`kind must be one of ${MEMORY_KINDS.join(", ")}`);
-  }
-  if (out.kind && curKind && out.kind !== curKind) {
-    throw new TypedMemoryError(`this memory is a ${curKind}; store a new ${out.kind} instead of changing its kind`);
-  }
-  const kind = out.kind ?? curKind;
-  const kindSpecific = Object.keys(out).filter((k) => k !== "task_ids" && k !== "external_ref" && k !== "owner");
-  if (!kind && kindSpecific.length) {
-    throw new TypedMemoryError(`${kindSpecific.join(", ")} need a kind (${MEMORY_KINDS.join(", ")})`);
-  }
-  if (kind) {
-    for (const k of Object.keys(out)) {
-      const only = KIND_ONLY[k];
-      if (only && only !== kind) throw new TypedMemoryError(`${k} applies to a ${only}, not a ${kind}`);
-    }
-    if (out.kind && out.status === void 0 && current.status === void 0) out.status = DEFAULT_STATUS[kind];
-    const status = out.status ?? current.status;
-    if (!KIND_STATUSES[kind].includes(status)) {
-      throw new TypedMemoryError(`a ${kind}'s status is one of ${KIND_STATUSES[kind].join(", ")}`);
-    }
-    const merged = { ...current, ...out };
-    if (kind === "decision" && status === "needed" && metadataList(merged.options).length < 2) {
-      throw new TypedMemoryError("a decision that is needed lists at least two options (and ideally a recommendation)");
-    }
-    if (kind === "finding" && status === "resolved") {
-      const d = merged.disposition;
-      if (!DISPOSITIONS.includes(d)) {
-        throw new TypedMemoryError(`a resolved finding says what became of it: disposition ${DISPOSITIONS.join(", ")}`);
-      }
-      if (d === "no-action" && !String(merged.disposition_reason ?? "").trim()) {
-        throw new TypedMemoryError("a no-action disposition gives disposition_reason");
-      }
-      if (d !== "no-action" && !metadataList(merged.disposition_ids).length) {
-        throw new TypedMemoryError(`a ${d} disposition names it in disposition_ids`);
-      }
-    }
-  }
-  return out;
-}
-function isOpenTyped(meta) {
-  if (!meta || !isMemoryKind(meta.kind)) return false;
-  return OPEN_STATUSES[meta.kind].includes(meta.status ?? DEFAULT_STATUS[meta.kind]);
-}
-function carryTyped(meta) {
-  const out = {};
-  if (!meta) return out;
-  for (const k of TYPED_KEYS) if (meta[k] !== void 0 && meta[k] !== "") out[k] = meta[k];
-  return out;
-}
-function waitsOnPeople(meta) {
-  return meta.owner ? [String(meta.owner)] : [];
-}
-function typedLabel(meta) {
-  if (!meta || !isMemoryKind(meta.kind)) return "";
-  const parts = [meta.kind, meta.status ?? DEFAULT_STATUS[meta.kind]];
-  if (meta.owner && (meta.kind === "decision" || meta.kind === "question")) parts.push(`for ${meta.owner}`);
-  return `[${parts.join(", ")}]`;
-}
-var MEMORY_KINDS, KIND_STATUSES, DEFAULT_STATUS, OPEN_STATUSES, DISPOSITIONS, TYPED_KEYS, KIND_ONLY, TypedMemoryError;
-var init_kinds = __esm({
-  "packages/core/src/memory/kinds.ts"() {
-    "use strict";
-    init_metadata_adapter();
-    MEMORY_KINDS = ["finding", "decision", "limitation", "question", "idea"];
-    KIND_STATUSES = {
-      finding: ["open", "resolved"],
-      decision: ["needed", "proposed", "accepted", "superseded", "rejected"],
-      limitation: ["open", "mitigated", "accepted", "closed"],
-      question: ["open", "answered"],
-      idea: ["proposed", "adopted", "dropped"]
-    };
-    DEFAULT_STATUS = {
-      finding: "open",
-      decision: "proposed",
-      limitation: "open",
-      question: "open",
-      idea: "proposed"
-    };
-    OPEN_STATUSES = {
-      finding: ["open"],
-      decision: ["needed", "proposed"],
-      limitation: ["open"],
-      question: ["open"],
-      idea: ["proposed"]
-    };
-    DISPOSITIONS = ["decision", "task", "limitation", "no-action"];
-    TYPED_KEYS = [
-      "kind",
-      "status",
-      "owner",
-      "task_ids",
-      "options",
-      "recommendation",
-      "disposition",
-      "disposition_ids",
-      "disposition_reason",
-      "exit_criteria",
-      "external_ref"
-    ];
-    KIND_ONLY = {
-      options: "decision",
-      recommendation: "decision",
-      disposition: "finding",
-      disposition_ids: "finding",
-      disposition_reason: "finding",
-      exit_criteria: "limitation"
-    };
-    TypedMemoryError = class extends Error {
-      code = "typed_memory_invalid";
-      constructor(message2) {
-        super(message2);
-        this.name = "TypedMemoryError";
-      }
-    };
-  }
-});
-
-// packages/core/src/memory/links.ts
-async function findDoc(id) {
-  for (const c of await listCollections2().catch(() => [])) {
-    const [d] = await getDocumentsByIds2(c.name, [id]).catch(() => []);
-    if (d) return { collection: c.name, metadata: d.metadata };
-  }
-  return null;
-}
-async function linkMemoryToTasks(memoryId, taskIds) {
-  const out = { linked: [], missing: [] };
-  for (const tid of [...new Set(taskIds)]) {
-    const t = await findDoc(tid);
-    if (!t || t.metadata.type !== "task" || t.metadata.read_only === true) {
-      out.missing.push(tid);
-      continue;
-    }
-    const present = await withDocLock(t.collection, tid, async () => {
-      const fresh = (await getDocumentsByIds2(t.collection, [tid]))[0];
-      if (!fresh) return false;
-      const cur = metadataList(fresh.metadata.memory_ids);
-      if (cur.includes(memoryId)) return true;
-      await updateDocument2(t.collection, tid, {
-        ...fresh.metadata,
-        memory_ids: [...cur, memoryId],
-        updated_at: Math.floor(Date.now() / 1e3),
-        is_synced: false
-      });
-      return true;
-    });
-    (present ? out.linked : out.missing).push(tid);
-  }
-  return out;
-}
-var init_links = __esm({
-  "packages/core/src/memory/links.ts"() {
-    "use strict";
-    init_doc_lock();
-    init_store();
-    init_metadata_adapter();
-  }
-});
-
-// packages/core/src/memory/records-elsewhere.ts
-async function keepsRecordsElsewhere(collection) {
-  const listed = readScopeSettings().records_elsewhere;
-  if (!listed.length) return false;
-  if (listed.includes(collection)) return true;
-  const redirects = await getCollectionRedirects();
-  return listed.some((c) => resolveCollectionRedirect(c, redirects).collection === collection);
-}
-function typedForCollection(marked, typed) {
-  if (!marked || !isMemoryKind(typed.kind) || typed.external_ref) return { typed, keptAsNote: false };
-  return { typed: typed.task_ids?.length ? { task_ids: typed.task_ids } : {}, keptAsNote: true };
-}
-async function assertMayType(collection, current, typed) {
-  if (!isMemoryKind(typed.kind) || isMemoryKind(current.kind)) return;
-  if (typed.external_ref || current.external_ref || !await keepsRecordsElsewhere(collection)) return;
-  throw new RecordsElsewhereError(collection, `giving ${current.parent_id ?? "this memory"} a kind`);
-}
-async function untypeCollection(requested, opts = {}) {
-  const collection = resolveCollectionRedirect(requested, await getCollectionRedirects()).collection;
-  if (!await keepsRecordsElsewhere(collection)) {
-    throw new Error(`${collection} is not marked as keeping its records elsewhere: mark it first (yapa scope records-elsewhere add ${collection})`);
-  }
-  const me = getConfig().USERNAME;
-  const docs = await getDocumentsByFilter2(collection, { type: "memory" }, 1e5);
-  const groups = /* @__PURE__ */ new Map();
-  for (const d of docs) {
-    if (!isMemoryKind(d.metadata.kind) || d.metadata.external_ref || d.metadata.archived === true) continue;
-    const id = d.metadata.parent_id ?? d.id;
-    groups.set(id, [...groups.get(id) ?? [], d]);
-  }
-  const result = { collection, dry_run: !!opts.dryRun, items: [], by_kind: {}, others: 0 };
-  for (const [id, parts] of groups) {
-    const meta = parts[0].metadata;
-    if (meta.username && meta.username !== me) {
-      result.others++;
-      continue;
-    }
-    parts.sort((a, b) => (a.metadata.chunk_index ?? 0) - (b.metadata.chunk_index ?? 0));
-    result.items.push({ id, kind: meta.kind, ...meta.status ? { status: meta.status } : {}, content: parts.map((p) => p.content).join("") });
-    result.by_kind[meta.kind] = (result.by_kind[meta.kind] ?? 0) + 1;
-    if (opts.dryRun) continue;
-    await withDocLock(collection, id, async () => {
-      const now = Math.floor(Date.now() / 1e3);
-      const day2 = new Date(now * 1e3).toISOString().slice(0, 10);
-      const fresh = meta.parent_id ? (await getDocumentsByFilter2(collection, { parent_id: id }, 1e3)).sort((a, b) => (a.metadata.chunk_index ?? 0) - (b.metadata.chunk_index ?? 0)) : await getDocumentsByIds2(collection, [id]);
-      for (const [i, d] of fresh.entries()) {
-        const next = { ...d.metadata, updated_at: now, is_synced: false };
-        for (const k of UNTYPED_KEYS) delete next[k];
-        if (i === fresh.length - 1) {
-          const note = `${day2} ${me}: typed fields removed (was a ${d.metadata.kind}${d.metadata.status ? `, ${d.metadata.status}` : ""}): this collection keeps its records in the project's own files.`;
-          await addDocument2(collection, d.id, `${d.content}
-
-${note}`, next);
-        }
-        await patchDocument(collection, d.id, metadataDelta(i === fresh.length - 1 ? { ...next, ...pick(d.metadata, UNTYPED_KEYS) } : d.metadata, next));
-      }
-    });
-  }
-  return result;
-}
-var KEPT_AS_NOTE_REASON, RecordsElsewhereError, UNTYPED_KEYS, pick;
-var init_records_elsewhere = __esm({
-  "packages/core/src/memory/records-elsewhere.ts"() {
-    "use strict";
-    init_store();
-    init_config();
-    init_doc_lock();
-    init_scope_file();
-    init_sentinel();
-    init_kinds();
-    KEPT_AS_NOTE_REASON = "this collection keeps its records in the project's own files, so only what the project publishes there (yapa memory put --ref) is typed";
-    RecordsElsewhereError = class extends Error {
-      code = "records_elsewhere";
-      constructor(collection, what, next = "") {
-        super(`Refused: ${what} in ${collection}: ${KEPT_AS_NOTE_REASON}. Record it in the project's own records instead, the way its instructions say${next ? `, then ${next}` : ""}.`);
-        this.name = "RecordsElsewhereError";
-      }
-    };
-    UNTYPED_KEYS = TYPED_KEYS.filter((k) => k !== "task_ids" && k !== "external_ref");
-    pick = (m, keys) => Object.fromEntries(keys.filter((k) => m[k] !== void 0).map((k) => [k, m[k]]));
-  }
-});
-
-// packages/core/src/memory/store.ts
-function findConflicts(candidates, threshold = getConfig().CONTRADICTION_DISTANCE_THRESHOLD, maxResults = getConfig().CONTRADICTION_MAX_RESULTS) {
-  return candidates.filter((c) => c.distance < threshold).sort((a, b) => a.distance - b.distance).slice(0, maxResults).map((c) => ({
-    id: c.id,
-    content: c.content.length > 200 ? c.content.slice(0, 200) + "\u2026" : c.content,
-    distance: c.distance,
-    salience: c.metadata.salience ?? 1
-  }));
-}
-async function detectConflicts(collection, content) {
-  try {
-    const candidates = await queryDocuments2(
-      collection,
-      content,
-      getConfig().CONTRADICTION_MAX_RESULTS * 2,
-      { type: "memory" }
-    );
-    return findConflicts(candidates);
-  } catch {
-    return [];
-  }
-}
-async function archiveSuperseded(collection, oldId, newId) {
-  try {
-    const existing = await getDocumentsByIds2(collection, [oldId]);
-    if (!existing.length) {
-      process.stderr.write(`[yapa] store: supersedes target "${oldId}" not found in ${collection} \u2014 skipped
-`);
-      return;
-    }
-    await patchDocument(collection, oldId, metadataDelta(existing[0].metadata, archivedMetadata(existing[0].metadata, { superseded_by: newId })));
-  } catch (e) {
-    process.stderr.write(`[yapa] store: failed to archive superseded ${oldId}: ${e}
-`);
-  }
-}
-async function storeMemory(content, options = {}) {
-  const { collection } = await resolveWriteCollection(options.collection ?? "global");
-  const normalized = options.typed ? normalizeTyped(options.typed) : {};
-  const gated = typedForCollection(!!normalized.kind && await keepsRecordsElsewhere(collection), normalized);
-  const typed = gated.typed;
-  const note = gated.keptAsNote ? { kept_as_note: true } : {};
-  await getOrCreateCollection2(collection);
-  if (options.supersedes) {
-    const [old] = await getDocumentsByIds2(collection, [options.supersedes]).catch(() => []);
-    assertWritable(options.supersedes, old?.metadata);
-  }
-  if (options.metadata && "read_only" in options.metadata) {
-    const { read_only: _ignored, ...rest } = options.metadata;
-    options = { ...options, metadata: rest };
-  }
-  const potential_conflicts = await detectConflicts(collection, content);
-  const now = Math.floor(Date.now() / 1e3);
-  const sector = options.sector ?? detectSector(content);
-  const salience = options.salience ?? SALIENCE_START;
-  const pin = options.pinned ? { pinned: true } : {};
-  const chunks = chunkText(content);
-  if (chunks.length === 1) {
-    const id = `mem-${getConfig().USERNAME}-${now}-${Math.random().toString(36).slice(2, 8)}`;
-    const metadata = {
-      ...options.metadata ?? {},
-      ...typed,
-      type: "memory",
-      username: getConfig().USERNAME,
-      tags: options.tags ?? [],
-      salience,
-      sector,
-      ...pin,
-      created_at: now,
-      accessed_at: now
-    };
-    if (options.supersedes) metadata.supersedes = options.supersedes;
-    metadata.is_synced = false;
-    await addDocument2(collection, id, content, metadata);
-    if (options.supersedes) await archiveSuperseded(collection, options.supersedes, id);
-    if (typed.task_ids?.length) await linkMemoryToTasks(id, typed.task_ids);
-    return { ids: [id], potential_conflicts, ...note };
-  }
-  const baseId = `mem-${getConfig().USERNAME}-${now}-${Math.random().toString(36).slice(2, 8)}`;
-  const docs = chunks.map((chunk2) => {
-    const chunkMeta = {
-      ...options.metadata ?? {},
-      ...typed,
-      type: "memory",
-      username: getConfig().USERNAME,
-      tags: options.tags ?? [],
-      salience,
-      sector,
-      ...pin,
-      created_at: now,
-      accessed_at: now,
-      chunk_index: chunk2.index,
-      chunk_total: chunk2.total,
-      parent_id: baseId
-    };
-    if (options.supersedes) chunkMeta.supersedes = options.supersedes;
-    chunkMeta.is_synced = false;
-    return {
-      id: `${baseId}-${chunk2.index}`,
-      content: chunk2.content,
-      metadata: chunkMeta
-    };
-  });
-  await addDocumentsBatch2(collection, docs);
-  if (options.supersedes) await archiveSuperseded(collection, options.supersedes, baseId);
-  if (typed.task_ids?.length) await linkMemoryToTasks(baseId, typed.task_ids);
-  return { ids: docs.map((d) => d.id), potential_conflicts, ...note };
-}
-var init_store2 = __esm({
-  "packages/core/src/memory/store.ts"() {
-    "use strict";
-    init_store();
-    init_archive();
-    init_lifecycle();
-    init_chunking();
-    init_config();
-    init_syncable();
-    init_kinds();
-    init_links();
-    init_sentinel();
-    init_records_elsewhere();
-  }
-});
-
-// packages/core/src/memory/filters.ts
-function passesPromotedFilter(metadata, includePromoted) {
-  if (includePromoted) return true;
-  return metadata.promoted_to == null;
-}
-function passesScoreFilters(metadata, filters) {
-  if (!filters) return true;
-  if (filters.trainable_min != null && (metadata.trainable ?? -Infinity) < filters.trainable_min) {
-    return false;
-  }
-  if (filters.durability_min != null && (metadata.durability ?? -Infinity) < filters.durability_min) {
-    return false;
-  }
-  if (filters.generalizability_min != null && (metadata.generalizability ?? -Infinity) < filters.generalizability_min) {
-    return false;
-  }
-  if (filters.classified === true && metadata.classified_at == null) return false;
-  if (filters.classified === false && metadata.classified_at != null) return false;
-  return true;
-}
-function normalizedSalience(salience) {
-  const s = salience ?? SALIENCE_START;
-  const span = SALIENCE_MAX - SALIENCE_FLOOR;
-  if (span <= 0) return 0;
-  const n = (s - SALIENCE_FLOOR) / span;
-  return Math.max(0, Math.min(1, n));
-}
-function rankScore(distance, salience) {
-  return distance - getConfig().SALIENCE_RANKING_WEIGHT * normalizedSalience(salience);
-}
-function isSessionSummary(metadata) {
-  if (!metadata) return false;
-  if (metadata.source === "compaction") return true;
-  const tags = Array.isArray(metadata.tags) ? metadata.tags.map(String) : String(metadata.tags ?? "").split(",").map((t) => t.trim());
-  return tags.includes("compaction") && tags.includes("journal");
-}
-var init_filters = __esm({
-  "packages/core/src/memory/filters.ts"() {
-    "use strict";
-    init_config();
-  }
-});
-
-// packages/core/src/memory/recall.ts
-import { createHash as createHash2 } from "node:crypto";
-function isFenced(collection) {
-  return !!collection && collection !== "global" && !isSyncableCollection(collection);
-}
-async function recallMemory(query, options = {}) {
-  const nResults = options.nResults ?? 5;
-  const includePromoted = options.include_promoted ?? false;
-  const filter = { type: "memory" };
-  if (options.kind) filter.kind = options.kind;
-  if (options.status) filter.status = options.status;
-  const sessions = options.include_sessions === true;
-  const kept = (docs) => sessions ? docs : docs.filter((d) => !isSessionSummary(d.metadata));
-  const enough = async (want, get2) => {
-    if (sessions) return get2(want);
-    for (let n = want * 3; ; n *= 2) {
-      const got = await get2(n);
-      const left = kept(got);
-      if (left.length >= want || got.length < n || n >= want * 12) return left;
-    }
-  };
-  let results;
-  if (options.collection) {
-    const docs = (await enough(nResults, (n) => queryDocuments2(options.collection, query, n, filter))).slice(0, nResults);
-    results = docs.map((d) => ({ ...d, collection: options.collection }));
-    const extra = options.crossCollection ?? 0;
-    if (extra > 0) {
-      const maxDistance = getConfig().CROSS_COLLECTION_MAX_DISTANCE;
-      const others = (await enough(nResults + extra * 4, (n) => queryAllCollections2(query, n, filter).catch(() => []))).filter((r) => r.collection !== options.collection && r.distance < maxDistance && r.metadata.archived !== true && !isFenced(r.collection)).slice(0, extra);
-      results = [...results, ...others];
-    }
-  } else {
-    results = (await enough(nResults, (n) => queryAllCollections2(query, n, filter))).slice(0, nResults);
-  }
-  if (options.tags?.length) {
-    results = results.filter((r) => {
-      const docTags = Array.isArray(r.metadata.tags) ? r.metadata.tags : (r.metadata.tags ?? "").split(",").filter(Boolean);
-      return options.tags.some((t) => docTags.includes(t));
-    });
-  }
-  const includeArchived = options.include_archived ?? false;
-  results = results.filter(
-    (r) => passesPromotedFilter(r.metadata, includePromoted) && passesScoreFilters(r.metadata, options.filters) && (includeArchived || r.metadata.archived !== true)
-  );
-  results.sort(
-    (a, b) => rankScore(a.distance, a.metadata.salience) - rankScore(b.distance, b.metadata.salience)
-  );
-  const boostMaxDistance = getConfig().SALIENCE_BOOST_MAX_DISTANCE;
-  const boosts = /* @__PURE__ */ new Map();
-  for (const r of results) {
-    if (options.boost === false || r.distance >= boostMaxDistance || isReadOnlyDoc(r.metadata)) continue;
-    if (r.collection) {
-      const lifecycleMeta = {
-        salience: r.metadata.salience ?? 1,
-        accessed_at: r.metadata.accessed_at ?? Math.floor(Date.now() / 1e3),
-        created_at: r.metadata.created_at ?? Math.floor(Date.now() / 1e3),
-        sector: r.metadata.sector ?? "episodic"
-      };
-      const boosted = touchDocument(lifecycleMeta);
-      const patch = metadataDelta(r.metadata, { ...r.metadata, ...boosted });
-      if (Object.keys(patch).length) boosts.set(r.collection, [...boosts.get(r.collection) ?? [], { id: r.id, patch }]);
-    }
-  }
-  for (const [collection, entries] of boosts) track(patchDocuments2(collection, entries).catch(() => {
-  }));
-  return results;
-}
-function track(p) {
-  pendingBoosts.add(p);
-  p.finally(() => pendingBoosts.delete(p));
-}
-async function settleRecallBoosts() {
-  while (pendingBoosts.size) await Promise.all([...pendingBoosts]);
-}
-function shownKey(r) {
-  return `${r.id}:${createHash2("sha1").update(r.content).digest("hex").slice(0, 12)}`;
-}
-function splitShown(results, shown) {
-  const shownIds = new Set([...shown].map((k) => k.slice(0, k.lastIndexOf(":"))));
-  const out = { fresh: [], edited: [], repeats: [] };
-  for (const r of results) {
-    if (shown.has(shownKey(r))) out.repeats.push(r);
-    else if (shownIds.has(r.id)) out.edited.push(r);
-    else out.fresh.push(r);
-  }
-  return out;
-}
-function recallSnippet(r, edited = false, max = 240) {
-  if (r.content.length <= max) return r.content;
-  return edited ? `(edited) \u2026${r.content.slice(-max)}` : `${r.content.slice(0, max)}\u2026`;
-}
-function shownEarlierLine(repeats, activeCollection) {
-  const items = repeats.map((r) => {
-    const preview = r.content.replace(/\s+/g, " ").trim();
-    const short = preview.length > 60 ? `${preview.slice(0, 59)}\u2026` : preview;
-    const where = r.collection && r.collection !== activeCollection ? `from \`${r.collection}\`: ` : "";
-    return `${r.id} (${where}"${short}")`;
-  });
-  return `Also matched, shown earlier in this session: ${items.join("; ")}.`;
-}
-var pendingBoosts;
-var init_recall = __esm({
-  "packages/core/src/memory/recall.ts"() {
-    "use strict";
-    init_store();
-    init_syncable();
-    init_config();
-    init_syncable();
-    init_lifecycle();
-    init_filters();
-    pendingBoosts = /* @__PURE__ */ new Set();
-  }
-});
-
-// packages/core/src/memory/chunks.ts
-async function docGroupIn(collection, id) {
-  const [doc] = await getDocumentsByIds2(collection, [id]).catch(() => []);
-  const baseId = doc ? doc.metadata.parent_id ?? doc.id : id;
-  const chunks = await getDocumentsByFilter2(collection, { parent_id: baseId }, 1e4).catch(() => []);
-  if (!doc && !chunks.length) return void 0;
-  const docs = doc && !chunks.some((c) => c.id === doc.id) ? [doc, ...chunks] : chunks;
-  return { collection, baseId, docs: docs.sort(byChunk) };
-}
-async function findDocGroup(id, collections) {
-  for (const c of collections ?? (await listCollections2().catch(() => [])).map((x) => x.name)) {
-    const g = await docGroupIn(c, id);
-    if (g) return g;
-  }
-  return void 0;
-}
-var byChunk;
-var init_chunks = __esm({
-  "packages/core/src/memory/chunks.ts"() {
-    "use strict";
-    init_store();
-    byChunk = (a, b) => (a.metadata.chunk_index ?? 0) - (b.metadata.chunk_index ?? 0);
-  }
-});
-
-// packages/core/src/sync/deletes.ts
-async function queueSyncDelete(docId, collection) {
-  await getOrCreateCollection2("global");
-  const existing = await getPendingDeletes();
-  const entry = `${collection}:${docId}`;
-  if (!existing.includes(entry)) {
-    existing.push(entry);
-  }
-  await addDocument2("global", SYNC_DELETES_ID, "sync delete queue", {
-    type: "sync_sentinel",
-    pending_deletes: existing.join(",")
-  });
-}
-async function queueSyncDeletes(docIds, collection) {
-  if (docIds.length === 0) return;
-  await getOrCreateCollection2("global");
-  const existing = new Set(await getPendingDeletes());
-  for (const id of docIds) existing.add(`${collection}:${id}`);
-  await addDocument2("global", SYNC_DELETES_ID, "sync delete queue", {
-    type: "sync_sentinel",
-    pending_deletes: [...existing].join(",")
-  });
-}
-async function getPendingDeletes() {
-  try {
-    const results = await getDocumentsByFilter2("global", { type: "sync_sentinel" }, 10);
-    const sentinel = results.find((r) => r.id === SYNC_DELETES_ID);
-    if (!sentinel) return [];
-    const raw = sentinel.metadata.pending_deletes;
-    if (!raw || raw === "") return [];
-    return typeof raw === "string" ? raw.split(",").filter(Boolean) : [];
-  } catch {
-    return [];
-  }
-}
-async function clearPendingDeletes(processed) {
-  try {
-    const done = processed ? new Set(processed) : void 0;
-    const remaining = done ? (await getPendingDeletes()).filter((e) => !done.has(e)) : [];
-    await addDocument2("global", SYNC_DELETES_ID, "sync delete queue", {
-      type: "sync_sentinel",
-      pending_deletes: remaining.join(",")
-    });
-  } catch {
-  }
-}
-async function addLocalTombstone(docId) {
-  await addLocalTombstones([docId]);
-}
-async function addLocalTombstones(docIds) {
-  if (docIds.length === 0) return;
-  await getOrCreateCollection2("global");
-  const existing = await getLocalTombstones();
-  const before = existing.size;
-  for (const id of docIds) existing.add(id);
-  if (existing.size === before) return;
-  await addDocument2("global", SYNC_TOMBSTONES_ID, "sync tombstones", {
-    type: "sync_tombstones",
-    ids: [...existing].join(",")
-  });
-}
-async function getLocalTombstones() {
-  try {
-    const results = await getDocumentsByFilter2("global", { type: "sync_tombstones" }, 1);
-    const raw = results[0]?.metadata.ids;
-    return new Set(typeof raw === "string" ? raw.split(",").filter(Boolean) : []);
-  } catch {
-    return /* @__PURE__ */ new Set();
-  }
-}
-async function queueSyncPurges(docIds) {
-  if (docIds.length === 0) return;
-  await getOrCreateCollection2("global");
-  const existing = new Set(await getPendingPurges());
-  for (const id of docIds) existing.add(id);
-  await addDocument2("global", SYNC_PURGES_ID, "sync purge queue", {
-    type: "sync_sentinel",
-    pending_purges: [...existing].join(",")
-  });
-}
-async function getPendingPurges() {
-  try {
-    const results = await getDocumentsByFilter2("global", { type: "sync_sentinel" }, 10);
-    const raw = results.find((r) => r.id === SYNC_PURGES_ID)?.metadata.pending_purges;
-    return typeof raw === "string" ? raw.split(",").filter(Boolean) : [];
-  } catch {
-    return [];
-  }
-}
-async function clearPendingPurges(processed) {
-  try {
-    const done = new Set(processed);
-    const remaining = (await getPendingPurges()).filter((id) => !done.has(id));
-    await addDocument2("global", SYNC_PURGES_ID, "sync purge queue", { type: "sync_sentinel", pending_purges: remaining.join(",") });
-  } catch {
-  }
-}
-var SYNC_DELETES_ID, SYNC_TOMBSTONES_ID, SYNC_PURGES_ID;
-var init_deletes = __esm({
-  "packages/core/src/sync/deletes.ts"() {
-    "use strict";
-    init_store();
-    SYNC_DELETES_ID = "__sync_deletes__";
-    SYNC_TOMBSTONES_ID = "__sync_tombstones__";
-    SYNC_PURGES_ID = "__sync_purges__";
-  }
-});
-
-// packages/core/src/memory/forget.ts
-function isSyncable(collection) {
-  return !collection.startsWith("private-") && !collection.startsWith("local-");
-}
-async function deleteDocumentEverywhere(id) {
-  const group = await findDocGroup(id);
-  if (!group) throw new Error(`Document '${id}' not found in any collection`);
-  for (const d of group.docs) assertWritable(d.id, d.metadata);
-  const { collection, docs } = group;
-  for (const d of docs) await deleteDocument2(collection, d.id);
-  if (getConfig().SYNC_ENABLED && isSyncable(collection)) {
-    for (const d of docs) {
-      const owner = d.metadata.origin_user;
-      if (!owner || owner === getConfig().USERNAME) await queueSyncDelete(d.id, collection);
-      else await addLocalTombstone(d.id);
-    }
-  }
-  return collection;
-}
-async function forgetMemory(id) {
-  return deleteDocumentEverywhere(id);
-}
-var init_forget = __esm({
-  "packages/core/src/memory/forget.ts"() {
-    "use strict";
-    init_config();
-    init_store();
-    init_chunks();
-    init_deletes();
-    init_syncable();
-  }
-});
-
-// packages/core/src/memory/list.ts
-async function listMemories(options = {}) {
-  const limit = options.limit ?? 50;
-  const includePromoted = options.include_promoted ?? false;
-  const filter = { type: "memory" };
-  if (options.sector) filter.sector = options.sector;
-  if (options.kind) filter.kind = options.kind;
-  if (options.status) filter.status = options.status;
-  if (options.owner) filter.owner = options.owner;
-  const fetchLimit = options.tags?.length ? Math.max(limit, 5e3) : limit;
-  const collectionNames = options.collection ? [options.collection] : (await listCollections2()).map((c) => c.name);
-  const allResults = [];
-  for (const name of collectionNames) {
-    try {
-      const docs = await getDocumentsByFilter2(name, filter, fetchLimit);
-      for (const doc of docs) {
-        allResults.push({ ...doc, collection: name });
-      }
-    } catch {
-      continue;
-    }
-  }
-  let filtered = allResults;
-  if (options.tags?.length) {
-    filtered = filtered.filter((r) => {
-      const docTags = Array.isArray(r.metadata.tags) ? r.metadata.tags : (r.metadata.tags ?? "").split(",").filter(Boolean);
-      return options.tags.some((t) => docTags.includes(t));
-    });
-  }
-  const includeArchived = options.include_archived ?? false;
-  filtered = filtered.filter(
-    (r) => passesPromotedFilter(r.metadata, includePromoted) && passesScoreFilters(r.metadata, options.filters) && (includeArchived || r.metadata.archived !== true)
-  );
-  return filtered.sort((a, b) => (b.metadata.salience ?? 0) - (a.metadata.salience ?? 0)).slice(0, limit);
-}
-var init_list = __esm({
-  "packages/core/src/memory/list.ts"() {
-    "use strict";
-    init_store();
-    init_filters();
   }
 });
 
@@ -4392,6 +3640,1004 @@ var init_backend = __esm({
   }
 });
 
+// packages/core/src/memory/summaries.ts
+function isSessionSummary(metadata, content) {
+  if (!metadata) return false;
+  if (metadata.source === "compaction") return true;
+  if (content === void 0 || Number(metadata.chunk_index ?? 0) !== 0) return false;
+  return metadataList(metadata.tags).includes("compaction") && content.startsWith(SUMMARY_HEADER);
+}
+function harvestIsMine(metadata) {
+  if (isReadOnlyDoc(metadata) || !isOwnAuthor(metadata)) return false;
+  if (metadata[HARVEST_DEVICE_KEY]) return metadata[HARVEST_DEVICE_KEY] === getDeviceId();
+  if (metadata.origin_user == null) return true;
+  return metadata.origin_device === getDeviceId();
+}
+function pushMark(metadata) {
+  return isSessionSummary(metadata) && !getConfig().SYNC_SESSION_SUMMARIES ? {} : { is_synced: false };
+}
+function localHarvestState(metadata) {
+  if (!isSessionSummary(metadata)) return {};
+  return Object.fromEntries(Object.entries(metadata).filter(([k]) => k === HARVEST_DEVICE_KEY || k.startsWith("harvest_") || k === "harvest" || k.startsWith("harvested_")));
+}
+async function normalizeSummaries(collection, docs) {
+  const sourced = await stampLegacySource(collection, docs);
+  const patches = /* @__PURE__ */ new Map();
+  const syncing = getConfig().SYNC_SESSION_SUMMARIES;
+  for (const d of sourced) {
+    if (d.metadata.source !== "compaction") continue;
+    const patch = {};
+    if (d.metadata.harvest == null) patch.harvest = "backlog";
+    if (!syncing && d.metadata.is_synced === false) patch.is_synced = null;
+    if (syncing && d.metadata.is_synced == null) patch.is_synced = false;
+    if (!d.metadata[HARVEST_DEVICE_KEY] && d.metadata.harvest !== "done" && harvestIsMine(d.metadata)) patch[HARVEST_DEVICE_KEY] = getDeviceId();
+    if (Object.keys(patch).length) patches.set(d.id, patch);
+  }
+  if (!patches.size) return sourced;
+  await patchDocuments2(collection, [...patches].map(([id, patch]) => ({ id, patch }))).catch(() => void 0);
+  return sourced.map((d) => {
+    const patch = patches.get(d.id);
+    if (!patch) return d;
+    const metadata = { ...d.metadata, ...patch };
+    for (const [k, v] of Object.entries(patch)) if (v === null) delete metadata[k];
+    return { ...d, metadata };
+  });
+}
+async function stampLegacySource(collection, docs) {
+  const candidates = docs.filter(maybeLegacy);
+  if (!candidates.length) return docs;
+  const firstOf = /* @__PURE__ */ new Map();
+  const legacy = /* @__PURE__ */ new Set();
+  for (const d of candidates) {
+    const base = d.metadata.parent_id;
+    if (base == null) {
+      if (isSessionSummary(d.metadata, d.content)) legacy.add(d.id);
+      continue;
+    }
+    const key = String(base);
+    if (!firstOf.has(key)) {
+      const first2 = docs.find((x) => x.metadata.parent_id === base && Number(x.metadata.chunk_index ?? 0) === 0) ?? (await getDocumentsByIds2(collection, [`${key}-0`]).catch(() => []))[0];
+      firstOf.set(key, first2);
+    }
+    const first = firstOf.get(key);
+    if (first && isSessionSummary(first.metadata, first.content)) legacy.add(d.id);
+  }
+  if (!legacy.size) return docs;
+  await patchDocuments2(collection, [...legacy].map((id) => ({ id, patch: { source: "compaction" } }))).catch(() => void 0);
+  return docs.map((d) => legacy.has(d.id) ? { ...d, metadata: { ...d.metadata, source: "compaction" } } : d);
+}
+async function withoutSessionSummaries(docs, fallback) {
+  const byCollection = /* @__PURE__ */ new Map();
+  for (const d of docs) {
+    const c = d.collection ?? fallback;
+    if (c && maybeLegacy(d) && d.metadata.parent_id != null) byCollection.set(c, [...byCollection.get(c) ?? [], d]);
+  }
+  const stamped = /* @__PURE__ */ new Map();
+  for (const [c, group] of byCollection) {
+    const out = await stampLegacySource(c, group);
+    group.forEach((d, i) => stamped.set(d, out[i]));
+  }
+  return docs.filter((d) => !isSessionSummary((stamped.get(d) ?? d).metadata, d.content));
+}
+async function normalizeAllSummaries(opts = {}) {
+  const mark = `${SUMMARY_NORMALIZE_VERSION}:${getConfig().SYNC_SESSION_SUMMARIES ? "sync" : "local"}`;
+  if (!opts.force) {
+    const [sentinel] = await getDocumentsByIds2("global", [NORMALIZE_SENTINEL_ID]).catch(() => []);
+    if (sentinel?.metadata.mark === mark) return void 0;
+  }
+  let n = 0;
+  let complete = true;
+  const collections = await listCollections2().catch(() => {
+    complete = false;
+    return [];
+  });
+  for (const c of collections.map((x) => x.name)) {
+    const docs = await getDocumentsByFilter2(c, { type: "memory" }, 1e5).catch(() => {
+      complete = false;
+      return [];
+    });
+    n += (await normalizeSummaries(c, docs)).filter((d) => d.metadata.source === "compaction").length;
+  }
+  if (!complete) return n;
+  await getOrCreateCollection2("global");
+  await addDocument2("global", NORMALIZE_SENTINEL_ID, "summary normalization", { type: "summary_normalize", mark, at: Math.floor(Date.now() / 1e3) });
+  return n;
+}
+var SUMMARY_HEADER, HARVEST_DEVICE_KEY, maybeLegacy, SUMMARY_NORMALIZE_VERSION, NORMALIZE_SENTINEL_ID;
+var init_summaries = __esm({
+  "packages/core/src/memory/summaries.ts"() {
+    "use strict";
+    init_config();
+    init_metadata_adapter();
+    init_store();
+    init_backend();
+    init_device();
+    init_syncable();
+    SUMMARY_HEADER = "# Conversation compaction summary";
+    HARVEST_DEVICE_KEY = "harvest_device";
+    maybeLegacy = (d) => d.metadata.source !== "compaction" && metadataList(d.metadata.tags).includes("compaction");
+    SUMMARY_NORMALIZE_VERSION = "v2";
+    NORMALIZE_SENTINEL_ID = "__summary_normalize__";
+  }
+});
+
+// packages/core/src/memory/archive.ts
+function archivedMetadata(metadata, extra, now = Math.floor(Date.now() / 1e3)) {
+  return { ...metadata, ...extra, archived: true, updated_at: now, ...pushMark(metadata) };
+}
+var ARCHIVE_REASON_KEYS;
+var init_archive = __esm({
+  "packages/core/src/memory/archive.ts"() {
+    "use strict";
+    init_summaries();
+    ARCHIVE_REASON_KEYS = ["archived", "superseded_by", "compacted_into", "duplicate_of", "expired"];
+  }
+});
+
+// packages/core/src/memory/kinds.ts
+function isMemoryKind(k) {
+  return typeof k === "string" && MEMORY_KINDS.includes(k);
+}
+function normalizeTyped(fields, current = {}) {
+  const out = {};
+  for (const k of TYPED_KEYS) {
+    const v = fields[k];
+    if (v === void 0) continue;
+    out[k] = k === "task_ids" || k === "options" || k === "disposition_ids" ? metadataList(v) : typeof v === "string" ? v.trim() : v;
+  }
+  if (!Object.keys(out).length) return out;
+  const curKind = isMemoryKind(current.kind) ? current.kind : void 0;
+  if (out.kind !== void 0 && !isMemoryKind(out.kind)) {
+    throw new TypedMemoryError(`kind must be one of ${MEMORY_KINDS.join(", ")}`);
+  }
+  if (out.kind && curKind && out.kind !== curKind) {
+    throw new TypedMemoryError(`this memory is a ${curKind}; store a new ${out.kind} instead of changing its kind`);
+  }
+  const kind = out.kind ?? curKind;
+  const kindSpecific = Object.keys(out).filter((k) => k !== "task_ids" && k !== "external_ref" && k !== "owner");
+  if (!kind && kindSpecific.length) {
+    throw new TypedMemoryError(`${kindSpecific.join(", ")} need a kind (${MEMORY_KINDS.join(", ")})`);
+  }
+  if (kind) {
+    for (const k of Object.keys(out)) {
+      const only = KIND_ONLY[k];
+      if (only && only !== kind) throw new TypedMemoryError(`${k} applies to a ${only}, not a ${kind}`);
+    }
+    if (out.kind && out.status === void 0 && current.status === void 0) out.status = DEFAULT_STATUS[kind];
+    const status = out.status ?? current.status;
+    if (!KIND_STATUSES[kind].includes(status)) {
+      throw new TypedMemoryError(`a ${kind}'s status is one of ${KIND_STATUSES[kind].join(", ")}`);
+    }
+    const merged = { ...current, ...out };
+    if (kind === "decision" && status === "needed" && metadataList(merged.options).length < 2) {
+      throw new TypedMemoryError("a decision that is needed lists at least two options (and ideally a recommendation)");
+    }
+    if (kind === "finding" && status === "resolved") {
+      const d = merged.disposition;
+      if (!DISPOSITIONS.includes(d)) {
+        throw new TypedMemoryError(`a resolved finding says what became of it: disposition ${DISPOSITIONS.join(", ")}`);
+      }
+      if (d === "no-action" && !String(merged.disposition_reason ?? "").trim()) {
+        throw new TypedMemoryError("a no-action disposition gives disposition_reason");
+      }
+      if (d !== "no-action" && !metadataList(merged.disposition_ids).length) {
+        throw new TypedMemoryError(`a ${d} disposition names it in disposition_ids`);
+      }
+    }
+  }
+  return out;
+}
+function isOpenTyped(meta) {
+  if (!meta || !isMemoryKind(meta.kind)) return false;
+  return OPEN_STATUSES[meta.kind].includes(meta.status ?? DEFAULT_STATUS[meta.kind]);
+}
+function carryTyped(meta) {
+  const out = {};
+  if (!meta) return out;
+  for (const k of TYPED_KEYS) if (meta[k] !== void 0 && meta[k] !== "") out[k] = meta[k];
+  return out;
+}
+function waitsOnPeople(meta) {
+  return meta.owner ? [String(meta.owner)] : [];
+}
+function typedLabel(meta) {
+  if (!meta || !isMemoryKind(meta.kind)) return "";
+  const parts = [meta.kind, meta.status ?? DEFAULT_STATUS[meta.kind]];
+  if (meta.owner && (meta.kind === "decision" || meta.kind === "question")) parts.push(`for ${meta.owner}`);
+  return `[${parts.join(", ")}]`;
+}
+var MEMORY_KINDS, KIND_STATUSES, DEFAULT_STATUS, OPEN_STATUSES, DISPOSITIONS, TYPED_KEYS, KIND_ONLY, TypedMemoryError;
+var init_kinds = __esm({
+  "packages/core/src/memory/kinds.ts"() {
+    "use strict";
+    init_metadata_adapter();
+    MEMORY_KINDS = ["finding", "decision", "limitation", "question", "idea"];
+    KIND_STATUSES = {
+      finding: ["open", "resolved"],
+      decision: ["needed", "proposed", "accepted", "superseded", "rejected"],
+      limitation: ["open", "mitigated", "accepted", "closed"],
+      question: ["open", "answered"],
+      idea: ["proposed", "adopted", "dropped"]
+    };
+    DEFAULT_STATUS = {
+      finding: "open",
+      decision: "proposed",
+      limitation: "open",
+      question: "open",
+      idea: "proposed"
+    };
+    OPEN_STATUSES = {
+      finding: ["open"],
+      decision: ["needed", "proposed"],
+      limitation: ["open"],
+      question: ["open"],
+      idea: ["proposed"]
+    };
+    DISPOSITIONS = ["decision", "task", "limitation", "no-action"];
+    TYPED_KEYS = [
+      "kind",
+      "status",
+      "owner",
+      "task_ids",
+      "options",
+      "recommendation",
+      "disposition",
+      "disposition_ids",
+      "disposition_reason",
+      "exit_criteria",
+      "external_ref"
+    ];
+    KIND_ONLY = {
+      options: "decision",
+      recommendation: "decision",
+      disposition: "finding",
+      disposition_ids: "finding",
+      disposition_reason: "finding",
+      exit_criteria: "limitation"
+    };
+    TypedMemoryError = class extends Error {
+      code = "typed_memory_invalid";
+      constructor(message2) {
+        super(message2);
+        this.name = "TypedMemoryError";
+      }
+    };
+  }
+});
+
+// packages/core/src/memory/links.ts
+async function findDoc(id) {
+  for (const c of await listCollections2().catch(() => [])) {
+    const [d] = await getDocumentsByIds2(c.name, [id]).catch(() => []);
+    if (d) return { collection: c.name, metadata: d.metadata };
+  }
+  return null;
+}
+async function linkMemoryToTasks(memoryId, taskIds) {
+  const out = { linked: [], missing: [] };
+  for (const tid of [...new Set(taskIds)]) {
+    const t = await findDoc(tid);
+    if (!t || t.metadata.type !== "task" || t.metadata.read_only === true) {
+      out.missing.push(tid);
+      continue;
+    }
+    const present = await withDocLock(t.collection, tid, async () => {
+      const fresh = (await getDocumentsByIds2(t.collection, [tid]))[0];
+      if (!fresh) return false;
+      const cur = metadataList(fresh.metadata.memory_ids);
+      if (cur.includes(memoryId)) return true;
+      await updateDocument2(t.collection, tid, {
+        ...fresh.metadata,
+        memory_ids: [...cur, memoryId],
+        updated_at: Math.floor(Date.now() / 1e3),
+        is_synced: false
+      });
+      return true;
+    });
+    (present ? out.linked : out.missing).push(tid);
+  }
+  return out;
+}
+var init_links = __esm({
+  "packages/core/src/memory/links.ts"() {
+    "use strict";
+    init_doc_lock();
+    init_store();
+    init_metadata_adapter();
+  }
+});
+
+// packages/core/src/memory/records-elsewhere.ts
+async function keepsRecordsElsewhere(collection) {
+  const listed = readScopeSettings().records_elsewhere;
+  if (!listed.length) return false;
+  if (listed.includes(collection)) return true;
+  const redirects = await getCollectionRedirects();
+  return listed.some((c) => resolveCollectionRedirect(c, redirects).collection === collection);
+}
+function typedForCollection(marked, typed) {
+  if (!marked || !isMemoryKind(typed.kind) || typed.external_ref) return { typed, keptAsNote: false };
+  return { typed: typed.task_ids?.length ? { task_ids: typed.task_ids } : {}, keptAsNote: true };
+}
+async function assertMayType(collection, current, typed) {
+  if (!isMemoryKind(typed.kind) || isMemoryKind(current.kind)) return;
+  if (typed.external_ref || current.external_ref || !await keepsRecordsElsewhere(collection)) return;
+  throw new RecordsElsewhereError(collection, `giving ${current.parent_id ?? "this memory"} a kind`);
+}
+async function untypeCollection(requested, opts = {}) {
+  const collection = resolveCollectionRedirect(requested, await getCollectionRedirects()).collection;
+  if (!await keepsRecordsElsewhere(collection)) {
+    throw new Error(`${collection} is not marked as keeping its records elsewhere: mark it first (yapa scope records-elsewhere add ${collection})`);
+  }
+  const me = getConfig().USERNAME;
+  const docs = await getDocumentsByFilter2(collection, { type: "memory" }, 1e5);
+  const groups = /* @__PURE__ */ new Map();
+  for (const d of docs) {
+    if (!isMemoryKind(d.metadata.kind) || d.metadata.external_ref || d.metadata.archived === true) continue;
+    const id = d.metadata.parent_id ?? d.id;
+    groups.set(id, [...groups.get(id) ?? [], d]);
+  }
+  const result = { collection, dry_run: !!opts.dryRun, items: [], by_kind: {}, others: 0 };
+  for (const [id, parts] of groups) {
+    const meta = parts[0].metadata;
+    if (meta.username && meta.username !== me) {
+      result.others++;
+      continue;
+    }
+    parts.sort((a, b) => (a.metadata.chunk_index ?? 0) - (b.metadata.chunk_index ?? 0));
+    result.items.push({ id, kind: meta.kind, ...meta.status ? { status: meta.status } : {}, content: parts.map((p) => p.content).join("") });
+    result.by_kind[meta.kind] = (result.by_kind[meta.kind] ?? 0) + 1;
+    if (opts.dryRun) continue;
+    await withDocLock(collection, id, async () => {
+      const now = Math.floor(Date.now() / 1e3);
+      const day2 = new Date(now * 1e3).toISOString().slice(0, 10);
+      const fresh = meta.parent_id ? (await getDocumentsByFilter2(collection, { parent_id: id }, 1e3)).sort((a, b) => (a.metadata.chunk_index ?? 0) - (b.metadata.chunk_index ?? 0)) : await getDocumentsByIds2(collection, [id]);
+      for (const [i, d] of fresh.entries()) {
+        const next = { ...d.metadata, updated_at: now, is_synced: false };
+        for (const k of UNTYPED_KEYS) delete next[k];
+        if (i === fresh.length - 1) {
+          const note = `${day2} ${me}: typed fields removed (was a ${d.metadata.kind}${d.metadata.status ? `, ${d.metadata.status}` : ""}): this collection keeps its records in the project's own files.`;
+          await addDocument2(collection, d.id, `${d.content}
+
+${note}`, next);
+        }
+        await patchDocument(collection, d.id, metadataDelta(i === fresh.length - 1 ? { ...next, ...pick(d.metadata, UNTYPED_KEYS) } : d.metadata, next));
+      }
+    });
+  }
+  return result;
+}
+var KEPT_AS_NOTE_REASON, RecordsElsewhereError, UNTYPED_KEYS, pick;
+var init_records_elsewhere = __esm({
+  "packages/core/src/memory/records-elsewhere.ts"() {
+    "use strict";
+    init_store();
+    init_config();
+    init_doc_lock();
+    init_scope_file();
+    init_sentinel();
+    init_kinds();
+    KEPT_AS_NOTE_REASON = "this collection keeps its records in the project's own files, so only what the project publishes there (yapa memory put --ref) is typed";
+    RecordsElsewhereError = class extends Error {
+      code = "records_elsewhere";
+      constructor(collection, what, next = "") {
+        super(`Refused: ${what} in ${collection}: ${KEPT_AS_NOTE_REASON}. Record it in the project's own records instead, the way its instructions say${next ? `, then ${next}` : ""}.`);
+        this.name = "RecordsElsewhereError";
+      }
+    };
+    UNTYPED_KEYS = TYPED_KEYS.filter((k) => k !== "task_ids" && k !== "external_ref");
+    pick = (m, keys) => Object.fromEntries(keys.filter((k) => m[k] !== void 0).map((k) => [k, m[k]]));
+  }
+});
+
+// packages/core/src/memory/store.ts
+function findConflicts(candidates, threshold = getConfig().CONTRADICTION_DISTANCE_THRESHOLD, maxResults = getConfig().CONTRADICTION_MAX_RESULTS) {
+  return candidates.filter((c) => c.distance < threshold).sort((a, b) => a.distance - b.distance).slice(0, maxResults).map((c) => ({
+    id: c.id,
+    content: c.content.length > 200 ? c.content.slice(0, 200) + "\u2026" : c.content,
+    distance: c.distance,
+    salience: c.metadata.salience ?? 1
+  }));
+}
+async function detectConflicts(collection, content) {
+  try {
+    const candidates = await queryDocuments2(
+      collection,
+      content,
+      getConfig().CONTRADICTION_MAX_RESULTS * 2,
+      { type: "memory" }
+    );
+    return findConflicts(candidates);
+  } catch {
+    return [];
+  }
+}
+async function archiveSuperseded(collection, oldId, newId) {
+  try {
+    const existing = await getDocumentsByIds2(collection, [oldId]);
+    if (!existing.length) {
+      process.stderr.write(`[yapa] store: supersedes target "${oldId}" not found in ${collection} \u2014 skipped
+`);
+      return;
+    }
+    await patchDocument(collection, oldId, metadataDelta(existing[0].metadata, archivedMetadata(existing[0].metadata, { superseded_by: newId })));
+  } catch (e) {
+    process.stderr.write(`[yapa] store: failed to archive superseded ${oldId}: ${e}
+`);
+  }
+}
+async function storeMemory(content, options = {}) {
+  const { collection } = await resolveWriteCollection(options.collection ?? "global");
+  const normalized = options.typed ? normalizeTyped(options.typed) : {};
+  const gated = typedForCollection(!!normalized.kind && await keepsRecordsElsewhere(collection), normalized);
+  const typed = gated.typed;
+  const note = gated.keptAsNote ? { kept_as_note: true } : {};
+  await getOrCreateCollection2(collection);
+  if (options.supersedes) {
+    const [old] = await getDocumentsByIds2(collection, [options.supersedes]).catch(() => []);
+    assertWritable(options.supersedes, old?.metadata);
+  }
+  if (options.metadata && "read_only" in options.metadata) {
+    const { read_only: _ignored, ...rest } = options.metadata;
+    options = { ...options, metadata: rest };
+  }
+  const potential_conflicts = await detectConflicts(collection, content);
+  const now = Math.floor(Date.now() / 1e3);
+  const sector = options.sector ?? detectSector(content);
+  const salience = options.salience ?? SALIENCE_START;
+  const pin = options.pinned ? { pinned: true } : {};
+  const chunks = chunkText(content);
+  if (chunks.length === 1) {
+    const id = `mem-${getConfig().USERNAME}-${now}-${Math.random().toString(36).slice(2, 8)}`;
+    const metadata = {
+      ...options.metadata ?? {},
+      ...typed,
+      type: "memory",
+      username: getConfig().USERNAME,
+      tags: options.tags ?? [],
+      salience,
+      sector,
+      ...pin,
+      created_at: now,
+      accessed_at: now
+    };
+    if (options.supersedes) metadata.supersedes = options.supersedes;
+    Object.assign(metadata, pushMark(metadata));
+    await addDocument2(collection, id, content, metadata);
+    if (options.supersedes) await archiveSuperseded(collection, options.supersedes, id);
+    if (typed.task_ids?.length) await linkMemoryToTasks(id, typed.task_ids);
+    return { ids: [id], potential_conflicts, ...note };
+  }
+  const baseId = `mem-${getConfig().USERNAME}-${now}-${Math.random().toString(36).slice(2, 8)}`;
+  const docs = chunks.map((chunk2) => {
+    const chunkMeta = {
+      ...options.metadata ?? {},
+      ...typed,
+      type: "memory",
+      username: getConfig().USERNAME,
+      tags: options.tags ?? [],
+      salience,
+      sector,
+      ...pin,
+      created_at: now,
+      accessed_at: now,
+      chunk_index: chunk2.index,
+      chunk_total: chunk2.total,
+      parent_id: baseId
+    };
+    if (options.supersedes) chunkMeta.supersedes = options.supersedes;
+    Object.assign(chunkMeta, pushMark(chunkMeta));
+    return {
+      id: `${baseId}-${chunk2.index}`,
+      content: chunk2.content,
+      metadata: chunkMeta
+    };
+  });
+  await addDocumentsBatch2(collection, docs);
+  if (options.supersedes) await archiveSuperseded(collection, options.supersedes, baseId);
+  if (typed.task_ids?.length) await linkMemoryToTasks(baseId, typed.task_ids);
+  return { ids: docs.map((d) => d.id), potential_conflicts, ...note };
+}
+var init_store2 = __esm({
+  "packages/core/src/memory/store.ts"() {
+    "use strict";
+    init_store();
+    init_archive();
+    init_lifecycle();
+    init_chunking();
+    init_config();
+    init_syncable();
+    init_kinds();
+    init_links();
+    init_sentinel();
+    init_records_elsewhere();
+    init_summaries();
+  }
+});
+
+// packages/core/src/memory/filters.ts
+function passesPromotedFilter(metadata, includePromoted) {
+  if (includePromoted) return true;
+  return metadata.promoted_to == null;
+}
+function passesScoreFilters(metadata, filters) {
+  if (!filters) return true;
+  if (filters.trainable_min != null && (metadata.trainable ?? -Infinity) < filters.trainable_min) {
+    return false;
+  }
+  if (filters.durability_min != null && (metadata.durability ?? -Infinity) < filters.durability_min) {
+    return false;
+  }
+  if (filters.generalizability_min != null && (metadata.generalizability ?? -Infinity) < filters.generalizability_min) {
+    return false;
+  }
+  if (filters.classified === true && metadata.classified_at == null) return false;
+  if (filters.classified === false && metadata.classified_at != null) return false;
+  return true;
+}
+function normalizedSalience(salience) {
+  const s = salience ?? SALIENCE_START;
+  const span = SALIENCE_MAX - SALIENCE_FLOOR;
+  if (span <= 0) return 0;
+  const n = (s - SALIENCE_FLOOR) / span;
+  return Math.max(0, Math.min(1, n));
+}
+function rankScore(distance, salience) {
+  return distance - getConfig().SALIENCE_RANKING_WEIGHT * normalizedSalience(salience);
+}
+var init_filters = __esm({
+  "packages/core/src/memory/filters.ts"() {
+    "use strict";
+    init_config();
+    init_summaries();
+  }
+});
+
+// packages/core/src/memory/recall.ts
+import { createHash as createHash2 } from "node:crypto";
+function isFenced(collection) {
+  return !!collection && collection !== "global" && !isSyncableCollection(collection);
+}
+async function recallMemory(query, options = {}) {
+  const nResults = options.nResults ?? 5;
+  const includePromoted = options.include_promoted ?? false;
+  const filter = { type: "memory" };
+  if (options.kind) filter.kind = options.kind;
+  if (options.status) filter.status = options.status;
+  const sessions = options.include_sessions === true;
+  const kept = (docs) => sessions ? docs : docs.filter((d) => !isSessionSummary(d.metadata, d.content));
+  const enough = async (want, get2) => {
+    if (sessions) return get2(want);
+    for (let n = want * 3; ; n *= 2) {
+      const got = await get2(n);
+      const left = kept(got);
+      if (left.length >= want || got.length < n || n >= want * 12) return left;
+    }
+  };
+  let results;
+  if (options.collection) {
+    const docs = (await enough(nResults, (n) => queryDocuments2(options.collection, query, n, filter))).slice(0, nResults);
+    results = docs.map((d) => ({ ...d, collection: options.collection }));
+    const extra = options.crossCollection ?? 0;
+    if (extra > 0) {
+      const maxDistance = getConfig().CROSS_COLLECTION_MAX_DISTANCE;
+      const others = (await enough(nResults + extra * 4, (n) => queryAllCollections2(query, n, filter).catch(() => []))).filter((r) => r.collection !== options.collection && r.distance < maxDistance && r.metadata.archived !== true && !isFenced(r.collection)).slice(0, extra);
+      results = [...results, ...others];
+    }
+  } else {
+    results = (await enough(nResults, (n) => queryAllCollections2(query, n, filter))).slice(0, nResults);
+  }
+  if (!sessions) results = await withoutSessionSummaries(results, options.collection);
+  if (options.tags?.length) {
+    results = results.filter((r) => {
+      const docTags = Array.isArray(r.metadata.tags) ? r.metadata.tags : (r.metadata.tags ?? "").split(",").filter(Boolean);
+      return options.tags.some((t) => docTags.includes(t));
+    });
+  }
+  const includeArchived = options.include_archived ?? false;
+  results = results.filter(
+    (r) => passesPromotedFilter(r.metadata, includePromoted) && passesScoreFilters(r.metadata, options.filters) && (includeArchived || r.metadata.archived !== true)
+  );
+  results.sort(
+    (a, b) => rankScore(a.distance, a.metadata.salience) - rankScore(b.distance, b.metadata.salience)
+  );
+  const boostMaxDistance = getConfig().SALIENCE_BOOST_MAX_DISTANCE;
+  const boosts = /* @__PURE__ */ new Map();
+  for (const r of results) {
+    if (options.boost === false || r.distance >= boostMaxDistance || isReadOnlyDoc(r.metadata)) continue;
+    if (r.collection) {
+      const lifecycleMeta = {
+        salience: r.metadata.salience ?? 1,
+        accessed_at: r.metadata.accessed_at ?? Math.floor(Date.now() / 1e3),
+        created_at: r.metadata.created_at ?? Math.floor(Date.now() / 1e3),
+        sector: r.metadata.sector ?? "episodic"
+      };
+      const boosted = touchDocument(lifecycleMeta);
+      const patch = metadataDelta(r.metadata, { ...r.metadata, ...boosted });
+      if (Object.keys(patch).length) boosts.set(r.collection, [...boosts.get(r.collection) ?? [], { id: r.id, patch }]);
+    }
+  }
+  for (const [collection, entries] of boosts) track(patchDocuments2(collection, entries).catch(() => {
+  }));
+  return results;
+}
+function track(p) {
+  pendingBoosts.add(p);
+  p.finally(() => pendingBoosts.delete(p));
+}
+async function settleRecallBoosts() {
+  while (pendingBoosts.size) await Promise.all([...pendingBoosts]);
+}
+function shownKey(r) {
+  return `${r.id}:${createHash2("sha1").update(r.content).digest("hex").slice(0, 12)}`;
+}
+function splitShown(results, shown) {
+  const shownIds = new Set([...shown].map((k) => k.slice(0, k.lastIndexOf(":"))));
+  const out = { fresh: [], edited: [], repeats: [] };
+  for (const r of results) {
+    if (shown.has(shownKey(r))) out.repeats.push(r);
+    else if (shownIds.has(r.id)) out.edited.push(r);
+    else out.fresh.push(r);
+  }
+  return out;
+}
+function recallSnippet(r, edited = false, max = 240) {
+  if (r.content.length <= max) return r.content;
+  return edited ? `(edited) \u2026${r.content.slice(-max)}` : `${r.content.slice(0, max)}\u2026`;
+}
+function shownEarlierLine(repeats, activeCollection) {
+  const items = repeats.map((r) => {
+    const preview = r.content.replace(/\s+/g, " ").trim();
+    const short = preview.length > 60 ? `${preview.slice(0, 59)}\u2026` : preview;
+    const where = r.collection && r.collection !== activeCollection ? `from \`${r.collection}\`: ` : "";
+    return `${r.id} (${where}"${short}")`;
+  });
+  return `Also matched, shown earlier in this session: ${items.join("; ")}.`;
+}
+var pendingBoosts;
+var init_recall = __esm({
+  "packages/core/src/memory/recall.ts"() {
+    "use strict";
+    init_store();
+    init_syncable();
+    init_config();
+    init_syncable();
+    init_lifecycle();
+    init_filters();
+    init_summaries();
+    pendingBoosts = /* @__PURE__ */ new Set();
+  }
+});
+
+// packages/core/src/memory/chunks.ts
+async function docGroupIn(collection, id) {
+  const [doc] = await getDocumentsByIds2(collection, [id]).catch(() => []);
+  const baseId = doc ? doc.metadata.parent_id ?? doc.id : id;
+  const chunks = await getDocumentsByFilter2(collection, { parent_id: baseId }, 1e4).catch(() => []);
+  if (!doc && !chunks.length) return void 0;
+  const docs = doc && !chunks.some((c) => c.id === doc.id) ? [doc, ...chunks] : chunks;
+  return { collection, baseId, docs: docs.sort(byChunk) };
+}
+async function findDocGroup(id, collections) {
+  for (const c of collections ?? (await listCollections2().catch(() => [])).map((x) => x.name)) {
+    const g = await docGroupIn(c, id);
+    if (g) return g;
+  }
+  return void 0;
+}
+function joinChunks(docs) {
+  return [...docs].sort(byChunk).map((d, i) => i ? d.content.slice(CHUNK_OVERLAP) : d.content).join("");
+}
+var byChunk;
+var init_chunks = __esm({
+  "packages/core/src/memory/chunks.ts"() {
+    "use strict";
+    init_config();
+    init_store();
+    byChunk = (a, b) => (a.metadata.chunk_index ?? 0) - (b.metadata.chunk_index ?? 0);
+  }
+});
+
+// packages/core/src/memory/summary-state.ts
+function harvestState(metadata) {
+  const h = metadata?.harvest;
+  return h === "done" || h === "failed" || h === "pending" ? h : "backlog";
+}
+function harvestsAutomatically(state, config = getConfig()) {
+  return state === "pending" || state === "failed" || state === "backlog" && config.SUMMARY_HARVEST_BACKLOG === "auto";
+}
+function awaitsHarvest(metadata, content) {
+  if (!metadata || !isSessionSummary(metadata, content) || metadata.harvest === "done") return false;
+  return !isReadOnlyDoc(metadata) && isOwnAuthor(metadata);
+}
+function groupAwaiting(collection, docs) {
+  const groups = /* @__PURE__ */ new Map();
+  for (const d of docs) {
+    if (!isSessionSummary(d.metadata, d.content)) continue;
+    const key = String(d.metadata.parent_id ?? d.id);
+    groups.set(key, [...groups.get(key) ?? [], d]);
+  }
+  const out = [];
+  for (const [id, chunks] of groups) {
+    if (!chunks.some((c) => awaitsHarvest(c.metadata, c.content))) continue;
+    chunks.sort((a, b) => num(a.metadata.chunk_index) - num(b.metadata.chunk_index));
+    const m = chunks[0].metadata;
+    out.push({
+      collection,
+      id,
+      docs: chunks,
+      created_at: num(m.created_at),
+      state: harvestState(m),
+      attempts: num(m.harvest_attempts),
+      ...m.harvest_attempted_at != null ? { attempted_at: num(m.harvest_attempted_at) } : {},
+      mine: harvestIsMine(m),
+      purged: chunks.some((c) => isPurgedUpstream(c.metadata))
+    });
+  }
+  return out;
+}
+async function summariesAwaitingHarvest(opts = {}) {
+  const names = opts.collection ? [opts.collection] : opts.collections ?? (await listCollections2().catch(() => [])).map((c) => c.name);
+  const out = [];
+  for (const c of names) {
+    const docs = await normalizeSummaries(c, await getDocumentsByFilter2(c, { type: "memory" }, 1e5).catch(() => []));
+    out.push(...groupAwaiting(c, docs));
+  }
+  return out.sort((a, b) => a.created_at - b.created_at);
+}
+function awaitingIds(docs) {
+  const bases = new Set(docs.filter((d) => awaitsHarvest(d.metadata, d.content)).map((d) => String(d.metadata.parent_id ?? d.id)));
+  return new Set(docs.filter((d) => bases.has(String(d.metadata.parent_id ?? d.id))).map((d) => d.id));
+}
+async function harvestBacklog(opts = {}) {
+  const groups = await summariesAwaitingHarvest(opts);
+  const here = groups.filter(harvestableHere);
+  const auto = here.filter((g) => harvestsAutomatically(g.state));
+  const review = here.length - auto.length;
+  const purged = groups.filter((g) => g.purged).length;
+  const elsewhere = groups.filter((g) => !g.mine && !g.purged && !g.docs.every((x) => x.metadata.archived === true)).length;
+  return {
+    count: auto.length,
+    ...auto.length ? { oldest: auto[0].created_at } : {},
+    ...review ? { review } : {},
+    ...elsewhere ? { elsewhere } : {},
+    ...purged ? { purged } : {}
+  };
+}
+function harvestKeptLines(b) {
+  const out = [];
+  if (b.elsewhere) out.push(`${b.elsewhere} session ${b.elsewhere === 1 ? "summary" : "summaries"} of yours held for the machine that wrote ${b.elsewhere === 1 ? "it" : "them"} (kept here; harvest here only with \`yapa memory harvest-summaries --ids ...\`)`);
+  if (b.purged) out.push(`${b.purged} session ${b.purged === 1 ? "summary" : "summaries"} purged upstream, kept locally, not harvested (\`yapa memory harvest-summaries --ids ...\` harvests one on purpose)`);
+  return out;
+}
+function harvestBacklogLine(b, now = Math.floor(Date.now() / 1e3)) {
+  if (!b.count) return void 0;
+  const days = b.oldest ? Math.max(0, Math.floor((now - b.oldest) / DAY)) : 0;
+  return `${b.count} session ${b.count === 1 ? "summary" : "summaries"} not yet harvested (oldest ${days} day${days === 1 ? "" : "s"})`;
+}
+function harvestReviewLine(b) {
+  if (!b.review) return void 0;
+  return `${b.review} session ${b.review === 1 ? "summary" : "summaries"} from before 1.21 ${b.review === 1 ? "is" : "are"} waiting for review: run \`yapa memory harvest-summaries --save FILE\`, check the file, then \`--apply --from FILE\` (or \`--apply\` to keep everything it finds)`;
+}
+async function markHarvest(collection, docs, fields) {
+  const patch = Object.fromEntries(Object.entries({ ...fields, ...pushMark(docs[0]?.metadata) }).map(([k, v]) => [k, v ?? null]));
+  await patchDocuments2(collection, docs.map((d) => ({ id: d.id, patch })));
+}
+var DAY, isPurgedUpstream, harvestableHere, num;
+var init_summary_state = __esm({
+  "packages/core/src/memory/summary-state.ts"() {
+    "use strict";
+    init_store();
+    init_summaries();
+    init_backend();
+    init_syncable();
+    init_config();
+    DAY = 86400;
+    isPurgedUpstream = (metadata) => metadata.deleted_upstream_reason === "purge";
+    harvestableHere = (g) => g.mine && !g.purged;
+    num = (v) => typeof v === "number" && Number.isFinite(v) ? v : Number(v) || 0;
+  }
+});
+
+// packages/core/src/sync/deletes.ts
+async function queueSyncDelete(docId, collection) {
+  await getOrCreateCollection2("global");
+  const existing = await getPendingDeletes();
+  const entry = `${collection}:${docId}`;
+  if (!existing.includes(entry)) {
+    existing.push(entry);
+  }
+  await addDocument2("global", SYNC_DELETES_ID, "sync delete queue", {
+    type: "sync_sentinel",
+    pending_deletes: existing.join(",")
+  });
+}
+async function queueSyncDeletes(docIds, collection) {
+  if (docIds.length === 0) return;
+  await getOrCreateCollection2("global");
+  const existing = new Set(await getPendingDeletes());
+  for (const id of docIds) existing.add(`${collection}:${id}`);
+  await addDocument2("global", SYNC_DELETES_ID, "sync delete queue", {
+    type: "sync_sentinel",
+    pending_deletes: [...existing].join(",")
+  });
+}
+async function getPendingDeletes() {
+  try {
+    const results = await getDocumentsByFilter2("global", { type: "sync_sentinel" }, 10);
+    const sentinel = results.find((r) => r.id === SYNC_DELETES_ID);
+    if (!sentinel) return [];
+    const raw = sentinel.metadata.pending_deletes;
+    if (!raw || raw === "") return [];
+    return typeof raw === "string" ? raw.split(",").filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+async function clearPendingDeletes(processed) {
+  try {
+    const done = processed ? new Set(processed) : void 0;
+    const remaining = done ? (await getPendingDeletes()).filter((e) => !done.has(e)) : [];
+    await addDocument2("global", SYNC_DELETES_ID, "sync delete queue", {
+      type: "sync_sentinel",
+      pending_deletes: remaining.join(",")
+    });
+  } catch {
+  }
+}
+async function addLocalTombstone(docId) {
+  await addLocalTombstones([docId]);
+}
+async function addLocalTombstones(docIds) {
+  if (docIds.length === 0) return;
+  await getOrCreateCollection2("global");
+  const existing = await getLocalTombstones();
+  const before = existing.size;
+  for (const id of docIds) existing.add(id);
+  if (existing.size === before) return;
+  await addDocument2("global", SYNC_TOMBSTONES_ID, "sync tombstones", {
+    type: "sync_tombstones",
+    ids: [...existing].join(",")
+  });
+}
+async function getLocalTombstones() {
+  try {
+    const results = await getDocumentsByFilter2("global", { type: "sync_tombstones" }, 1);
+    const raw = results[0]?.metadata.ids;
+    return new Set(typeof raw === "string" ? raw.split(",").filter(Boolean) : []);
+  } catch {
+    return /* @__PURE__ */ new Set();
+  }
+}
+async function queueSyncPurges(docIds) {
+  if (docIds.length === 0) return;
+  await getOrCreateCollection2("global");
+  const existing = new Set(await getPendingPurges());
+  for (const id of docIds) existing.add(id);
+  await addDocument2("global", SYNC_PURGES_ID, "sync purge queue", {
+    type: "sync_sentinel",
+    pending_purges: [...existing].join(",")
+  });
+}
+async function getPendingPurges() {
+  try {
+    const results = await getDocumentsByFilter2("global", { type: "sync_sentinel" }, 10);
+    const raw = results.find((r) => r.id === SYNC_PURGES_ID)?.metadata.pending_purges;
+    return typeof raw === "string" ? raw.split(",").filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+async function clearPendingPurges(processed) {
+  try {
+    const done = new Set(processed);
+    const remaining = (await getPendingPurges()).filter((id) => !done.has(id));
+    await addDocument2("global", SYNC_PURGES_ID, "sync purge queue", { type: "sync_sentinel", pending_purges: remaining.join(",") });
+  } catch {
+  }
+}
+var SYNC_DELETES_ID, SYNC_TOMBSTONES_ID, SYNC_PURGES_ID;
+var init_deletes = __esm({
+  "packages/core/src/sync/deletes.ts"() {
+    "use strict";
+    init_store();
+    SYNC_DELETES_ID = "__sync_deletes__";
+    SYNC_TOMBSTONES_ID = "__sync_tombstones__";
+    SYNC_PURGES_ID = "__sync_purges__";
+  }
+});
+
+// packages/core/src/memory/forget.ts
+function isSyncable(collection) {
+  return !collection.startsWith("private-") && !collection.startsWith("local-");
+}
+async function deleteDocumentEverywhere(id, opts = {}) {
+  const group = await findDocGroup(id);
+  if (!group) throw new Error(`Document '${id}' not found in any collection`);
+  for (const d of group.docs) assertWritable(d.id, d.metadata);
+  if (!opts.force && (await normalizeSummaries(group.collection, group.docs)).some((d) => awaitsHarvest(d.metadata, d.content))) {
+    throw new UnharvestedSummaryError(id);
+  }
+  const { collection, docs } = group;
+  for (const d of docs) await deleteDocument2(collection, d.id);
+  if (getConfig().SYNC_ENABLED && isSyncable(collection)) {
+    for (const d of docs) {
+      const owner = d.metadata.origin_user;
+      if (!owner || owner === getConfig().USERNAME) await queueSyncDelete(d.id, collection);
+      else await addLocalTombstone(d.id);
+    }
+  }
+  return collection;
+}
+async function forgetMemory(id, opts = {}) {
+  return deleteDocumentEverywhere(id, opts);
+}
+var UnharvestedSummaryError;
+var init_forget = __esm({
+  "packages/core/src/memory/forget.ts"() {
+    "use strict";
+    init_config();
+    init_store();
+    init_chunks();
+    init_summary_state();
+    init_summaries();
+    init_deletes();
+    init_syncable();
+    UnharvestedSummaryError = class extends Error {
+      constructor(id) {
+        super(`${id} is a session summary whose facts have not been harvested yet, and raw summaries don't sync, so this machine may hold the only copy: deleting it loses them. Harvest it first with \`yapa memory harvest-summaries\` (--save FILE to review, or --apply), or pass force to delete it anyway.`);
+        this.id = id;
+        this.name = "UnharvestedSummaryError";
+      }
+      id;
+      code = "summary_not_harvested";
+    };
+  }
+});
+
+// packages/core/src/memory/list.ts
+async function listMemories(options = {}) {
+  const limit = options.limit ?? 50;
+  const includePromoted = options.include_promoted ?? false;
+  const filter = { type: "memory" };
+  if (options.sector) filter.sector = options.sector;
+  if (options.kind) filter.kind = options.kind;
+  if (options.status) filter.status = options.status;
+  if (options.owner) filter.owner = options.owner;
+  const fetchLimit = options.tags?.length ? Math.max(limit, 5e3) : limit;
+  const collectionNames = options.collection ? [options.collection] : (await listCollections2()).map((c) => c.name);
+  const allResults = [];
+  for (const name of collectionNames) {
+    try {
+      const docs = await getDocumentsByFilter2(name, filter, fetchLimit);
+      for (const doc of docs) {
+        allResults.push({ ...doc, collection: name });
+      }
+    } catch {
+      continue;
+    }
+  }
+  let filtered = allResults;
+  if (options.tags?.length) {
+    filtered = filtered.filter((r) => {
+      const docTags = Array.isArray(r.metadata.tags) ? r.metadata.tags : (r.metadata.tags ?? "").split(",").filter(Boolean);
+      return options.tags.some((t) => docTags.includes(t));
+    });
+  }
+  const includeArchived = options.include_archived ?? false;
+  filtered = filtered.filter(
+    (r) => passesPromotedFilter(r.metadata, includePromoted) && passesScoreFilters(r.metadata, options.filters) && (includeArchived || r.metadata.archived !== true)
+  );
+  return filtered.sort((a, b) => (b.metadata.salience ?? 0) - (a.metadata.salience ?? 0)).slice(0, limit);
+}
+var init_list = __esm({
+  "packages/core/src/memory/list.ts"() {
+    "use strict";
+    init_store();
+    init_filters();
+  }
+});
+
 // packages/core/src/sync/local-coordination.ts
 import { readdirSync as readdirSync2, readFileSync as readFileSync7 } from "node:fs";
 import { join as join5 } from "node:path";
@@ -4812,13 +5058,13 @@ async function requireCoordination() {
     leaseAcquire: async (req) => (await pick2(req.collection)).leaseAcquire(req),
     leaseHeartbeat: async (collection, session, keys) => {
       if (collection !== void 0) return (await pick2(collection)).leaseHeartbeat(collection, session, keys);
-      const mine = await localCoordination().leaseHeartbeat(void 0, session);
-      if (!isSyncConfigured()) return mine;
+      const mine2 = await localCoordination().leaseHeartbeat(void 0, session);
+      if (!isSyncConfigured()) return mine2;
       try {
         const theirs = await (await serviceCoordination()).leaseHeartbeat(void 0, session);
-        return { renewed: [...mine.renewed, ...theirs.renewed], lost: [] };
+        return { renewed: [...mine2.renewed, ...theirs.renewed], lost: [] };
       } catch (e) {
-        if (mine.renewed.length && isCoordinationUnavailable(e)) return { ...mine, unreachable: e.message };
+        if (mine2.renewed.length && isCoordinationUnavailable(e)) return { ...mine2, unreachable: e.message };
         throw e;
       }
     },
@@ -5524,7 +5770,7 @@ function toCopy(collection, d) {
     deleted_by: String(d.metadata.deleted_upstream_by ?? ""),
     deleted_at: at,
     reason: String(d.metadata.deleted_upstream_reason ?? "delete"),
-    expires_at: at + getConfig().DELETED_RETENTION_DAYS * DAY,
+    expires_at: at + getConfig().DELETED_RETENTION_DAYS * DAY2,
     by_you: String(d.metadata.deleted_upstream_by ?? "") === getConfig().USERNAME
   };
 }
@@ -5539,11 +5785,13 @@ async function listDeletedUpstream(collection) {
   return out.sort((a, b) => b.deleted_at - a.deleted_at);
 }
 async function sweepDeletedUpstream(now = Math.floor(Date.now() / 1e3)) {
-  const cutoff = now - getConfig().DELETED_RETENTION_DAYS * DAY;
+  const cutoff = now - getConfig().DELETED_RETENTION_DAYS * DAY2;
   let n = 0;
   for (const c of (await listCollections2().catch(() => [])).map((x) => x.name)) {
-    for (const d of await getDocumentsByFilter2(c, { deleted_upstream: true }, 1e5).catch(() => [])) {
-      if (!isDeletedUpstream(d.metadata) || Number(d.metadata.deleted_upstream_at) > cutoff) continue;
+    const docs = await normalizeSummaries(c, await getDocumentsByFilter2(c, { deleted_upstream: true }, 1e5).catch(() => []));
+    const unharvested = awaitingIds(docs);
+    for (const d of docs) {
+      if (!isDeletedUpstream(d.metadata) || Number(d.metadata.deleted_upstream_at) > cutoff || unharvested.has(d.id)) continue;
       await deleteDocument2(c, d.id).catch(() => void 0);
       n++;
     }
@@ -5563,7 +5811,8 @@ async function keepDeletedUpstream(id, collection) {
     } else {
       const base = m.parent_id ?? d.id;
       const chunks = m.parent_id ? (await getDocumentsByFilter2(collection, { parent_id: base }, 1e3)).sort((a, b) => (a.metadata.chunk_index ?? 0) - (b.metadata.chunk_index ?? 0)) : [d];
-      newId = (await storeMemory(chunks.map((c) => c.content).join("\n"), { collection, tags, salience: m.salience })).ids[0];
+      const summary = isSessionSummary(chunks[0].metadata, chunks[0].content) ? { source: "compaction", ...localHarvestState(chunks[0].metadata), harvest: harvestState(chunks[0].metadata), [HARVEST_DEVICE_KEY]: getDeviceId() } : void 0;
+      newId = (await storeMemory(joinChunks(chunks), { collection, tags, salience: m.salience, ...summary ? { sector: "episodic", metadata: summary } : {} })).ids[0];
       for (const c of chunks) if (c.id !== id) await deleteDocument2(collection, c.id);
     }
     await deleteDocument2(collection, id);
@@ -5598,9 +5847,9 @@ async function remoteGroup(id, deleted) {
   const base = row?.metadata?.parent_id ?? id;
   return deleted.filter((d) => d.id === base || d.metadata?.parent_id === base || d.id === id).map((d) => d.id);
 }
-async function purgeDocuments(ids) {
+async function purgeDocuments(ids, opts = {}) {
   const me = getConfig().USERNAME;
-  const out = { queued: [], local: [], refused: [] };
+  const out = { queued: [], local: [], refused: [], unharvested: [] };
   const collections = (await listCollections2().catch(() => [])).map((c) => c.name);
   let deleted = null;
   const queue = (xs) => {
@@ -5626,6 +5875,10 @@ async function purgeDocuments(ids) {
       out.refused.push({ id, collection: group.collection, owner: String(theirs.metadata.origin_user) });
       continue;
     }
+    if (!opts.force && (await normalizeSummaries(group.collection, group.docs)).some((d) => awaitsHarvest(d.metadata, d.content))) {
+      out.unharvested.push({ id, collection: group.collection });
+      continue;
+    }
     await withDocLock(group.collection, group.baseId, async () => {
       for (const d of group.docs) await deleteDocument2(group.collection, d.id);
     });
@@ -5640,7 +5893,7 @@ async function stillQueuedForPurge(ids) {
   const pending = new Set(await getPendingPurges());
   return ids.filter((id) => pending.has(id));
 }
-var DAY;
+var DAY2;
 var init_trash = __esm({
   "packages/core/src/memory/trash.ts"() {
     "use strict";
@@ -5651,9 +5904,13 @@ var init_trash = __esm({
     init_backend();
     init_deletes();
     init_chunks();
+    init_summaries();
+    init_device();
+    init_summary_state();
+    init_summaries();
     init_store2();
     init_create();
-    DAY = 86400;
+    DAY2 = 86400;
   }
 });
 
@@ -5661,20 +5918,21 @@ var init_trash = __esm({
 async function sweepSessionSummaries(now = Math.floor(Date.now() / 1e3)) {
   const days = getConfig().SESSION_SUMMARY_RETENTION_DAYS;
   if (!days) return 0;
-  const cutoff = now - days * DAY2;
+  const cutoff = now - days * DAY3;
   let n = 0;
   for (const c of (await listCollections2().catch(() => [])).map((x) => x.name)) {
-    const docs = await getDocumentsByFilter2(c, { type: "memory" }, 1e5).catch(() => []);
-    const expired = /* @__PURE__ */ new Set();
+    const docs = await normalizeSummaries(c, await getDocumentsByFilter2(c, { type: "memory" }, 1e5).catch(() => []));
+    const expired2 = /* @__PURE__ */ new Set();
+    const unharvested = new Set(groupAwaiting(c, docs).filter((g) => g.mine).flatMap((g) => g.docs.map((x) => x.id)));
     for (const d of docs) {
       const m = d.metadata;
-      if (!isSessionSummary(m) || m.archived === true || isReadOnlyDoc(m)) continue;
+      if (!isSessionSummary(m) || m.archived === true || isReadOnlyDoc(m) || unharvested.has(d.id)) continue;
       if (!isOwnAuthor(m)) continue;
       if (Number(m.created_at ?? now) > cutoff) continue;
-      expired.add(String(m.parent_id ?? d.id));
+      expired2.add(String(m.parent_id ?? d.id));
     }
-    if (!expired.size) continue;
-    const updates = docs.filter((d) => expired.has(String(d.metadata.parent_id ?? d.id)) && d.metadata.archived !== true).map((d) => ({ id: d.id, patch: metadataDelta(d.metadata, archivedMetadata(d.metadata, { expired: "session_summary_retention" }, now)) }));
+    if (!expired2.size) continue;
+    const updates = docs.filter((d) => expired2.has(String(d.metadata.parent_id ?? d.id)) && d.metadata.archived !== true).map((d) => ({ id: d.id, patch: metadataDelta(d.metadata, archivedMetadata(d.metadata, { expired: "session_summary_retention" }, now)) }));
     try {
       await patchDocuments2(c, updates);
       n += updates.length;
@@ -5683,7 +5941,7 @@ async function sweepSessionSummaries(now = Math.floor(Date.now() / 1e3)) {
   }
   return n;
 }
-var DAY2;
+var DAY3;
 var init_summary_retention = __esm({
   "packages/core/src/memory/summary-retention.ts"() {
     "use strict";
@@ -5692,8 +5950,9 @@ var init_summary_retention = __esm({
     init_syncable();
     init_backend();
     init_archive();
-    init_filters();
-    DAY2 = 86400;
+    init_summaries();
+    init_summary_state();
+    DAY3 = 86400;
   }
 });
 
@@ -5701,15 +5960,15 @@ var init_summary_retention = __esm({
 function isPinned(metadata) {
   return metadata?.pinned === true;
 }
-function isCuratable(metadata) {
+function isCuratable(metadata, content) {
   if (!metadata) return false;
-  return metadata.archived !== true && !isMemoryKind(metadata.kind) && !isSessionSummary(metadata) && !isReadOnlyDoc(metadata) && !metadata.external_ref && !isPinned(metadata);
+  return metadata.archived !== true && !isMemoryKind(metadata.kind) && !isSessionSummary(metadata, content) && !isReadOnlyDoc(metadata) && !metadata.external_ref && !isPinned(metadata);
 }
 var init_curatable = __esm({
   "packages/core/src/memory/curatable.ts"() {
     "use strict";
     init_syncable();
-    init_filters();
+    init_summaries();
     init_kinds();
   }
 });
@@ -5728,7 +5987,7 @@ async function sweepExpiredMemories(now = Math.floor(Date.now() / 1e3), options 
   const { MEMORY_EXPIRY_DAYS: days, MEMORY_EXPIRY_MAX_SALIENCE: maxSalience } = getConfig();
   const result = { candidates: [], archived: 0 };
   if (!days) return result;
-  const cutoff = now - days * DAY3;
+  const cutoff = now - days * DAY4;
   const names = options.collection ? [options.collection] : (await listCollections2().catch(() => [])).map((c) => c.name);
   for (const collection of names) {
     const docs = await getDocumentsByFilter2(collection, { type: "memory" }, 1e5).catch(() => []);
@@ -5739,20 +5998,20 @@ async function sweepExpiredMemories(now = Math.floor(Date.now() / 1e3), options 
       groups.set(key, [...groups.get(key) ?? [], d]);
     }
     const linked = await linkedFromOpenTasks(collection);
-    const expired = [];
+    const expired2 = [];
     for (const [id, chunks] of groups) {
       if (linked.has(id) || chunks.some((c) => linked.has(c.id))) continue;
-      if (!chunks.every((c) => isCuratable(c.metadata) && isOwnAuthor(c.metadata))) continue;
-      const lastActive = Math.max(...chunks.flatMap((c) => [num(c.metadata.created_at), num(c.metadata.updated_at), num(c.metadata.accessed_at)]));
+      if (!chunks.every((c) => isCuratable(c.metadata, c.content) && isOwnAuthor(c.metadata))) continue;
+      const lastActive = Math.max(...chunks.flatMap((c) => [num2(c.metadata.created_at), num2(c.metadata.updated_at), num2(c.metadata.accessed_at)]));
       if (!lastActive || lastActive > cutoff) continue;
-      const salience = Math.max(...chunks.map((c) => num(c.metadata.salience ?? 1)));
+      const salience = Math.max(...chunks.map((c) => num2(c.metadata.salience ?? 1)));
       if (salience >= maxSalience) continue;
-      chunks.sort((a, b) => num(a.metadata.chunk_index) - num(b.metadata.chunk_index));
+      chunks.sort((a, b) => num2(a.metadata.chunk_index) - num2(b.metadata.chunk_index));
       result.candidates.push({ id, collection, salience, last_active: lastActive, preview: chunks[0].content.slice(0, 120) });
-      expired.push(...chunks);
+      expired2.push(...chunks);
     }
-    if (options.dryRun || !expired.length) continue;
-    const updates = expired.map((d) => ({ id: d.id, patch: metadataDelta(d.metadata, archivedMetadata(d.metadata, { expired: "age" }, now)) }));
+    if (options.dryRun || !expired2.length) continue;
+    const updates = expired2.map((d) => ({ id: d.id, patch: metadataDelta(d.metadata, archivedMetadata(d.metadata, { expired: "age" }, now)) }));
     try {
       await patchDocuments2(collection, updates);
       result.archived += updates.length;
@@ -5761,7 +6020,7 @@ async function sweepExpiredMemories(now = Math.floor(Date.now() / 1e3), options 
   }
   return result;
 }
-var DAY3, num;
+var DAY4, num2;
 var init_expiry = __esm({
   "packages/core/src/memory/expiry.ts"() {
     "use strict";
@@ -5771,8 +6030,8 @@ var init_expiry = __esm({
     init_backend();
     init_archive();
     init_curatable();
-    DAY3 = 86400;
-    num = (v) => typeof v === "number" && Number.isFinite(v) ? v : Number(v) || 0;
+    DAY4 = 86400;
+    num2 = (v) => typeof v === "number" && Number.isFinite(v) ? v : Number(v) || 0;
   }
 });
 
@@ -5787,7 +6046,7 @@ async function lastSweepAt() {
 }
 async function runDecaySweep(now = Math.floor(Date.now() / 1e3)) {
   const collections = await listCollections2();
-  const fallbackAnchor = await lastSweepAt() ?? now - DAY4;
+  const fallbackAnchor = await lastSweepAt() ?? now - DAY5;
   let decayedCount = 0;
   for (const collection of collections) {
     try {
@@ -5796,7 +6055,7 @@ async function runDecaySweep(now = Math.floor(Date.now() / 1e3)) {
       for (const doc of docs) {
         if (isReadOnlyDoc(doc.metadata) || isPinned(doc.metadata)) continue;
         const anchor = typeof doc.metadata.decayed_at === "number" ? doc.metadata.decayed_at : fallbackAnchor;
-        const days = (now - anchor) / DAY4;
+        const days = (now - anchor) / DAY5;
         if (days <= 0) continue;
         const lifecycleMeta = {
           salience: doc.metadata.salience ?? 1,
@@ -5825,7 +6084,7 @@ async function runDecaySweep(now = Math.floor(Date.now() / 1e3)) {
 }
 async function shouldRunDecay(now = Math.floor(Date.now() / 1e3)) {
   const last = await lastSweepAt();
-  return last === void 0 || now - last > DAY4;
+  return last === void 0 || now - last > DAY5;
 }
 async function markDecayRun(now = Math.floor(Date.now() / 1e3)) {
   const { addDocument: addDocument3, getOrCreateCollection: getOrCreateCollection3 } = await Promise.resolve().then(() => (init_store(), store_exports));
@@ -5835,7 +6094,7 @@ async function markDecayRun(now = Math.floor(Date.now() / 1e3)) {
     last_run: now
   });
 }
-var DECAY_SENTINEL_ID, DAY4, SWEEP_LIMIT;
+var DECAY_SENTINEL_ID, DAY5, SWEEP_LIMIT;
 var init_decay = __esm({
   "packages/core/src/memory/decay.ts"() {
     "use strict";
@@ -5847,7 +6106,7 @@ var init_decay = __esm({
     init_expiry();
     init_lifecycle();
     DECAY_SENTINEL_ID = "__decay_sentinel__";
-    DAY4 = 86400;
+    DAY5 = 86400;
     SWEEP_LIMIT = 1e4;
   }
 });
@@ -5856,7 +6115,7 @@ var init_decay = __esm({
 async function collectionSize(collection) {
   try {
     const docs = await getDocumentsByFilter2(collection, { type: "memory" }, 1e4);
-    return docs.filter((d) => d.metadata.archived !== true && !isSessionSummary(d.metadata)).length;
+    return docs.filter((d) => d.metadata.archived !== true && !isSessionSummary(d.metadata, d.content)).length;
   } catch {
     return 0;
   }
@@ -5871,7 +6130,7 @@ function intersect(a, b) {
   return b.filter((t) => set.has(t));
 }
 async function suggestCompaction(collection) {
-  const all = (await getDocumentsByFilter2(collection, { type: "memory" }, 1e4)).filter((d) => isCuratable(d.metadata));
+  const all = (await normalizeSummaries(collection, await getDocumentsByFilter2(collection, { type: "memory" }, 1e4))).filter((d) => isCuratable(d.metadata, d.content));
   if (all.length < getConfig().COMPACTION_MIN_GROUP_SIZE) return [];
   all.sort((a, b) => (b.metadata.salience ?? 0) - (a.metadata.salience ?? 0));
   const consumed = /* @__PURE__ */ new Set();
@@ -5880,7 +6139,7 @@ async function suggestCompaction(collection) {
     if (consumed.has(seed.id)) continue;
     const neighbors = await queryDocuments2(collection, seed.content, 20, { type: "memory" });
     const matches = neighbors.filter(
-      (n) => n.id !== seed.id && !consumed.has(n.id) && isCuratable(n.metadata) && n.distance < getConfig().COMPACTION_SIMILARITY_DISTANCE
+      (n) => n.id !== seed.id && !consumed.has(n.id) && isCuratable(n.metadata, n.content) && n.distance < getConfig().COMPACTION_SIMILARITY_DISTANCE
     );
     if (matches.length + 1 < getConfig().COMPACTION_MIN_GROUP_SIZE) continue;
     const memberIds = [seed.id, ...matches.map((m) => m.id)];
@@ -5915,8 +6174,8 @@ async function applyCompaction(input2) {
   const archivedIds = [];
   for (const id of input2.member_ids) {
     try {
-      const existing = await getDocumentsByIds2(input2.collection, [id]);
-      if (!existing.length || isReadOnlyDoc(existing[0].metadata) || isPinned(existing[0].metadata)) continue;
+      const existing = await normalizeSummaries(input2.collection, await getDocumentsByIds2(input2.collection, [id]));
+      if (!existing.length || isReadOnlyDoc(existing[0].metadata) || isPinned(existing[0].metadata) || awaitsHarvest(existing[0].metadata)) continue;
       await patchDocument(input2.collection, id, metadataDelta(existing[0].metadata, archivedMetadata(existing[0].metadata, { compacted_into: summaryId })));
       archivedIds.push(id);
     } catch (e) {
@@ -5938,13 +6197,14 @@ async function applyCompaction(input2) {
 var init_compact = __esm({
   "packages/core/src/memory/compact.ts"() {
     "use strict";
-    init_filters();
+    init_summaries();
     init_syncable();
     init_config();
     init_archive();
     init_store();
     init_store2();
     init_curatable();
+    init_summary_state();
     init_sentinel();
   }
 });
@@ -6056,6 +6316,73 @@ var init_journal = __esm({
     init_sentinel();
     SESSION_ID = process.env.YAPA_SESSION_ID ?? `${Date.now()}-${randomBytes(4).toString("hex")}`;
     DRAFT_TYPE = "journal_draft";
+  }
+});
+
+// packages/core/src/sync/repush-hold.ts
+async function patchEach(docs, patch) {
+  for (const c of new Set(docs.map((d) => d.collection).filter((x) => !!x))) {
+    await patchDocuments2(c, docs.filter((d) => d.collection === c).map((d) => ({ id: d.id, patch }))).catch(() => void 0);
+  }
+}
+async function heldIds(backend, docs, now = Math.floor(Date.now() / 1e3)) {
+  const unknown = docs.filter((d) => !isOwnDoc(d.metadata) && d.metadata[SEEN_ON_REMOTE_KEY] !== backend.target);
+  if (!unknown.length) return /* @__PURE__ */ new Set();
+  const stale2 = unknown.filter((d) => expired(d, now));
+  const ask = unknown.filter((d) => !expired(d, now));
+  let lookupError;
+  const remote = ask.length ? await backend.ownersByIds(ask.map((d) => d.id)).catch((e) => {
+    lookupError = (e instanceof Error ? e.message : String(e)).slice(0, 200);
+    return void 0;
+  }) : /* @__PURE__ */ new Map();
+  const confirmed = remote ? ask.filter((d) => remote.has(d.id)) : [];
+  await patchEach(confirmed, { ...seenOn(backend), [HELD_SINCE_KEY]: null, [HELD_REASON_KEY]: null });
+  const held2 = [...stale2, ...ask.filter((d) => !confirmed.includes(d))];
+  await patchEach(held2.filter((d) => d.metadata[HELD_SINCE_KEY] == null), { [HELD_SINCE_KEY]: now });
+  if (ask.length) await patchEach(ask.filter((d) => !confirmed.includes(d)), { [HELD_REASON_KEY]: lookupError ? `the remote's row lookup failed: ${lookupError}` : null });
+  return new Set(held2.map((d) => d.id));
+}
+async function heldForRepush(backend, docs, collection) {
+  const held2 = await heldIds(backend, docs.map((d) => ({ ...d, collection: d.collection ?? collection })));
+  return held2.size ? docs.filter((d) => !held2.has(d.id)) : docs;
+}
+async function listHeldDocs(now = Math.floor(Date.now() / 1e3)) {
+  const out = [];
+  for (const c of (await listCollections2().catch(() => [])).map((x) => x.name).filter(isSyncableCollection)) {
+    for (const d of await getDocumentsByFilter2(c, { is_synced: false }, 1e5).catch(() => [])) {
+      if (d.metadata[HELD_SINCE_KEY] == null || isOwnDoc(d.metadata)) continue;
+      out.push({
+        collection: c,
+        id: d.id,
+        owner: String(d.metadata.origin_user ?? d.metadata.username ?? ""),
+        held_since: Number(d.metadata[HELD_SINCE_KEY]),
+        overdue: expired(d, now),
+        ...d.metadata[HELD_REASON_KEY] ? { reason: String(d.metadata[HELD_REASON_KEY]) } : {}
+      });
+    }
+  }
+  return out;
+}
+function heldDocsLine(held2) {
+  if (!held2.length) return void 0;
+  const overdue = held2.filter((h) => h.overdue).length;
+  const reason = held2.find((h) => h.reason)?.reason;
+  return `${held2.length} teammate doc(s) you edited held back until their owners' copies reach this remote${reason ? ` (${reason})` : ""}${overdue ? `; ${overdue} waiting over ${HOLD_LIMIT_DAYS} days need a decision (ask the owner to repush, or copy your edit into a doc of your own)` : ""}: ${held2.slice(0, 5).map((h) => `${h.collection}/${h.id} (${h.owner})`).join(", ")}${held2.length > 5 ? ", ..." : ""}`;
+}
+var SEEN_ON_REMOTE_KEY, HELD_SINCE_KEY, HELD_REASON_KEY, HOLD_LIMIT_DAYS, isOwnDoc, seenOn, expired;
+var init_repush_hold = __esm({
+  "packages/core/src/sync/repush-hold.ts"() {
+    "use strict";
+    init_store();
+    init_backend();
+    init_syncable();
+    SEEN_ON_REMOTE_KEY = "seen_on_remote";
+    HELD_SINCE_KEY = "push_held_since";
+    HELD_REASON_KEY = "push_held_reason";
+    HOLD_LIMIT_DAYS = 14;
+    isOwnDoc = (m) => !(m.origin_user ?? m.username) || isOwnAuthor(m);
+    seenOn = (backend) => ({ [SEEN_ON_REMOTE_KEY]: backend.target });
+    expired = (d, now) => Number(d.metadata[HELD_SINCE_KEY]) > 0 && now - Number(d.metadata[HELD_SINCE_KEY]) > HOLD_LIMIT_DAYS * 86400;
   }
 });
 
@@ -6302,7 +6629,7 @@ function isRejectedUnchanged(doc) {
   return !!doc.metadata.sync_rejected && doc.metadata.sync_rejected_fp === syncFingerprint(doc);
 }
 function isPushable(doc) {
-  return doc.metadata.is_synced === false && !doc.id.startsWith("__") && doc.metadata.type !== "journal_draft" && !isReadOnlyDoc(doc.metadata) && !isDeletedUpstream(doc.metadata) && !isRejectedUnchanged(doc);
+  return doc.metadata.is_synced === false && !doc.id.startsWith("__") && doc.metadata.type !== "journal_draft" && (!isSessionSummary(doc.metadata, doc.content) || getConfig().SYNC_SESSION_SUMMARIES) && !isReadOnlyDoc(doc.metadata) && !isDeletedUpstream(doc.metadata) && !isRejectedUnchanged(doc);
 }
 function stripLocalOnly(metadata) {
   const out = { ...metadata };
@@ -6324,7 +6651,7 @@ function pushDocsNow(collection, ids) {
     const backend = await getSyncBackend();
     if (!backend) return out;
     await resolveSyncUsername();
-    const docs = (await getDocumentsByIds2(collection, ids)).filter(isPushable);
+    const docs = await heldForRepush(backend, (await normalizeSummaries(collection, await getDocumentsByIds2(collection, ids))).filter(isPushable), collection);
     const stats = emptyPushStats();
     const batch = [];
     for (const unsynced of docs) {
@@ -6429,11 +6756,12 @@ async function pushAll() {
   for (const collection of collections) {
     if (!isSyncableCollection(collection.name)) continue;
     try {
-      const unsyncedDocs = await getDocumentsByFilter2(collection.name, { is_synced: false }, 500);
+      const pushable = (await normalizeSummaries(collection.name, await getDocumentsByFilter2(collection.name, { is_synced: false }, 1e5))).filter(isPushable);
+      const sendable = await heldForRepush(backend, pushable, collection.name);
+      const unsyncedDocs = sendable.slice(0, PUSH_BATCH);
       const before = stats.pushed + stats.linked;
       const batch = [];
       for (const unsynced of unsyncedDocs) {
-        if (!isPushable(unsynced)) continue;
         const doc = { ...unsynced, metadata: { ...unsynced.metadata, origin_device: getDeviceId() } };
         try {
           batch.push({ doc, upsert: await toUpsert(collection.name, doc) });
@@ -6518,7 +6846,7 @@ async function pushBatch(backend, collection, batch, stats, allowRekey) {
 async function applyPushed(backend, collection, doc, similar, stats) {
   const match = similar.find((s) => s.id !== doc.id);
   if (!match) {
-    if (await writeIfUnchanged(collection, doc, (cur) => ({ ...stripLocalOnly(cur), is_synced: true }))) stats.pushed++;
+    if (await writeIfUnchanged(collection, doc, (cur) => ({ ...stripLocalOnly(cur), ...keptLocal(cur), is_synced: true }))) stats.pushed++;
     return;
   }
   try {
@@ -6531,7 +6859,7 @@ async function applyPushed(backend, collection, doc, similar, stats) {
   await writeIfUnchanged(collection, doc, (cur) => {
     const related = Array.isArray(cur.related_ids) ? [...cur.related_ids] : [];
     if (!related.includes(match.id)) related.push(match.id);
-    return { ...stripLocalOnly(cur), related_ids: related, is_synced: true };
+    return { ...stripLocalOnly(cur), ...keptLocal(cur), related_ids: related, is_synced: true };
   });
   stats.linked++;
 }
@@ -6550,7 +6878,7 @@ async function countUnpushed() {
   let n = 0;
   for (const col of await listCollections2()) {
     if (!isSyncableCollection(col.name)) continue;
-    const docs = await getDocumentsByFilter2(col.name, { is_synced: false }, 1e5).catch(() => []);
+    const docs = await normalizeSummaries(col.name, await getDocumentsByFilter2(col.name, { is_synced: false }, 1e5).catch(() => []));
     for (const d of docs) if (isPushable(d)) n++;
   }
   return n;
@@ -6610,18 +6938,18 @@ async function retractSharedCopies(backend, collection) {
   if (unchecked.length === 0) return 0;
   const me = getConfig().USERNAME;
   const remote = await backend.ownersByIds(unchecked.map((d) => d.id));
-  const mine = unchecked.filter((d) => {
+  const mine2 = unchecked.filter((d) => {
     const row = remote.get(d.id);
     const localCreated = Number(d.metadata.created_at);
     return row?.owner === me && (!d.metadata.origin_user || d.metadata.origin_user === me) && Number.isFinite(localCreated) && localCreated > 0 && Math.abs(row.createdAt - localCreated) <= 1;
   });
-  const removed = mine.length > 0 ? await backend.delete(mine.map((d) => d.id), "retract") : 0;
+  const removed = mine2.length > 0 ? await backend.delete(mine2.map((d) => d.id), "retract") : 0;
   if (removed > 0) process.stderr.write(`[yapa-sync] Removed ${removed} shared cop${removed === 1 ? "y" : "ies"} of docs now in ${collection}
 `);
   for (const d of unchecked) await writeIfUnchanged(collection, d, (cur) => ({ ...cur, remote_checked_at: versionOf(d) }));
   return removed;
 }
-var LOCAL_ONLY_KEYS, pushChain;
+var KEPT_ON_WRITE_BACK, keptLocal, PUSH_BATCH, LOCAL_ONLY_KEYS, pushChain;
 var init_push = __esm({
   "packages/core/src/sync/push.ts"() {
     "use strict";
@@ -6634,7 +6962,12 @@ var init_push = __esm({
     init_sentinel();
     init_device();
     init_syncable();
-    LOCAL_ONLY_KEYS = ["sync_rejected", "sync_rejected_fp", "sync_rejected_message", "claim_unshared"];
+    init_summaries();
+    init_repush_hold();
+    KEPT_ON_WRITE_BACK = [HARVEST_DEVICE_KEY, SEEN_ON_REMOTE_KEY];
+    keptLocal = (m) => Object.fromEntries(KEPT_ON_WRITE_BACK.filter((k) => m[k] != null).map((k) => [k, m[k]]));
+    PUSH_BATCH = 500;
+    LOCAL_ONLY_KEYS = ["sync_rejected", "sync_rejected_fp", "sync_rejected_message", "claim_unshared", HARVEST_DEVICE_KEY, SEEN_ON_REMOTE_KEY, HELD_SINCE_KEY, HELD_REASON_KEY];
     pushChain = Promise.resolve();
   }
 });
@@ -6826,8 +7159,8 @@ function claimNote(task, claims, mySessions = [currentSession()]) {
   if (!claims) return task.metadata.claim_unshared ? "claim not shared yet" : "";
   const l = claims.get(task.id);
   if (l) {
-    const mine = mySessions.find((s) => s && s === l.holder.session);
-    return `claimed by ${describeHolder(l, void 0, mine)}`;
+    const mine2 = mySessions.find((s) => s && s === l.holder.session);
+    return `claimed by ${describeHolder(l, void 0, mine2)}`;
   }
   if (task.metadata.status === "in_progress") return task.metadata.claim_unshared ? "claim not shared yet" : "no live claim";
   return "";
@@ -7256,7 +7589,8 @@ async function updateMemory(id, patch, collection) {
     if (!docs.length) throw new MemoryNotFoundError(id);
     let metadata2 = docs[docs.length - 1].metadata;
     for (const [i, d] of docs.entries()) {
-      metadata2 = { ...d.metadata, ...typed, ...tags ? { tags } : {}, updated_at: now, is_synced: false };
+      metadata2 = { ...d.metadata, ...typed, ...tags ? { tags } : {}, updated_at: now };
+      if (pushMark(d.metadata).is_synced === false) metadata2.is_synced = false;
       if (salience !== void 0) Object.assign(metadata2, { salience: Math.min(Math.max(salience, SALIENCE_FLOOR), SALIENCE_MAX), decayed_at: now });
       if (pinned === true) metadata2.pinned = true;
       if (pinned === false) delete metadata2.pinned;
@@ -7290,6 +7624,7 @@ var init_update2 = __esm({
     init_sentinel();
     init_kinds();
     init_links();
+    init_summaries();
     init_records_elsewhere();
     MemoryNotFoundError = class extends Error {
       constructor(id) {
@@ -7304,12 +7639,12 @@ var init_update2 = __esm({
 async function staleFindings(collection, opts = {}) {
   const now = opts.now ?? Math.floor(Date.now() / 1e3);
   const docs = await getDocumentsByFilter2(collection, { type: "memory", kind: "finding" }, 5e3).catch(() => []);
-  return docs.filter((f) => isStale(f.metadata) && Number(f.metadata.created_at ?? now) <= now - (opts.minAgeDays ?? 2) * DAY5 && Number(f.metadata.chunk_index ?? 0) === 0 && (opts.allOwners || isOwnAuthor(f.metadata)));
+  return docs.filter((f) => isStale(f.metadata) && Number(f.metadata.created_at ?? now) <= now - (opts.minAgeDays ?? 2) * DAY6 && Number(f.metadata.chunk_index ?? 0) === 0 && (opts.allOwners || isOwnAuthor(f.metadata)));
 }
 async function wholeText(collection, f) {
   if (!f.metadata.parent_id) return f.content;
   const parts = await getDocumentsByFilter2(collection, { parent_id: f.metadata.parent_id }, 1e3).catch(() => [f]);
-  return parts.sort((a, b) => Number(a.metadata.chunk_index ?? 0) - Number(b.metadata.chunk_index ?? 0)).map((p, i) => i ? p.content.slice(CHUNK_OVERLAP) : p.content).join("");
+  return joinChunks(parts);
 }
 async function newerNeighbor(collection, f, text, q) {
   const created = Number(f.metadata.created_at ?? 0);
@@ -7503,18 +7838,18 @@ async function applySweep(collection, items, opts = {}, deps = {}) {
   }
   return items;
 }
-var DAY5, author, isStale, SWEEP_PROMPT_VERSION, BATCH_ITEMS, BATCH_CHARS, ITEM_CHARS, NEIGHBOR_MAX_DISTANCE, NEIGHBOR_KINDS, SWEEP_SYSTEM_PROMPT, lasting;
+var DAY6, author, isStale, SWEEP_PROMPT_VERSION, BATCH_ITEMS, BATCH_CHARS, ITEM_CHARS, NEIGHBOR_MAX_DISTANCE, NEIGHBOR_KINDS, SWEEP_SYSTEM_PROMPT, lasting;
 var init_sweep = __esm({
   "packages/core/src/memory/sweep.ts"() {
     "use strict";
     init_store();
     init_metadata_adapter();
-    init_config();
     init_syncable();
     init_backend();
     init_provider();
     init_update2();
-    DAY5 = 86400;
+    init_chunks();
+    DAY6 = 86400;
     author = (m) => String(m.origin_user ?? m.username ?? "");
     isStale = (m) => m.archived !== true && (m.status ?? "open") === "open" && !m.disposition;
     SWEEP_PROMPT_VERSION = "v1";
@@ -7770,7 +8105,7 @@ async function nextTasks(opts) {
   const claims = await claimsFor(opts.collection);
   const live = claims ? [...claims.values()] : [];
   const local2 = coordinatedLocally(opts.collection);
-  const expired = local2 ? await expiredLeaseKeys(opts.collection) : void 0;
+  const expired2 = local2 ? await expiredLeaseKeys(opts.collection) : void 0;
   const liveScope = /* @__PURE__ */ new Map();
   for (const l of live) {
     for (const s of l.scope) if (s !== `key:${l.key}`) liveScope.set(s, l.key);
@@ -7819,7 +8154,7 @@ async function nextTasks(opts) {
       skipped.push({ id: d.id, reason: "in_progress (claimed on this machine, not shared yet)" });
       continue;
     }
-    if (status === "in_progress" && local2 && !expired?.has(d.id)) {
+    if (status === "in_progress" && local2 && !expired2?.has(d.id)) {
       const quiet = nowS - Number(d.metadata.updated_at ?? d.metadata.created_at ?? 0);
       if (quiet < LEASE_TTL_DEFAULT) {
         const left = Math.ceil((LEASE_TTL_DEFAULT - quiet) / 60);
@@ -8060,6 +8395,10 @@ async function removeCollection(name, opts = {}) {
     );
   };
   const n = `${docs.length} document${docs.length === 1 ? "" : "s"}`;
+  const unharvested = groupAwaiting(name, await normalizeSummaries(name, docs)).length;
+  if (unharvested && !confirmed) {
+    refuse(`${unharvested} session ${unharvested === 1 ? "summary" : "summaries"} in "${name}" ${unharvested === 1 ? "is" : "are"} not harvested yet, and raw summaries don't sync: their facts may exist only on this machine. Harvest them first with \`yapa memory harvest-summaries --collection ${name}\` (--save FILE to review, or --apply).`);
+  }
   if (docs.length > 0 && !confirmed) {
     if (!shared) refuse(`"${name}" is local only, with ${n} and no copy anywhere else: deleting it is permanent.`);
     if (!syncOn) refuse(`"${name}" has ${n} and sync is off, so this machine holds the only copy: deleting it is permanent.`);
@@ -8068,13 +8407,13 @@ async function removeCollection(name, opts = {}) {
     }
   }
   const me = getConfig().USERNAME;
-  const mine = (d) => !d.metadata.origin_user || d.metadata.origin_user === me;
+  const mine2 = (d) => !d.metadata.origin_user || d.metadata.origin_user === me;
   if (shared && syncOn && scope === "local") {
     const stuck = docs.filter((d) => d.metadata.is_synced === false && isRejectedUnchanged(d));
     if (stuck.length && !confirmed) {
       refuse(`${stuck.length} document${stuck.length === 1 ? "" : "s"} in "${name}" (${stuck.slice(0, 3).map((d) => d.id).join(", ")}${stuck.length > 3 ? ", ..." : ""}) ${stuck.length === 1 ? "was refused by the sync service and exists" : "were refused by the sync service and exist"} only on this machine: deleting it here loses ${stuck.length === 1 ? "it" : "them"}.`);
     }
-    const unpushed = docs.filter(isPushable).map((d) => d.id);
+    const unpushed = (await normalizeSummaries(name, docs)).filter(isPushable).map((d) => d.id);
     if (unpushed.length) {
       const r = await pushDocsNow(name, unpushed).catch(() => ({ pushed: [], errors: unpushed.length }));
       result.pushed = r.pushed.length;
@@ -8086,9 +8425,9 @@ async function removeCollection(name, opts = {}) {
   }
   if (shared && syncOn && scope === "everyone") {
     const real = docs.filter((d) => d.metadata.type !== "journal_draft");
-    const own = real.filter(mine).map((d) => d.id);
+    const own = real.filter(mine2).map((d) => d.id);
     await queueSyncDeletes(own, name);
-    await addLocalTombstones(real.filter((d) => !mine(d)).map((d) => d.id));
+    await addLocalTombstones(real.filter((d) => !mine2(d)).map((d) => d.id));
     result.deletedRemotely = own.length;
   }
   if (shared) {
@@ -8158,7 +8497,7 @@ async function mergeCollections(from, into, opts = {}) {
     const before = await getCollectionCount2(into);
     for (let i = 0; i < docs.length; i += MERGE_BATCH) {
       await addDocumentsBatch2(into, docs.slice(i, i + MERGE_BATCH).map((d) => {
-        const metadata = { ...d.metadata, is_synced: false };
+        const metadata = { ...d.metadata, ...pushMark(d.metadata) };
         delete metadata.remote_checked_at;
         return { id: d.id, content: d.content, metadata };
       }));
@@ -8173,7 +8512,7 @@ async function mergeCollections(from, into, opts = {}) {
       await withDocLock(from, id, async () => {
         const [cur] = await getDocumentsByIds2(from, [id]);
         if (cur && JSON.stringify([cur.content, cur.metadata]) !== copied.get(id)) {
-          const metadata = { ...cur.metadata, is_synced: false };
+          const metadata = { ...cur.metadata, ...pushMark(cur.metadata) };
           delete metadata.remote_checked_at;
           await addDocument2(into, id, cur.content, metadata);
         }
@@ -8248,6 +8587,8 @@ var init_manage = __esm({
     init_push();
     init_store();
     init_syncable();
+    init_summary_state();
+    init_summaries();
     init_backend();
     isSyncable2 = isSyncableCollection;
     CollectionDeleteRefusedError = class extends Error {
@@ -8549,10 +8890,39 @@ async function extractMemories(input2, options = {}) {
   const max = options.maxMemories ?? 3;
   return parsed.slice(0, Math.max(0, max));
 }
+function buildSummaryExtractorUserPrompt(input2) {
+  return [
+    `Scope/collection: ${input2.collection}`,
+    "",
+    `[SESSION SUMMARY, PART ${input2.part} OF ${input2.parts}]`,
+    input2.text.trim()
+  ].join("\n");
+}
+async function extractSummaryMemories(input2, options = {}) {
+  if (!input2.text.trim()) return [];
+  const caller = options.call ?? callCurationLLM;
+  const ask = (max_tokens) => caller({
+    messages: [
+      { role: "system", content: SUMMARY_EXTRACTOR_SYSTEM_PROMPT },
+      { role: "user", content: buildSummaryExtractorUserPrompt(input2) }
+    ],
+    temperature: 0,
+    max_tokens,
+    json_mode: true
+  });
+  let raw;
+  try {
+    raw = await ask(SUMMARY_MAX_TOKENS);
+  } catch (e) {
+    if (!TOKEN_LIMIT_ERROR.test(String(e instanceof Error ? e.message : e))) throw e;
+    raw = await ask(SUMMARY_FALLBACK_MAX_TOKENS);
+  }
+  return parseExtractorResponse(raw).slice(0, Math.max(0, options.maxMemories ?? 8));
+}
 function parseExtractorResponse(raw) {
   const parsed = extractJsonArray2(raw);
   if (!Array.isArray(parsed)) {
-    throw new Error(`Extractor response was not a JSON array: ${raw.slice(0, 200)}`);
+    throw new ExtractorParseError(`Extractor response was not a JSON array: ${raw.slice(0, 200)}`);
   }
   const results = [];
   for (const entry of parsed) {
@@ -8601,9 +8971,9 @@ function extractJsonArray2(raw) {
     } catch {
     }
   }
-  throw new Error(`Could not extract JSON array from extractor response: ${raw.slice(0, 200)}`);
+  throw new ExtractorParseError(`Could not extract JSON array from extractor response: ${raw.slice(0, 200)}`);
 }
-var EXTRACTOR_PROMPT_VERSION, EXTRACTOR_SYSTEM_PROMPT, EXTRACTED_KINDS;
+var EXTRACTOR_PROMPT_VERSION, EXTRACTOR_SYSTEM_PROMPT, EXTRACTED_KINDS, ExtractorParseError, SUMMARY_EXTRACTOR_PROMPT_VERSION, SUMMARY_EXTRACTOR_SYSTEM_PROMPT, SUMMARY_MAX_TOKENS, SUMMARY_FALLBACK_MAX_TOKENS, TOKEN_LIMIT_ERROR;
 var init_extractor = __esm({
   "packages/core/src/curation/extractor.ts"() {
     "use strict";
@@ -8659,6 +9029,68 @@ Return valid JSON only. No commentary. No markdown fences. A JSON array of candi
 ]
 If nothing qualifies, return exactly: []`;
     EXTRACTED_KINDS = ["finding", "decision", "limitation", "question", "idea"];
+    ExtractorParseError = class extends Error {
+      constructor(message2) {
+        super(message2);
+        this.name = "ExtractorParseError";
+      }
+    };
+    SUMMARY_EXTRACTOR_PROMPT_VERSION = "summary-v2";
+    SUMMARY_EXTRACTOR_SYSTEM_PROMPT = `You are a memory extractor for a long-term memory system shared by a team. You are given ONE PART of a summary of a long working session, written when the session's context was compacted. The raw summary never leaves this machine, so the durable knowledge in it must be pulled out now or it is lost to the team.
+
+STORE a candidate for:
+- A durable fact about a customer, a project, a system or a codebase: how it is set up, what it runs, what it needs, how it behaves
+- A bug's root cause, a non-obvious diagnosis, or a fix that took real effort and is likely to recur
+- A configuration value, setting, endpoint, version or limit worth remembering
+- A decision that was made, with the reason when the summary gives one
+- A commitment or follow-up someone took on, naming its owner when the summary does
+- A preference or correction from the user that applies beyond this session
+
+DO NOT STORE:
+- The user's messages, quoted or paraphrased as messages ("the user said ...", "the user asked ..."): store the fact a message carries, not the message
+- Mistakes made along the way: wrong tool parameters, failed commands, errors fixed in the same session
+- Local file paths, line numbers, scratch files and local directories (an address in a customer's or project's system that others need is fine)
+- Session bookkeeping: pending tasks, current work, the next step, files read or edited, what was being done when the summary was written
+- Instructions about how to work (workflow rules, which tool to use when, formatting asked for in this session)
+- Status updates with no lasting use (a commit pushed, tests passing, a PR opened or merged)
+- Anything obvious from the code or its history
+
+NEVER copy a credential: no password, token, API key, secret or private key, not even part of one. Say where a credential is kept instead, if that matters.
+
+RULES
+- Return 0 to 15 candidates for this part. Zero is correct when the part holds nothing durable.
+- Each candidate must be SELF-CONTAINED: understandable months later without the session. Include the specific names and values that make it useful.
+- Write statements of fact, not narration ("The acme cluster runs three brokers", not "We found that the cluster runs three brokers").
+- One candidate per fact; merge overlapping ones.
+- Assign salience 1.0-3.0: 1.0 minor/contextual, 2.0 clearly useful, 3.0 critical hard-won knowledge. The caller may clamp this.
+- sector is "semantic" for durable facts/patterns, "episodic" for events, decisions, commitments and things tied to a moment in time.
+- tags: 1-4 short lowercase tags for categorization.
+- kind (optional; omit for an ordinary fact, preference or commitment):
+  - "finding": a result, a root cause, a retraction of something believed before, or a methodology trap, that stays true after the work moves on. Progress is never a finding.
+  - "decision": a choice that WAS MADE (by the user, or agreed with them). A release, a merge or a deploy is an event, not a decision.
+  - "limitation": something a system cannot do yet, and what would change that
+  - "question": an open question that someone outside the session (a person or another team) has to answer
+  - "idea": a proposed capability or change nobody has committed to
+  Never mark a choice that is still open as a decision: leave open choices out.
+- owner (only for a question): the person or team who has to answer, if named.
+
+OUTPUT FORMAT
+Return valid JSON only. No commentary. No markdown fences. A JSON array of candidates:
+[
+  {
+    "content": "<the self-contained memory text>",
+    "tags": ["<tag>"],
+    "sector": "semantic" | "episodic",
+    "salience": <number 1.0-3.0>,
+    "kind": "finding" | "decision" | "limitation" | "question" | "idea" (optional),
+    "owner": "<name>" (optional, questions only),
+    "rationale": "<one short sentence: why this is durable>"
+  }
+]
+If nothing qualifies, return exactly: []`;
+    SUMMARY_MAX_TOKENS = 8192;
+    SUMMARY_FALLBACK_MAX_TOKENS = 4096;
+    TOKEN_LIMIT_ERROR = /max_tokens|max_output_tokens|maximum (output )?tokens|max tokens/i;
   }
 });
 
@@ -8764,13 +9196,13 @@ function pairKey(a, b) {
   return [a, b].sort().join("|");
 }
 async function findDuplicatePairs(collection, distanceThreshold, options = {}) {
-  const all = (await getDocumentsByFilter2(collection, { type: "memory" }, 1e4)).filter((d) => pairable(d.metadata)).filter((d) => options.since === void 0 || changedAt(d.metadata) > options.since).sort((x, y) => changedAt(y.metadata) - changedAt(x.metadata)).slice(0, options.maxScan ?? 500);
+  const all = (await getDocumentsByFilter2(collection, { type: "memory" }, 1e4)).filter((d) => pairable(d.metadata, d.content)).filter((d) => options.since === void 0 || changedAt(d.metadata) > options.since).sort((x, y) => changedAt(y.metadata) - changedAt(x.metadata)).slice(0, options.maxScan ?? 500);
   const seen = /* @__PURE__ */ new Set();
   const pairs = [];
   for (const doc of all) {
     const neighbors = await queryDocuments2(collection, doc.content, 4, { type: "memory" }).catch(() => []);
     for (const n of neighbors) {
-      if (n.id === doc.id || n.distance >= distanceThreshold || !pairable(n.metadata)) continue;
+      if (n.id === doc.id || n.distance >= distanceThreshold || !pairable(n.metadata, n.content)) continue;
       if (!isOwnAuthor(doc.metadata) && !isOwnAuthor(n.metadata)) continue;
       const key = pairKey(doc.id, n.id);
       if (seen.has(key) || options.skipPairs?.has(key)) continue;
@@ -8896,7 +9328,7 @@ var init_janitor = __esm({
     init_store();
     init_store2();
     init_resolver();
-    pairable = (m) => !!m && isCuratable(m) && m.parent_id == null;
+    pairable = (m, content) => !!m && isCuratable(m, content) && m.parent_id == null;
     changedAt = (m) => Math.max(Number(m.created_at) || 0, Number(m.updated_at) || 0);
     archiveDuplicate = (collection, loserId, winnerId) => archiveAs(collection, loserId, { duplicate_of: winnerId });
   }
@@ -8946,12 +9378,18 @@ function tryAcquireFileLock(lockPath, staleAfterMs, opts = {}) {
       if (e.code !== "EEXIST") return () => {
       };
       const held2 = readJson(lockPath);
-      const stale2 = !held2 || !alive2(held2.pid) || now - held2.started_at > staleAfterMs || held2.started_at > now + 6e4;
+      const last = held2 ? Math.max(held2.started_at, Number(held2.refreshed_at) || 0) : 0;
+      const stale2 = !held2 || !alive2(held2.pid) || now - last > staleAfterMs || held2.started_at > now + 6e4;
       if (!stale2 || attempt2 > 0) return void 0;
       rmSync4(lockPath, { force: true });
     }
   }
   return void 0;
+}
+function refreshFileLock(lockPath, now = Date.now()) {
+  const held2 = readJson(lockPath);
+  if (!held2 || held2.pid !== process.pid) return;
+  writeJson(lockPath, { ...held2, refreshed_at: now });
 }
 function storeKey(config) {
   const store = config.STORAGE === "local" ? `local:${config.LOCAL_STORE_PATH}` : `chroma:${config.CHROMA_URL}`;
@@ -8979,6 +9417,10 @@ function tryAcquireJob(name, staleAfterMs, opts = {}, config = getConfig()) {
   if (!f) return () => {
   };
   return tryAcquireFileLock(f.lock, staleAfterMs, opts);
+}
+function refreshJobLock(name, now = Date.now(), config = getConfig()) {
+  const f = jobFiles(name, config);
+  if (f) refreshFileLock(f.lock, now);
 }
 function recordJob(name, run2, config = getConfig()) {
   const f = jobFiles(name, config);
@@ -9406,6 +9848,70 @@ var init_health2 = __esm({
   }
 });
 
+// packages/core/src/curation/candidates.ts
+async function decideCandidate(collection, candidate, dedupeDistance, d) {
+  const live = await d.queryDocuments(collection, candidate.content, 6, { type: "memory" }).then((results) => withoutSessionSummaries(results.filter((r) => r.metadata?.archived !== true), collection)).then((results) => results.slice(0, 3)).catch(() => []);
+  const nearest = live.length ? { id: live[0].id, distance: live[0].distance } : void 0;
+  const neighbors = live.filter((r) => r.distance < dedupeDistance);
+  const base = { content: candidate.content, ...nearest ? { nearest } : {} };
+  if (!neighbors.length) return { action: "add", ...base };
+  let decision;
+  try {
+    decision = await d.resolveConflict(
+      candidate.content,
+      neighbors.map((n) => ({ id: n.id, content: n.content, distance: n.distance, salience: n.metadata?.salience }))
+    );
+  } catch (e) {
+    d.log(`Resolver failed for a candidate in ${collection}: ${e}`);
+    if (neighbors.some((n) => n.distance < dedupeDistance / 2)) return { action: "skip", rationale: "resolver error, near duplicate", ...base };
+    return { action: "add", rationale: "resolver error, passed strict distance gate", ...base };
+  }
+  if (decision.action === "skip") return { action: "skip", rationale: decision.rationale, resolved: true, ...base };
+  if (decision.action === "supersede" && decision.targetId) {
+    if (isMemoryKind(neighbors.find((n) => n.id === decision.targetId)?.metadata?.kind)) {
+      return { action: "skip", rationale: `restates typed memory ${decision.targetId}`, resolved: true, ...base };
+    }
+    return {
+      ...base,
+      action: "supersede",
+      content: decision.mergedContent ?? candidate.content,
+      supersedes: decision.targetId,
+      rationale: decision.rationale,
+      resolved: true
+    };
+  }
+  return { action: "add", rationale: decision.rationale, resolved: true, ...base };
+}
+function candidateStoreOptions(candidate, decision, o) {
+  const typed = candidate.kind ? { kind: candidate.kind, ...candidate.kind === "decision" ? { status: "accepted" } : {}, ...candidate.owner ? { owner: candidate.owner } : {}, ...o.taskIds?.length ? { task_ids: o.taskIds } : {} } : void 0;
+  const superseding = decision.action === "supersede" && decision.supersedes;
+  return {
+    collection: o.collection,
+    ...typed ? { typed } : {},
+    tags: [.../* @__PURE__ */ new Set([...candidate.tags, "auto-capture"])],
+    salience: Math.min(candidate.salience, o.maxSalience),
+    sector: candidate.sector,
+    ...superseding ? { supersedes: decision.supersedes } : {},
+    metadata: {
+      ...o.provenance,
+      extractor_prompt_version: o.extractorPromptVersion,
+      rationale: candidate.rationale,
+      ...superseding && {
+        resolver_prompt_version: RESOLVER_PROMPT_VERSION,
+        resolver_rationale: decision.rationale ?? ""
+      }
+    }
+  };
+}
+var init_candidates = __esm({
+  "packages/core/src/curation/candidates.ts"() {
+    "use strict";
+    init_kinds();
+    init_summaries();
+    init_resolver();
+  }
+});
+
 // packages/core/src/curation/capture.ts
 async function captureTurn(input2, options, deps = {}) {
   const d = { ...defaultDeps, ...deps };
@@ -9465,69 +9971,28 @@ async function runCapture(input2, options, d, state) {
   let superseded = 0;
   const written = [...settledWritten];
   for (const candidate of candidates) {
-    const neighbors = await d.queryDocuments(collection, candidate.content, 3, { type: "memory" }).then((results) => results.filter((r) => r.distance < options.dedupeDistance && r.metadata?.archived !== true)).catch(() => []);
-    let content = candidate.content;
-    let supersedes;
-    let resolverRationale;
-    if (neighbors.length > 0) {
-      let decision;
-      try {
-        decision = await d.resolveConflict(
-          candidate.content,
-          neighbors.map((n) => ({ id: n.id, content: n.content, distance: n.distance, salience: n.metadata?.salience }))
-        );
-      } catch (e) {
-        d.log(`Resolver failed for a candidate in ${collection}: ${e}`);
-        const strictThreshold = options.dedupeDistance / 2;
-        if (neighbors.some((n) => n.distance < strictThreshold)) {
-          skipped++;
-          continue;
-        }
-        decision = { action: "add", rationale: "resolver error, passed strict distance gate" };
-      }
-      if (decision.action === "skip") {
-        skipped++;
-        continue;
-      }
-      if (decision.action === "supersede" && decision.targetId && isMemoryKind(neighbors.find((n) => n.id === decision.targetId)?.metadata?.kind)) {
-        skipped++;
-        continue;
-      }
-      if (decision.action === "supersede" && decision.targetId) {
-        supersedes = decision.targetId;
-        content = decision.mergedContent ?? candidate.content;
-        resolverRationale = decision.rationale;
-      }
+    const decision = await decideCandidate(collection, candidate, options.dedupeDistance, d);
+    if (decision.action === "skip") {
+      skipped++;
+      continue;
     }
-    const typed = candidate.kind ? { kind: candidate.kind, ...candidate.kind === "decision" ? { status: "accepted" } : {}, ...candidate.owner ? { owner: candidate.owner } : {}, ...options.taskIds?.length ? { task_ids: options.taskIds } : {} } : void 0;
+    const opts = candidateStoreOptions(candidate, decision, {
+      collection,
+      maxSalience: options.maxSalience,
+      taskIds: options.taskIds,
+      extractorPromptVersion: EXTRACTOR_PROMPT_VERSION,
+      provenance: { source: "auto-capture", session_id: sessionId2, turn }
+    });
     try {
-      const r = await d.storeMemory(content, {
-        collection,
-        ...typed ? { typed } : {},
-        tags: [.../* @__PURE__ */ new Set([...candidate.tags, "auto-capture"])],
-        salience: Math.min(candidate.salience, options.maxSalience),
-        sector: candidate.sector,
-        supersedes,
-        metadata: {
-          source: "auto-capture",
-          session_id: sessionId2,
-          turn,
-          extractor_prompt_version: EXTRACTOR_PROMPT_VERSION,
-          rationale: candidate.rationale,
-          ...resolverRationale !== void 0 && {
-            resolver_prompt_version: RESOLVER_PROMPT_VERSION,
-            resolver_rationale: resolverRationale
-          }
-        }
-      });
-      for (const id of [...r?.ids ?? [], ...supersedes ? [supersedes] : []]) written.push({ collection, id });
+      const r = await d.storeMemory(decision.content, opts);
+      for (const id of [...r?.ids ?? [], ...opts.supersedes ? [opts.supersedes] : []]) written.push({ collection, id });
     } catch (e) {
       state.storeError = e;
       d.log(`Storing a captured memory failed in ${collection}: ${e}`);
       continue;
     }
     stored++;
-    if (supersedes) superseded++;
+    if (opts.supersedes) superseded++;
   }
   let notice;
   if (stored > 0 || skipped > 0) {
@@ -9543,12 +10008,12 @@ var init_capture = __esm({
     "use strict";
     init_store();
     init_store2();
-    init_kinds();
     init_follow_through();
     init_health2();
     init_sentinel();
     init_extractor();
     init_resolver();
+    init_candidates();
     MAX_EXTRACT_CHARS = 12e3;
     defaultDeps = {
       followThrough,
@@ -9561,6 +10026,393 @@ var init_capture = __esm({
       record: (e) => recordCapture(e),
       writable: resolveWriteCollection
     };
+  }
+});
+
+// packages/core/src/curation/harvest.ts
+import { createHash as createHash5 } from "node:crypto";
+function splitSummaryWindows(text, max = MAX_EXTRACT_CHARS) {
+  if (!text.trim()) return [];
+  if (text.length <= max) return [text];
+  const windows = [];
+  let cur = "";
+  for (const piece of cut(text, max, 0)) {
+    if (cur && cur.length + piece.length > max) {
+      windows.push(cur);
+      cur = "";
+    }
+    cur += piece;
+  }
+  if (cur) windows.push(cur);
+  return windows.filter((w) => w.trim());
+}
+function cut(text, max, level) {
+  if (text.length <= max) return [text];
+  if (level >= LEVELS.length) {
+    const out = [];
+    for (let i = 0; i < text.length; i += max) out.push(text.slice(i, i + max));
+    return out;
+  }
+  const parts = [];
+  let last = 0;
+  for (const m of text.matchAll(LEVELS[level])) {
+    const at = m.index + m[0].length;
+    if (at > last && at < text.length) {
+      parts.push(text.slice(last, at));
+      last = at;
+    }
+  }
+  parts.push(text.slice(last));
+  return parts.flatMap((p) => cut(p, max, level + 1));
+}
+function withCall(d, call, deps) {
+  if (!call) return d;
+  const extract = (i, o) => extractSummaryMemories(i, { ...o, call });
+  const resolve3 = (c, n, o) => resolveConflict(c, n, { ...o, call });
+  return { ...d, extractSummaryMemories: deps.extractSummaryMemories ?? extract, resolveConflict: deps.resolveConflict ?? resolve3 };
+}
+function entryKey(content) {
+  const norm = content.toLowerCase().replace(/\s+/g, " ").trim();
+  return createHash5("sha256").update(norm).digest("hex").slice(0, 16);
+}
+async function extractWindow(d, collection, text, part, parts, depth = 0) {
+  try {
+    return await d.extractSummaryMemories({ collection, text, part, parts }, { maxMemories: SUMMARY_MAX_CANDIDATES });
+  } catch (e) {
+    if (!(e instanceof ExtractorParseError) || depth >= 2) throw e;
+    const halves = splitSummaryWindows(text, Math.ceil(text.length / 2));
+    if (halves.length < 2) throw e;
+    d.log(`Summary window ${part} of ${parts} in ${collection} came back unreadable: retrying it in ${halves.length} parts`);
+    const out = [];
+    for (const h of halves) out.push(...await extractWindow(d, collection, h, part, parts, depth + 1));
+    return out;
+  }
+}
+function dedupePlan(entries) {
+  const seen = /* @__PURE__ */ new Set();
+  return entries.filter((e) => {
+    const k = `${e.collection}\0${entryKey(e.content ?? e.candidate_content ?? "")}`;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}
+async function storedKeys(collection, summaryId) {
+  const docs = await getDocumentsByFilter2(collection, { harvested_from: summaryId }, 1e4).catch(() => []);
+  return new Set(docs.map((d) => String(d.metadata.harvest_entry ?? "")).filter(Boolean));
+}
+async function keyStored(collection, key) {
+  const docs = await getDocumentsByFilter2(collection, { harvest_entry: key }, 5).catch(() => []);
+  return docs.some((x) => x.metadata.archived !== true);
+}
+function failedState(prev) {
+  return prev === "backlog" && !harvestsAutomatically("backlog") ? "backlog" : "failed";
+}
+async function finishDone(collection, docs, d, fields) {
+  await d.markHarvest(collection, docs, fields);
+  if (docs.some((x) => x.metadata.deleted_upstream_reason === "purge")) {
+    for (const x of docs) await deleteDocument2(collection, x.id).catch((e) => d.log(`Dropping purged summary chunk ${x.id} failed: ${e}`));
+  }
+}
+async function harvestSummary(collection, summaryId, opts = {}, deps = {}) {
+  const d = withCall({ ...defaultDeps2, ...deps }, opts.call, deps);
+  const config = getConfig();
+  const now = opts.now ?? Math.floor(Date.now() / 1e3);
+  const group = await docGroupIn(collection, summaryId);
+  const docs = group ? await normalizeSummaries(collection, group.docs) : [];
+  if (!group || !docs.some((x) => isSessionSummary(x.metadata, x.content))) throw new Error(`${summaryId} is not a session summary in ${collection}`);
+  const { baseId } = group;
+  const meta = docs[0].metadata;
+  const prev = harvestState(meta);
+  const result = {
+    collection,
+    summary_id: baseId,
+    state: prev,
+    windows: 0,
+    candidates: 0,
+    stored: 0,
+    skipped: 0,
+    superseded: 0,
+    ids: [],
+    written: []
+  };
+  if (result.state === "done" && !opts.force) return result;
+  const text = joinChunks(docs);
+  const windows = splitSummaryWindows(text.startsWith(SUMMARY_HEADER) ? text.slice(SUMMARY_HEADER.length).trimStart() : text);
+  result.windows = windows.length;
+  const attempts = (Number(meta.harvest_attempts) || 0) + 1;
+  const plan = [];
+  const done = opts.dryRun ? /* @__PURE__ */ new Set() : await storedKeys(collection, baseId);
+  let storeError;
+  try {
+    for (let i = 0; i < windows.length; i++) {
+      const candidates = await extractWindow(d, collection, windows[i], i + 1, windows.length);
+      result.candidates += candidates.length;
+      for (const candidate of candidates) {
+        const key = entryKey(candidate.content);
+        if (done.has(key) || !opts.dryRun && await keyStored(collection, key)) {
+          result.skipped++;
+          continue;
+        }
+        done.add(key);
+        const decision = await decideCandidate(collection, candidate, config.CAPTURE_DEDUPE_DISTANCE, d);
+        if (opts.dryRun) {
+          plan.push(planEntry(collection, baseId, candidate, decision, meta.session_id, key));
+          continue;
+        }
+        if (decision.action === "skip") {
+          result.skipped++;
+          continue;
+        }
+        const options = candidateStoreOptions(candidate, decision, {
+          collection,
+          maxSalience: config.CAPTURE_MAX_SALIENCE,
+          extractorPromptVersion: SUMMARY_EXTRACTOR_PROMPT_VERSION,
+          provenance: { ...provenance(baseId, meta.session_id), harvest_entry: key }
+        });
+        try {
+          const r = await d.storeMemory(decision.content, options);
+          result.ids.push(...r?.ids ?? []);
+          for (const id of [...r?.ids ?? [], ...options.supersedes ? [options.supersedes] : []]) result.written.push({ collection, id });
+          result.stored++;
+          if (options.supersedes) result.superseded++;
+        } catch (e) {
+          storeError = e;
+          d.log(`Storing a harvested memory failed in ${collection}: ${e}`);
+        }
+      }
+    }
+    if (opts.dryRun) return { ...result, plan };
+    if (storeError !== void 0) throw storeError;
+    await finishDone(collection, docs, d, {
+      harvest: "done",
+      harvest_attempts: attempts,
+      harvest_attempted_at: now,
+      harvested_at: now,
+      harvest_prompt_version: SUMMARY_EXTRACTOR_PROMPT_VERSION,
+      harvested_ids: [...metadataIds(meta), ...result.ids],
+      harvest_error: void 0
+    });
+    return { ...result, state: "done" };
+  } catch (e) {
+    const error = e instanceof Error ? e.message : String(e);
+    const state = failedState(prev);
+    if (!opts.dryRun) {
+      await d.markHarvest(collection, docs, { harvest: state, harvest_attempts: attempts, harvest_attempted_at: now, harvest_error: error.slice(0, 300) }).catch((err) => d.log(`Recording the failed harvest of ${baseId} failed: ${err}`));
+    }
+    d.log(`Harvest of session summary ${baseId} in ${collection} failed: ${error}`);
+    return { ...result, state: opts.dryRun ? result.state : state, error, ...opts.dryRun ? { plan } : {} };
+  }
+}
+function planEntry(collection, summaryId, c, decision, sessionId2, key) {
+  return {
+    summary_id: summaryId,
+    collection,
+    content: decision.content,
+    candidate_content: c.content,
+    ...c.kind ? { kind: c.kind } : {},
+    ...c.owner ? { owner: c.owner } : {},
+    tags: c.tags,
+    sector: c.sector,
+    salience: c.salience,
+    rationale: c.rationale,
+    decision: { action: decision.action, ...decision.supersedes ? { target_id: decision.supersedes } : {}, ...decision.rationale ? { rationale: decision.rationale } : {} },
+    nearest: decision.nearest ?? null,
+    ...sessionId2 ? { session_id: String(sessionId2) } : {},
+    key
+  };
+}
+async function applyHarvestPlan(plan, deps = {}, opts = {}) {
+  const d = { ...defaultDeps2, ...deps };
+  const now = opts.now ?? Math.floor(Date.now() / 1e3);
+  const config = getConfig();
+  const out = { done: [], skipped: [], stored: 0, superseded: 0, duplicates: 0, written: [], errors: [] };
+  for (const s of plan.summaries ?? []) {
+    opts.onSummary?.();
+    if (s.error) {
+      out.skipped.push({ id: s.id, reason: `the dry run failed: ${s.error}` });
+      continue;
+    }
+    const group = await docGroupIn(s.collection, s.id);
+    if (group) group.docs = await normalizeSummaries(s.collection, group.docs);
+    if (!group || !group.docs.some((x) => isSessionSummary(x.metadata, x.content))) {
+      out.skipped.push({ id: s.id, reason: `not a session summary in ${s.collection}` });
+      continue;
+    }
+    const meta = group.docs[0].metadata;
+    const prev = harvestState(meta);
+    if (prev === "done") {
+      out.skipped.push({ id: s.id, reason: "already harvested" });
+      continue;
+    }
+    const applied = await storedKeys(s.collection, s.id);
+    const ids = [];
+    let failed;
+    for (const e of dedupePlan((plan.candidates ?? []).filter((c) => c.summary_id === s.id && c.collection === s.collection))) {
+      if (e.decision?.action === "skip" || !e.content?.trim()) continue;
+      const key = entryKey(e.content);
+      const keys = [.../* @__PURE__ */ new Set([key, ...e.candidate_content ? [entryKey(e.candidate_content)] : []])];
+      let repeat = false;
+      for (const k of keys) if (applied.has(k) || await keyStored(s.collection, k)) repeat = true;
+      if (repeat) {
+        out.duplicates++;
+        continue;
+      }
+      const candidate = {
+        content: e.content,
+        tags: Array.isArray(e.tags) ? e.tags : [],
+        sector: e.sector === "episodic" ? "episodic" : "semantic",
+        salience: Number(e.salience) || 1,
+        rationale: e.rationale ?? "",
+        ...e.kind ? { kind: e.kind } : {},
+        ...e.owner ? { owner: e.owner } : {}
+      };
+      let decision = { action: "add", content: e.content };
+      if (e.decision?.action === "supersede" && e.decision.target_id) {
+        const [target] = await getDocumentsByIds2(s.collection, [e.decision.target_id]).catch(() => []);
+        if (target && target.metadata.archived !== true && !isMemoryKind(target.metadata.kind)) {
+          decision = { action: "supersede", content: e.content, supersedes: e.decision.target_id, rationale: e.decision.rationale };
+        }
+      }
+      const options = candidateStoreOptions(candidate, decision, {
+        collection: s.collection,
+        maxSalience: config.CAPTURE_MAX_SALIENCE,
+        extractorPromptVersion: SUMMARY_EXTRACTOR_PROMPT_VERSION,
+        provenance: { ...provenance(s.id, meta.session_id), harvest_reviewed: true, harvest_entry: key }
+      });
+      try {
+        const r = await d.storeMemory(e.content, options);
+        for (const k of keys) applied.add(k);
+        ids.push(...r.ids);
+        for (const id of [...r.ids, ...options.supersedes ? [options.supersedes] : []]) out.written.push({ collection: s.collection, id });
+        out.stored++;
+        if (options.supersedes) out.superseded++;
+      } catch (err) {
+        failed = err instanceof Error ? err.message : String(err);
+        out.errors.push(`${s.id}: ${failed}`);
+      }
+    }
+    if (failed !== void 0) {
+      await d.markHarvest(s.collection, group.docs, { harvest: prev === "failed" ? "failed" : failedState(prev), harvest_attempted_at: now, harvest_error: failed.slice(0, 300) }).catch((err) => d.log(`Recording the failed harvest of ${s.id} failed: ${err}`));
+      continue;
+    }
+    await finishDone(s.collection, group.docs, d, {
+      harvest: "done",
+      harvest_attempts: (Number(meta.harvest_attempts) || 0) + 1,
+      harvest_attempted_at: now,
+      harvested_at: now,
+      harvest_prompt_version: SUMMARY_EXTRACTOR_PROMPT_VERSION,
+      harvested_ids: [...metadataIds(meta), ...ids],
+      harvest_error: void 0
+    });
+    out.done.push(s.id);
+  }
+  return out;
+}
+var LEVELS, defaultDeps2, SUMMARY_MAX_CANDIDATES, provenance, metadataIds;
+var init_harvest = __esm({
+  "packages/core/src/curation/harvest.ts"() {
+    "use strict";
+    init_config();
+    init_store();
+    init_store2();
+    init_chunks();
+    init_summaries();
+    init_summary_state();
+    init_kinds();
+    init_extractor();
+    init_resolver();
+    init_candidates();
+    init_capture();
+    LEVELS = [/\n(?=#{1,6} |\d{1,2}\.\s+\S)/g, /\n\s*\n/g, /\n/g];
+    defaultDeps2 = {
+      extractSummaryMemories,
+      queryDocuments: queryDocuments2,
+      resolveConflict,
+      storeMemory,
+      markHarvest,
+      log: (msg) => process.stderr.write(`[yapa] ${msg}
+`)
+    };
+    SUMMARY_MAX_CANDIDATES = 15;
+    provenance = (summaryId, sessionId2) => ({
+      source: "summary-harvest",
+      harvested_from: summaryId,
+      ...sessionId2 ? { session_id: String(sessionId2) } : {}
+    });
+    metadataIds = (m) => (Array.isArray(m.harvested_ids) ? m.harvested_ids : typeof m.harvested_ids === "string" && m.harvested_ids ? m.harvested_ids.split(",") : []).map(String);
+  }
+});
+
+// packages/core/src/curation/harvest-schedule.ts
+function harvestRetryDue(g, now) {
+  if (!g.attempts && g.attempted_at === void 0) return now - g.created_at >= HOOK_GRACE_SECONDS;
+  const wait = Math.min(3600 * 2 ** Math.max(0, g.attempts - 1), MAX_BACKOFF_SECONDS);
+  return now - (g.attempted_at ?? 0) >= wait;
+}
+function readSummaryHarvestRecord() {
+  return readJobRecord(SUMMARY_HARVEST_JOB);
+}
+async function runSummaryHarvestIfDue(opts = {}) {
+  if (process.env[HOOK_CHILD_ENV] === "1") return void 0;
+  const config = getConfig();
+  if (!(opts.enabled ?? config.SUMMARY_HARVEST_ENABLED)) return void 0;
+  const now = opts.now ?? Date.now();
+  if (!opts.force) {
+    if (!jobDue(SUMMARY_HARVEST_JOB, SUMMARY_HARVEST_INTERVAL_MS, now)) return void 0;
+    if (!jobFiles(SUMMARY_HARVEST_JOB) && lastRunInProcess2 !== void 0 && now - lastRunInProcess2 < SUMMARY_HARVEST_INTERVAL_MS) return void 0;
+  }
+  const release = tryAcquireJob(SUMMARY_HARVEST_JOB, STALE_LOCK_MS2, { now, version: opts.version });
+  if (!release) return void 0;
+  try {
+    if (!opts.force && !jobDue(SUMMARY_HARVEST_JOB, SUMMARY_HARVEST_INTERVAL_MS, now)) return void 0;
+    const nowS = Math.floor(now / 1e3);
+    const awaiting = (await summariesAwaitingHarvest()).filter((g) => harvestableHere(g) && harvestsAutomatically(g.state, config));
+    const due = awaiting.filter((g) => opts.force || harvestRetryDue(g, nowS)).slice(0, opts.maxPerRun ?? config.SUMMARY_HARVEST_MAX_PER_RUN);
+    const result = { attempted: due.length, harvested: 0, failed: 0, stored: 0, remaining: awaiting.length, errors: [] };
+    const written = [];
+    if (due.length && !opts.call) useSubscriptionModelIfNoKey();
+    for (const g of due) {
+      refreshJobLock(SUMMARY_HARVEST_JOB);
+      try {
+        const r = await harvestSummary(g.collection, g.id, { now: nowS, ...opts.call ? { call: opts.call } : {} });
+        result.stored += r.stored;
+        written.push(...r.written);
+        if (r.state === "done") {
+          result.harvested++;
+          result.remaining--;
+        } else {
+          result.failed++;
+          result.errors.push({ collection: g.collection, id: g.id, error: r.error ?? "not harvested" });
+        }
+      } catch (e) {
+        result.failed++;
+        result.errors.push({ collection: g.collection, id: g.id, error: e instanceof Error ? e.message : String(e) });
+      }
+    }
+    recordJob(SUMMARY_HARVEST_JOB, { startedAt: now, ...opts.now !== void 0 ? { finishedAt: now } : {}, version: opts.version, result });
+    lastRunInProcess2 = now;
+    if (written.length) opts.onChange?.(written);
+    return result;
+  } finally {
+    release();
+  }
+}
+var SUMMARY_HARVEST_JOB, SUMMARY_HARVEST_INTERVAL_MS, HOOK_GRACE_SECONDS, SUMMARY_HARVEST_BUDGET_MS, STALE_LOCK_MS2, MAX_BACKOFF_SECONDS, lastRunInProcess2;
+var init_harvest_schedule = __esm({
+  "packages/core/src/curation/harvest-schedule.ts"() {
+    "use strict";
+    init_config();
+    init_jobs();
+    init_summary_state();
+    init_harvest();
+    init_provider();
+    SUMMARY_HARVEST_JOB = "summary-harvest";
+    SUMMARY_HARVEST_INTERVAL_MS = 36e5;
+    HOOK_GRACE_SECONDS = 15 * 60;
+    SUMMARY_HARVEST_BUDGET_MS = 24e4;
+    STALE_LOCK_MS2 = 2 * 36e5;
+    MAX_BACKOFF_SECONDS = 86400;
   }
 });
 
@@ -10042,8 +10894,8 @@ async function pullFromRemote() {
   if (recovering) {
     try {
       const unfollowed2 = await getUnfollowedCollections();
-      const mine = (await backend.collectionsForUser()).filter((c) => isSyncableCollection(c) && !unfollowed2.has(c));
-      await addSyncSubscriptions(mine);
+      const mine2 = (await backend.collectionsForUser()).filter((c) => isSyncableCollection(c) && !unfollowed2.has(c));
+      await addSyncSubscriptions(mine2);
     } catch (e) {
       process.stderr.write(`[yapa-sync] Recovery subscribe failed: ${e}
 `);
@@ -10153,6 +11005,20 @@ async function applyRemoteDeletion(collectionName, del, stats) {
   await withDocLock(collectionName, del.id, async () => {
     const [existing] = await getDocumentsByIds2(collectionName, [del.id]).catch(() => []);
     if (!existing) return;
+    const [summary] = await normalizeSummaries(collectionName, [existing]);
+    if ((del.purged || del.reason === "retract") && awaitsHarvest(summary.metadata, summary.content)) {
+      if (!isDeletedUpstream(existing.metadata)) {
+        await patchDocument(collectionName, del.id, {
+          archived: true,
+          deleted_upstream: true,
+          deleted_upstream_by: del.deleted_by,
+          deleted_upstream_at: Number(del.deleted_at) || Math.floor(Date.now() / 1e3),
+          deleted_upstream_reason: del.purged ? "purge" : del.reason ?? "delete"
+        });
+        stats.archived++;
+      }
+      return;
+    }
     if (del.purged) {
       await deleteDocument2(collectionName, del.id);
       stats.deleted++;
@@ -10162,8 +11028,14 @@ async function applyRemoteDeletion(collectionName, del, stats) {
     }
     if (existing.metadata.is_synced === false && !isDeletedUpstream(existing.metadata)) {
       stats.keptDirty++;
-      process.stderr.write(`[yapa-sync] ${del.id} was deleted remotely by ${del.deleted_by}, but this copy has unpushed edits: kept (it will be pushed again)
+      if (isOwnDoc(existing.metadata)) {
+        process.stderr.write(`[yapa-sync] ${del.id} was deleted remotely by ${del.deleted_by}, but this copy has unpushed edits: kept (it will be pushed again)
 `);
+      } else {
+        if (existing.metadata[SEEN_ON_REMOTE_KEY] != null) await patchDocument(collectionName, del.id, { [SEEN_ON_REMOTE_KEY]: null });
+        process.stderr.write(`[yapa-sync] ${del.id} was deleted remotely by ${del.deleted_by}, but this copy has your unpushed edits: kept here and held back from push (\`sync status\` lists it)
+`);
+      }
       return;
     }
     if (del.reason === "retract" && del.deleted_by !== getConfig().USERNAME) {
@@ -10204,7 +11076,7 @@ async function copiesElsewhere(id, except) {
   for (const col of await listCollections2()) {
     if (col.name === except || !isSyncableCollection(col.name)) continue;
     const [doc] = await getDocumentsByIds2(col.name, [id]).catch(() => []);
-    if (doc) out.push({ collection: col.name, dirty: doc.metadata.is_synced === false });
+    if (doc) out.push({ collection: col.name, dirty: doc.metadata.is_synced === false, metadata: doc.metadata });
   }
   return out;
 }
@@ -10212,9 +11084,11 @@ async function dropMovedOut(backend, collectionName, followed, stats) {
   const local2 = (await getDocumentsByFilter2(collectionName, {}, 1e5)).filter((d) => !d.id.startsWith("__") && d.metadata.type !== "journal_draft" && d.metadata.is_synced !== false);
   if (local2.length === 0) return;
   const remote = await backend.collectionsByIds(local2.map((d) => d.id));
+  const unharvested = awaitingIds(await normalizeSummaries(collectionName, local2));
   for (const doc of local2) {
     const now = remote.get(doc.id);
     if (!now || now === collectionName || followed.has(now)) continue;
+    if (unharvested.has(doc.id)) continue;
     await deleteDocument2(collectionName, doc.id);
     stats.moved++;
   }
@@ -10235,7 +11109,7 @@ async function applyRemoteDocLocked(backend, collectionName, remoteDoc, stats, a
     }
     if (elsewhere.length > 0) {
       for (const c of elsewhere) await deleteDocument2(c.collection, remoteDoc.id);
-      await addDocument2(collectionName, remoteDoc.id, remoteDoc.content, localMetadataFor(remoteDoc));
+      await addDocument2(collectionName, remoteDoc.id, remoteDoc.content, { ...localMetadataFor(remoteDoc), ...seenOn(backend), ...localHarvestState(elsewhere[0].metadata) });
       stats.moved++;
       return;
     }
@@ -10245,9 +11119,10 @@ async function applyRemoteDocLocked(backend, collectionName, remoteDoc, stats, a
     const localDirty = existing.metadata.is_synced === false && !upstreamGone;
     const localUpdated = toUnixSeconds(existing.metadata.updated_at ?? existing.metadata.created_at);
     if (upstreamGone || !localDirty && toUnixSeconds(remoteDoc.updated_at) > localUpdated) {
-      await addDocument2(collectionName, remoteDoc.id, remoteDoc.content, localMetadataFor(remoteDoc));
+      await addDocument2(collectionName, remoteDoc.id, remoteDoc.content, { ...localMetadataFor(remoteDoc), ...seenOn(backend), ...localHarvestState(existing.metadata) });
       stats.updated++;
     } else {
+      if (existing.metadata[SEEN_ON_REMOTE_KEY] !== backend.target) await patchDocument(collectionName, remoteDoc.id, seenOn(backend));
       stats.skipped++;
     }
     return;
@@ -10272,13 +11147,16 @@ async function applyRemoteDocLocked(backend, collectionName, remoteDoc, stats, a
     }
   } catch {
   }
-  await addDocument2(collectionName, remoteDoc.id, remoteDoc.content, localMetadataFor(remoteDoc));
+  await addDocument2(collectionName, remoteDoc.id, remoteDoc.content, { ...localMetadataFor(remoteDoc), ...seenOn(backend) });
   stats.pulled++;
 }
 var MAX_PULL_PAGES;
 var init_pull = __esm({
   "packages/core/src/sync/pull.ts"() {
     "use strict";
+    init_summary_state();
+    init_summaries();
+    init_repush_hold();
     init_doc_lock();
     init_config();
     init_store();
@@ -10291,7 +11169,7 @@ var init_pull = __esm({
 });
 
 // packages/core/src/sync/shared-cycle.ts
-import { createHash as createHash5 } from "node:crypto";
+import { createHash as createHash6 } from "node:crypto";
 import { dirname as dirname8, join as join10 } from "node:path";
 function syncTargetKey(config = getConfig()) {
   let remote = "";
@@ -10306,7 +11184,7 @@ function syncTargetKey(config = getConfig()) {
     }
   }
   const store = config.STORAGE === "local" ? `local:${config.LOCAL_STORE_PATH}` : `chroma:${config.CHROMA_URL}`;
-  return createHash5("sha256").update(JSON.stringify([remote, store, config.USERNAME])).digest("hex").slice(0, 12);
+  return createHash6("sha256").update(JSON.stringify([remote, store, config.USERNAME])).digest("hex").slice(0, 12);
 }
 function sharedDir(config = getConfig()) {
   if (!config.SYNC_COORDINATE || !config.SYNC_HEALTH_FILE) return void 0;
@@ -10720,6 +11598,102 @@ var init_sync = __esm({
   }
 });
 
+// packages/core/src/sync/repush.ts
+function eligible(d) {
+  return !d.id.startsWith("__") && d.metadata.type !== "journal_draft" && !isReadOnlyDoc(d.metadata) && !isDeletedUpstream(d.metadata);
+}
+async function repush(opts = {}) {
+  if (opts.collection && !isSyncableCollection(opts.collection)) throw new Error(`${opts.collection} never syncs (private-*, local-* and global stay on this machine)`);
+  const syncSummaries = getConfig().SYNC_SESSION_SUMMARIES;
+  const names = opts.collection ? [opts.collection] : (await listCollections2()).map((c) => c.name).filter(isSyncableCollection);
+  const plans = [];
+  for (const collection of names) {
+    const docs = (await normalizeSummaries(collection, await getDocumentsByFilter2(collection, {}, 1e5).catch(() => []))).filter(eligible);
+    const p = { collection, docs: 0, others: 0, summaries: 0, unharvested: groupAwaiting(collection, docs).filter(harvestableHere).length, ids: [] };
+    for (const d of docs) {
+      if (isSessionSummary(d.metadata, d.content) && !syncSummaries) p.summaries++;
+      else if (!mine(d.metadata)) p.others++;
+      else p.ids.push(d.id);
+    }
+    p.docs = p.ids.length;
+    if (p.docs || p.others || p.summaries) plans.push(p);
+  }
+  const unharvested = plans.reduce((n, p) => n + p.unharvested, 0);
+  const result = {
+    dry_run: !!opts.dryRun,
+    collections: plans.map(({ ids: _ids, ...p }) => p),
+    marked: 0,
+    unharvested,
+    pull_reset: false
+  };
+  if (opts.dryRun) return result;
+  if (unharvested && !opts.allowUnharvested && !syncSummaries) throw new RepushRefusedError(unharvested);
+  const backend = await getSyncBackend();
+  if (!backend) throw new Error("sync is not configured: set a sync remote first");
+  const patch = { is_synced: false, ...Object.fromEntries(LOCAL_SYNC_STATE.map((k) => [k, null])) };
+  for (const p of plans) {
+    for (let i = 0; i < p.ids.length; i += 500) {
+      const ids = p.ids.slice(i, i + 500);
+      await patchDocuments2(p.collection, ids.map((id) => ({ id, patch })));
+      result.marked += ids.length;
+    }
+  }
+  if (opts.collection) await addPendingBackfill(opts.collection);
+  else await updateSyncPullTimestamp(0);
+  result.pull_reset = true;
+  for (const p of plans) {
+    const known = (await getDocumentsByFilter2(p.collection, {}, 1e5).catch(() => [])).filter((d) => d.metadata[SEEN_ON_REMOTE_KEY] != null);
+    for (let i = 0; i < known.length; i += 500) {
+      await patchDocuments2(p.collection, known.slice(i, i + 500).map((d) => ({ id: d.id, patch: { [SEEN_ON_REMOTE_KEY]: null } })));
+    }
+  }
+  const total = emptyPushStats();
+  for (let round = 0; round < MAX_PUSH_ROUNDS; round++) {
+    const s = await pushNow();
+    for (const k of Object.keys(total)) total[k] += s[k] ?? 0;
+    if (s.pushed + s.linked + s.renamed === 0) break;
+  }
+  result.push = total;
+  const held2 = [];
+  for (const p of plans) {
+    const dirty = (await getDocumentsByFilter2(p.collection, { is_synced: false }, 1e5).catch(() => [])).filter(isPushable);
+    const ids = await heldIds(backend, dirty.map((d) => ({ ...d, collection: p.collection })));
+    for (const d of dirty) if (ids.has(d.id)) held2.push({ collection: p.collection, id: d.id, owner: String(d.metadata.origin_user ?? d.metadata.username ?? "") });
+  }
+  if (held2.length) result.held = held2;
+  const unpushed = await countUnpushed().catch(() => void 0);
+  result.remaining = unpushed === void 0 ? void 0 : Math.max(0, unpushed - held2.length);
+  return result;
+}
+var RepushRefusedError, LOCAL_SYNC_STATE, MAX_PUSH_ROUNDS, mine;
+var init_repush = __esm({
+  "packages/core/src/sync/repush.ts"() {
+    "use strict";
+    init_config();
+    init_store();
+    init_summaries();
+    init_summary_state();
+    init_backend();
+    init_syncable();
+    init_sentinel();
+    init_push();
+    init_repush_hold();
+    init_sync();
+    RepushRefusedError = class extends Error {
+      constructor(unharvested) {
+        super(`${unharvested} session ${unharvested === 1 ? "summary" : "summaries"} in shared collections ${unharvested === 1 ? "is" : "are"} not harvested yet: ${unharvested === 1 ? "its" : "their"} facts would not reach the new remote. Harvest them first with \`yapa memory harvest-summaries\` (--save FILE to review, then --apply --from FILE; or --apply), or pass --allow-unharvested.`);
+        this.unharvested = unharvested;
+        this.name = "RepushRefusedError";
+      }
+      unharvested;
+      code = "summaries_not_harvested";
+    };
+    LOCAL_SYNC_STATE = ["related_ids", "sync_rejected", "sync_rejected_fp", "sync_rejected_message"];
+    MAX_PUSH_ROUNDS = 50;
+    mine = isOwnDoc;
+  }
+});
+
 // packages/core/src/training/fireworks.ts
 import { spawn as spawn2 } from "child_process";
 function tryJsonParse(raw) {
@@ -11079,7 +12053,7 @@ RULES
 });
 
 // packages/core/src/training/index.ts
-import { createHash as createHash6 } from "crypto";
+import { createHash as createHash7 } from "crypto";
 import { existsSync as existsSync4, mkdirSync as mkdirSync11, readFileSync as readFileSync15, writeFileSync as writeFileSync8 } from "fs";
 import { join as join13 } from "path";
 function getBackend() {
@@ -11096,7 +12070,7 @@ function previewDir() {
   return dir;
 }
 function sha256(content) {
-  return createHash6("sha256").update(content, "utf-8").digest("hex");
+  return createHash7("sha256").update(content, "utf-8").digest("hex");
 }
 async function trainingDatasetPreview(manifestVersion) {
   const manifestName = `v${manifestVersion}.jsonl`;
@@ -11984,12 +12958,18 @@ __export(src_exports, {
   DISPOSITIONS: () => DISPOSITIONS,
   EXTRACTOR_PROMPT_VERSION: () => EXTRACTOR_PROMPT_VERSION,
   EXTRACTOR_SYSTEM_PROMPT: () => EXTRACTOR_SYSTEM_PROMPT,
+  ExtractorParseError: () => ExtractorParseError,
   FOLLOW_THROUGH_MAX_DISTANCE: () => FOLLOW_THROUGH_MAX_DISTANCE,
   FOLLOW_THROUGH_PROMPT_VERSION: () => FOLLOW_THROUGH_PROMPT_VERSION,
   FOLLOW_THROUGH_SYSTEM_PROMPT: () => FOLLOW_THROUGH_SYSTEM_PROMPT,
   FireworksBackend: () => FireworksBackend,
+  HARVEST_DEVICE_KEY: () => HARVEST_DEVICE_KEY,
   HEARTBEAT_MAX_INTERVAL_S: () => HEARTBEAT_MAX_INTERVAL_S,
+  HELD_REASON_KEY: () => HELD_REASON_KEY,
+  HELD_SINCE_KEY: () => HELD_SINCE_KEY,
+  HOLD_LIMIT_DAYS: () => HOLD_LIMIT_DAYS,
   HOOK_CHILD_ENV: () => HOOK_CHILD_ENV,
+  HOOK_GRACE_SECONDS: () => HOOK_GRACE_SECONDS,
   HttpBackend: () => HttpBackend,
   IdTokenProvider: () => IdTokenProvider,
   JANITOR_JOB: () => JANITOR_JOB,
@@ -12010,12 +12990,23 @@ __export(src_exports, {
   RESOLVER_SYSTEM_PROMPT: () => RESOLVER_SYSTEM_PROMPT,
   RecordsElsewhereError: () => RecordsElsewhereError,
   RecurrenceError: () => RecurrenceError,
+  RepushRefusedError: () => RepushRefusedError,
   SALIENCE_BOOST_ON_ACCESS: () => SALIENCE_BOOST_ON_ACCESS,
   SALIENCE_FLOOR: () => SALIENCE_FLOOR,
   SALIENCE_MAX: () => SALIENCE_MAX,
   SALIENCE_START: () => SALIENCE_START,
+  SEEN_ON_REMOTE_KEY: () => SEEN_ON_REMOTE_KEY,
   SERIES_PARAMS: () => SERIES_PARAMS,
   SESSION_ID: () => SESSION_ID,
+  SUMMARY_EXTRACTOR_PROMPT_VERSION: () => SUMMARY_EXTRACTOR_PROMPT_VERSION,
+  SUMMARY_EXTRACTOR_SYSTEM_PROMPT: () => SUMMARY_EXTRACTOR_SYSTEM_PROMPT,
+  SUMMARY_FALLBACK_MAX_TOKENS: () => SUMMARY_FALLBACK_MAX_TOKENS,
+  SUMMARY_HARVEST_BUDGET_MS: () => SUMMARY_HARVEST_BUDGET_MS,
+  SUMMARY_HARVEST_INTERVAL_MS: () => SUMMARY_HARVEST_INTERVAL_MS,
+  SUMMARY_HARVEST_JOB: () => SUMMARY_HARVEST_JOB,
+  SUMMARY_HEADER: () => SUMMARY_HEADER,
+  SUMMARY_MAX_CANDIDATES: () => SUMMARY_MAX_CANDIDATES,
+  SUMMARY_MAX_TOKENS: () => SUMMARY_MAX_TOKENS,
   SWEEP_PROMPT_VERSION: () => SWEEP_PROMPT_VERSION,
   SWEEP_SYSTEM_PROMPT: () => SWEEP_SYSTEM_PROMPT,
   SYNTHESIS_PROMPT_VERSION: () => SYNTHESIS_PROMPT_VERSION,
@@ -12029,6 +13020,7 @@ __export(src_exports, {
   TaskIdTakenError: () => TaskIdTakenError,
   TypedMemoryError: () => TypedMemoryError,
   UPDATE_CHECK_INTERVAL_MS: () => UPDATE_CHECK_INTERVAL_MS,
+  UnharvestedSummaryError: () => UnharvestedSummaryError,
   UnsupportedByRemoteError: () => UnsupportedByRemoteError,
   VERIFY_JUDGE_SYSTEM_PROMPT: () => VERIFY_JUDGE_SYSTEM_PROMPT,
   adapterDemote: () => adapterDemote,
@@ -12047,6 +13039,7 @@ __export(src_exports, {
   applyCaptureEvent: () => applyCaptureEvent,
   applyCompaction: () => applyCompaction,
   applyDecay: () => applyDecay,
+  applyHarvestPlan: () => applyHarvestPlan,
   applyServerUsername: () => applyServerUsername,
   applySweep: () => applySweep,
   artifactDir: () => artifactDir,
@@ -12054,6 +13047,8 @@ __export(src_exports, {
   assertMayCreateCollection: () => assertMayCreateCollection,
   assertMayType: () => assertMayType,
   assertWritable: () => assertWritable,
+  awaitingIds: () => awaitingIds,
+  awaitsHarvest: () => awaitsHarvest,
   bucketRouteNow: () => bucketRouteNow,
   bucketRoutePreview: () => bucketRoutePreview,
   bucketStatus: () => bucketStatus,
@@ -12062,7 +13057,9 @@ __export(src_exports, {
   buildExtractorUserPrompt: () => buildExtractorUserPrompt,
   buildFollowThroughPrompt: () => buildFollowThroughPrompt,
   buildResolverUserPrompt: () => buildResolverUserPrompt,
+  buildSummaryExtractorUserPrompt: () => buildSummaryExtractorUserPrompt,
   callCurationLLM: () => callCurationLLM,
+  candidateStoreOptions: () => candidateStoreOptions,
   captureDownLine: () => captureDownLine,
   captureFailing: () => captureFailing,
   captureHealthFile: () => captureHealthFile,
@@ -12115,6 +13112,8 @@ __export(src_exports, {
   dayKey: () => dayKey,
   dayRuns: () => dayRuns,
   decayFactor: () => decayFactor,
+  decideCandidate: () => decideCandidate,
+  dedupePlan: () => dedupePlan,
   defaultInferenceCaller: () => defaultInferenceCaller,
   deleteCollection: () => deleteCollection2,
   deleteDocument: () => deleteDocument2,
@@ -12133,9 +13132,11 @@ __export(src_exports, {
   emptyPullStats: () => emptyPullStats,
   emptyPushStats: () => emptyPushStats,
   ensureArtifactDir: () => ensureArtifactDir,
+  entryKey: () => entryKey,
   evalCompare: () => evalCompare,
   evalRun: () => evalRun,
   extractMemories: () => extractMemories,
+  extractSummaryMemories: () => extractSummaryMemories,
   fenceWaiting: () => fenceWaiting,
   findAndDeleteDocument: () => findAndDeleteDocument2,
   findConflicts: () => findConflicts,
@@ -12183,9 +13184,23 @@ __export(src_exports, {
   getSynthesisModel: () => getSynthesisModel,
   getTask: () => getTask,
   getUnfollowedCollections: () => getUnfollowedCollections,
+  groupAwaiting: () => groupAwaiting,
+  harvestBacklog: () => harvestBacklog,
+  harvestBacklogLine: () => harvestBacklogLine,
+  harvestIsMine: () => harvestIsMine,
+  harvestKeptLines: () => harvestKeptLines,
+  harvestRetryDue: () => harvestRetryDue,
+  harvestReviewLine: () => harvestReviewLine,
+  harvestState: () => harvestState,
+  harvestSummary: () => harvestSummary,
+  harvestableHere: () => harvestableHere,
+  harvestsAutomatically: () => harvestsAutomatically,
   hasPendingSync: () => hasPendingSync,
   healthStatusFor: () => healthStatusFor,
   heartbeatIfDue: () => heartbeatIfDue,
+  heldDocsLine: () => heldDocsLine,
+  heldForRepush: () => heldForRepush,
+  heldIds: () => heldIds,
   heldKeys: () => heldKeys,
   hiddenUpcomingLine: () => hiddenUpcomingLine,
   importLegacyScope: () => importLegacyScope,
@@ -12197,7 +13212,9 @@ __export(src_exports, {
   isMemoryKind: () => isMemoryKind,
   isOpenTyped: () => isOpenTyped,
   isOwnAuthor: () => isOwnAuthor,
+  isOwnDoc: () => isOwnDoc,
   isPinned: () => isPinned,
+  isPurgedUpstream: () => isPurgedUpstream,
   isPushable: () => isPushable,
   isReadOnlyDoc: () => isReadOnlyDoc,
   isRecurrencePattern: () => isRecurrencePattern,
@@ -12228,6 +13245,7 @@ __export(src_exports, {
   listCollections: () => listCollections2,
   listCollectionsWithCounts: () => listCollectionsWithCounts,
   listDeletedUpstream: () => listDeletedUpstream,
+  listHeldDocs: () => listHeldDocs,
   listMemories: () => listMemories,
   listRejectedDocs: () => listRejectedDocs,
   listSessionDrafts: () => listSessionDrafts,
@@ -12242,6 +13260,7 @@ __export(src_exports, {
   lockFileFor: () => lockFileFor,
   looksPrivateButShared: () => looksPrivateButShared,
   markDecayRun: () => markDecayRun,
+  markHarvest: () => markHarvest,
   markUpdateNotified: () => markUpdateNotified,
   matchCollectionMap: () => matchCollectionMap,
   mayCreateSharedFrom: () => mayCreateSharedFrom,
@@ -12256,6 +13275,8 @@ __export(src_exports, {
   nextRecurrenceDue: () => nextRecurrenceDue,
   nextTasks: () => nextTasks,
   nextVersion: () => nextVersion,
+  normalizeAllSummaries: () => normalizeAllSummaries,
+  normalizeSummaries: () => normalizeSummaries,
   normalizeTyped: () => normalizeTyped,
   normalizedSalience: () => normalizedSalience,
   noteInstalledVersion: () => noteInstalledVersion,
@@ -12295,6 +13316,7 @@ __export(src_exports, {
   pullFromRemote: () => pullFromRemote,
   purgeDocuments: () => purgeDocuments,
   pushDocsNow: () => pushDocsNow,
+  pushMark: () => pushMark,
   pushNow: () => pushNow,
   pushToRemote: () => pushToRemote,
   putExternal: () => putExternal,
@@ -12314,6 +13336,7 @@ __export(src_exports, {
   readLastWrite: () => readLastWrite,
   readManifestSource: () => readManifestSource,
   readScopeSettings: () => readScopeSettings,
+  readSummaryHarvestRecord: () => readSummaryHarvestRecord,
   readSyncHealth: () => readSyncHealth,
   readUpdateState: () => readUpdateState,
   recallMemory: () => recallMemory,
@@ -12336,6 +13359,8 @@ __export(src_exports, {
   recurrenceSentence: () => recurrenceSentence,
   recurrenceSlot: () => recurrenceSlot,
   redirectNote: () => redirectNote,
+  refreshFileLock: () => refreshFileLock,
+  refreshJobLock: () => refreshJobLock,
   refreshSyncHealthNames: () => refreshSyncHealthNames,
   rejoinCollection: () => rejoinCollection,
   rekeyTask: () => rekeyTask,
@@ -12347,6 +13372,7 @@ __export(src_exports, {
   removeReport: () => removeReport,
   removeSessionRecord: () => removeSessionRecord,
   removeSyncSubscriptions: () => removeSyncSubscriptions,
+  repush: () => repush,
   requestDecision: () => requestDecision,
   requireCoordination: () => requireCoordination,
   requireSyncBackend: () => requireSyncBackend,
@@ -12366,11 +13392,13 @@ __export(src_exports, {
   runDecaySweep: () => runDecaySweep,
   runJanitorIfDue: () => runJanitorIfDue,
   runScopeAction: () => runScopeAction,
+  runSummaryHarvestIfDue: () => runSummaryHarvestIfDue,
   scheduleSyncSoon: () => scheduleSyncSoon,
   scopeFileVersion: () => scopeFileVersion,
   scopeNotes: () => scopeNotes,
   scopePath: () => scopePath,
   searchTasks: () => searchTasks,
+  seenOn: () => seenOn,
   seriesChanged: () => seriesChanged,
   seriesInfo: () => seriesInfo,
   seriesZone: () => seriesZone,
@@ -12392,6 +13420,7 @@ __export(src_exports, {
   shownKey: () => shownKey,
   splitManifest: () => splitManifest,
   splitShown: () => splitShown,
+  splitSummaryWindows: () => splitSummaryWindows,
   staleFindings: () => staleFindings,
   startCuration: () => startCuration,
   startSync: () => startSync,
@@ -12404,6 +13433,7 @@ __export(src_exports, {
   storedOpensAt: () => storedOpensAt,
   storedZone: () => storedZone,
   suggestCompaction: () => suggestCompaction,
+  summariesAwaitingHarvest: () => summariesAwaitingHarvest,
   summarizeCapture: () => summarizeCapture,
   sweepDeletedUpstream: () => sweepDeletedUpstream,
   sweepExpiredMemories: () => sweepExpiredMemories,
@@ -12459,6 +13489,7 @@ __export(src_exports, {
   withDocLock: () => withDocLock,
   withFileLock: () => withFileLock,
   withFileLockSync: () => withFileLockSync,
+  withoutSessionSummaries: () => withoutSessionSummaries,
   writeArtifact: () => writeArtifact,
   writeJson: () => writeJson,
   writeJsonAtomic: () => writeJsonAtomic,
@@ -12485,6 +13516,8 @@ var init_src = __esm({
     init_compact();
     init_journal();
     init_filters();
+    init_summaries();
+    init_repush_hold();
     init_create();
     init_list2();
     init_update();
@@ -12504,6 +13537,9 @@ var init_src = __esm({
     init_janitor_schedule();
     init_jobs();
     init_capture();
+    init_candidates();
+    init_harvest();
+    init_harvest_schedule();
     init_provider();
     init_prompts();
     init_buckets();
@@ -12522,6 +13558,7 @@ var init_src = __esm({
     init_pull();
     init_syncable();
     init_push();
+    init_repush();
     init_deletes();
     init_sentinel();
     init_health();
@@ -12540,6 +13577,7 @@ var init_src = __esm({
     init_kinds();
     init_sweep();
     init_summary_retention();
+    init_summary_state();
     init_expiry();
     init_owners();
     init_known_users();
@@ -12902,8 +13940,8 @@ function setRemovedMarker(dir, removed) {
   } catch {
   }
 }
-function argValue(args, flag4) {
-  const i = args.indexOf(flag4);
+function argValue(args, flag5) {
+  const i = args.indexOf(flag5);
   return i >= 0 ? args[i + 1] : void 0;
 }
 async function readStdin() {
@@ -12964,7 +14002,7 @@ var SCRIPT_VERSION, SEMVER2, DEFAULT_INTERVAL_MS, STALE_INTERVALS, WRAP_TIMEOUT_
 var init_statusline = __esm({
   "packages/mcp/src/cli/statusline.ts"() {
     "use strict";
-    SCRIPT_VERSION = true ? "1.20.0" : void 0;
+    SCRIPT_VERSION = true ? "1.21.0" : void 0;
     SEMVER2 = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
     DEFAULT_INTERVAL_MS = 3e5;
     STALE_INTERVALS = 3;
@@ -12993,7 +14031,7 @@ var YAPA_VERSION;
 var init_version = __esm({
   "packages/mcp/src/version.ts"() {
     "use strict";
-    YAPA_VERSION = true ? "1.20.0" : fromPackage();
+    YAPA_VERSION = true ? "1.21.0" : fromPackage();
   }
 });
 
@@ -13004,6 +14042,7 @@ __export(hooks_exports, {
   bundledStatusLineScript: () => bundledStatusLineScript,
   fitContext: () => fitContext,
   freshenFromRemote: () => freshenFromRemote,
+  harvestPendingLine: () => harvestPendingLine,
   postCompact: () => postCompact,
   prepareStatusLine: () => prepareStatusLine,
   presenceLines: () => presenceLines,
@@ -13084,6 +14123,14 @@ async function freshenFromRemote(collection, opts = {}) {
 `);
     return 0;
   }
+}
+async function harvestPendingLine(now = Math.floor(Date.now() / 1e3)) {
+  const b = await withTimeout(harvestBacklog().catch(() => void 0), HARVEST_BACKLOG_BUDGET_MS);
+  if (!b) return void 0;
+  const review = harvestReviewLine(b);
+  if (review) return `_${review}. Until then they are kept as they are._`;
+  if (!b.count || !b.oldest || now - b.oldest < 86400) return void 0;
+  return `_${harvestBacklogLine(b, now)}: \`yapa memory harvest-summaries --apply\` harvests them now; \`yapa capture status\` has more._`;
 }
 function syncDownLine(health = readSyncHealth()) {
   if (!health || !isSyncConfigured(getConfig())) return void 0;
@@ -13242,10 +14289,10 @@ async function keepLeasesAlive(input2) {
 }
 function presenceLines(leases, now, mySessions, me) {
   if (!leases.length) return [];
-  const mine = new Set(mySessions.filter(Boolean));
+  const mine2 = new Set(mySessions.filter(Boolean));
   const out = ["", "## Work in progress (leases)"];
   for (const l of leases.slice(0, 10)) {
-    const who2 = l.holder.user === me ? mine.has(l.holder.session) ? "you (this session)" : `you (another session, ${l.holder.session})` : l.holder.user;
+    const who2 = l.holder.user === me ? mine2.has(l.holder.session) ? "you (this session)" : `you (another session, ${l.holder.session})` : l.holder.user;
     const title = l.title ? ` ${l.title}` : "";
     out.push(`- **${l.key}**${title}: ${who2}, for ${relTime(Math.max(0, now - l.acquired_at))}, expires in ${relTime(Math.max(0, l.expires_at - now))}`);
   }
@@ -13283,12 +14330,12 @@ async function waitingLines(user, budgetMs = 2e3, collection = "global") {
     if (!all) return [];
     const { waiting: w, hidden } = fenceWaiting(all, collection);
     const items = [...w.decisions, ...w.questions, ...w.actions, ...w.blocked];
-    const mine = items.filter((i) => includesUser(i.for, user));
+    const mine2 = items.filter((i) => includesUser(i.for, user));
     const anyone = items.filter((i) => i.for.length === 0).length;
-    if (!mine.length && !anyone && !hidden) return [];
+    if (!mine2.length && !anyone && !hidden) return [];
     const out = ["", "## Waiting on you"];
-    for (const i of mine.slice(0, 8)) out.push(waitingLine(i, { collection: true }));
-    if (mine.length > 8) out.push(`- _\u2026${mine.length - 8} more (call \`waiting\`)_`);
+    for (const i of mine2.slice(0, 8)) out.push(waitingLine(i, { collection: true }));
+    if (mine2.length > 8) out.push(`- _\u2026${mine2.length - 8} more (call \`waiting\`)_`);
     if (anyone) out.push(`- _${anyone} item(s) wait on anyone with the role (call \`waiting\`)_`);
     if (hidden) out.push(`- _${hidden} more in private collections, not listed in this shared scope (call \`waiting\` to see them)_`);
     out.push("Tell the user about these when relevant; record a choice with `memory_update` (status accepted), never only in chat.");
@@ -13317,8 +14364,8 @@ function fitContext(sections, max) {
   if (text.length <= max) return text;
   const note = "\n_(YAPA context cut to fit; call `task_list`, `waiting` or `memory_list` for the rest.)_";
   if (max < note.length) return text.slice(0, Math.max(0, max));
-  const cut = text.lastIndexOf("\n", max - note.length);
-  return text.slice(0, cut > 0 ? cut : max - note.length) + note;
+  const cut2 = text.lastIndexOf("\n", max - note.length);
+  return text.slice(0, cut2 > 0 ? cut2 : max - note.length) + note;
 }
 async function sessionStart(input2) {
   noteSessionStarting(input2.session_id);
@@ -13334,6 +14381,8 @@ async function sessionStart(input2) {
   if (down) head.push(down);
   const captureDown = captureDownLine();
   if (captureDown) head.push(captureDown);
+  const harvest = await harvestPendingLine();
+  if (harvest) head.push(harvest);
   const hint = prepareStatusLine();
   if (hint) head.push(hint);
   const update = updateLine();
@@ -13382,7 +14431,7 @@ async function sessionStart(input2) {
     sections.push({ lines: held2.lines, shrink: [["", "_Work is in progress in this collection: `lease` with action `list` shows who holds what._"]], priority: 4 });
   }
   try {
-    const memories = (await listMemories({ collection, limit: 25 })).filter((r) => !isSessionSummary(r.metadata)).slice(0, 5);
+    const memories = (await listMemories({ collection, limit: 25 })).filter((r) => !isSessionSummary(r.metadata, r.content)).slice(0, 5);
     if (memories.length) {
       const list3 = (n, chars) => ["", "## Top memories (by salience)", ...memories.slice(0, n).map((r) => `- **${r.id}** (salience ${r.metadata.salience?.toFixed(2) ?? "?"}${attribution(r.metadata)}): ${clip(r.content, chars)}`)];
       sections.push({ lines: list3(5, 200), shrink: [list3(3, 120), []], priority: 2 });
@@ -13510,9 +14559,12 @@ async function postCompact(input2) {
   emit({});
   clearRecalled(input2.session_id);
   const summary = (input2.compact_summary ?? "").trim();
-  if (!getConfig().CAPTURE_COMPACTION || !summary) return;
+  const config = getConfig();
+  if (!config.CAPTURE_COMPACTION || !summary) return;
+  let collection;
+  let ids;
   try {
-    const { collection } = await detectCollection(input2.cwd);
+    collection = (await detectCollection(input2.cwd)).collection;
     const written = await storeMemory(`# Conversation compaction summary
 
 ${summary}`, {
@@ -13520,14 +14572,29 @@ ${summary}`, {
       tags: ["compaction", "journal"],
       salience: 1.5,
       sector: "episodic",
-      metadata: { source: "compaction", session_id: input2.session_id, trigger: input2.trigger }
+      metadata: { source: "compaction", session_id: input2.session_id, trigger: input2.trigger, harvest: "pending", harvest_attempts: 0, [HARVEST_DEVICE_KEY]: getDeviceId() }
     });
+    ids = written.ids;
     recordCapture({ kind: "compaction" });
     await pushWritten(collection, written.ids);
   } catch (e) {
     if (e instanceof CollectionLeftError) return;
     recordCapture({ kind: "compaction", error: e });
     process.stderr.write(`[yapa-hook] compaction capture failed (non-fatal): ${e}
+`);
+    return;
+  }
+  if (!config.SUMMARY_HARVEST_ENABLED || !ids.length) return;
+  try {
+    useSubscriptionModelIfNoKey();
+    const r = await withTimeout(harvestSummary(collection, ids[0]), SUMMARY_HARVEST_BUDGET_MS);
+    if (!r) {
+      process.stderr.write("[yapa-hook] summary harvest ran out of time: left pending for the background job\n");
+      return;
+    }
+    if (r.written.length) await pushWritten(collection, [...new Set(r.written.map((w) => w.id))]);
+  } catch (e) {
+    process.stderr.write(`[yapa-hook] summary harvest failed (non-fatal, retried later): ${e}
 `);
   }
 }
@@ -13544,7 +14611,7 @@ async function sessionEnd(input2) {
 function reloadConfig() {
   setConfig(createConfig(process.env));
 }
-var HOOK_PULL_OVERLAP_SECONDS, STALE_JOURNAL_BUDGET_MS, LEASE_LIST_BUDGET_MS, HEARTBEAT_BUDGET_MS, HOOK_PUSH_TIMEOUT_MS, HEALTH_FRESH_MS, RECALLED_MAX_AGE_MS, relTime, clip;
+var HOOK_PULL_OVERLAP_SECONDS, STALE_JOURNAL_BUDGET_MS, LEASE_LIST_BUDGET_MS, HEARTBEAT_BUDGET_MS, HARVEST_BACKLOG_BUDGET_MS, HOOK_PUSH_TIMEOUT_MS, HEALTH_FRESH_MS, RECALLED_MAX_AGE_MS, relTime, clip;
 var init_hooks = __esm({
   "packages/mcp/src/cli/hooks.ts"() {
     "use strict";
@@ -13555,6 +14622,7 @@ var init_hooks = __esm({
     STALE_JOURNAL_BUDGET_MS = 2e3;
     LEASE_LIST_BUDGET_MS = 1500;
     HEARTBEAT_BUDGET_MS = 1500;
+    HARVEST_BACKLOG_BUDGET_MS = 1500;
     HOOK_PUSH_TIMEOUT_MS = 5e3;
     HEALTH_FRESH_MS = 10 * 6e4;
     RECALLED_MAX_AGE_MS = 7 * 864e5;
@@ -13635,7 +14703,8 @@ var init_install_hooks = __esm({
       { event: "UserPromptSubmit", sub: "user-prompt-submit", timeout: 15 },
       // Response capture calls an aux LLM; never make the user wait on it.
       { event: "Stop", sub: "stop", async: true },
-      { event: "PostCompact", sub: "post-compact", async: true },
+      // Also harvests the summary's facts (core SUMMARY_HARVEST_BUDGET_MS).
+      { event: "PostCompact", sub: "post-compact", async: true, timeout: 300 },
       { event: "SessionEnd", sub: "session-end" }
     ];
     MARKER = "yapa";
@@ -14041,6 +15110,14 @@ function flags(args, name) {
   });
   return out;
 }
+function harvestLine(r) {
+  const head = `${r.summary_id} [${r.collection}] ${r.state}: ${r.windows} window(s), ${r.candidates} candidate(s)`;
+  if (r.plan) {
+    const by = (a) => r.plan.filter((e) => e.decision.action === a).length;
+    return `${head}, ${by("add")} to add, ${by("supersede")} to supersede, ${by("skip")} already known${r.error ? `; failed: ${r.error}` : ""}`;
+  }
+  return `${head}, ${r.stored} stored (${r.superseded} superseding), ${r.skipped} already known${r.error ? `; failed: ${r.error}` : ""}`;
+}
 function positional(args) {
   return args.find((a, i) => !a.startsWith("--") && !(i > 0 && VALUE_FLAGS.has(args[i - 1])));
 }
@@ -14171,10 +15248,86 @@ async function runMemory(sub, args) {
           text: [`${n} memor${n === 1 ? "y" : "ies"} ${apply ? "archived" : "would be archived"}`, ...lines].join("\n")
         };
       }
+      case "harvest-summaries": {
+        const collection = flag2(args, "--collection");
+        const apply = args.includes("--apply");
+        const from = flag2(args, "--from");
+        const save2 = flag2(args, "--save");
+        const limitArg = flag2(args, "--limit");
+        const limit = limitArg === void 0 ? void 0 : Number(limitArg);
+        if (limit !== void 0 && (!Number.isInteger(limit) || limit < 1)) throw new UsageError2("--limit must be a positive integer");
+        if (apply && args.includes("--dry-run")) throw new UsageError2("--dry-run and --apply exclude each other");
+        if (from && !apply) throw new UsageError2("--from applies a saved dry run: add --apply");
+        if (save2 && apply) throw new UsageError2("--save keeps a dry run: drop --apply");
+        let release;
+        if (apply) {
+          release = tryAcquireJob(SUMMARY_HARVEST_JOB, 2 * 36e5);
+          if (!release) return { exit: 3, json: { ok: false, refused: true, code: "harvest_running", error: "another session is harvesting summaries now" }, text: "yapa memory harvest-summaries: another session is harvesting summaries now; try again in a few minutes" };
+        }
+        try {
+          if (from) {
+            let plan2;
+            try {
+              plan2 = JSON.parse(readFileSync24(from, "utf8"));
+            } catch (e) {
+              throw new UsageError2(`cannot read ${from}: ${e instanceof Error ? e.message : e}`);
+            }
+            if (!Array.isArray(plan2?.summaries) || !Array.isArray(plan2?.candidates)) throw new UsageError2(`${from} is not a saved harvest dry run`);
+            if (collection) plan2 = { ...plan2, summaries: plan2.summaries.filter((x) => x.collection === collection), candidates: plan2.candidates.filter((x) => x.collection === collection) };
+            const r = await applyHarvestPlan(plan2, {}, { onSummary: () => refreshJobLock(SUMMARY_HARVEST_JOB) });
+            for (const c of new Set(r.written.map((w) => w.collection))) recordLastWrite(c);
+            const lines = [
+              `${r.done.length} summar${r.done.length === 1 ? "y" : "ies"} marked harvested, ${r.stored} memor${r.stored === 1 ? "y" : "ies"} stored (${r.superseded} superseding)${r.duplicates ? `, ${r.duplicates} already known` : ""}`,
+              ...r.skipped.map((x) => `- ${x.id} not applied: ${x.reason}`),
+              ...r.errors.map((e) => `- failed: ${e}`)
+            ];
+            return { exit: r.errors.length && !r.done.length ? 1 : 0, json: { ok: true, applied: true, ...r }, text: lines.join("\n") };
+          }
+          const nowS = Math.floor(Date.now() / 1e3);
+          const fresh = (g) => g.state === "pending" && !g.attempts && g.attempted_at === void 0 && nowS - g.created_at < HOOK_GRACE_SECONDS;
+          const ids = csv(flag2(args, "--ids"));
+          const all = await summariesAwaitingHarvest({ collection });
+          const groups = (ids ? all.filter((g) => ids.includes(g.id) || g.docs.some((x) => ids.includes(x.id))) : all.filter(harvestableHere)).filter((g) => !apply || args.includes("--force") || ids || !fresh(g)).slice(0, limit);
+          const kept = ids ? [] : harvestKeptLines(await harvestBacklog({ collection }));
+          if (groups.length) useSubscriptionModelIfNoKey();
+          const results = [];
+          for (const g of groups) {
+            if (apply) refreshJobLock(SUMMARY_HARVEST_JOB);
+            results.push(await harvestSummary(g.collection, g.id, { dryRun: !apply }));
+          }
+          const written = results.flatMap((r) => r.written);
+          for (const c of new Set(written.map((w) => w.collection))) recordLastWrite(c);
+          const plan = {
+            version: 1,
+            created_at: Math.floor(Date.now() / 1e3),
+            summaries: results.map((r) => ({ collection: r.collection, id: r.summary_id, windows: r.windows, ...r.error ? { error: r.error } : {} })),
+            // The same fact from several summaries is listed (and stored) once.
+            candidates: dedupePlan(results.flatMap((r) => r.plan ?? []))
+          };
+          if (!apply && save2) writeFileSync13(save2, JSON.stringify(plan, null, 2));
+          const done = results.filter((r) => r.state === "done").length;
+          const head = apply ? `${done} of ${results.length} session summar${results.length === 1 ? "y" : "ies"} harvested, ${results.reduce((n, r) => n + r.stored, 0)} memories stored` : `${results.length} session summar${results.length === 1 ? "y" : "ies"} not harvested yet, ${plan.candidates.length} candidate(s) (dry run${save2 ? `, saved to ${save2}; review it, then --apply --from ${save2}` : ": --save FILE to review, or --apply"})`;
+          const failed = results.filter((r) => r.error).length;
+          return {
+            exit: failed && failed === results.length ? 1 : 0,
+            json: { ok: true, applied: apply, ...apply ? { results: results.map(({ plan: _p, ...r }) => r) } : plan },
+            text: [head, ...results.map((r) => `- ${harvestLine(r)}`), ...kept].join("\n")
+          };
+        } finally {
+          release?.();
+        }
+      }
+      case "forget": {
+        const id = positional(args);
+        if (!id) throw new UsageError2("memory id required");
+        const collection = await forgetMemory(id, { force: args.includes("--force") });
+        recordLastWrite(collection);
+        return { exit: 0, json: { ok: true, id, collection }, text: `deleted ${id} from ${collection}` };
+      }
       case "sweep-findings": {
         const collection = flag2(args, "--collection");
         if (!collection) throw new UsageError2("--collection is required");
-        const num2 = (name) => {
+        const num3 = (name) => {
           const v = flag2(args, name);
           if (v === void 0) return void 0;
           const n = Number(v);
@@ -14202,7 +15355,7 @@ async function runMemory(sub, args) {
           r = { collection, considered: items.length, items, applied: true };
         } else {
           useSubscriptionModelIfNoKey();
-          r = await sweepFindings({ collection, apply, allOwners, limit: num2("--limit"), minAgeDays: num2("--min-age-days") });
+          r = await sweepFindings({ collection, apply, allOwners, limit: num3("--limit"), minAgeDays: num3("--min-age-days") });
           if (save2) writeFileSync13(save2, JSON.stringify(r, null, 2));
         }
         if (r.applied) recordLastWrite(collection);
@@ -14248,6 +15401,7 @@ function fail(what, e) {
   const code = e instanceof MemoryNotFoundError ? "not_found" : e instanceof SharedCollectionNotAllowedError ? e.code : void 0;
   if (e instanceof RecordsElsewhereError) return { exit: 3, json: { ok: false, refused: true, error: message2, code: e.code }, text: `${what}: ${message2}` };
   if (e instanceof SharedCollectionNotAllowedError) return { exit: 3, json: { ok: false, refused: true, error: message2, code }, text: `${what}: ${message2}` };
+  if (e instanceof UnharvestedSummaryError) return { exit: 3, json: { ok: false, refused: true, error: message2, code: e.code }, text: `${what}: ${message2}` };
   return { exit: usage2 ? 2 : 1, json: { ok: false, error: message2, ...code ? { code } : {} }, text: `${what}: ${message2}` };
 }
 var MEMORY_USAGE, UsageError2, csv, VALUE_FLAGS;
@@ -14255,7 +15409,7 @@ var init_memory = __esm({
   "packages/mcp/src/cli/memory.ts"() {
     "use strict";
     init_src();
-    MEMORY_USAGE = "Usage: yapa memory list   [--collection C] [--kind K] [--status S] [--owner U] [--tag a,b] [--include-archived] [--limit N]\n       yapa memory put    --collection C --ref R [typed fields] (--content TEXT | --stdin-json)\n       yapa memory update ID [--collection C] [typed fields] [--note TEXT] [--salience N] [--pin | --unpin] [--restore] [--stdin-json]\n       yapa memory sweep-findings --collection C [--save FILE] [--apply [--from FILE [--ids a,b]]] [--limit N] [--min-age-days N] [--all-owners]\n       yapa memory untype --collection C [--dry-run]\n       yapa memory expire [--collection C] [--apply]\n       yapa waiting       [--collection C] [--for U | --everyone]\nTyped fields: --kind finding|decision|limitation|question|idea --status S --owner U --task-ids a,b\n  --option TEXT (repeat) --recommendation TEXT --disposition D --disposition-ids a,b --disposition-reason TEXT\n  --exit-criteria TEXT --tags a,b. --stdin-json reads the same fields (and content, note) as one JSON object.\nsweep-findings asks the curation model which of your open findings older than --min-age-days (default 2) are\n  only progress notes or superseded by a newer note, and lists them (--save FILE keeps the list). --apply --from FILE\n  resolves exactly the saved list as no-action (--ids: some of it); --apply alone judges and resolves in one step.\nuntype turns your typed memories without an external ref (--ref) into notes, in a collection marked as keeping its\n  records elsewhere (yapa scope records-elsewhere add C): copies made before it was marked. --dry-run lists them.\nexpire lists your ordinary notes the daily sweep archives for age: not recalled or changed for YAPA_MEMORY_EXPIRY_DAYS\n  (default 180) and below salience YAPA_MEMORY_EXPIRY_MAX_SALIENCE (0.2). --apply archives them now.\nPrints one JSON object (--text: a short summary). Exit: 0 done, 2 bad arguments, 1 other error.\n";
+    MEMORY_USAGE = "Usage: yapa memory list   [--collection C] [--kind K] [--status S] [--owner U] [--tag a,b] [--include-archived] [--limit N]\n       yapa memory put    --collection C --ref R [typed fields] (--content TEXT | --stdin-json)\n       yapa memory update ID [--collection C] [typed fields] [--note TEXT] [--salience N] [--pin | --unpin] [--restore] [--stdin-json]\n       yapa memory sweep-findings --collection C [--save FILE] [--apply [--from FILE [--ids a,b]]] [--limit N] [--min-age-days N] [--all-owners]\n       yapa memory untype --collection C [--dry-run]\n       yapa memory expire [--collection C] [--apply]\n       yapa memory harvest-summaries [--collection C] [--ids a,b] [--limit N] [--dry-run [--save FILE] | --apply [--from FILE] [--force]]\n       yapa memory forget ID [--force]\n       yapa waiting       [--collection C] [--for U | --everyone]\nTyped fields: --kind finding|decision|limitation|question|idea --status S --owner U --task-ids a,b\n  --option TEXT (repeat) --recommendation TEXT --disposition D --disposition-ids a,b --disposition-reason TEXT\n  --exit-criteria TEXT --tags a,b. --stdin-json reads the same fields (and content, note) as one JSON object.\nsweep-findings asks the curation model which of your open findings older than --min-age-days (default 2) are\n  only progress notes or superseded by a newer note, and lists them (--save FILE keeps the list). --apply --from FILE\n  resolves exactly the saved list as no-action (--ids: some of it); --apply alone judges and resolves in one step.\nuntype turns your typed memories without an external ref (--ref) into notes, in a collection marked as keeping its\n  records elsewhere (yapa scope records-elsewhere add C): copies made before it was marked. --dry-run lists them.\nexpire lists your ordinary notes the daily sweep archives for age: not recalled or changed for YAPA_MEMORY_EXPIRY_DAYS\n  (default 180) and below salience YAPA_MEMORY_EXPIRY_MAX_SALIENCE (0.2). --apply archives them now.\nharvest-summaries pulls the durable facts out of your session summaries not harvested yet (those from before\n  1.21 included, which wait for this review), oldest first (raw\n  summaries stay on this machine; the facts are stored as memories, which sync). Without --apply it is a dry run:\n  each candidate, what the resolver decided and the nearest memory (--save FILE keeps them for review). --apply\n  --from FILE writes only the entries left in the file, as edited, and marks its summaries harvested; --apply alone\n  harvests in one step, like the background job (a summary stored in the last 15 minutes is left to the hook unless\n  --force). --apply --from asks no model: the file decides. Applying twice never stores an entry twice. --ids picks\n  summaries by id, including one held for another machine or purged upstream (never harvested otherwise).\n  A summary purged upstream was usually purged for a secret: harvesting it can store that secret as a memory that\n  syncs. YAPA checks for none itself (the HTTP sync service refuses secrets; a direct Postgres remote does not):\n  read the dry run first.\nforget deletes a memory; a session summary not harvested yet needs --force.\nPrints one JSON object (--text: a short summary). Exit: 0 done, 2 bad arguments, 1 other error.\n";
     UsageError2 = class extends Error {
     };
     csv = (v) => v === void 0 ? void 0 : v.split(",").map((x) => x.trim()).filter(Boolean);
@@ -14298,7 +15452,7 @@ function when(ms, now) {
   const min = Math.round((now - ms) / 6e4);
   return min < 1 ? "just now" : min < 120 ? `${min} min ago` : `${Math.round(min / 60)} h ago`;
 }
-function runCapture2(sub, args, now = Date.now()) {
+function runCapture2(sub, args, now = Date.now(), backlog) {
   if (sub !== "status") return { exit: 2, json: { ok: false, error: CAPTURE_USAGE.trim() }, text: CAPTURE_USAGE.trim() };
   const i = args.indexOf("--days");
   const days = i >= 0 ? Number(args[i + 1]) : 7;
@@ -14311,9 +15465,23 @@ function runCapture2(sub, args, now = Date.now()) {
     `Last success: ${when(s.last_ok_at, now)}`,
     ...s.last_error ? [`Last error (${s.last_error.stage}, ${when(s.last_error.at, now)}): ${s.last_error.message}`] : [],
     ...s.failing ? ["Status: FAILING"] : [],
+    ...harvestLines(backlog, now),
     ...file ? [] : ["(no health file: SYNC_HEALTH_FILE is off)"]
   ];
-  return { exit: 0, json: { ok: true, file: file || null, ...s }, text: lines.join("\n") };
+  return { exit: 0, json: { ok: true, file: file || null, ...s, ...backlog ? { summaries_not_harvested: backlog.count, oldest_not_harvested: backlog.oldest ?? null, summaries_awaiting_review: backlog.review ?? 0 } : {} }, text: lines.join("\n") };
+}
+function harvestLines(backlog, now) {
+  const review = backlog && harvestReviewLine(backlog);
+  const line = backlog && harvestBacklogLine(backlog, Math.floor(now / 1e3));
+  const kept = backlog ? harvestKeptLines(backlog) : [];
+  if (!line) return [...review ? [review] : [], ...kept];
+  const job = readSummaryHarvestRecord();
+  return [
+    ...review ? [review] : [],
+    ...kept,
+    `${line}: \`yapa memory harvest-summaries --apply\` harvests them now`,
+    ...job?.result ? [`Last harvest job: ${when(job.finished_at, now)}, ${job.result.harvested} of ${job.result.attempted} harvested${job.result.errors[0] ? `, last error: ${job.result.errors[0].error}` : ""}`] : []
+  ];
 }
 var CAPTURE_USAGE;
 var init_capture2 = __esm({
@@ -14321,6 +15489,48 @@ var init_capture2 = __esm({
     "use strict";
     init_src();
     CAPTURE_USAGE = "Usage: yapa capture status [--days N] [--text]\n";
+  }
+});
+
+// packages/mcp/src/cli/sync.ts
+var sync_exports = {};
+__export(sync_exports, {
+  SYNC_USAGE: () => SYNC_USAGE,
+  runSyncCli: () => runSyncCli
+});
+function flag3(args, name) {
+  const i = args.indexOf(name);
+  return i >= 0 && i + 1 < args.length ? args[i + 1] : void 0;
+}
+function describe(r) {
+  const lines = r.collections.map((c) => `- ${c.collection}: ${c.docs} of yours${c.others ? `, ${c.others} of teammates' left out` : ""}${c.summaries ? `, ${c.summaries} raw summary chunk(s) left out` : ""}${c.unharvested ? `, ${c.unharvested} summar${c.unharvested === 1 ? "y" : "ies"} not harvested yet` : ""}`);
+  const total = r.collections.reduce((n, c) => n + c.docs, 0);
+  const head = r.dry_run ? `Dry run: ${total} doc(s) in ${r.collections.length} shared collection(s) would be pushed again${r.unharvested ? `; refused until ${r.unharvested} session summar${r.unharvested === 1 ? "y is" : "ies are"} harvested (or --allow-unharvested)` : ""}` : `Marked ${r.marked} doc(s) unsynced and reset the pull point. ${r.push ? formatSyncStats({ push: r.push, pull: emptyPullStats() }).split(" | ")[0] : ""}${r.remaining ? `; ${r.remaining} still to push (the next sync retries)` : ""}`;
+  const held2 = (r.held ?? []).map((h) => `- held: ${h.collection}/${h.id}, ${h.owner}'s doc you edited; it goes out once ${h.owner}'s copy is on this remote`);
+  return [head, ...lines, ...held2].join("\n");
+}
+async function runSyncCli(sub, args) {
+  if (sub !== "repush") return { exit: 2, json: { ok: false, error: SYNC_USAGE.trim() }, text: SYNC_USAGE.trim() };
+  const unknown = args.filter((a, i) => a.startsWith("--") && !["--collection", "--dry-run", "--allow-unharvested", "--text"].includes(a) && !VALUE_FLAGS2.has(args[i - 1]));
+  if (unknown.length) return { exit: 2, json: { ok: false, error: `unknown option ${unknown[0]}` }, text: `unknown option ${unknown[0]}
+${SYNC_USAGE}` };
+  if (args.includes("--collection") && !flag3(args, "--collection")) return { exit: 2, json: { ok: false, error: "--collection needs a name" }, text: "--collection needs a name" };
+  try {
+    const r = await repush({ collection: flag3(args, "--collection"), dryRun: args.includes("--dry-run"), allowUnharvested: args.includes("--allow-unharvested") });
+    return { exit: 0, json: { ok: true, ...r }, text: describe(r) };
+  } catch (e) {
+    const message2 = e instanceof Error ? e.message : String(e);
+    if (e instanceof RepushRefusedError) return { exit: 3, json: { ok: false, refused: true, code: e.code, unharvested: e.unharvested, error: message2 }, text: `yapa sync repush: ${message2}` };
+    return { exit: 1, json: { ok: false, error: message2 }, text: `yapa sync repush: ${message2}` };
+  }
+}
+var SYNC_USAGE, VALUE_FLAGS2;
+var init_sync2 = __esm({
+  "packages/mcp/src/cli/sync.ts"() {
+    "use strict";
+    init_src();
+    SYNC_USAGE = "Usage: yapa sync repush [--collection C] [--dry-run] [--allow-unharvested] [--text]\nrepush marks every doc of yours in shared collections unsynced, drops what the store remembers about the\n  previous remote (synced flags, links, refusals) and its pull point, then pushes everything. Teammates' docs,\n  journal drafts, read-only docs and raw session summaries (unless YAPA_SYNC_SESSION_SUMMARIES) are left out;\n  a teammate's doc you edited is held until their copy is on the remote. --collection C resets only that\n  collection's pull point.\n  --dry-run prints what it would send per collection. It is refused while a session summary in a shared\n  collection is not harvested yet (yapa memory harvest-summaries --apply), unless --allow-unharvested.\n";
+    VALUE_FLAGS2 = /* @__PURE__ */ new Set(["--collection"]);
   }
 });
 
@@ -14538,7 +15748,7 @@ function adoptHostEnv(cwd) {
 }
 
 // packages/mcp/src/cli/index.ts
-var USAGE = "Usage: yapa hook <session-start|user-prompt-submit|stop|post-compact|session-end>\n         (reads Claude Code hook JSON from stdin)\n       yapa hooks install [--settings <path>]    add YAPA hooks to Claude Code settings\n       yapa hooks uninstall [--settings <path>]  remove them\n       yapa hooks print                          show the hooks block without writing it\n       yapa statusline install [--settings <path>]  show sync health in the Claude Code status line\n       yapa statusline uninstall [--settings <path>]  remove it (restores a status line it wrapped)\n       yapa statusline show                      print the status line segment now\n       yapa coord <command> [options]            leases and counters on the sync service (yapa coord help)\n       yapa task <command> [options]             list, pick, claim and release tasks (yapa task help)\n       yapa memory <command> [options]           list, put and update typed memories (yapa memory help)\n       yapa waiting [--for U | --everyone]       decisions, questions and steps waiting on a person\n       yapa capture status [--days N]            whether the per-turn capture is working (counts, failures, last error)\n       yapa janitor status|run                   the duplicate janitor: last run and next due, or run it now\n       yapa scope [--cwd DIR] [--text]           the collection YAPA uses for a folder\n       yapa scope <command> [options]            list and change the folder rules: project roots, customers, mappings (yapa scope help)\n";
+var USAGE = "Usage: yapa hook <session-start|user-prompt-submit|stop|post-compact|session-end>\n         (reads Claude Code hook JSON from stdin)\n       yapa hooks install [--settings <path>]    add YAPA hooks to Claude Code settings\n       yapa hooks uninstall [--settings <path>]  remove them\n       yapa hooks print                          show the hooks block without writing it\n       yapa statusline install [--settings <path>]  show sync health in the Claude Code status line\n       yapa statusline uninstall [--settings <path>]  remove it (restores a status line it wrapped)\n       yapa statusline show                      print the status line segment now\n       yapa coord <command> [options]            leases and counters on the sync service (yapa coord help)\n       yapa task <command> [options]             list, pick, claim and release tasks (yapa task help)\n       yapa memory <command> [options]           list, put and update typed memories (yapa memory help)\n       yapa waiting [--for U | --everyone]       decisions, questions and steps waiting on a person\n       yapa capture status [--days N]            whether the per-turn capture is working (counts, failures, last error,\n                                                 session summaries not harvested yet)\n       yapa janitor status|run                   the duplicate janitor: last run and next due, or run it now\n       yapa sync repush [--collection C] [--dry-run] [--allow-unharvested]  push everything of yours again (a new remote)\n       yapa scope [--cwd DIR] [--text]           the collection YAPA uses for a folder\n       yapa scope <command> [options]            list and change the folder rules: project roots, customers, mappings (yapa scope help)\n";
 var COORD_USAGE = "Usage: yapa coord acquire   --collection C --key K [--session S] [--scope a,b] [--ttl SECONDS] [--title T] [--reclaim]\n       yapa coord heartbeat [--collection C [--keys a,b]] [--session S]\n       yapa coord release   --collection C --key K [--session S] [--outcome done|blocked|pending]\n       yapa coord list      --collection C [--include-expired]\n       yapa coord counter-next --collection C --name N [--floor N]\n       yapa coord task-id   [--floor N]\n--session defaults to $YAPA_SESSION, then the Claude Code session ($CLAUDE_CODE_SESSION_ID). Prints one JSON object on stdout (--text: a short summary).\nShared collections are coordinated by the sync service; private-*, local-* and global (and every collection with sync off) by this machine.\nExit: 0 done, 3 refused (held or overlapping), 4 unavailable (the service for a shared collection; nothing shared: fall back locally),\n      2 bad arguments, 1 other error.\n";
 function usage() {
   process.stderr.write(USAGE);
@@ -14606,7 +15816,7 @@ async function runStatusLineCommand(action, args) {
   const sl = await Promise.resolve().then(() => (init_statusline(), statusline_exports));
   const { statusLineScriptPath: statusLineScriptPath2, bundledStatusLineScript: bundledStatusLineScript2 } = await Promise.resolve().then(() => (init_hooks(), hooks_exports));
   const { getConfig: getConfig2 } = await Promise.resolve().then(() => (init_src(), src_exports));
-  const path2 = flag3(args, "--settings");
+  const path2 = flag4(args, "--settings");
   const script = statusLineScriptPath2();
   switch (action) {
     case "install": {
@@ -14640,7 +15850,7 @@ async function runStatusLineCommand(action, args) {
       usage();
   }
 }
-function flag3(args, name) {
+function flag4(args, name) {
   const i = args.indexOf(name);
   return i >= 0 && i + 1 < args.length ? args[i + 1] : void 0;
 }
@@ -14660,14 +15870,14 @@ async function runCoord(sub, args) {
   }
   adoptCliEnv(process.cwd());
   const coord = await Promise.resolve().then(() => (init_coord(), coord_exports));
-  const collection = flag3(args, "--collection");
+  const collection = flag4(args, "--collection");
   const need = (v, name) => {
     if (!v) throw new Error(`${name} is required`);
     return v;
   };
   let r;
   try {
-    const session = coord.currentSession(flag3(args, "--session"));
+    const session = coord.currentSession(flag4(args, "--session"));
     if (!session && ["acquire", "heartbeat", "release"].includes(sub)) {
       throw new Error("--session is required outside Claude Code (or set YAPA_SESSION)");
     }
@@ -14675,28 +15885,28 @@ async function runCoord(sub, args) {
       case "acquire":
         r = await coord.leaseAcquire({
           collection: need(collection, "--collection"),
-          key: need(flag3(args, "--key"), "--key"),
+          key: need(flag4(args, "--key"), "--key"),
           session,
-          scope: list2(flag3(args, "--scope")),
-          ttlSeconds: int2(flag3(args, "--ttl"), "--ttl"),
-          title: flag3(args, "--title"),
+          scope: list2(flag4(args, "--scope")),
+          ttlSeconds: int2(flag4(args, "--ttl"), "--ttl"),
+          title: flag4(args, "--title"),
           ...args.includes("--reclaim") ? { reclaim: true } : {}
         });
         break;
       case "heartbeat":
-        r = await coord.leaseHeartbeat(collection, session, list2(flag3(args, "--keys")));
+        r = await coord.leaseHeartbeat(collection, session, list2(flag4(args, "--keys")));
         break;
       case "release":
-        r = await coord.leaseRelease(need(collection, "--collection"), need(flag3(args, "--key"), "--key"), session, flag3(args, "--outcome"));
+        r = await coord.leaseRelease(need(collection, "--collection"), need(flag4(args, "--key"), "--key"), session, flag4(args, "--outcome"));
         break;
       case "list":
         r = await coord.leaseList(need(collection, "--collection"), args.includes("--include-expired"));
         break;
       case "counter-next":
-        r = await coord.counterNext(need(collection, "--collection"), need(flag3(args, "--name"), "--name"), int2(flag3(args, "--floor"), "--floor"));
+        r = await coord.counterNext(need(collection, "--collection"), need(flag4(args, "--name"), "--name"), int2(flag4(args, "--floor"), "--floor"));
         break;
       case "task-id":
-        r = await coord.nextTaskId(int2(flag3(args, "--floor"), "--floor"));
+        r = await coord.nextTaskId(int2(flag4(args, "--floor"), "--floor"));
         break;
       default:
         process.stderr.write(COORD_USAGE);
@@ -14743,7 +15953,15 @@ async function main2() {
   if (command === "capture") {
     adoptCliEnv(process.cwd());
     const { runCapture: runCapture3 } = await Promise.resolve().then(() => (init_capture2(), capture_exports));
-    const r = runCapture3(sub, rest);
+    const { harvestBacklog: harvestBacklog2 } = await Promise.resolve().then(() => (init_src(), src_exports));
+    const r = runCapture3(sub, rest, Date.now(), sub === "status" ? await harvestBacklog2().catch(() => void 0) : void 0);
+    process.stdout.write((rest.includes("--text") ? r.text : JSON.stringify(r.json)) + "\n");
+    await exitAfterFlush(r.exit);
+  }
+  if (command === "sync") {
+    adoptCliEnv(process.cwd());
+    const { runSyncCli: runSyncCli2 } = await Promise.resolve().then(() => (init_sync2(), sync_exports));
+    const r = await runSyncCli2(sub, rest);
     process.stdout.write((rest.includes("--text") ? r.text : JSON.stringify(r.json)) + "\n");
     await exitAfterFlush(r.exit);
   }

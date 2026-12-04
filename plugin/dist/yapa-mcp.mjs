@@ -7381,7 +7381,11 @@ function createConfig(env = process.env) {
     CAPTURE_MAX_MEMORIES: parseInt(get(env, "CAPTURE_MAX_MEMORIES", "3"), 10),
     CAPTURE_MAX_SALIENCE: parseFloat(get(env, "CAPTURE_MAX_SALIENCE", "2.0")),
     CAPTURE_DEDUPE_DISTANCE: parseFloat(get(env, "CAPTURE_DEDUPE_DISTANCE", "0.25")),
-    CAPTURE_COMPACTION: get(env, "CAPTURE_COMPACTION", "true") === "true"
+    CAPTURE_COMPACTION: get(env, "CAPTURE_COMPACTION", "true") === "true",
+    SUMMARY_HARVEST_ENABLED: get(env, "SUMMARY_HARVEST_ENABLED", "true") !== "false",
+    SUMMARY_HARVEST_MAX_PER_RUN: Math.max(1, parseInt(get(env, "SUMMARY_HARVEST_MAX_PER_RUN", "5"), 10) || 5),
+    SUMMARY_HARVEST_BACKLOG: get(env, "SUMMARY_HARVEST_BACKLOG", "review").trim() === "auto" ? "auto" : "review",
+    SYNC_SESSION_SUMMARIES: get(env, "SYNC_SESSION_SUMMARIES", "false") === "true"
   };
 }
 function getConfig() {
@@ -7487,7 +7491,7 @@ var ARRAY_FIELDS, TEXT_FIELDS, metadataList;
 var init_metadata_adapter = __esm({
   "packages/core/src/metadata-adapter.ts"() {
     "use strict";
-    ARRAY_FIELDS = /* @__PURE__ */ new Set(["tags", "depends_on", "blocks", "related_ids", "claim_scope", "task_ids", "memory_ids", "waits_on", "options", "disposition_ids"]);
+    ARRAY_FIELDS = /* @__PURE__ */ new Set(["tags", "depends_on", "blocks", "related_ids", "claim_scope", "task_ids", "memory_ids", "waits_on", "options", "disposition_ids", "harvested_ids"]);
     TEXT_FIELDS = /* @__PURE__ */ new Set([
       "title",
       "notes",
@@ -7506,7 +7510,9 @@ var init_metadata_adapter = __esm({
       "project",
       "source",
       "session_id",
-      "recurrence_tz"
+      "recurrence_tz",
+      "harvest_error",
+      "harvested_from"
     ]);
     metadataList = (v) => (Array.isArray(v) ? v : typeof v === "string" && v ? v.split(",") : []).map(String).map((s) => s.trim()).filter(Boolean);
   }
@@ -9138,114 +9144,6 @@ var init_sentinel = __esm({
   }
 });
 
-// packages/core/src/sync/deletes.ts
-async function queueSyncDelete(docId, collection) {
-  await getOrCreateCollection2("global");
-  const existing = await getPendingDeletes();
-  const entry = `${collection}:${docId}`;
-  if (!existing.includes(entry)) {
-    existing.push(entry);
-  }
-  await addDocument2("global", SYNC_DELETES_ID, "sync delete queue", {
-    type: "sync_sentinel",
-    pending_deletes: existing.join(",")
-  });
-}
-async function queueSyncDeletes(docIds, collection) {
-  if (docIds.length === 0) return;
-  await getOrCreateCollection2("global");
-  const existing = new Set(await getPendingDeletes());
-  for (const id of docIds) existing.add(`${collection}:${id}`);
-  await addDocument2("global", SYNC_DELETES_ID, "sync delete queue", {
-    type: "sync_sentinel",
-    pending_deletes: [...existing].join(",")
-  });
-}
-async function getPendingDeletes() {
-  try {
-    const results = await getDocumentsByFilter2("global", { type: "sync_sentinel" }, 10);
-    const sentinel = results.find((r) => r.id === SYNC_DELETES_ID);
-    if (!sentinel) return [];
-    const raw = sentinel.metadata.pending_deletes;
-    if (!raw || raw === "") return [];
-    return typeof raw === "string" ? raw.split(",").filter(Boolean) : [];
-  } catch {
-    return [];
-  }
-}
-async function clearPendingDeletes(processed) {
-  try {
-    const done = processed ? new Set(processed) : void 0;
-    const remaining = done ? (await getPendingDeletes()).filter((e) => !done.has(e)) : [];
-    await addDocument2("global", SYNC_DELETES_ID, "sync delete queue", {
-      type: "sync_sentinel",
-      pending_deletes: remaining.join(",")
-    });
-  } catch {
-  }
-}
-async function addLocalTombstone(docId) {
-  await addLocalTombstones([docId]);
-}
-async function addLocalTombstones(docIds) {
-  if (docIds.length === 0) return;
-  await getOrCreateCollection2("global");
-  const existing = await getLocalTombstones();
-  const before = existing.size;
-  for (const id of docIds) existing.add(id);
-  if (existing.size === before) return;
-  await addDocument2("global", SYNC_TOMBSTONES_ID, "sync tombstones", {
-    type: "sync_tombstones",
-    ids: [...existing].join(",")
-  });
-}
-async function getLocalTombstones() {
-  try {
-    const results = await getDocumentsByFilter2("global", { type: "sync_tombstones" }, 1);
-    const raw = results[0]?.metadata.ids;
-    return new Set(typeof raw === "string" ? raw.split(",").filter(Boolean) : []);
-  } catch {
-    return /* @__PURE__ */ new Set();
-  }
-}
-async function queueSyncPurges(docIds) {
-  if (docIds.length === 0) return;
-  await getOrCreateCollection2("global");
-  const existing = new Set(await getPendingPurges());
-  for (const id of docIds) existing.add(id);
-  await addDocument2("global", SYNC_PURGES_ID, "sync purge queue", {
-    type: "sync_sentinel",
-    pending_purges: [...existing].join(",")
-  });
-}
-async function getPendingPurges() {
-  try {
-    const results = await getDocumentsByFilter2("global", { type: "sync_sentinel" }, 10);
-    const raw = results.find((r) => r.id === SYNC_PURGES_ID)?.metadata.pending_purges;
-    return typeof raw === "string" ? raw.split(",").filter(Boolean) : [];
-  } catch {
-    return [];
-  }
-}
-async function clearPendingPurges(processed) {
-  try {
-    const done = new Set(processed);
-    const remaining = (await getPendingPurges()).filter((id) => !done.has(id));
-    await addDocument2("global", SYNC_PURGES_ID, "sync purge queue", { type: "sync_sentinel", pending_purges: remaining.join(",") });
-  } catch {
-  }
-}
-var SYNC_DELETES_ID, SYNC_TOMBSTONES_ID, SYNC_PURGES_ID;
-var init_deletes = __esm({
-  "packages/core/src/sync/deletes.ts"() {
-    "use strict";
-    init_store();
-    SYNC_DELETES_ID = "__sync_deletes__";
-    SYNC_TOMBSTONES_ID = "__sync_tombstones__";
-    SYNC_PURGES_ID = "__sync_purges__";
-  }
-});
-
 // packages/core/src/sync/health.ts
 import { mkdirSync as mkdirSync4, readFileSync as readFileSync4, renameSync as renameSync2, writeFileSync as writeFileSync2 } from "node:fs";
 import { dirname as dirname2 } from "node:path";
@@ -10769,6 +10667,235 @@ var init_backend = __esm({
   }
 });
 
+// packages/core/src/memory/summaries.ts
+function isSessionSummary(metadata, content) {
+  if (!metadata) return false;
+  if (metadata.source === "compaction") return true;
+  if (content === void 0 || Number(metadata.chunk_index ?? 0) !== 0) return false;
+  return metadataList(metadata.tags).includes("compaction") && content.startsWith(SUMMARY_HEADER);
+}
+function harvestIsMine(metadata) {
+  if (isReadOnlyDoc(metadata) || !isOwnAuthor(metadata)) return false;
+  if (metadata[HARVEST_DEVICE_KEY]) return metadata[HARVEST_DEVICE_KEY] === getDeviceId();
+  if (metadata.origin_user == null) return true;
+  return metadata.origin_device === getDeviceId();
+}
+function pushMark(metadata) {
+  return isSessionSummary(metadata) && !getConfig().SYNC_SESSION_SUMMARIES ? {} : { is_synced: false };
+}
+function localHarvestState(metadata) {
+  if (!isSessionSummary(metadata)) return {};
+  return Object.fromEntries(Object.entries(metadata).filter(([k]) => k === HARVEST_DEVICE_KEY || k.startsWith("harvest_") || k === "harvest" || k.startsWith("harvested_")));
+}
+async function normalizeSummaries(collection, docs) {
+  const sourced = await stampLegacySource(collection, docs);
+  const patches = /* @__PURE__ */ new Map();
+  const syncing = getConfig().SYNC_SESSION_SUMMARIES;
+  for (const d of sourced) {
+    if (d.metadata.source !== "compaction") continue;
+    const patch = {};
+    if (d.metadata.harvest == null) patch.harvest = "backlog";
+    if (!syncing && d.metadata.is_synced === false) patch.is_synced = null;
+    if (syncing && d.metadata.is_synced == null) patch.is_synced = false;
+    if (!d.metadata[HARVEST_DEVICE_KEY] && d.metadata.harvest !== "done" && harvestIsMine(d.metadata)) patch[HARVEST_DEVICE_KEY] = getDeviceId();
+    if (Object.keys(patch).length) patches.set(d.id, patch);
+  }
+  if (!patches.size) return sourced;
+  await patchDocuments2(collection, [...patches].map(([id, patch]) => ({ id, patch }))).catch(() => void 0);
+  return sourced.map((d) => {
+    const patch = patches.get(d.id);
+    if (!patch) return d;
+    const metadata = { ...d.metadata, ...patch };
+    for (const [k, v] of Object.entries(patch)) if (v === null) delete metadata[k];
+    return { ...d, metadata };
+  });
+}
+async function stampLegacySource(collection, docs) {
+  const candidates = docs.filter(maybeLegacy);
+  if (!candidates.length) return docs;
+  const firstOf = /* @__PURE__ */ new Map();
+  const legacy = /* @__PURE__ */ new Set();
+  for (const d of candidates) {
+    const base = d.metadata.parent_id;
+    if (base == null) {
+      if (isSessionSummary(d.metadata, d.content)) legacy.add(d.id);
+      continue;
+    }
+    const key = String(base);
+    if (!firstOf.has(key)) {
+      const first2 = docs.find((x) => x.metadata.parent_id === base && Number(x.metadata.chunk_index ?? 0) === 0) ?? (await getDocumentsByIds2(collection, [`${key}-0`]).catch(() => []))[0];
+      firstOf.set(key, first2);
+    }
+    const first = firstOf.get(key);
+    if (first && isSessionSummary(first.metadata, first.content)) legacy.add(d.id);
+  }
+  if (!legacy.size) return docs;
+  await patchDocuments2(collection, [...legacy].map((id) => ({ id, patch: { source: "compaction" } }))).catch(() => void 0);
+  return docs.map((d) => legacy.has(d.id) ? { ...d, metadata: { ...d.metadata, source: "compaction" } } : d);
+}
+async function withoutSessionSummaries(docs, fallback) {
+  const byCollection = /* @__PURE__ */ new Map();
+  for (const d of docs) {
+    const c = d.collection ?? fallback;
+    if (c && maybeLegacy(d) && d.metadata.parent_id != null) byCollection.set(c, [...byCollection.get(c) ?? [], d]);
+  }
+  const stamped = /* @__PURE__ */ new Map();
+  for (const [c, group] of byCollection) {
+    const out = await stampLegacySource(c, group);
+    group.forEach((d, i) => stamped.set(d, out[i]));
+  }
+  return docs.filter((d) => !isSessionSummary((stamped.get(d) ?? d).metadata, d.content));
+}
+async function normalizeAllSummaries(opts = {}) {
+  const mark = `${SUMMARY_NORMALIZE_VERSION}:${getConfig().SYNC_SESSION_SUMMARIES ? "sync" : "local"}`;
+  if (!opts.force) {
+    const [sentinel] = await getDocumentsByIds2("global", [NORMALIZE_SENTINEL_ID]).catch(() => []);
+    if (sentinel?.metadata.mark === mark) return void 0;
+  }
+  let n = 0;
+  let complete = true;
+  const collections = await listCollections2().catch(() => {
+    complete = false;
+    return [];
+  });
+  for (const c of collections.map((x) => x.name)) {
+    const docs = await getDocumentsByFilter2(c, { type: "memory" }, 1e5).catch(() => {
+      complete = false;
+      return [];
+    });
+    n += (await normalizeSummaries(c, docs)).filter((d) => d.metadata.source === "compaction").length;
+  }
+  if (!complete) return n;
+  await getOrCreateCollection2("global");
+  await addDocument2("global", NORMALIZE_SENTINEL_ID, "summary normalization", { type: "summary_normalize", mark, at: Math.floor(Date.now() / 1e3) });
+  return n;
+}
+var SUMMARY_HEADER, HARVEST_DEVICE_KEY, maybeLegacy, SUMMARY_NORMALIZE_VERSION, NORMALIZE_SENTINEL_ID;
+var init_summaries = __esm({
+  "packages/core/src/memory/summaries.ts"() {
+    "use strict";
+    init_config();
+    init_metadata_adapter();
+    init_store();
+    init_backend();
+    init_device();
+    init_syncable();
+    SUMMARY_HEADER = "# Conversation compaction summary";
+    HARVEST_DEVICE_KEY = "harvest_device";
+    maybeLegacy = (d) => d.metadata.source !== "compaction" && metadataList(d.metadata.tags).includes("compaction");
+    SUMMARY_NORMALIZE_VERSION = "v2";
+    NORMALIZE_SENTINEL_ID = "__summary_normalize__";
+  }
+});
+
+// packages/core/src/sync/deletes.ts
+async function queueSyncDelete(docId, collection) {
+  await getOrCreateCollection2("global");
+  const existing = await getPendingDeletes();
+  const entry = `${collection}:${docId}`;
+  if (!existing.includes(entry)) {
+    existing.push(entry);
+  }
+  await addDocument2("global", SYNC_DELETES_ID, "sync delete queue", {
+    type: "sync_sentinel",
+    pending_deletes: existing.join(",")
+  });
+}
+async function queueSyncDeletes(docIds, collection) {
+  if (docIds.length === 0) return;
+  await getOrCreateCollection2("global");
+  const existing = new Set(await getPendingDeletes());
+  for (const id of docIds) existing.add(`${collection}:${id}`);
+  await addDocument2("global", SYNC_DELETES_ID, "sync delete queue", {
+    type: "sync_sentinel",
+    pending_deletes: [...existing].join(",")
+  });
+}
+async function getPendingDeletes() {
+  try {
+    const results = await getDocumentsByFilter2("global", { type: "sync_sentinel" }, 10);
+    const sentinel = results.find((r) => r.id === SYNC_DELETES_ID);
+    if (!sentinel) return [];
+    const raw = sentinel.metadata.pending_deletes;
+    if (!raw || raw === "") return [];
+    return typeof raw === "string" ? raw.split(",").filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+async function clearPendingDeletes(processed) {
+  try {
+    const done = processed ? new Set(processed) : void 0;
+    const remaining = done ? (await getPendingDeletes()).filter((e) => !done.has(e)) : [];
+    await addDocument2("global", SYNC_DELETES_ID, "sync delete queue", {
+      type: "sync_sentinel",
+      pending_deletes: remaining.join(",")
+    });
+  } catch {
+  }
+}
+async function addLocalTombstone(docId) {
+  await addLocalTombstones([docId]);
+}
+async function addLocalTombstones(docIds) {
+  if (docIds.length === 0) return;
+  await getOrCreateCollection2("global");
+  const existing = await getLocalTombstones();
+  const before = existing.size;
+  for (const id of docIds) existing.add(id);
+  if (existing.size === before) return;
+  await addDocument2("global", SYNC_TOMBSTONES_ID, "sync tombstones", {
+    type: "sync_tombstones",
+    ids: [...existing].join(",")
+  });
+}
+async function getLocalTombstones() {
+  try {
+    const results = await getDocumentsByFilter2("global", { type: "sync_tombstones" }, 1);
+    const raw = results[0]?.metadata.ids;
+    return new Set(typeof raw === "string" ? raw.split(",").filter(Boolean) : []);
+  } catch {
+    return /* @__PURE__ */ new Set();
+  }
+}
+async function queueSyncPurges(docIds) {
+  if (docIds.length === 0) return;
+  await getOrCreateCollection2("global");
+  const existing = new Set(await getPendingPurges());
+  for (const id of docIds) existing.add(id);
+  await addDocument2("global", SYNC_PURGES_ID, "sync purge queue", {
+    type: "sync_sentinel",
+    pending_purges: [...existing].join(",")
+  });
+}
+async function getPendingPurges() {
+  try {
+    const results = await getDocumentsByFilter2("global", { type: "sync_sentinel" }, 10);
+    const raw = results.find((r) => r.id === SYNC_PURGES_ID)?.metadata.pending_purges;
+    return typeof raw === "string" ? raw.split(",").filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+async function clearPendingPurges(processed) {
+  try {
+    const done = new Set(processed);
+    const remaining = (await getPendingPurges()).filter((id) => !done.has(id));
+    await addDocument2("global", SYNC_PURGES_ID, "sync purge queue", { type: "sync_sentinel", pending_purges: remaining.join(",") });
+  } catch {
+  }
+}
+var SYNC_DELETES_ID, SYNC_TOMBSTONES_ID, SYNC_PURGES_ID;
+var init_deletes = __esm({
+  "packages/core/src/sync/deletes.ts"() {
+    "use strict";
+    init_store();
+    SYNC_DELETES_ID = "__sync_deletes__";
+    SYNC_TOMBSTONES_ID = "__sync_tombstones__";
+    SYNC_PURGES_ID = "__sync_purges__";
+  }
+});
+
 // packages/core/src/sync/local-coordination.ts
 import { readdirSync as readdirSync2, readFileSync as readFileSync8 } from "node:fs";
 import { join as join6 } from "node:path";
@@ -11804,6 +11931,73 @@ var init_create = __esm({
   }
 });
 
+// packages/core/src/sync/repush-hold.ts
+async function patchEach(docs, patch) {
+  for (const c of new Set(docs.map((d) => d.collection).filter((x) => !!x))) {
+    await patchDocuments2(c, docs.filter((d) => d.collection === c).map((d) => ({ id: d.id, patch }))).catch(() => void 0);
+  }
+}
+async function heldIds(backend, docs, now = Math.floor(Date.now() / 1e3)) {
+  const unknown2 = docs.filter((d) => !isOwnDoc(d.metadata) && d.metadata[SEEN_ON_REMOTE_KEY] !== backend.target);
+  if (!unknown2.length) return /* @__PURE__ */ new Set();
+  const stale2 = unknown2.filter((d) => expired(d, now));
+  const ask = unknown2.filter((d) => !expired(d, now));
+  let lookupError;
+  const remote = ask.length ? await backend.ownersByIds(ask.map((d) => d.id)).catch((e) => {
+    lookupError = (e instanceof Error ? e.message : String(e)).slice(0, 200);
+    return void 0;
+  }) : /* @__PURE__ */ new Map();
+  const confirmed = remote ? ask.filter((d) => remote.has(d.id)) : [];
+  await patchEach(confirmed, { ...seenOn(backend), [HELD_SINCE_KEY]: null, [HELD_REASON_KEY]: null });
+  const held2 = [...stale2, ...ask.filter((d) => !confirmed.includes(d))];
+  await patchEach(held2.filter((d) => d.metadata[HELD_SINCE_KEY] == null), { [HELD_SINCE_KEY]: now });
+  if (ask.length) await patchEach(ask.filter((d) => !confirmed.includes(d)), { [HELD_REASON_KEY]: lookupError ? `the remote's row lookup failed: ${lookupError}` : null });
+  return new Set(held2.map((d) => d.id));
+}
+async function heldForRepush(backend, docs, collection) {
+  const held2 = await heldIds(backend, docs.map((d) => ({ ...d, collection: d.collection ?? collection })));
+  return held2.size ? docs.filter((d) => !held2.has(d.id)) : docs;
+}
+async function listHeldDocs(now = Math.floor(Date.now() / 1e3)) {
+  const out = [];
+  for (const c of (await listCollections2().catch(() => [])).map((x) => x.name).filter(isSyncableCollection)) {
+    for (const d of await getDocumentsByFilter2(c, { is_synced: false }, 1e5).catch(() => [])) {
+      if (d.metadata[HELD_SINCE_KEY] == null || isOwnDoc(d.metadata)) continue;
+      out.push({
+        collection: c,
+        id: d.id,
+        owner: String(d.metadata.origin_user ?? d.metadata.username ?? ""),
+        held_since: Number(d.metadata[HELD_SINCE_KEY]),
+        overdue: expired(d, now),
+        ...d.metadata[HELD_REASON_KEY] ? { reason: String(d.metadata[HELD_REASON_KEY]) } : {}
+      });
+    }
+  }
+  return out;
+}
+function heldDocsLine(held2) {
+  if (!held2.length) return void 0;
+  const overdue = held2.filter((h) => h.overdue).length;
+  const reason = held2.find((h) => h.reason)?.reason;
+  return `${held2.length} teammate doc(s) you edited held back until their owners' copies reach this remote${reason ? ` (${reason})` : ""}${overdue ? `; ${overdue} waiting over ${HOLD_LIMIT_DAYS} days need a decision (ask the owner to repush, or copy your edit into a doc of your own)` : ""}: ${held2.slice(0, 5).map((h) => `${h.collection}/${h.id} (${h.owner})`).join(", ")}${held2.length > 5 ? ", ..." : ""}`;
+}
+var SEEN_ON_REMOTE_KEY, HELD_SINCE_KEY, HELD_REASON_KEY, HOLD_LIMIT_DAYS, isOwnDoc, seenOn, expired;
+var init_repush_hold = __esm({
+  "packages/core/src/sync/repush-hold.ts"() {
+    "use strict";
+    init_store();
+    init_backend();
+    init_syncable();
+    SEEN_ON_REMOTE_KEY = "seen_on_remote";
+    HELD_SINCE_KEY = "push_held_since";
+    HELD_REASON_KEY = "push_held_reason";
+    HOLD_LIMIT_DAYS = 14;
+    isOwnDoc = (m) => !(m.origin_user ?? m.username) || isOwnAuthor(m);
+    seenOn = (backend) => ({ [SEEN_ON_REMOTE_KEY]: backend.target });
+    expired = (d, now) => Number(d.metadata[HELD_SINCE_KEY]) > 0 && now - Number(d.metadata[HELD_SINCE_KEY]) > HOLD_LIMIT_DAYS * 86400;
+  }
+});
+
 // packages/core/src/sync/push.ts
 import { createHash as createHash2 } from "node:crypto";
 function emptyPushStats() {
@@ -11826,7 +12020,7 @@ function isRejectedUnchanged(doc) {
   return !!doc.metadata.sync_rejected && doc.metadata.sync_rejected_fp === syncFingerprint(doc);
 }
 function isPushable(doc) {
-  return doc.metadata.is_synced === false && !doc.id.startsWith("__") && doc.metadata.type !== "journal_draft" && !isReadOnlyDoc(doc.metadata) && !isDeletedUpstream(doc.metadata) && !isRejectedUnchanged(doc);
+  return doc.metadata.is_synced === false && !doc.id.startsWith("__") && doc.metadata.type !== "journal_draft" && (!isSessionSummary(doc.metadata, doc.content) || getConfig().SYNC_SESSION_SUMMARIES) && !isReadOnlyDoc(doc.metadata) && !isDeletedUpstream(doc.metadata) && !isRejectedUnchanged(doc);
 }
 function stripLocalOnly(metadata) {
   const out = { ...metadata };
@@ -11848,7 +12042,7 @@ function pushDocsNow(collection, ids) {
     const backend = await getSyncBackend();
     if (!backend) return out;
     await resolveSyncUsername();
-    const docs = (await getDocumentsByIds2(collection, ids)).filter(isPushable);
+    const docs = await heldForRepush(backend, (await normalizeSummaries(collection, await getDocumentsByIds2(collection, ids))).filter(isPushable), collection);
     const stats = emptyPushStats();
     const batch = [];
     for (const unsynced of docs) {
@@ -11953,11 +12147,12 @@ async function pushAll() {
   for (const collection of collections) {
     if (!isSyncableCollection(collection.name)) continue;
     try {
-      const unsyncedDocs = await getDocumentsByFilter2(collection.name, { is_synced: false }, 500);
+      const pushable = (await normalizeSummaries(collection.name, await getDocumentsByFilter2(collection.name, { is_synced: false }, 1e5))).filter(isPushable);
+      const sendable = await heldForRepush(backend, pushable, collection.name);
+      const unsyncedDocs = sendable.slice(0, PUSH_BATCH);
       const before = stats.pushed + stats.linked;
       const batch = [];
       for (const unsynced of unsyncedDocs) {
-        if (!isPushable(unsynced)) continue;
         const doc = { ...unsynced, metadata: { ...unsynced.metadata, origin_device: getDeviceId() } };
         try {
           batch.push({ doc, upsert: await toUpsert(collection.name, doc) });
@@ -12042,7 +12237,7 @@ async function pushBatch(backend, collection, batch, stats, allowRekey) {
 async function applyPushed(backend, collection, doc, similar, stats) {
   const match = similar.find((s) => s.id !== doc.id);
   if (!match) {
-    if (await writeIfUnchanged(collection, doc, (cur) => ({ ...stripLocalOnly(cur), is_synced: true }))) stats.pushed++;
+    if (await writeIfUnchanged(collection, doc, (cur) => ({ ...stripLocalOnly(cur), ...keptLocal(cur), is_synced: true }))) stats.pushed++;
     return;
   }
   try {
@@ -12055,7 +12250,7 @@ async function applyPushed(backend, collection, doc, similar, stats) {
   await writeIfUnchanged(collection, doc, (cur) => {
     const related = Array.isArray(cur.related_ids) ? [...cur.related_ids] : [];
     if (!related.includes(match.id)) related.push(match.id);
-    return { ...stripLocalOnly(cur), related_ids: related, is_synced: true };
+    return { ...stripLocalOnly(cur), ...keptLocal(cur), related_ids: related, is_synced: true };
   });
   stats.linked++;
 }
@@ -12074,7 +12269,7 @@ async function countUnpushed() {
   let n = 0;
   for (const col of await listCollections2()) {
     if (!isSyncableCollection(col.name)) continue;
-    const docs = await getDocumentsByFilter2(col.name, { is_synced: false }, 1e5).catch(() => []);
+    const docs = await normalizeSummaries(col.name, await getDocumentsByFilter2(col.name, { is_synced: false }, 1e5).catch(() => []));
     for (const d of docs) if (isPushable(d)) n++;
   }
   return n;
@@ -12145,7 +12340,7 @@ async function retractSharedCopies(backend, collection) {
   for (const d of unchecked) await writeIfUnchanged(collection, d, (cur) => ({ ...cur, remote_checked_at: versionOf(d) }));
   return removed;
 }
-var LOCAL_ONLY_KEYS, pushChain;
+var KEPT_ON_WRITE_BACK, keptLocal, PUSH_BATCH, LOCAL_ONLY_KEYS, pushChain;
 var init_push = __esm({
   "packages/core/src/sync/push.ts"() {
     "use strict";
@@ -12158,7 +12353,12 @@ var init_push = __esm({
     init_sentinel();
     init_device();
     init_syncable();
-    LOCAL_ONLY_KEYS = ["sync_rejected", "sync_rejected_fp", "sync_rejected_message", "claim_unshared"];
+    init_summaries();
+    init_repush_hold();
+    KEPT_ON_WRITE_BACK = [HARVEST_DEVICE_KEY, SEEN_ON_REMOTE_KEY];
+    keptLocal = (m) => Object.fromEntries(KEPT_ON_WRITE_BACK.filter((k) => m[k] != null).map((k) => [k, m[k]]));
+    PUSH_BATCH = 500;
+    LOCAL_ONLY_KEYS = ["sync_rejected", "sync_rejected_fp", "sync_rejected_message", "claim_unshared", HARVEST_DEVICE_KEY, SEEN_ON_REMOTE_KEY, HELD_SINCE_KEY, HELD_REASON_KEY];
     pushChain = Promise.resolve();
   }
 });
@@ -12392,7 +12592,7 @@ var init_claim = __esm({
 });
 
 // packages/mcp/src/version.ts
-var YAPA_VERSION = true ? "1.20.0" : fromPackage();
+var YAPA_VERSION = true ? "1.21.0" : fromPackage();
 
 // node_modules/zod/v3/helpers/util.js
 var util;
@@ -42169,8 +42369,9 @@ init_metadata_adapter();
 init_store();
 
 // packages/core/src/memory/archive.ts
+init_summaries();
 function archivedMetadata(metadata, extra, now = Math.floor(Date.now() / 1e3)) {
-  return { ...metadata, ...extra, archived: true, updated_at: now, is_synced: false };
+  return { ...metadata, ...extra, archived: true, updated_at: now, ...pushMark(metadata) };
 }
 var ARCHIVE_REASON_KEYS = ["archived", "superseded_by", "compacted_into", "duplicate_of", "expired"];
 
@@ -42367,6 +42568,7 @@ async function assertMayType(collection, current, typed) {
 var UNTYPED_KEYS = TYPED_KEYS.filter((k) => k !== "task_ids" && k !== "external_ref");
 
 // packages/core/src/memory/store.ts
+init_summaries();
 function findConflicts(candidates, threshold = getConfig().CONTRADICTION_DISTANCE_THRESHOLD, maxResults = getConfig().CONTRADICTION_MAX_RESULTS) {
   return candidates.filter((c) => c.distance < threshold).sort((a, b) => a.distance - b.distance).slice(0, maxResults).map((c) => ({
     id: c.id,
@@ -42438,7 +42640,7 @@ async function storeMemory(content, options = {}) {
       accessed_at: now
     };
     if (options.supersedes) metadata.supersedes = options.supersedes;
-    metadata.is_synced = false;
+    Object.assign(metadata, pushMark(metadata));
     await addDocument2(collection, id, content, metadata);
     if (options.supersedes) await archiveSuperseded(collection, options.supersedes, id);
     if (typed.task_ids?.length) await linkMemoryToTasks(id, typed.task_ids);
@@ -42462,7 +42664,7 @@ async function storeMemory(content, options = {}) {
       parent_id: baseId
     };
     if (options.supersedes) chunkMeta.supersedes = options.supersedes;
-    chunkMeta.is_synced = false;
+    Object.assign(chunkMeta, pushMark(chunkMeta));
     return {
       id: `${baseId}-${chunk2.index}`,
       content: chunk2.content,
@@ -42483,6 +42685,7 @@ init_syncable();
 
 // packages/core/src/memory/filters.ts
 init_config();
+init_summaries();
 function passesPromotedFilter(metadata, includePromoted) {
   if (includePromoted) return true;
   return metadata.promoted_to == null;
@@ -42512,14 +42715,9 @@ function normalizedSalience(salience) {
 function rankScore(distance, salience) {
   return distance - getConfig().SALIENCE_RANKING_WEIGHT * normalizedSalience(salience);
 }
-function isSessionSummary(metadata) {
-  if (!metadata) return false;
-  if (metadata.source === "compaction") return true;
-  const tags = Array.isArray(metadata.tags) ? metadata.tags.map(String) : String(metadata.tags ?? "").split(",").map((t) => t.trim());
-  return tags.includes("compaction") && tags.includes("journal");
-}
 
 // packages/core/src/memory/recall.ts
+init_summaries();
 function isFenced(collection) {
   return !!collection && collection !== "global" && !isSyncableCollection(collection);
 }
@@ -42530,7 +42728,7 @@ async function recallMemory(query, options = {}) {
   if (options.kind) filter.kind = options.kind;
   if (options.status) filter.status = options.status;
   const sessions = options.include_sessions === true;
-  const kept = (docs) => sessions ? docs : docs.filter((d) => !isSessionSummary(d.metadata));
+  const kept = (docs) => sessions ? docs : docs.filter((d) => !isSessionSummary(d.metadata, d.content));
   const enough = async (want, get2) => {
     if (sessions) return get2(want);
     for (let n = want * 3; ; n *= 2) {
@@ -42552,6 +42750,7 @@ async function recallMemory(query, options = {}) {
   } else {
     results = (await enough(nResults, (n) => queryAllCollections2(query, n, filter))).slice(0, nResults);
   }
+  if (!sessions) results = await withoutSessionSummaries(results, options.collection);
   if (options.tags?.length) {
     results = results.filter((r) => {
       const docTags = Array.isArray(r.metadata.tags) ? r.metadata.tags : (r.metadata.tags ?? "").split(",").filter(Boolean);
@@ -42596,6 +42795,7 @@ init_config();
 init_store();
 
 // packages/core/src/memory/chunks.ts
+init_config();
 init_store();
 var byChunk = (a, b) => (a.metadata.chunk_index ?? 0) - (b.metadata.chunk_index ?? 0);
 async function docGroupIn(collection, id) {
@@ -42613,17 +42813,119 @@ async function findDocGroup(id, collections) {
   }
   return void 0;
 }
+function joinChunks(docs) {
+  return [...docs].sort(byChunk).map((d, i) => i ? d.content.slice(CHUNK_OVERLAP) : d.content).join("");
+}
+
+// packages/core/src/memory/summary-state.ts
+init_store();
+init_summaries();
+init_backend();
+init_syncable();
+init_config();
+var DAY = 86400;
+function harvestState(metadata) {
+  const h = metadata?.harvest;
+  return h === "done" || h === "failed" || h === "pending" ? h : "backlog";
+}
+function harvestsAutomatically(state, config2 = getConfig()) {
+  return state === "pending" || state === "failed" || state === "backlog" && config2.SUMMARY_HARVEST_BACKLOG === "auto";
+}
+function awaitsHarvest(metadata, content) {
+  if (!metadata || !isSessionSummary(metadata, content) || metadata.harvest === "done") return false;
+  return !isReadOnlyDoc(metadata) && isOwnAuthor(metadata);
+}
+var isPurgedUpstream = (metadata) => metadata.deleted_upstream_reason === "purge";
+var harvestableHere = (g) => g.mine && !g.purged;
+var num = (v) => typeof v === "number" && Number.isFinite(v) ? v : Number(v) || 0;
+function groupAwaiting(collection, docs) {
+  const groups = /* @__PURE__ */ new Map();
+  for (const d of docs) {
+    if (!isSessionSummary(d.metadata, d.content)) continue;
+    const key = String(d.metadata.parent_id ?? d.id);
+    groups.set(key, [...groups.get(key) ?? [], d]);
+  }
+  const out = [];
+  for (const [id, chunks] of groups) {
+    if (!chunks.some((c) => awaitsHarvest(c.metadata, c.content))) continue;
+    chunks.sort((a, b) => num(a.metadata.chunk_index) - num(b.metadata.chunk_index));
+    const m = chunks[0].metadata;
+    out.push({
+      collection,
+      id,
+      docs: chunks,
+      created_at: num(m.created_at),
+      state: harvestState(m),
+      attempts: num(m.harvest_attempts),
+      ...m.harvest_attempted_at != null ? { attempted_at: num(m.harvest_attempted_at) } : {},
+      mine: harvestIsMine(m),
+      purged: chunks.some((c) => isPurgedUpstream(c.metadata))
+    });
+  }
+  return out;
+}
+async function summariesAwaitingHarvest(opts = {}) {
+  const names = opts.collection ? [opts.collection] : opts.collections ?? (await listCollections2().catch(() => [])).map((c) => c.name);
+  const out = [];
+  for (const c of names) {
+    const docs = await normalizeSummaries(c, await getDocumentsByFilter2(c, { type: "memory" }, 1e5).catch(() => []));
+    out.push(...groupAwaiting(c, docs));
+  }
+  return out.sort((a, b) => a.created_at - b.created_at);
+}
+function awaitingIds(docs) {
+  const bases = new Set(docs.filter((d) => awaitsHarvest(d.metadata, d.content)).map((d) => String(d.metadata.parent_id ?? d.id)));
+  return new Set(docs.filter((d) => bases.has(String(d.metadata.parent_id ?? d.id))).map((d) => d.id));
+}
+async function harvestBacklog(opts = {}) {
+  const groups = await summariesAwaitingHarvest(opts);
+  const here = groups.filter(harvestableHere);
+  const auto = here.filter((g) => harvestsAutomatically(g.state));
+  const review = here.length - auto.length;
+  const purged = groups.filter((g) => g.purged).length;
+  const elsewhere = groups.filter((g) => !g.mine && !g.purged && !g.docs.every((x) => x.metadata.archived === true)).length;
+  return {
+    count: auto.length,
+    ...auto.length ? { oldest: auto[0].created_at } : {},
+    ...review ? { review } : {},
+    ...elsewhere ? { elsewhere } : {},
+    ...purged ? { purged } : {}
+  };
+}
+function harvestKeptLines(b) {
+  const out = [];
+  if (b.elsewhere) out.push(`${b.elsewhere} session ${b.elsewhere === 1 ? "summary" : "summaries"} of yours held for the machine that wrote ${b.elsewhere === 1 ? "it" : "them"} (kept here; harvest here only with \`yapa memory harvest-summaries --ids ...\`)`);
+  if (b.purged) out.push(`${b.purged} session ${b.purged === 1 ? "summary" : "summaries"} purged upstream, kept locally, not harvested (\`yapa memory harvest-summaries --ids ...\` harvests one on purpose)`);
+  return out;
+}
+function harvestBacklogLine(b, now = Math.floor(Date.now() / 1e3)) {
+  if (!b.count) return void 0;
+  const days = b.oldest ? Math.max(0, Math.floor((now - b.oldest) / DAY)) : 0;
+  return `${b.count} session ${b.count === 1 ? "summary" : "summaries"} not yet harvested (oldest ${days} day${days === 1 ? "" : "s"})`;
+}
+function harvestReviewLine(b) {
+  if (!b.review) return void 0;
+  return `${b.review} session ${b.review === 1 ? "summary" : "summaries"} from before 1.21 ${b.review === 1 ? "is" : "are"} waiting for review: run \`yapa memory harvest-summaries --save FILE\`, check the file, then \`--apply --from FILE\` (or \`--apply\` to keep everything it finds)`;
+}
+async function markHarvest(collection, docs, fields) {
+  const patch = Object.fromEntries(Object.entries({ ...fields, ...pushMark(docs[0]?.metadata) }).map(([k, v]) => [k, v ?? null]));
+  await patchDocuments2(collection, docs.map((d) => ({ id: d.id, patch })));
+}
 
 // packages/core/src/memory/forget.ts
+init_summaries();
 init_deletes();
 init_syncable();
 function isSyncable(collection) {
   return !collection.startsWith("private-") && !collection.startsWith("local-");
 }
-async function deleteDocumentEverywhere(id) {
+async function deleteDocumentEverywhere(id, opts = {}) {
   const group = await findDocGroup(id);
   if (!group) throw new Error(`Document '${id}' not found in any collection`);
   for (const d of group.docs) assertWritable(d.id, d.metadata);
+  if (!opts.force && (await normalizeSummaries(group.collection, group.docs)).some((d) => awaitsHarvest(d.metadata, d.content))) {
+    throw new UnharvestedSummaryError(id);
+  }
   const { collection, docs } = group;
   for (const d of docs) await deleteDocument2(collection, d.id);
   if (getConfig().SYNC_ENABLED && isSyncable(collection)) {
@@ -42635,8 +42937,17 @@ async function deleteDocumentEverywhere(id) {
   }
   return collection;
 }
-async function forgetMemory(id) {
-  return deleteDocumentEverywhere(id);
+var UnharvestedSummaryError = class extends Error {
+  constructor(id) {
+    super(`${id} is a session summary whose facts have not been harvested yet, and raw summaries don't sync, so this machine may hold the only copy: deleting it loses them. Harvest it first with \`yapa memory harvest-summaries\` (--save FILE to review, or --apply), or pass force to delete it anyway.`);
+    this.id = id;
+    this.name = "UnharvestedSummaryError";
+  }
+  id;
+  code = "summary_not_harvested";
+};
+async function forgetMemory(id, opts = {}) {
+  return deleteDocumentEverywhere(id, opts);
 }
 
 // packages/core/src/memory/list.ts
@@ -42687,8 +42998,11 @@ init_store();
 init_syncable();
 init_backend();
 init_deletes();
+init_summaries();
+init_device();
+init_summaries();
 init_create();
-var DAY = 86400;
+var DAY2 = 86400;
 function toCopy(collection, d) {
   const at = Number(d.metadata.deleted_upstream_at) || 0;
   return {
@@ -42699,7 +43013,7 @@ function toCopy(collection, d) {
     deleted_by: String(d.metadata.deleted_upstream_by ?? ""),
     deleted_at: at,
     reason: String(d.metadata.deleted_upstream_reason ?? "delete"),
-    expires_at: at + getConfig().DELETED_RETENTION_DAYS * DAY,
+    expires_at: at + getConfig().DELETED_RETENTION_DAYS * DAY2,
     by_you: String(d.metadata.deleted_upstream_by ?? "") === getConfig().USERNAME
   };
 }
@@ -42714,11 +43028,13 @@ async function listDeletedUpstream(collection) {
   return out.sort((a, b) => b.deleted_at - a.deleted_at);
 }
 async function sweepDeletedUpstream(now = Math.floor(Date.now() / 1e3)) {
-  const cutoff = now - getConfig().DELETED_RETENTION_DAYS * DAY;
+  const cutoff = now - getConfig().DELETED_RETENTION_DAYS * DAY2;
   let n = 0;
   for (const c of (await listCollections2().catch(() => [])).map((x) => x.name)) {
-    for (const d of await getDocumentsByFilter2(c, { deleted_upstream: true }, 1e5).catch(() => [])) {
-      if (!isDeletedUpstream(d.metadata) || Number(d.metadata.deleted_upstream_at) > cutoff) continue;
+    const docs = await normalizeSummaries(c, await getDocumentsByFilter2(c, { deleted_upstream: true }, 1e5).catch(() => []));
+    const unharvested = awaitingIds(docs);
+    for (const d of docs) {
+      if (!isDeletedUpstream(d.metadata) || Number(d.metadata.deleted_upstream_at) > cutoff || unharvested.has(d.id)) continue;
       await deleteDocument2(c, d.id).catch(() => void 0);
       n++;
     }
@@ -42738,7 +43054,8 @@ async function keepDeletedUpstream(id, collection) {
     } else {
       const base = m.parent_id ?? d.id;
       const chunks = m.parent_id ? (await getDocumentsByFilter2(collection, { parent_id: base }, 1e3)).sort((a, b) => (a.metadata.chunk_index ?? 0) - (b.metadata.chunk_index ?? 0)) : [d];
-      newId = (await storeMemory(chunks.map((c) => c.content).join("\n"), { collection, tags, salience: m.salience })).ids[0];
+      const summary = isSessionSummary(chunks[0].metadata, chunks[0].content) ? { source: "compaction", ...localHarvestState(chunks[0].metadata), harvest: harvestState(chunks[0].metadata), [HARVEST_DEVICE_KEY]: getDeviceId() } : void 0;
+      newId = (await storeMemory(joinChunks(chunks), { collection, tags, salience: m.salience, ...summary ? { sector: "episodic", metadata: summary } : {} })).ids[0];
       for (const c of chunks) if (c.id !== id) await deleteDocument2(collection, c.id);
     }
     await deleteDocument2(collection, id);
@@ -42773,9 +43090,9 @@ async function remoteGroup(id, deleted) {
   const base = row?.metadata?.parent_id ?? id;
   return deleted.filter((d) => d.id === base || d.metadata?.parent_id === base || d.id === id).map((d) => d.id);
 }
-async function purgeDocuments(ids) {
+async function purgeDocuments(ids, opts = {}) {
   const me = getConfig().USERNAME;
-  const out = { queued: [], local: [], refused: [] };
+  const out = { queued: [], local: [], refused: [], unharvested: [] };
   const collections = (await listCollections2().catch(() => [])).map((c) => c.name);
   let deleted = null;
   const queue = (xs) => {
@@ -42801,6 +43118,10 @@ async function purgeDocuments(ids) {
       out.refused.push({ id, collection: group.collection, owner: String(theirs.metadata.origin_user) });
       continue;
     }
+    if (!opts.force && (await normalizeSummaries(group.collection, group.docs)).some((d) => awaitsHarvest(d.metadata, d.content))) {
+      out.unharvested.push({ id, collection: group.collection });
+      continue;
+    }
     await withDocLock(group.collection, group.baseId, async () => {
       for (const d of group.docs) await deleteDocument2(group.collection, d.id);
     });
@@ -42821,24 +43142,26 @@ init_config();
 init_store();
 init_syncable();
 init_backend();
-var DAY2 = 86400;
+init_summaries();
+var DAY3 = 86400;
 async function sweepSessionSummaries(now = Math.floor(Date.now() / 1e3)) {
   const days = getConfig().SESSION_SUMMARY_RETENTION_DAYS;
   if (!days) return 0;
-  const cutoff = now - days * DAY2;
+  const cutoff = now - days * DAY3;
   let n = 0;
   for (const c of (await listCollections2().catch(() => [])).map((x) => x.name)) {
-    const docs = await getDocumentsByFilter2(c, { type: "memory" }, 1e5).catch(() => []);
-    const expired = /* @__PURE__ */ new Set();
+    const docs = await normalizeSummaries(c, await getDocumentsByFilter2(c, { type: "memory" }, 1e5).catch(() => []));
+    const expired2 = /* @__PURE__ */ new Set();
+    const unharvested = new Set(groupAwaiting(c, docs).filter((g) => g.mine).flatMap((g) => g.docs.map((x) => x.id)));
     for (const d of docs) {
       const m = d.metadata;
-      if (!isSessionSummary(m) || m.archived === true || isReadOnlyDoc(m)) continue;
+      if (!isSessionSummary(m) || m.archived === true || isReadOnlyDoc(m) || unharvested.has(d.id)) continue;
       if (!isOwnAuthor(m)) continue;
       if (Number(m.created_at ?? now) > cutoff) continue;
-      expired.add(String(m.parent_id ?? d.id));
+      expired2.add(String(m.parent_id ?? d.id));
     }
-    if (!expired.size) continue;
-    const updates = docs.filter((d) => expired.has(String(d.metadata.parent_id ?? d.id)) && d.metadata.archived !== true).map((d) => ({ id: d.id, patch: metadataDelta(d.metadata, archivedMetadata(d.metadata, { expired: "session_summary_retention" }, now)) }));
+    if (!expired2.size) continue;
+    const updates = docs.filter((d) => expired2.has(String(d.metadata.parent_id ?? d.id)) && d.metadata.archived !== true).map((d) => ({ id: d.id, patch: metadataDelta(d.metadata, archivedMetadata(d.metadata, { expired: "session_summary_retention" }, now)) }));
     try {
       await patchDocuments2(c, updates);
       n += updates.length;
@@ -42850,12 +43173,13 @@ async function sweepSessionSummaries(now = Math.floor(Date.now() / 1e3)) {
 
 // packages/core/src/memory/curatable.ts
 init_syncable();
+init_summaries();
 function isPinned(metadata) {
   return metadata?.pinned === true;
 }
-function isCuratable(metadata) {
+function isCuratable(metadata, content) {
   if (!metadata) return false;
-  return metadata.archived !== true && !isMemoryKind(metadata.kind) && !isSessionSummary(metadata) && !isReadOnlyDoc(metadata) && !metadata.external_ref && !isPinned(metadata);
+  return metadata.archived !== true && !isMemoryKind(metadata.kind) && !isSessionSummary(metadata, content) && !isReadOnlyDoc(metadata) && !metadata.external_ref && !isPinned(metadata);
 }
 
 // packages/core/src/memory/expiry.ts
@@ -42863,8 +43187,8 @@ init_config();
 init_metadata_adapter();
 init_store();
 init_backend();
-var DAY3 = 86400;
-var num = (v) => typeof v === "number" && Number.isFinite(v) ? v : Number(v) || 0;
+var DAY4 = 86400;
+var num2 = (v) => typeof v === "number" && Number.isFinite(v) ? v : Number(v) || 0;
 async function linkedFromOpenTasks(collection) {
   const tasks = await getDocumentsByFilter2(collection, { type: "task" }, 1e5).catch(() => []);
   const ids = /* @__PURE__ */ new Set();
@@ -42878,7 +43202,7 @@ async function sweepExpiredMemories(now = Math.floor(Date.now() / 1e3), options 
   const { MEMORY_EXPIRY_DAYS: days, MEMORY_EXPIRY_MAX_SALIENCE: maxSalience } = getConfig();
   const result = { candidates: [], archived: 0 };
   if (!days) return result;
-  const cutoff = now - days * DAY3;
+  const cutoff = now - days * DAY4;
   const names = options.collection ? [options.collection] : (await listCollections2().catch(() => [])).map((c) => c.name);
   for (const collection of names) {
     const docs = await getDocumentsByFilter2(collection, { type: "memory" }, 1e5).catch(() => []);
@@ -42889,20 +43213,20 @@ async function sweepExpiredMemories(now = Math.floor(Date.now() / 1e3), options 
       groups.set(key, [...groups.get(key) ?? [], d]);
     }
     const linked = await linkedFromOpenTasks(collection);
-    const expired = [];
+    const expired2 = [];
     for (const [id, chunks] of groups) {
       if (linked.has(id) || chunks.some((c) => linked.has(c.id))) continue;
-      if (!chunks.every((c) => isCuratable(c.metadata) && isOwnAuthor(c.metadata))) continue;
-      const lastActive = Math.max(...chunks.flatMap((c) => [num(c.metadata.created_at), num(c.metadata.updated_at), num(c.metadata.accessed_at)]));
+      if (!chunks.every((c) => isCuratable(c.metadata, c.content) && isOwnAuthor(c.metadata))) continue;
+      const lastActive = Math.max(...chunks.flatMap((c) => [num2(c.metadata.created_at), num2(c.metadata.updated_at), num2(c.metadata.accessed_at)]));
       if (!lastActive || lastActive > cutoff) continue;
-      const salience = Math.max(...chunks.map((c) => num(c.metadata.salience ?? 1)));
+      const salience = Math.max(...chunks.map((c) => num2(c.metadata.salience ?? 1)));
       if (salience >= maxSalience) continue;
-      chunks.sort((a, b) => num(a.metadata.chunk_index) - num(b.metadata.chunk_index));
+      chunks.sort((a, b) => num2(a.metadata.chunk_index) - num2(b.metadata.chunk_index));
       result.candidates.push({ id, collection, salience, last_active: lastActive, preview: chunks[0].content.slice(0, 120) });
-      expired.push(...chunks);
+      expired2.push(...chunks);
     }
-    if (options.dryRun || !expired.length) continue;
-    const updates = expired.map((d) => ({ id: d.id, patch: metadataDelta(d.metadata, archivedMetadata(d.metadata, { expired: "age" }, now)) }));
+    if (options.dryRun || !expired2.length) continue;
+    const updates = expired2.map((d) => ({ id: d.id, patch: metadataDelta(d.metadata, archivedMetadata(d.metadata, { expired: "age" }, now)) }));
     try {
       await patchDocuments2(collection, updates);
       result.archived += updates.length;
@@ -42914,7 +43238,7 @@ async function sweepExpiredMemories(now = Math.floor(Date.now() / 1e3), options 
 
 // packages/core/src/memory/decay.ts
 var DECAY_SENTINEL_ID = "__decay_sentinel__";
-var DAY4 = 86400;
+var DAY5 = 86400;
 var SWEEP_LIMIT = 1e4;
 async function lastSweepAt() {
   try {
@@ -42926,7 +43250,7 @@ async function lastSweepAt() {
 }
 async function runDecaySweep(now = Math.floor(Date.now() / 1e3)) {
   const collections = await listCollections2();
-  const fallbackAnchor = await lastSweepAt() ?? now - DAY4;
+  const fallbackAnchor = await lastSweepAt() ?? now - DAY5;
   let decayedCount = 0;
   for (const collection of collections) {
     try {
@@ -42935,7 +43259,7 @@ async function runDecaySweep(now = Math.floor(Date.now() / 1e3)) {
       for (const doc of docs) {
         if (isReadOnlyDoc(doc.metadata) || isPinned(doc.metadata)) continue;
         const anchor2 = typeof doc.metadata.decayed_at === "number" ? doc.metadata.decayed_at : fallbackAnchor;
-        const days = (now - anchor2) / DAY4;
+        const days = (now - anchor2) / DAY5;
         if (days <= 0) continue;
         const lifecycleMeta = {
           salience: doc.metadata.salience ?? 1,
@@ -42964,7 +43288,7 @@ async function runDecaySweep(now = Math.floor(Date.now() / 1e3)) {
 }
 async function shouldRunDecay(now = Math.floor(Date.now() / 1e3)) {
   const last = await lastSweepAt();
-  return last === void 0 || now - last > DAY4;
+  return last === void 0 || now - last > DAY5;
 }
 async function markDecayRun(now = Math.floor(Date.now() / 1e3)) {
   const { addDocument: addDocument3, getOrCreateCollection: getOrCreateCollection3 } = await Promise.resolve().then(() => (init_store(), store_exports));
@@ -42976,6 +43300,7 @@ async function markDecayRun(now = Math.floor(Date.now() / 1e3)) {
 }
 
 // packages/core/src/memory/compact.ts
+init_summaries();
 init_syncable();
 init_config();
 init_store();
@@ -42983,7 +43308,7 @@ init_sentinel();
 async function collectionSize(collection) {
   try {
     const docs = await getDocumentsByFilter2(collection, { type: "memory" }, 1e4);
-    return docs.filter((d) => d.metadata.archived !== true && !isSessionSummary(d.metadata)).length;
+    return docs.filter((d) => d.metadata.archived !== true && !isSessionSummary(d.metadata, d.content)).length;
   } catch {
     return 0;
   }
@@ -42998,7 +43323,7 @@ function intersect(a, b) {
   return b.filter((t) => set2.has(t));
 }
 async function suggestCompaction(collection) {
-  const all = (await getDocumentsByFilter2(collection, { type: "memory" }, 1e4)).filter((d) => isCuratable(d.metadata));
+  const all = (await normalizeSummaries(collection, await getDocumentsByFilter2(collection, { type: "memory" }, 1e4))).filter((d) => isCuratable(d.metadata, d.content));
   if (all.length < getConfig().COMPACTION_MIN_GROUP_SIZE) return [];
   all.sort((a, b) => (b.metadata.salience ?? 0) - (a.metadata.salience ?? 0));
   const consumed = /* @__PURE__ */ new Set();
@@ -43007,7 +43332,7 @@ async function suggestCompaction(collection) {
     if (consumed.has(seed.id)) continue;
     const neighbors = await queryDocuments2(collection, seed.content, 20, { type: "memory" });
     const matches = neighbors.filter(
-      (n) => n.id !== seed.id && !consumed.has(n.id) && isCuratable(n.metadata) && n.distance < getConfig().COMPACTION_SIMILARITY_DISTANCE
+      (n) => n.id !== seed.id && !consumed.has(n.id) && isCuratable(n.metadata, n.content) && n.distance < getConfig().COMPACTION_SIMILARITY_DISTANCE
     );
     if (matches.length + 1 < getConfig().COMPACTION_MIN_GROUP_SIZE) continue;
     const memberIds = [seed.id, ...matches.map((m) => m.id)];
@@ -43042,8 +43367,8 @@ async function applyCompaction(input2) {
   const archivedIds = [];
   for (const id of input2.member_ids) {
     try {
-      const existing = await getDocumentsByIds2(input2.collection, [id]);
-      if (!existing.length || isReadOnlyDoc(existing[0].metadata) || isPinned(existing[0].metadata)) continue;
+      const existing = await normalizeSummaries(input2.collection, await getDocumentsByIds2(input2.collection, [id]));
+      if (!existing.length || isReadOnlyDoc(existing[0].metadata) || isPinned(existing[0].metadata) || awaitsHarvest(existing[0].metadata)) continue;
       await patchDocument(input2.collection, id, metadataDelta(existing[0].metadata, archivedMetadata(existing[0].metadata, { compacted_into: summaryId })));
       archivedIds.push(id);
     } catch (e) {
@@ -43142,6 +43467,8 @@ async function consolidateSessionEverywhere(sessionId2 = SESSION_ID) {
 }
 
 // packages/core/src/index.ts
+init_summaries();
+init_repush_hold();
 init_create();
 
 // packages/core/src/tasks/list.ts
@@ -43541,7 +43868,6 @@ init_claim();
 // packages/core/src/memory/sweep.ts
 init_store();
 init_metadata_adapter();
-init_config();
 init_syncable();
 init_backend();
 
@@ -43708,6 +44034,7 @@ init_config();
 init_doc_lock();
 init_syncable();
 init_sentinel();
+init_summaries();
 var MemoryNotFoundError = class extends Error {
   constructor(id) {
     super(`memory ${id} not found`);
@@ -43745,7 +44072,8 @@ async function updateMemory(id, patch, collection) {
     if (!docs.length) throw new MemoryNotFoundError(id);
     let metadata2 = docs[docs.length - 1].metadata;
     for (const [i, d] of docs.entries()) {
-      metadata2 = { ...d.metadata, ...typed, ...tags ? { tags } : {}, updated_at: now, is_synced: false };
+      metadata2 = { ...d.metadata, ...typed, ...tags ? { tags } : {}, updated_at: now };
+      if (pushMark(d.metadata).is_synced === false) metadata2.is_synced = false;
       if (salience !== void 0) Object.assign(metadata2, { salience: Math.min(Math.max(salience, SALIENCE_FLOOR), SALIENCE_MAX), decayed_at: now });
       if (pinned === true) metadata2.pinned = true;
       if (pinned === false) delete metadata2.pinned;
@@ -43769,12 +44097,12 @@ ${day} ${getConfig().USERNAME}: ${note.trim()}` : text, metadata2);
 }
 
 // packages/core/src/memory/sweep.ts
-var DAY5 = 86400;
+var DAY6 = 86400;
 var isStale = (m) => m.archived !== true && (m.status ?? "open") === "open" && !m.disposition;
 async function staleFindings(collection, opts = {}) {
   const now = opts.now ?? Math.floor(Date.now() / 1e3);
   const docs = await getDocumentsByFilter2(collection, { type: "memory", kind: "finding" }, 5e3).catch(() => []);
-  return docs.filter((f) => isStale(f.metadata) && Number(f.metadata.created_at ?? now) <= now - (opts.minAgeDays ?? 2) * DAY5 && Number(f.metadata.chunk_index ?? 0) === 0 && (opts.allOwners || isOwnAuthor(f.metadata)));
+  return docs.filter((f) => isStale(f.metadata) && Number(f.metadata.created_at ?? now) <= now - (opts.minAgeDays ?? 2) * DAY6 && Number(f.metadata.chunk_index ?? 0) === 0 && (opts.allOwners || isOwnAuthor(f.metadata)));
 }
 
 // packages/core/src/tasks/next.ts
@@ -43990,7 +44318,7 @@ async function nextTasks(opts) {
   const claims = await claimsFor(opts.collection);
   const live = claims ? [...claims.values()] : [];
   const local2 = coordinatedLocally(opts.collection);
-  const expired = local2 ? await expiredLeaseKeys(opts.collection) : void 0;
+  const expired2 = local2 ? await expiredLeaseKeys(opts.collection) : void 0;
   const liveScope = /* @__PURE__ */ new Map();
   for (const l of live) {
     for (const s of l.scope) if (s !== `key:${l.key}`) liveScope.set(s, l.key);
@@ -44039,7 +44367,7 @@ async function nextTasks(opts) {
       skipped.push({ id: d.id, reason: "in_progress (claimed on this machine, not shared yet)" });
       continue;
     }
-    if (status === "in_progress" && local2 && !expired?.has(d.id)) {
+    if (status === "in_progress" && local2 && !expired2?.has(d.id)) {
       const quiet = nowS - Number(d.metadata.updated_at ?? d.metadata.created_at ?? 0);
       if (quiet < LEASE_TTL_DEFAULT) {
         const left = Math.ceil((LEASE_TTL_DEFAULT - quiet) / 60);
@@ -44220,6 +44548,7 @@ init_doc_lock();
 init_push();
 init_store();
 init_syncable();
+init_summaries();
 init_backend();
 async function listCollectionsWithCounts() {
   const collections = await listCollections2();
@@ -44265,6 +44594,10 @@ async function removeCollection(name, opts = {}) {
     );
   };
   const n = `${docs.length} document${docs.length === 1 ? "" : "s"}`;
+  const unharvested = groupAwaiting(name, await normalizeSummaries(name, docs)).length;
+  if (unharvested && !confirmed) {
+    refuse(`${unharvested} session ${unharvested === 1 ? "summary" : "summaries"} in "${name}" ${unharvested === 1 ? "is" : "are"} not harvested yet, and raw summaries don't sync: their facts may exist only on this machine. Harvest them first with \`yapa memory harvest-summaries --collection ${name}\` (--save FILE to review, or --apply).`);
+  }
   if (docs.length > 0 && !confirmed) {
     if (!shared) refuse(`"${name}" is local only, with ${n} and no copy anywhere else: deleting it is permanent.`);
     if (!syncOn) refuse(`"${name}" has ${n} and sync is off, so this machine holds the only copy: deleting it is permanent.`);
@@ -44279,7 +44612,7 @@ async function removeCollection(name, opts = {}) {
     if (stuck.length && !confirmed) {
       refuse(`${stuck.length} document${stuck.length === 1 ? "" : "s"} in "${name}" (${stuck.slice(0, 3).map((d) => d.id).join(", ")}${stuck.length > 3 ? ", ..." : ""}) ${stuck.length === 1 ? "was refused by the sync service and exists" : "were refused by the sync service and exist"} only on this machine: deleting it here loses ${stuck.length === 1 ? "it" : "them"}.`);
     }
-    const unpushed = docs.filter(isPushable).map((d) => d.id);
+    const unpushed = (await normalizeSummaries(name, docs)).filter(isPushable).map((d) => d.id);
     if (unpushed.length) {
       const r = await pushDocsNow(name, unpushed).catch(() => ({ pushed: [], errors: unpushed.length }));
       result.pushed = r.pushed.length;
@@ -44364,7 +44697,7 @@ async function mergeCollections(from, into, opts = {}) {
     const before = await getCollectionCount2(into);
     for (let i = 0; i < docs.length; i += MERGE_BATCH) {
       await addDocumentsBatch2(into, docs.slice(i, i + MERGE_BATCH).map((d) => {
-        const metadata = { ...d.metadata, is_synced: false };
+        const metadata = { ...d.metadata, ...pushMark(d.metadata) };
         delete metadata.remote_checked_at;
         return { id: d.id, content: d.content, metadata };
       }));
@@ -44379,7 +44712,7 @@ async function mergeCollections(from, into, opts = {}) {
       await withDocLock(from, id, async () => {
         const [cur] = await getDocumentsByIds2(from, [id]);
         if (cur && JSON.stringify([cur.content, cur.metadata]) !== copied.get(id)) {
-          const metadata = { ...cur.metadata, is_synced: false };
+          const metadata = { ...cur.metadata, ...pushMark(cur.metadata) };
           delete metadata.remote_checked_at;
           await addDocument2(into, id, cur.content, metadata);
         }
@@ -44675,6 +45008,154 @@ async function startCuration() {
   );
 }
 
+// packages/core/src/curation/extractor.ts
+var EXTRACTED_KINDS = ["finding", "decision", "limitation", "question", "idea"];
+var ExtractorParseError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "ExtractorParseError";
+  }
+};
+var SUMMARY_EXTRACTOR_PROMPT_VERSION = "summary-v2";
+var SUMMARY_EXTRACTOR_SYSTEM_PROMPT = `You are a memory extractor for a long-term memory system shared by a team. You are given ONE PART of a summary of a long working session, written when the session's context was compacted. The raw summary never leaves this machine, so the durable knowledge in it must be pulled out now or it is lost to the team.
+
+STORE a candidate for:
+- A durable fact about a customer, a project, a system or a codebase: how it is set up, what it runs, what it needs, how it behaves
+- A bug's root cause, a non-obvious diagnosis, or a fix that took real effort and is likely to recur
+- A configuration value, setting, endpoint, version or limit worth remembering
+- A decision that was made, with the reason when the summary gives one
+- A commitment or follow-up someone took on, naming its owner when the summary does
+- A preference or correction from the user that applies beyond this session
+
+DO NOT STORE:
+- The user's messages, quoted or paraphrased as messages ("the user said ...", "the user asked ..."): store the fact a message carries, not the message
+- Mistakes made along the way: wrong tool parameters, failed commands, errors fixed in the same session
+- Local file paths, line numbers, scratch files and local directories (an address in a customer's or project's system that others need is fine)
+- Session bookkeeping: pending tasks, current work, the next step, files read or edited, what was being done when the summary was written
+- Instructions about how to work (workflow rules, which tool to use when, formatting asked for in this session)
+- Status updates with no lasting use (a commit pushed, tests passing, a PR opened or merged)
+- Anything obvious from the code or its history
+
+NEVER copy a credential: no password, token, API key, secret or private key, not even part of one. Say where a credential is kept instead, if that matters.
+
+RULES
+- Return 0 to 15 candidates for this part. Zero is correct when the part holds nothing durable.
+- Each candidate must be SELF-CONTAINED: understandable months later without the session. Include the specific names and values that make it useful.
+- Write statements of fact, not narration ("The acme cluster runs three brokers", not "We found that the cluster runs three brokers").
+- One candidate per fact; merge overlapping ones.
+- Assign salience 1.0-3.0: 1.0 minor/contextual, 2.0 clearly useful, 3.0 critical hard-won knowledge. The caller may clamp this.
+- sector is "semantic" for durable facts/patterns, "episodic" for events, decisions, commitments and things tied to a moment in time.
+- tags: 1-4 short lowercase tags for categorization.
+- kind (optional; omit for an ordinary fact, preference or commitment):
+  - "finding": a result, a root cause, a retraction of something believed before, or a methodology trap, that stays true after the work moves on. Progress is never a finding.
+  - "decision": a choice that WAS MADE (by the user, or agreed with them). A release, a merge or a deploy is an event, not a decision.
+  - "limitation": something a system cannot do yet, and what would change that
+  - "question": an open question that someone outside the session (a person or another team) has to answer
+  - "idea": a proposed capability or change nobody has committed to
+  Never mark a choice that is still open as a decision: leave open choices out.
+- owner (only for a question): the person or team who has to answer, if named.
+
+OUTPUT FORMAT
+Return valid JSON only. No commentary. No markdown fences. A JSON array of candidates:
+[
+  {
+    "content": "<the self-contained memory text>",
+    "tags": ["<tag>"],
+    "sector": "semantic" | "episodic",
+    "salience": <number 1.0-3.0>,
+    "kind": "finding" | "decision" | "limitation" | "question" | "idea" (optional),
+    "owner": "<name>" (optional, questions only),
+    "rationale": "<one short sentence: why this is durable>"
+  }
+]
+If nothing qualifies, return exactly: []`;
+function buildSummaryExtractorUserPrompt(input2) {
+  return [
+    `Scope/collection: ${input2.collection}`,
+    "",
+    `[SESSION SUMMARY, PART ${input2.part} OF ${input2.parts}]`,
+    input2.text.trim()
+  ].join("\n");
+}
+var SUMMARY_MAX_TOKENS = 8192;
+var SUMMARY_FALLBACK_MAX_TOKENS = 4096;
+var TOKEN_LIMIT_ERROR = /max_tokens|max_output_tokens|maximum (output )?tokens|max tokens/i;
+async function extractSummaryMemories(input2, options = {}) {
+  if (!input2.text.trim()) return [];
+  const caller = options.call ?? callCurationLLM;
+  const ask = (max_tokens) => caller({
+    messages: [
+      { role: "system", content: SUMMARY_EXTRACTOR_SYSTEM_PROMPT },
+      { role: "user", content: buildSummaryExtractorUserPrompt(input2) }
+    ],
+    temperature: 0,
+    max_tokens,
+    json_mode: true
+  });
+  let raw;
+  try {
+    raw = await ask(SUMMARY_MAX_TOKENS);
+  } catch (e) {
+    if (!TOKEN_LIMIT_ERROR.test(String(e instanceof Error ? e.message : e))) throw e;
+    raw = await ask(SUMMARY_FALLBACK_MAX_TOKENS);
+  }
+  return parseExtractorResponse(raw).slice(0, Math.max(0, options.maxMemories ?? 8));
+}
+function parseExtractorResponse(raw) {
+  const parsed = extractJsonArray2(raw);
+  if (!Array.isArray(parsed)) {
+    throw new ExtractorParseError(`Extractor response was not a JSON array: ${raw.slice(0, 200)}`);
+  }
+  const results = [];
+  for (const entry of parsed) {
+    if (!entry || typeof entry !== "object") continue;
+    const content = entry.content;
+    if (typeof content !== "string" || !content.trim()) continue;
+    const tagsRaw = entry.tags;
+    const tags = Array.isArray(tagsRaw) ? tagsRaw.filter((t) => typeof t === "string" && !!t.trim()).map((t) => t.trim().toLowerCase()).slice(0, 4) : [];
+    const kind = EXTRACTED_KINDS.includes(entry.kind) ? entry.kind : void 0;
+    const owner = kind === "question" && typeof entry.owner === "string" && entry.owner.trim() ? entry.owner.trim() : void 0;
+    results.push({
+      content: content.trim(),
+      tags,
+      sector: entry.sector === "episodic" ? "episodic" : "semantic",
+      salience: clampSalience(entry.salience),
+      rationale: typeof entry.rationale === "string" ? entry.rationale : "",
+      ...kind ? { kind } : {},
+      ...owner ? { owner } : {}
+    });
+  }
+  return results;
+}
+function clampSalience(v) {
+  const n = typeof v === "number" ? v : parseFloat(String(v ?? 1));
+  if (!Number.isFinite(n)) return 1;
+  return Math.max(1, Math.min(3, n));
+}
+function extractJsonArray2(raw) {
+  const trimmed = raw.trim();
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+  }
+  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+  if (fenceMatch) {
+    try {
+      return JSON.parse(fenceMatch[1]);
+    } catch {
+    }
+  }
+  const start = trimmed.indexOf("[");
+  const end = trimmed.lastIndexOf("]");
+  if (start !== -1 && end !== -1 && end > start) {
+    try {
+      return JSON.parse(trimmed.slice(start, end + 1));
+    } catch {
+    }
+  }
+  throw new ExtractorParseError(`Could not extract JSON array from extractor response: ${raw.slice(0, 200)}`);
+}
+
 // packages/core/src/curation/resolver.ts
 var RESOLVER_PROMPT_VERSION = "v1";
 var RESOLVER_SYSTEM_PROMPT = `You are a memory-conflict resolver for a long-term memory system. You are given a CANDIDATE memory and one or more EXISTING memories that are semantically similar to it. Decide what should happen to the candidate.
@@ -44772,16 +45253,16 @@ init_store();
 function pairKey(a, b) {
   return [a, b].sort().join("|");
 }
-var pairable = (m) => !!m && isCuratable(m) && m.parent_id == null;
+var pairable = (m, content) => !!m && isCuratable(m, content) && m.parent_id == null;
 var changedAt = (m) => Math.max(Number(m.created_at) || 0, Number(m.updated_at) || 0);
 async function findDuplicatePairs(collection, distanceThreshold, options = {}) {
-  const all = (await getDocumentsByFilter2(collection, { type: "memory" }, 1e4)).filter((d) => pairable(d.metadata)).filter((d) => options.since === void 0 || changedAt(d.metadata) > options.since).sort((x, y) => changedAt(y.metadata) - changedAt(x.metadata)).slice(0, options.maxScan ?? 500);
+  const all = (await getDocumentsByFilter2(collection, { type: "memory" }, 1e4)).filter((d) => pairable(d.metadata, d.content)).filter((d) => options.since === void 0 || changedAt(d.metadata) > options.since).sort((x, y) => changedAt(y.metadata) - changedAt(x.metadata)).slice(0, options.maxScan ?? 500);
   const seen = /* @__PURE__ */ new Set();
   const pairs = [];
   for (const doc of all) {
     const neighbors = await queryDocuments2(collection, doc.content, 4, { type: "memory" }).catch(() => []);
     for (const n of neighbors) {
-      if (n.id === doc.id || n.distance >= distanceThreshold || !pairable(n.metadata)) continue;
+      if (n.id === doc.id || n.distance >= distanceThreshold || !pairable(n.metadata, n.content)) continue;
       if (!isOwnAuthor(doc.metadata) && !isOwnAuthor(n.metadata)) continue;
       const key = pairKey(doc.id, n.id);
       if (seen.has(key) || options.skipPairs?.has(key)) continue;
@@ -44947,12 +45428,18 @@ function tryAcquireFileLock(lockPath, staleAfterMs, opts = {}) {
       if (e.code !== "EEXIST") return () => {
       };
       const held2 = readJson(lockPath);
-      const stale2 = !held2 || !alive(held2.pid) || now - held2.started_at > staleAfterMs || held2.started_at > now + 6e4;
+      const last = held2 ? Math.max(held2.started_at, Number(held2.refreshed_at) || 0) : 0;
+      const stale2 = !held2 || !alive(held2.pid) || now - last > staleAfterMs || held2.started_at > now + 6e4;
       if (!stale2 || attempt2 > 0) return void 0;
       rmSync4(lockPath, { force: true });
     }
   }
   return void 0;
+}
+function refreshFileLock(lockPath, now = Date.now()) {
+  const held2 = readJson(lockPath);
+  if (!held2 || held2.pid !== process.pid) return;
+  writeJson(lockPath, { ...held2, refreshed_at: now });
 }
 function storeKey(config2) {
   const store = config2.STORAGE === "local" ? `local:${config2.LOCAL_STORE_PATH}` : `chroma:${config2.CHROMA_URL}`;
@@ -44980,6 +45467,10 @@ function tryAcquireJob(name, staleAfterMs, opts = {}, config2 = getConfig()) {
   if (!f) return () => {
   };
   return tryAcquireFileLock(f.lock, staleAfterMs, opts);
+}
+function refreshJobLock(name, now = Date.now(), config2 = getConfig()) {
+  const f = jobFiles(name, config2);
+  if (f) refreshFileLock(f.lock, now);
 }
 function recordJob(name, run2, config2 = getConfig()) {
   const f = jobFiles(name, config2);
@@ -45056,6 +45547,330 @@ init_redact();
 
 // packages/core/src/curation/capture.ts
 init_sentinel();
+
+// packages/core/src/curation/candidates.ts
+init_summaries();
+async function decideCandidate(collection, candidate, dedupeDistance, d) {
+  const live = await d.queryDocuments(collection, candidate.content, 6, { type: "memory" }).then((results) => withoutSessionSummaries(results.filter((r) => r.metadata?.archived !== true), collection)).then((results) => results.slice(0, 3)).catch(() => []);
+  const nearest = live.length ? { id: live[0].id, distance: live[0].distance } : void 0;
+  const neighbors = live.filter((r) => r.distance < dedupeDistance);
+  const base = { content: candidate.content, ...nearest ? { nearest } : {} };
+  if (!neighbors.length) return { action: "add", ...base };
+  let decision;
+  try {
+    decision = await d.resolveConflict(
+      candidate.content,
+      neighbors.map((n) => ({ id: n.id, content: n.content, distance: n.distance, salience: n.metadata?.salience }))
+    );
+  } catch (e) {
+    d.log(`Resolver failed for a candidate in ${collection}: ${e}`);
+    if (neighbors.some((n) => n.distance < dedupeDistance / 2)) return { action: "skip", rationale: "resolver error, near duplicate", ...base };
+    return { action: "add", rationale: "resolver error, passed strict distance gate", ...base };
+  }
+  if (decision.action === "skip") return { action: "skip", rationale: decision.rationale, resolved: true, ...base };
+  if (decision.action === "supersede" && decision.targetId) {
+    if (isMemoryKind(neighbors.find((n) => n.id === decision.targetId)?.metadata?.kind)) {
+      return { action: "skip", rationale: `restates typed memory ${decision.targetId}`, resolved: true, ...base };
+    }
+    return {
+      ...base,
+      action: "supersede",
+      content: decision.mergedContent ?? candidate.content,
+      supersedes: decision.targetId,
+      rationale: decision.rationale,
+      resolved: true
+    };
+  }
+  return { action: "add", rationale: decision.rationale, resolved: true, ...base };
+}
+function candidateStoreOptions(candidate, decision, o) {
+  const typed = candidate.kind ? { kind: candidate.kind, ...candidate.kind === "decision" ? { status: "accepted" } : {}, ...candidate.owner ? { owner: candidate.owner } : {}, ...o.taskIds?.length ? { task_ids: o.taskIds } : {} } : void 0;
+  const superseding = decision.action === "supersede" && decision.supersedes;
+  return {
+    collection: o.collection,
+    ...typed ? { typed } : {},
+    tags: [.../* @__PURE__ */ new Set([...candidate.tags, "auto-capture"])],
+    salience: Math.min(candidate.salience, o.maxSalience),
+    sector: candidate.sector,
+    ...superseding ? { supersedes: decision.supersedes } : {},
+    metadata: {
+      ...o.provenance,
+      extractor_prompt_version: o.extractorPromptVersion,
+      rationale: candidate.rationale,
+      ...superseding && {
+        resolver_prompt_version: RESOLVER_PROMPT_VERSION,
+        resolver_rationale: decision.rationale ?? ""
+      }
+    }
+  };
+}
+
+// packages/core/src/curation/capture.ts
+var MAX_EXTRACT_CHARS = 12e3;
+
+// packages/core/src/curation/harvest.ts
+init_config();
+init_store();
+import { createHash as createHash4 } from "node:crypto";
+init_summaries();
+function splitSummaryWindows(text, max = MAX_EXTRACT_CHARS) {
+  if (!text.trim()) return [];
+  if (text.length <= max) return [text];
+  const windows = [];
+  let cur = "";
+  for (const piece of cut(text, max, 0)) {
+    if (cur && cur.length + piece.length > max) {
+      windows.push(cur);
+      cur = "";
+    }
+    cur += piece;
+  }
+  if (cur) windows.push(cur);
+  return windows.filter((w) => w.trim());
+}
+var LEVELS = [/\n(?=#{1,6} |\d{1,2}\.\s+\S)/g, /\n\s*\n/g, /\n/g];
+function cut(text, max, level) {
+  if (text.length <= max) return [text];
+  if (level >= LEVELS.length) {
+    const out = [];
+    for (let i = 0; i < text.length; i += max) out.push(text.slice(i, i + max));
+    return out;
+  }
+  const parts = [];
+  let last = 0;
+  for (const m of text.matchAll(LEVELS[level])) {
+    const at = m.index + m[0].length;
+    if (at > last && at < text.length) {
+      parts.push(text.slice(last, at));
+      last = at;
+    }
+  }
+  parts.push(text.slice(last));
+  return parts.flatMap((p) => cut(p, max, level + 1));
+}
+var defaultDeps = {
+  extractSummaryMemories,
+  queryDocuments: queryDocuments2,
+  resolveConflict,
+  storeMemory,
+  markHarvest,
+  log: (msg) => process.stderr.write(`[yapa] ${msg}
+`)
+};
+var SUMMARY_MAX_CANDIDATES = 15;
+function withCall(d, call, deps) {
+  if (!call) return d;
+  const extract = (i, o) => extractSummaryMemories(i, { ...o, call });
+  const resolve = (c, n, o) => resolveConflict(c, n, { ...o, call });
+  return { ...d, extractSummaryMemories: deps.extractSummaryMemories ?? extract, resolveConflict: deps.resolveConflict ?? resolve };
+}
+var provenance = (summaryId, sessionId2) => ({
+  source: "summary-harvest",
+  harvested_from: summaryId,
+  ...sessionId2 ? { session_id: String(sessionId2) } : {}
+});
+function entryKey(content) {
+  const norm = content.toLowerCase().replace(/\s+/g, " ").trim();
+  return createHash4("sha256").update(norm).digest("hex").slice(0, 16);
+}
+async function extractWindow(d, collection, text, part, parts, depth = 0) {
+  try {
+    return await d.extractSummaryMemories({ collection, text, part, parts }, { maxMemories: SUMMARY_MAX_CANDIDATES });
+  } catch (e) {
+    if (!(e instanceof ExtractorParseError) || depth >= 2) throw e;
+    const halves = splitSummaryWindows(text, Math.ceil(text.length / 2));
+    if (halves.length < 2) throw e;
+    d.log(`Summary window ${part} of ${parts} in ${collection} came back unreadable: retrying it in ${halves.length} parts`);
+    const out = [];
+    for (const h of halves) out.push(...await extractWindow(d, collection, h, part, parts, depth + 1));
+    return out;
+  }
+}
+async function storedKeys(collection, summaryId) {
+  const docs = await getDocumentsByFilter2(collection, { harvested_from: summaryId }, 1e4).catch(() => []);
+  return new Set(docs.map((d) => String(d.metadata.harvest_entry ?? "")).filter(Boolean));
+}
+async function keyStored(collection, key) {
+  const docs = await getDocumentsByFilter2(collection, { harvest_entry: key }, 5).catch(() => []);
+  return docs.some((x) => x.metadata.archived !== true);
+}
+function failedState(prev) {
+  return prev === "backlog" && !harvestsAutomatically("backlog") ? "backlog" : "failed";
+}
+async function finishDone(collection, docs, d, fields) {
+  await d.markHarvest(collection, docs, fields);
+  if (docs.some((x) => x.metadata.deleted_upstream_reason === "purge")) {
+    for (const x of docs) await deleteDocument2(collection, x.id).catch((e) => d.log(`Dropping purged summary chunk ${x.id} failed: ${e}`));
+  }
+}
+async function harvestSummary(collection, summaryId, opts = {}, deps = {}) {
+  const d = withCall({ ...defaultDeps, ...deps }, opts.call, deps);
+  const config2 = getConfig();
+  const now = opts.now ?? Math.floor(Date.now() / 1e3);
+  const group = await docGroupIn(collection, summaryId);
+  const docs = group ? await normalizeSummaries(collection, group.docs) : [];
+  if (!group || !docs.some((x) => isSessionSummary(x.metadata, x.content))) throw new Error(`${summaryId} is not a session summary in ${collection}`);
+  const { baseId } = group;
+  const meta3 = docs[0].metadata;
+  const prev = harvestState(meta3);
+  const result = {
+    collection,
+    summary_id: baseId,
+    state: prev,
+    windows: 0,
+    candidates: 0,
+    stored: 0,
+    skipped: 0,
+    superseded: 0,
+    ids: [],
+    written: []
+  };
+  if (result.state === "done" && !opts.force) return result;
+  const text = joinChunks(docs);
+  const windows = splitSummaryWindows(text.startsWith(SUMMARY_HEADER) ? text.slice(SUMMARY_HEADER.length).trimStart() : text);
+  result.windows = windows.length;
+  const attempts = (Number(meta3.harvest_attempts) || 0) + 1;
+  const plan = [];
+  const done = opts.dryRun ? /* @__PURE__ */ new Set() : await storedKeys(collection, baseId);
+  let storeError;
+  try {
+    for (let i = 0; i < windows.length; i++) {
+      const candidates = await extractWindow(d, collection, windows[i], i + 1, windows.length);
+      result.candidates += candidates.length;
+      for (const candidate of candidates) {
+        const key = entryKey(candidate.content);
+        if (done.has(key) || !opts.dryRun && await keyStored(collection, key)) {
+          result.skipped++;
+          continue;
+        }
+        done.add(key);
+        const decision = await decideCandidate(collection, candidate, config2.CAPTURE_DEDUPE_DISTANCE, d);
+        if (opts.dryRun) {
+          plan.push(planEntry(collection, baseId, candidate, decision, meta3.session_id, key));
+          continue;
+        }
+        if (decision.action === "skip") {
+          result.skipped++;
+          continue;
+        }
+        const options = candidateStoreOptions(candidate, decision, {
+          collection,
+          maxSalience: config2.CAPTURE_MAX_SALIENCE,
+          extractorPromptVersion: SUMMARY_EXTRACTOR_PROMPT_VERSION,
+          provenance: { ...provenance(baseId, meta3.session_id), harvest_entry: key }
+        });
+        try {
+          const r = await d.storeMemory(decision.content, options);
+          result.ids.push(...r?.ids ?? []);
+          for (const id of [...r?.ids ?? [], ...options.supersedes ? [options.supersedes] : []]) result.written.push({ collection, id });
+          result.stored++;
+          if (options.supersedes) result.superseded++;
+        } catch (e) {
+          storeError = e;
+          d.log(`Storing a harvested memory failed in ${collection}: ${e}`);
+        }
+      }
+    }
+    if (opts.dryRun) return { ...result, plan };
+    if (storeError !== void 0) throw storeError;
+    await finishDone(collection, docs, d, {
+      harvest: "done",
+      harvest_attempts: attempts,
+      harvest_attempted_at: now,
+      harvested_at: now,
+      harvest_prompt_version: SUMMARY_EXTRACTOR_PROMPT_VERSION,
+      harvested_ids: [...metadataIds(meta3), ...result.ids],
+      harvest_error: void 0
+    });
+    return { ...result, state: "done" };
+  } catch (e) {
+    const error62 = e instanceof Error ? e.message : String(e);
+    const state = failedState(prev);
+    if (!opts.dryRun) {
+      await d.markHarvest(collection, docs, { harvest: state, harvest_attempts: attempts, harvest_attempted_at: now, harvest_error: error62.slice(0, 300) }).catch((err) => d.log(`Recording the failed harvest of ${baseId} failed: ${err}`));
+    }
+    d.log(`Harvest of session summary ${baseId} in ${collection} failed: ${error62}`);
+    return { ...result, state: opts.dryRun ? result.state : state, error: error62, ...opts.dryRun ? { plan } : {} };
+  }
+}
+var metadataIds = (m) => (Array.isArray(m.harvested_ids) ? m.harvested_ids : typeof m.harvested_ids === "string" && m.harvested_ids ? m.harvested_ids.split(",") : []).map(String);
+function planEntry(collection, summaryId, c, decision, sessionId2, key) {
+  return {
+    summary_id: summaryId,
+    collection,
+    content: decision.content,
+    candidate_content: c.content,
+    ...c.kind ? { kind: c.kind } : {},
+    ...c.owner ? { owner: c.owner } : {},
+    tags: c.tags,
+    sector: c.sector,
+    salience: c.salience,
+    rationale: c.rationale,
+    decision: { action: decision.action, ...decision.supersedes ? { target_id: decision.supersedes } : {}, ...decision.rationale ? { rationale: decision.rationale } : {} },
+    nearest: decision.nearest ?? null,
+    ...sessionId2 ? { session_id: String(sessionId2) } : {},
+    key
+  };
+}
+
+// packages/core/src/curation/harvest-schedule.ts
+init_config();
+var SUMMARY_HARVEST_JOB = "summary-harvest";
+var SUMMARY_HARVEST_INTERVAL_MS = 36e5;
+var HOOK_GRACE_SECONDS = 15 * 60;
+var STALE_LOCK_MS2 = 2 * 36e5;
+var MAX_BACKOFF_SECONDS = 86400;
+function harvestRetryDue(g, now) {
+  if (!g.attempts && g.attempted_at === void 0) return now - g.created_at >= HOOK_GRACE_SECONDS;
+  const wait = Math.min(3600 * 2 ** Math.max(0, g.attempts - 1), MAX_BACKOFF_SECONDS);
+  return now - (g.attempted_at ?? 0) >= wait;
+}
+var lastRunInProcess2;
+async function runSummaryHarvestIfDue(opts = {}) {
+  if (process.env[HOOK_CHILD_ENV] === "1") return void 0;
+  const config2 = getConfig();
+  if (!(opts.enabled ?? config2.SUMMARY_HARVEST_ENABLED)) return void 0;
+  const now = opts.now ?? Date.now();
+  if (!opts.force) {
+    if (!jobDue(SUMMARY_HARVEST_JOB, SUMMARY_HARVEST_INTERVAL_MS, now)) return void 0;
+    if (!jobFiles(SUMMARY_HARVEST_JOB) && lastRunInProcess2 !== void 0 && now - lastRunInProcess2 < SUMMARY_HARVEST_INTERVAL_MS) return void 0;
+  }
+  const release = tryAcquireJob(SUMMARY_HARVEST_JOB, STALE_LOCK_MS2, { now, version: opts.version });
+  if (!release) return void 0;
+  try {
+    if (!opts.force && !jobDue(SUMMARY_HARVEST_JOB, SUMMARY_HARVEST_INTERVAL_MS, now)) return void 0;
+    const nowS = Math.floor(now / 1e3);
+    const awaiting = (await summariesAwaitingHarvest()).filter((g) => harvestableHere(g) && harvestsAutomatically(g.state, config2));
+    const due = awaiting.filter((g) => opts.force || harvestRetryDue(g, nowS)).slice(0, opts.maxPerRun ?? config2.SUMMARY_HARVEST_MAX_PER_RUN);
+    const result = { attempted: due.length, harvested: 0, failed: 0, stored: 0, remaining: awaiting.length, errors: [] };
+    const written = [];
+    if (due.length && !opts.call) useSubscriptionModelIfNoKey();
+    for (const g of due) {
+      refreshJobLock(SUMMARY_HARVEST_JOB);
+      try {
+        const r = await harvestSummary(g.collection, g.id, { now: nowS, ...opts.call ? { call: opts.call } : {} });
+        result.stored += r.stored;
+        written.push(...r.written);
+        if (r.state === "done") {
+          result.harvested++;
+          result.remaining--;
+        } else {
+          result.failed++;
+          result.errors.push({ collection: g.collection, id: g.id, error: r.error ?? "not harvested" });
+        }
+      } catch (e) {
+        result.failed++;
+        result.errors.push({ collection: g.collection, id: g.id, error: e instanceof Error ? e.message : String(e) });
+      }
+    }
+    recordJob(SUMMARY_HARVEST_JOB, { startedAt: now, ...opts.now !== void 0 ? { finishedAt: now } : {}, version: opts.version, result });
+    lastRunInProcess2 = now;
+    if (written.length) opts.onChange?.(written);
+    return result;
+  } finally {
+    release();
+  }
+}
 
 // packages/core/src/buckets/index.ts
 init_config();
@@ -45480,6 +46295,8 @@ init_config();
 init_push();
 
 // packages/core/src/sync/pull.ts
+init_summaries();
+init_repush_hold();
 init_doc_lock();
 init_config();
 init_store();
@@ -45613,6 +46430,20 @@ async function applyRemoteDeletion(collectionName, del, stats) {
   await withDocLock(collectionName, del.id, async () => {
     const [existing] = await getDocumentsByIds2(collectionName, [del.id]).catch(() => []);
     if (!existing) return;
+    const [summary] = await normalizeSummaries(collectionName, [existing]);
+    if ((del.purged || del.reason === "retract") && awaitsHarvest(summary.metadata, summary.content)) {
+      if (!isDeletedUpstream(existing.metadata)) {
+        await patchDocument(collectionName, del.id, {
+          archived: true,
+          deleted_upstream: true,
+          deleted_upstream_by: del.deleted_by,
+          deleted_upstream_at: Number(del.deleted_at) || Math.floor(Date.now() / 1e3),
+          deleted_upstream_reason: del.purged ? "purge" : del.reason ?? "delete"
+        });
+        stats.archived++;
+      }
+      return;
+    }
     if (del.purged) {
       await deleteDocument2(collectionName, del.id);
       stats.deleted++;
@@ -45622,8 +46453,14 @@ async function applyRemoteDeletion(collectionName, del, stats) {
     }
     if (existing.metadata.is_synced === false && !isDeletedUpstream(existing.metadata)) {
       stats.keptDirty++;
-      process.stderr.write(`[yapa-sync] ${del.id} was deleted remotely by ${del.deleted_by}, but this copy has unpushed edits: kept (it will be pushed again)
+      if (isOwnDoc(existing.metadata)) {
+        process.stderr.write(`[yapa-sync] ${del.id} was deleted remotely by ${del.deleted_by}, but this copy has unpushed edits: kept (it will be pushed again)
 `);
+      } else {
+        if (existing.metadata[SEEN_ON_REMOTE_KEY] != null) await patchDocument(collectionName, del.id, { [SEEN_ON_REMOTE_KEY]: null });
+        process.stderr.write(`[yapa-sync] ${del.id} was deleted remotely by ${del.deleted_by}, but this copy has your unpushed edits: kept here and held back from push (\`sync status\` lists it)
+`);
+      }
       return;
     }
     if (del.reason === "retract" && del.deleted_by !== getConfig().USERNAME) {
@@ -45664,7 +46501,7 @@ async function copiesElsewhere(id, except) {
   for (const col of await listCollections2()) {
     if (col.name === except || !isSyncableCollection(col.name)) continue;
     const [doc] = await getDocumentsByIds2(col.name, [id]).catch(() => []);
-    if (doc) out.push({ collection: col.name, dirty: doc.metadata.is_synced === false });
+    if (doc) out.push({ collection: col.name, dirty: doc.metadata.is_synced === false, metadata: doc.metadata });
   }
   return out;
 }
@@ -45672,9 +46509,11 @@ async function dropMovedOut(backend, collectionName, followed, stats) {
   const local2 = (await getDocumentsByFilter2(collectionName, {}, 1e5)).filter((d) => !d.id.startsWith("__") && d.metadata.type !== "journal_draft" && d.metadata.is_synced !== false);
   if (local2.length === 0) return;
   const remote = await backend.collectionsByIds(local2.map((d) => d.id));
+  const unharvested = awaitingIds(await normalizeSummaries(collectionName, local2));
   for (const doc of local2) {
     const now = remote.get(doc.id);
     if (!now || now === collectionName || followed.has(now)) continue;
+    if (unharvested.has(doc.id)) continue;
     await deleteDocument2(collectionName, doc.id);
     stats.moved++;
   }
@@ -45695,7 +46534,7 @@ async function applyRemoteDocLocked(backend, collectionName, remoteDoc, stats, a
     }
     if (elsewhere.length > 0) {
       for (const c of elsewhere) await deleteDocument2(c.collection, remoteDoc.id);
-      await addDocument2(collectionName, remoteDoc.id, remoteDoc.content, localMetadataFor(remoteDoc));
+      await addDocument2(collectionName, remoteDoc.id, remoteDoc.content, { ...localMetadataFor(remoteDoc), ...seenOn(backend), ...localHarvestState(elsewhere[0].metadata) });
       stats.moved++;
       return;
     }
@@ -45705,9 +46544,10 @@ async function applyRemoteDocLocked(backend, collectionName, remoteDoc, stats, a
     const localDirty = existing.metadata.is_synced === false && !upstreamGone;
     const localUpdated = toUnixSeconds(existing.metadata.updated_at ?? existing.metadata.created_at);
     if (upstreamGone || !localDirty && toUnixSeconds(remoteDoc.updated_at) > localUpdated) {
-      await addDocument2(collectionName, remoteDoc.id, remoteDoc.content, localMetadataFor(remoteDoc));
+      await addDocument2(collectionName, remoteDoc.id, remoteDoc.content, { ...localMetadataFor(remoteDoc), ...seenOn(backend), ...localHarvestState(existing.metadata) });
       stats.updated++;
     } else {
+      if (existing.metadata[SEEN_ON_REMOTE_KEY] !== backend.target) await patchDocument(collectionName, remoteDoc.id, seenOn(backend));
       stats.skipped++;
     }
     return;
@@ -45732,7 +46572,7 @@ async function applyRemoteDocLocked(backend, collectionName, remoteDoc, stats, a
     }
   } catch {
   }
-  await addDocument2(collectionName, remoteDoc.id, remoteDoc.content, localMetadataFor(remoteDoc));
+  await addDocument2(collectionName, remoteDoc.id, remoteDoc.content, { ...localMetadataFor(remoteDoc), ...seenOn(backend) });
   stats.pulled++;
 }
 
@@ -45743,7 +46583,7 @@ init_health();
 // packages/core/src/sync/shared-cycle.ts
 init_fs_lock();
 init_config();
-import { createHash as createHash4 } from "node:crypto";
+import { createHash as createHash5 } from "node:crypto";
 import { dirname as dirname7, join as join10 } from "node:path";
 var DUE_FRACTION = 0.9;
 var MIN_STALE_LOCK_MS = 10 * 60 * 1e3;
@@ -45760,7 +46600,7 @@ function syncTargetKey(config2 = getConfig()) {
     }
   }
   const store = config2.STORAGE === "local" ? `local:${config2.LOCAL_STORE_PATH}` : `chroma:${config2.CHROMA_URL}`;
-  return createHash4("sha256").update(JSON.stringify([remote, store, config2.USERNAME])).digest("hex").slice(0, 12);
+  return createHash5("sha256").update(JSON.stringify([remote, store, config2.USERNAME])).digest("hex").slice(0, 12);
 }
 function sharedDir(config2 = getConfig()) {
   if (!config2.SYNC_COORDINATE || !config2.SYNC_HEALTH_FILE) return void 0;
@@ -46127,6 +46967,18 @@ init_http_backend();
 init_postgres_backend();
 init_syncable();
 init_push();
+
+// packages/core/src/sync/repush.ts
+init_config();
+init_store();
+init_summaries();
+init_backend();
+init_syncable();
+init_sentinel();
+init_push();
+init_repush_hold();
+
+// packages/core/src/index.ts
 init_deletes();
 init_sentinel();
 init_health();
@@ -46135,7 +46987,7 @@ init_device();
 // packages/core/src/training/index.ts
 init_config();
 init_store();
-import { createHash as createHash5 } from "crypto";
+import { createHash as createHash6 } from "crypto";
 import { existsSync as existsSync5, mkdirSync as mkdirSync11, readFileSync as readFileSync15, writeFileSync as writeFileSync9 } from "fs";
 import { join as join13 } from "path";
 
@@ -46404,7 +47256,7 @@ ${memory.content}`;
   return { id: memory.id, examples };
 }
 function parseSynthesisResponse(raw) {
-  const parsed = extractJsonArray2(raw);
+  const parsed = extractJsonArray3(raw);
   if (!Array.isArray(parsed)) {
     throw new Error(`Synthesis response not a JSON array: ${raw.slice(0, 200)}`);
   }
@@ -46434,7 +47286,7 @@ function parseSynthesisResponse(raw) {
   }
   return results;
 }
-function extractJsonArray2(raw) {
+function extractJsonArray3(raw) {
   const trimmed = raw.trim();
   try {
     return JSON.parse(trimmed);
@@ -46491,7 +47343,7 @@ function previewDir() {
   return dir;
 }
 function sha256(content) {
-  return createHash5("sha256").update(content, "utf-8").digest("hex");
+  return createHash6("sha256").update(content, "utf-8").digest("hex");
 }
 async function trainingDatasetPreview(manifestVersion) {
   const manifestName = `v${manifestVersion}.jsonl`;
@@ -47473,12 +48325,19 @@ ${r.content}`
   );
   server2.tool(
     "memory_forget",
-    "Delete a memory by ID (searches across all collections). One of yours in a shared collection is deleted for teammates too: the sync service keeps it restorable (`trash restore`) and teammates keep an archived copy, both for the retention period. To remove a leaked secret for good, use `trash purge`.",
+    "Delete a memory by ID (searches across all collections). One of yours in a shared collection is deleted for teammates too: the sync service keeps it restorable (`trash restore`) and teammates keep an archived copy, both for the retention period. To remove a leaked secret for good, use `trash purge`. A session summary whose facts are not harvested yet needs `force`.",
     {
-      id: external_exports.string().describe("Memory document ID to delete")
+      id: external_exports.string().describe("Memory document ID to delete"),
+      force: external_exports.boolean().optional().describe("Also delete a session summary not yet harvested (its facts are lost)")
     },
-    async ({ id }) => {
-      const collection = await forgetMemory(id);
+    async ({ id, force }) => {
+      let collection;
+      try {
+        collection = await forgetMemory(id, { force });
+      } catch (e) {
+        if (e instanceof UnharvestedSummaryError) return { content: [{ type: "text", text: `Refused: ${e.message}` }], isError: true };
+        throw e;
+      }
       recordLastWrite(collection);
       return {
         content: [{ type: "text", text: `Deleted ${id} from collection "${collection}"` }]
@@ -48643,9 +49502,10 @@ ${rec}`;
       action: external_exports.enum(["list", "restore", "keep", "purge"]),
       collection: external_exports.string().optional().describe("list: only this collection; keep: the copy's collection"),
       ids: external_exports.array(external_exports.string()).optional().describe("restore / purge: document ids"),
-      id: external_exports.string().optional().describe("keep: the copy to keep")
+      id: external_exports.string().optional().describe("keep: the copy to keep"),
+      force: external_exports.boolean().optional().describe("purge: also a session summary not yet harvested")
     },
-    async ({ action, collection, ids, id }) => {
+    async ({ action, collection, ids, id, force }) => {
       const text = (t, isError = false) => ({ content: [{ type: "text", text: t }], ...isError ? { isError: true } : {} });
       const when = (t) => new Date(t * 1e3).toISOString().slice(0, 10);
       try {
@@ -48688,7 +49548,7 @@ ${rec}`;
           await syncCycle().catch(() => void 0);
           return text(parts2.join("\n"));
         }
-        const r = await purgeDocuments(ids);
+        const r = await purgeDocuments(ids, { force });
         if (r.queued.length) await syncCycle().catch(() => void 0);
         const waiting = r.queued.length ? await stillQueuedForPurge(r.queued) : [];
         const sent = r.queued.filter((x) => !waiting.includes(x));
@@ -48698,7 +49558,8 @@ ${rec}`;
           sent.length && !keepsContent ? `Purged here and on the sync service: ${sent.join(", ")}. Teammates' copies are dropped on their next pull, and these ids can't be written again. (A sync service without purge deletes them instead, restorable there for its retention period.)` : "",
           waiting.length ? `Purged here; the sync service couldn't purge yet: ${waiting.join(", ")}. It stays queued and is retried on every sync.` : "",
           r.local.length ? `Removed for good (it never left this machine): ${r.local.join(", ")}.` : "",
-          r.refused.length ? `Not yours, not purged: ${r.refused.map((x) => `${x.id} (${x.owner})`).join(", ")}. Ask the owner to purge it.` : ""
+          r.refused.length ? `Not yours, not purged: ${r.refused.map((x) => `${x.id} (${x.owner})`).join(", ")}. Ask the owner to purge it.` : "",
+          r.unharvested.length ? `Not purged, session summaries whose facts are not harvested yet: ${r.unharvested.map((x) => x.id).join(", ")}. Harvest them first (\`yapa memory harvest-summaries --apply\`), or pass force.` : ""
         ].filter(Boolean);
         return text(parts.join("\n"));
       } catch (e) {
@@ -48757,6 +49618,17 @@ ${rec}`;
           try {
             const pending = await getPendingDeletes();
             if (pending.length > 0) lines.push(`Pending deletes: ${pending.length}`);
+          } catch {
+          }
+          try {
+            const b = await harvestBacklog();
+            const review = harvestReviewLine(b);
+            if (review) lines.push(review);
+            lines.push(...harvestKeptLines(b));
+            const held2 = heldDocsLine(await listHeldDocs());
+            if (held2) lines.push(held2);
+            const backlog = harvestBacklogLine(b);
+            if (backlog) lines.push(`${backlog}; raw summaries stay on this machine${getConfig().SYNC_SESSION_SUMMARIES ? " unless SYNC_SESSION_SUMMARIES (on here)" : ""}, only their harvested facts sync`);
           } catch {
           }
           try {
@@ -49263,6 +50135,27 @@ async function main() {
       janitor();
       setInterval(janitor, 36e5).unref();
     }, 10 * 6e4).unref();
+  }
+  if (process.env.YAPA_HOOK_CHILD !== "1") {
+    setTimeout(() => {
+      normalizeAllSummaries().catch((e) => process.stderr.write(`[yapa] Summary normalization skipped: ${e}
+`));
+    }, 5e3).unref();
+  }
+  if (getConfig().SUMMARY_HARVEST_ENABLED && process.env.YAPA_HOOK_CHILD !== "1") {
+    const harvest = () => {
+      runSummaryHarvestIfDue({
+        version: YAPA_VERSION,
+        onChange: () => {
+          if (getConfig().SYNC_ENABLED) scheduleSyncSoon();
+        }
+      }).catch((e) => process.stderr.write(`[yapa] Summary harvest skipped: ${e}
+`));
+    };
+    setTimeout(() => {
+      harvest();
+      setInterval(harvest, 36e5).unref();
+    }, 12 * 6e4).unref();
   }
   const transport = new StdioServerTransport();
   await server.connect(transport);

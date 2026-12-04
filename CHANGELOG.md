@@ -1,5 +1,39 @@
 # Changelog
 
+## 1.21.0 (2026-12-04)
+
+Session summaries now stay on your machine, and the facts in them become ordinary memories that sync. A context-compaction summary holds your own messages, local file paths and tool errors, and it also holds facts that the capture after each turn never sees. YAPA now reads each new summary, keeps what lasts, and makes sure no summary is removed before that is done. `yapa sync repush` sends your shared data to a new remote.
+
+**Upgrading:** update the plugin and restart every open Claude Code session. A session still running an older version keeps syncing raw summaries. There's no schema change.
+- Session summaries you already have are not harvested automatically. They wait for you to review them once, and nothing removes them meanwhile. Session start tells you how many are waiting. To review them:
+  1. Run `yapa memory harvest-summaries --save review.json`.
+  2. Check the file: edit or delete the entries you don't want to keep.
+  3. Run `yapa memory harvest-summaries --apply --from review.json`. Every summary listed in the file counts as reviewed, even one where you deleted every entry.
+
+  Run `yapa memory harvest-summaries --apply` to keep everything it finds without reviewing. To have the background job work through them instead, set `summary_harvest_backlog` to `auto` (`YAPA_SUMMARY_HARVEST_BACKLOG=auto`).
+- Summaries that older versions already synced stay on the remote as they are; nothing deletes them.
+
+### Features
+- **Session summaries stay local.** They no longer sync to the team remote. Turn on the `sync_session_summaries` option (`YAPA_SYNC_SESSION_SUMMARIES=true`) to keep syncing them.
+- **Their facts are kept as memories.**
+  - After each compaction, YAPA reads the new summary with a small model and stores its lasting facts as ordinary memories, which sync: root causes, settings, decisions, commitments and their owners.
+  - Facts you already have are skipped, and a changed fact replaces the old one.
+  - Harvested memories say where they came from (`source: summary-harvest`, `harvested_from`).
+  - If harvesting doesn't finish, an hourly background job retries it, up to 5 summaries a run. DSH does the same.
+  - Turn it off with `summary_harvest_enabled` (`YAPA_SUMMARY_HARVEST_ENABLED=false`).
+- **No summary is lost before it is harvested.** Retention, expiry, compaction, the janitor, the trash sweep, purge, collection delete and deletes pulled from the remote leave an unharvested summary alone. Deleting one with `memory_forget` needs `force`.
+- **`yapa capture status`, `sync status` and session start** tell you how many summaries are waiting, and why.
+- **`yapa memory harvest-summaries`** previews what would be kept from your summaries.
+  - `--save FILE` lets you review and edit the list, and `--apply --from FILE` keeps exactly what the file says.
+  - Entries you keep are stored as written, nothing is replaced unless the entry says so, and no model is asked.
+  - Reviewing is safe to repeat: the same fact found in several summaries is stored once, and applying the same file again never stores an entry twice.
+- **`yapa sync repush`** sends everything of yours in shared collections to a new remote after you switch, or after your remote is reset. `--dry-run` shows what it would send. It refuses while any summary is unharvested. A teammate's document you edited is pushed only once the remote has that teammate's copy, so it is never added under your name; `sync status` lists any that are waiting.
+
+### Fixes
+- Push no longer stalls when a collection holds many documents it can't send: it leaves those out before applying its batch limit.
+- Summaries saved by older versions with only their tags are now recognised as summaries.
+- The sync service no longer refuses memories in which a password or token is set to a templated placeholder such as `${secrets.NAME}` or `{{.Values.password}}`. Memories already refused this way sync once the service is redeployed.
+
 ## 1.20.0 (2026-11-23)
 
 Memories now leave when they stop mattering and stay when you say so. You can set a memory's salience after storing it, pin it so it never fades, and restore one that was archived. Your own notes that go unused for 180 days are archived by the daily sweep. The duplicate janitor now runs once a day in Claude Code too, and only ever changes your own memories.
