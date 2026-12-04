@@ -10,7 +10,8 @@ import { addSyncSubscriptions, getSyncSubscriptions, updateSyncSubscriptions, ge
 import { getDeviceId } from './device.js';
 
 import { isSyncableCollection as isSyncable, isDeletedUpstream, isReadOnlyDoc } from './syncable.js';
-import { isSessionSummary, normalizeSummaries } from '../memory/summaries.js';
+import { HARVEST_DEVICE_KEY, isSessionSummary, normalizeSummaries } from '../memory/summaries.js';
+import { heldForRepush } from './repush-hold.js';
 
 export interface PushStats {
   pushed: number;
@@ -31,8 +32,11 @@ export function emptyPushStats(): PushStats {
   return { pushed: 0, linked: 0, deleted: 0, purged: 0, retracted: 0, rejected: 0, renamed: 0, errors: 0 };
 }
 
+/** Docs one collection pushes per cycle at most. */
+const PUSH_BATCH = 500;
+
 /** Local bookkeeping that never leaves this machine. */
-const LOCAL_ONLY_KEYS = ['sync_rejected', 'sync_rejected_fp', 'sync_rejected_message', 'claim_unshared'];
+const LOCAL_ONLY_KEYS = ['sync_rejected', 'sync_rejected_fp', 'sync_rejected_message', 'claim_unshared', HARVEST_DEVICE_KEY];
 
 /**
  * Fingerprint of a doc's syncable state. A rejected doc is retried only when
@@ -116,7 +120,7 @@ export function pushDocsNow(collection: string, ids: string[]): Promise<{ pushed
     const backend = await getSyncBackend();
     if (!backend) return out;
     await resolveSyncUsername();
-    const docs = (await normalizeSummaries(collection, await getDocumentsByIds(collection, ids))).filter(isPushable);
+    const docs = await heldForRepush(backend, (await normalizeSummaries(collection, await getDocumentsByIds(collection, ids))).filter(isPushable));
     const stats = emptyPushStats();
     const batch: Array<{ doc: DocumentResult; upsert: UpsertDoc }> = [];
     for (const unsynced of docs) {
@@ -234,13 +238,15 @@ async function pushAll(): Promise<PushStats> {
     if (!isSyncable(collection.name)) continue;
 
     try {
-      const unsyncedDocs = await normalizeSummaries(collection.name, await getDocumentsByFilter(collection.name, { is_synced: false }, 500));
+      // Filter before capping: docs that never push (summaries, refused ones)
+      // must not fill the batch and starve the rest.
+      const pushable = (await normalizeSummaries(collection.name, await getDocumentsByFilter(collection.name, { is_synced: false }, 100_000)))
+        .filter(isPushable);
+      const unsyncedDocs = (await heldForRepush(backend, pushable)).slice(0, PUSH_BATCH);
       const before = stats.pushed + stats.linked;
       const batch: Array<{ doc: DocumentResult; upsert: UpsertDoc }> = [];
 
       for (const unsynced of unsyncedDocs) {
-        // Sentinels, journal drafts, session summaries, read-only docs, copies deleted upstream, refused-and-unchanged docs (isPushable).
-        if (!isPushable(unsynced)) continue;
         // Stamp the last writer's device: pull on this device skips its own
         // echoes, while the same user's other devices still receive the row.
         const doc: DocumentResult = { ...unsynced, metadata: { ...unsynced.metadata, origin_device: getDeviceId() } };

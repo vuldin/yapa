@@ -228,3 +228,69 @@ describe('harvestSummary', () => {
     expect((await getStore().getDocumentsByIds(C, [note]))[0].metadata.source).toBeUndefined();
   });
 });
+
+describe('applying a reviewed plan', () => {
+  const entry = (summaryId: string, content: string) => ({
+    summary_id: summaryId, collection: C, content, candidate_content: content, tags: ['brokers'], sector: 'semantic' as const,
+    salience: 2, rationale: 'config', decision: { action: 'add' as const }, nearest: null,
+  });
+  const plan = (summaries: string[], candidates: ReturnType<typeof entry>[]): HarvestPlanFile =>
+    ({ version: 1, created_at: 0, summaries: summaries.map(id => ({ collection: C, id, windows: 1 })), candidates });
+
+  it('stores a fact repeated across summaries (or twice in one) once', async () => {
+    const a = await summary(FIXTURE, { harvest: 'backlog' });
+    const b = await summary(`${FIXTURE}\nAnother session.`, { harvest: 'backlog' });
+    const fact = 'The acme staging cluster runs three brokers.';
+    const r = await applyHarvestPlan(plan([a.id, b.id], [entry(a.id, fact), entry(a.id, `${fact} `), entry(b.id, fact.toUpperCase())]));
+    expect(r).toMatchObject({ done: [a.id, b.id], stored: 1, duplicates: 1 });
+    expect((await harvested()).map(d => d.content)).toEqual([fact]);
+  });
+
+  it('decides each entry against the live store again (a near duplicate goes to the resolver)', async () => {
+    await storeMemory('The acme staging cluster has three brokers.', { collection: C });
+    const a = await summary(FIXTURE, { harvest: 'backlog' });
+    const m = model(() => [], () => ({ action: 'skip', rationale: 'same fact' }));
+    const r = await applyHarvestPlan(plan([a.id], [entry(a.id, 'The acme staging cluster runs three brokers.')]), {}, { call: m.call });
+    expect(r).toMatchObject({ done: [a.id], stored: 0, duplicates: 1 });
+    expect(m.calls).toHaveLength(1);
+  });
+
+  it('is safe to apply again after a partial failure, and a failed backlog summary stays in the review queue', async () => {
+    const a = await summary(FIXTURE, { harvest: 'backlog' });
+    let failNext = true;
+    const flaky = async (content: string, opts: any) => {
+      if (content.startsWith('Second') && failNext) { failNext = false; throw new Error('disk full'); }
+      return storeMemory(content, opts);
+    };
+    const p = plan([a.id], [entry(a.id, 'First acme fact: the gateway times out after 30 s.'), entry(a.id, 'Second acme fact: deploys run on Tuesdays.')]);
+    const r1 = await applyHarvestPlan(p, { storeMemory: flaky as any });
+    expect(r1).toMatchObject({ done: [], stored: 1 });
+    expect((await getDocumentsByIds(C, [a.id]))[0].metadata).toMatchObject({ harvest: 'backlog', harvest_error: 'disk full' });
+
+    const r2 = await applyHarvestPlan(p, { storeMemory: flaky as any });
+    expect(r2).toMatchObject({ done: [a.id], stored: 1, duplicates: 1 });
+    expect((await harvested()).map(d => d.content).sort()).toEqual(['First acme fact: the gateway times out after 30 s.', 'Second acme fact: deploys run on Tuesdays.']);
+  });
+
+  it('a direct harvest of a backlog summary that fails stays backlog in review mode, failed in auto mode', async () => {
+    const a = await summary(FIXTURE, { harvest: 'backlog' });
+    const down = model(() => new Error('model unavailable'));
+    expect((await harvestSummary(C, a.id, { call: down.call })).state).toBe('backlog');
+    expect((await getDocumentsByIds(C, [a.id]))[0].metadata).toMatchObject({ harvest: 'backlog', harvest_error: 'model unavailable', harvest_attempts: 1 });
+    setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_DEVICE_ID: 'dev-A', YAPA_SUMMARY_HARVEST_BACKLOG: 'auto' }));
+    expect((await harvestSummary(C, a.id, { call: down.call })).state).toBe('failed');
+  });
+
+  it('asks for up to 15 candidates per window, and a rerun never stores the same candidate twice', async () => {
+    const a = await summary();
+    const m = model(() => durable);
+    let seenMax = 0;
+    const extract = async (i: any, o: any) => { seenMax = o.maxMemories; return (await import('./extractor.js')).extractSummaryMemories(i, { ...o, call: m.call }); };
+    const r1 = await harvestSummary(C, a.id, { call: m.call }, { extractSummaryMemories: extract, storeMemory: async (c: string, o: any) => { if (c.includes('brokers')) throw new Error('x'); return storeMemory(c, o); } });
+    expect(r1).toMatchObject({ state: 'failed', stored: 1 });
+    expect(seenMax).toBe(15);
+    const r2 = await harvestSummary(C, a.id, { call: m.call }, { extractSummaryMemories: extract });
+    expect(r2).toMatchObject({ state: 'done', stored: 1, skipped: 1 });
+    expect(await harvested()).toHaveLength(2);
+  });
+});

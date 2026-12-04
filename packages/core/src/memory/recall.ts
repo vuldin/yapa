@@ -11,6 +11,7 @@ import {
   rankScore,
   type RecallFilters,
 } from './filters.js';
+import { withoutSessionSummaries } from './summaries.js';
 
 export interface RecallOptions {
   collection?: string;
@@ -109,6 +110,9 @@ export async function recallMemory(
     // another scope's cross-collection extras.
     results = (await enough(nResults, n => queryAllCollections(query, n, filter))).slice(0, nResults);
   }
+
+  // A legacy summary's later chunks, before the background normalization stamped them.
+  if (!sessions) results = await withoutSessionSummaries(results, options.collection);
 
   // Client-side tag filter (ChromaDB can't match comma-separated tag strings natively)
   if (options.tags?.length) {

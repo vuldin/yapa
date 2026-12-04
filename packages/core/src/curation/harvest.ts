@@ -14,11 +14,12 @@
  * @module @yapa/core/curation/harvest
  */
 import { getConfig } from '../config.js';
-import { getDocumentsByIds, queryDocuments } from '../store/index.js';
+import { createHash } from 'node:crypto';
+import { deleteDocument, getDocumentsByFilter, getDocumentsByIds, queryDocuments, type DocumentResult } from '../store/index.js';
 import { storeMemory } from '../memory/store.js';
 import { docGroupIn, joinChunks } from '../memory/chunks.js';
 import { isSessionSummary, normalizeSummaries, SUMMARY_HEADER } from '../memory/summaries.js';
-import { harvestState, markHarvest, type HarvestState } from '../memory/summary-state.js';
+import { harvestState, harvestsAutomatically, markHarvest, type HarvestState } from '../memory/summary-state.js';
 import { isMemoryKind } from '../memory/kinds.js';
 import { extractSummaryMemories, SUMMARY_EXTRACTOR_PROMPT_VERSION, type ExtractedMemory } from './extractor.js';
 import { resolveConflict } from './resolver.js';
@@ -101,6 +102,9 @@ export interface HarvestOptions {
   now?: number;
 }
 
+/** Candidates a summary window may yield (dense windows hold many facts). */
+export const SUMMARY_MAX_CANDIDATES = 15;
+
 /** One candidate of a dry run, as saved for review (`yapa memory harvest-summaries --save`). */
 export interface HarvestPlanEntry {
   summary_id: string;
@@ -117,6 +121,8 @@ export interface HarvestPlanEntry {
   decision: { action: CandidateDecision['action']; target_id?: string; rationale?: string };
   nearest: { id: string; distance: number } | null;
   session_id?: string;
+  /** Stable key of the candidate (entryKey): applying twice never stores it twice. */
+  key?: string;
 }
 
 export interface HarvestResult {
@@ -150,6 +156,52 @@ const provenance = (summaryId: string, sessionId: unknown) => ({
   ...(sessionId ? { session_id: String(sessionId) } : {}),
 });
 
+/** A candidate's stable key: its text, normalized (case, spacing, punctuation). */
+export function entryKey(content: string): string {
+  const norm = content.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  return createHash('sha256').update(norm).digest('hex').slice(0, 16);
+}
+
+/** Plan entries without repeats of the same fact (same key, in the same collection), first kept. */
+export function dedupePlan(entries: HarvestPlanEntry[]): HarvestPlanEntry[] {
+  const seen = new Set<string>();
+  return entries.filter(e => {
+    const k = `${e.collection}\u0000${e.key ?? entryKey(e.candidate_content ?? e.content)}`;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}
+
+/** Keys of the candidates already stored from this summary (a rerun skips them). */
+async function storedKeys(collection: string, summaryId: string): Promise<Set<string>> {
+  const docs = await getDocumentsByFilter(collection, { harvested_from: summaryId }, 10_000).catch((): DocumentResult[] => []);
+  return new Set(docs.map(d => String(d.metadata.harvest_entry ?? '')).filter(Boolean));
+}
+
+/** A live memory in `collection` already holds this exact fact (harvested from any summary). */
+async function keyStored(collection: string, key: string): Promise<boolean> {
+  const docs = await getDocumentsByFilter(collection, { harvest_entry: key }, 5).catch((): DocumentResult[] => []);
+  return docs.some(x => x.metadata.archived !== true);
+}
+
+/**
+ * Where a summary goes when its harvest fails: one from before harvesting
+ * stays in the review queue (backlog, with the error) unless the backlog is
+ * harvested automatically; anything else is `failed`, for the job to retry.
+ */
+function failedState(prev: HarvestState): HarvestState {
+  return prev === 'backlog' && !harvestsAutomatically('backlog') ? 'backlog' : 'failed';
+}
+
+async function finishDone(collection: string, docs: DocumentResult[], d: Pick<HarvestDeps, 'markHarvest' | 'log'>, fields: Record<string, unknown>): Promise<void> {
+  await d.markHarvest(collection, docs, fields);
+  // Purged upstream, kept only for its harvest (sync/pull.ts): its job is done.
+  if (docs.some(x => x.metadata.deleted_upstream_reason === 'purge')) {
+    for (const x of docs) await deleteDocument(collection, x.id).catch(e => d.log(`Dropping purged summary chunk ${x.id} failed: ${e}`));
+  }
+}
+
 /**
  * Harvest one session summary (any chunk's id or its base id) into ordinary
  * memories in its collection, and record the outcome on every chunk.
@@ -168,8 +220,9 @@ export async function harvestSummary(
   if (!group || !docs.some(x => isSessionSummary(x.metadata, x.content))) throw new Error(`${summaryId} is not a session summary in ${collection}`);
   const { baseId } = group;
   const meta = docs[0].metadata;
+  const prev = harvestState(meta);
   const result: HarvestResult = {
-    collection, summary_id: baseId, state: harvestState(meta), windows: 0,
+    collection, summary_id: baseId, state: prev, windows: 0,
     candidates: 0, stored: 0, skipped: 0, superseded: 0, ids: [], written: [],
   };
   if (result.state === 'done' && !opts.force) return result;
@@ -179,15 +232,22 @@ export async function harvestSummary(
   result.windows = windows.length;
   const attempts = (Number(meta.harvest_attempts) || 0) + 1;
   const plan: HarvestPlanEntry[] = [];
+  const done = opts.dryRun ? new Set<string>() : await storedKeys(collection, baseId);
   let storeError: unknown;
   try {
     for (let i = 0; i < windows.length; i++) {
-      const candidates = await d.extractSummaryMemories({ collection, text: windows[i], part: i + 1, parts: windows.length });
+      const candidates = await d.extractSummaryMemories({ collection, text: windows[i], part: i + 1, parts: windows.length }, { maxMemories: SUMMARY_MAX_CANDIDATES });
       result.candidates += candidates.length;
       for (const candidate of candidates) {
+        const key = entryKey(candidate.content);
+        if (done.has(key) || (!opts.dryRun && await keyStored(collection, key))) {
+          result.skipped++;
+          continue;
+        }
+        done.add(key);
         const decision = await decideCandidate(collection, candidate, config.CAPTURE_DEDUPE_DISTANCE, d);
         if (opts.dryRun) {
-          plan.push(planEntry(collection, baseId, candidate, decision, meta.session_id));
+          plan.push(planEntry(collection, baseId, candidate, decision, meta.session_id, key));
           continue;
         }
         if (decision.action === 'skip') {
@@ -197,7 +257,7 @@ export async function harvestSummary(
         const options = candidateStoreOptions(candidate, decision, {
           collection, maxSalience: config.CAPTURE_MAX_SALIENCE,
           extractorPromptVersion: SUMMARY_EXTRACTOR_PROMPT_VERSION,
-          provenance: provenance(baseId, meta.session_id),
+          provenance: { ...provenance(baseId, meta.session_id), harvest_entry: key },
         });
         try {
           const r = await d.storeMemory(decision.content, options);
@@ -214,23 +274,27 @@ export async function harvestSummary(
     if (opts.dryRun) return { ...result, plan };
     // A fact that failed to store would be lost with the summary: retry it later.
     if (storeError !== undefined) throw storeError;
-    await d.markHarvest(collection, docs, {
+    await finishDone(collection, docs, d, {
       harvest: 'done', harvest_attempts: attempts, harvest_attempted_at: now, harvested_at: now,
-      harvest_prompt_version: SUMMARY_EXTRACTOR_PROMPT_VERSION, harvested_ids: result.ids, harvest_error: undefined,
+      harvest_prompt_version: SUMMARY_EXTRACTOR_PROMPT_VERSION, harvested_ids: [...metadataIds(meta), ...result.ids], harvest_error: undefined,
     });
     return { ...result, state: 'done' };
   } catch (e) {
     const error = e instanceof Error ? e.message : String(e);
+    const state = failedState(prev);
     if (!opts.dryRun) {
-      await d.markHarvest(collection, docs, { harvest: 'failed', harvest_attempts: attempts, harvest_attempted_at: now, harvest_error: error.slice(0, 300) })
+      await d.markHarvest(collection, docs, { harvest: state, harvest_attempts: attempts, harvest_attempted_at: now, harvest_error: error.slice(0, 300) })
         .catch(err => d.log(`Recording the failed harvest of ${baseId} failed: ${err}`));
     }
     d.log(`Harvest of session summary ${baseId} in ${collection} failed: ${error}`);
-    return { ...result, state: opts.dryRun ? result.state : 'failed', error, ...(opts.dryRun ? { plan } : {}) };
+    return { ...result, state: opts.dryRun ? result.state : state, error, ...(opts.dryRun ? { plan } : {}) };
   }
 }
 
-function planEntry(collection: string, summaryId: string, c: ExtractedMemory, decision: CandidateDecision, sessionId: unknown): HarvestPlanEntry {
+const metadataIds = (m: Record<string, any>): string[] =>
+  (Array.isArray(m.harvested_ids) ? m.harvested_ids : typeof m.harvested_ids === 'string' && m.harvested_ids ? m.harvested_ids.split(',') : []).map(String);
+
+function planEntry(collection: string, summaryId: string, c: ExtractedMemory, decision: CandidateDecision, sessionId: unknown, key: string): HarvestPlanEntry {
   return {
     summary_id: summaryId, collection,
     content: decision.content, candidate_content: c.content,
@@ -239,13 +303,14 @@ function planEntry(collection: string, summaryId: string, c: ExtractedMemory, de
     decision: { action: decision.action, ...(decision.supersedes ? { target_id: decision.supersedes } : {}), ...(decision.rationale ? { rationale: decision.rationale } : {}) },
     nearest: decision.nearest ?? null,
     ...(sessionId ? { session_id: String(sessionId) } : {}),
+    key,
   };
 }
 
 export interface HarvestPlanFile {
   version: 1;
   created_at: number;
-  /** The summaries the plan covers: applying it marks each one done. */
+  /** The summaries the plan covers: applying it marks each one done, even with no candidate left (reviewed, nothing to keep). */
   summaries: Array<{ collection: string; id: string; windows: number; error?: string }>;
   candidates: HarvestPlanEntry[];
 }
@@ -257,6 +322,8 @@ export interface ApplyPlanResult {
   skipped: Array<{ id: string; reason: string }>;
   stored: number;
   superseded: number;
+  /** Entries not stored because a live memory (or one this apply wrote) already holds the fact, or a rerun had stored it. */
+  duplicates: number;
   written: Array<{ collection: string; id: string }>;
   errors: string[];
 }
@@ -264,13 +331,21 @@ export interface ApplyPlanResult {
 /**
  * Write the entries of a reviewed plan (only those still in it, as edited)
  * and mark its summaries done. An entry whose action is `skip` is not
- * written; change it to `add` to keep it. A supersede whose target is gone,
- * archived or typed is written as an add.
+ * written; change it to `add` to keep it. Each entry is decided again
+ * against the store as it is now, what this apply already wrote included,
+ * so a fact repeated across summaries is stored once. Entries stored by an
+ * earlier, partly failed apply are skipped, so applying the file again is
+ * safe.
  */
-export async function applyHarvestPlan(plan: HarvestPlanFile, deps: Partial<Pick<HarvestDeps, 'storeMemory' | 'markHarvest' | 'log'>> = {}, now: number = Math.floor(Date.now() / 1000)): Promise<ApplyPlanResult> {
-  const d = { ...defaultDeps, ...deps };
+export async function applyHarvestPlan(
+  plan: HarvestPlanFile,
+  deps: Partial<HarvestDeps> = {},
+  opts: { now?: number; call?: HostLLMCaller } = {},
+): Promise<ApplyPlanResult> {
+  const d = withCall({ ...defaultDeps, ...deps }, opts.call, deps);
+  const now = opts.now ?? Math.floor(Date.now() / 1000);
   const config = getConfig();
-  const out: ApplyPlanResult = { done: [], skipped: [], stored: 0, superseded: 0, written: [], errors: [] };
+  const out: ApplyPlanResult = { done: [], skipped: [], stored: 0, superseded: 0, duplicates: 0, written: [], errors: [] };
   for (const s of plan.summaries ?? []) {
     if (s.error) {
       out.skipped.push({ id: s.id, reason: `the dry run failed: ${s.error}` });
@@ -283,47 +358,70 @@ export async function applyHarvestPlan(plan: HarvestPlanFile, deps: Partial<Pick
       continue;
     }
     const meta = group.docs[0].metadata;
-    if (harvestState(meta) === 'done') {
+    const prev = harvestState(meta);
+    if (prev === 'done') {
       out.skipped.push({ id: s.id, reason: 'already harvested' });
       continue;
     }
+    const applied = await storedKeys(s.collection, s.id);
     const ids: string[] = [];
-    let failed = false;
-    for (const e of (plan.candidates ?? []).filter(c => c.summary_id === s.id && c.collection === s.collection)) {
+    let failed: string | undefined;
+    for (const e of dedupePlan((plan.candidates ?? []).filter(c => c.summary_id === s.id && c.collection === s.collection))) {
       if (e.decision?.action === 'skip' || !e.content?.trim()) continue;
-      let supersedes = e.decision?.action === 'supersede' ? e.decision.target_id : undefined;
-      if (supersedes) {
-        const [target] = await getDocumentsByIds(s.collection, [supersedes]).catch(() => []);
-        if (!target || target.metadata.archived === true || isMemoryKind(target.metadata.kind)) supersedes = undefined;
+      const key = e.key ?? entryKey(e.candidate_content ?? e.content);
+      if (applied.has(key) || await keyStored(s.collection, key)) {
+        out.duplicates++;
+        continue;
       }
       const candidate: ExtractedMemory = {
         content: e.content, tags: Array.isArray(e.tags) ? e.tags : [], sector: e.sector === 'episodic' ? 'episodic' : 'semantic',
         salience: Number(e.salience) || 1, rationale: e.rationale ?? '', ...(e.kind ? { kind: e.kind } : {}), ...(e.owner ? { owner: e.owner } : {}),
       };
-      const decision: CandidateDecision = supersedes
-        ? { action: 'supersede', content: e.content, supersedes, rationale: e.decision?.rationale }
-        : { action: 'add', content: e.content };
+      let decision: CandidateDecision;
+      try {
+        decision = await decideCandidate(s.collection, candidate, config.CAPTURE_DEDUPE_DISTANCE, d);
+      } catch (err) {
+        failed = err instanceof Error ? err.message : String(err);
+        out.errors.push(`${s.id}: ${failed}`);
+        continue;
+      }
+      if (decision.action === 'skip') {
+        out.duplicates++;
+        continue;
+      }
+      // The reviewer's wording wins over a merged rewrite; a supersede still archives the stale memory.
+      if (decision.action === 'supersede') {
+        const [target] = await getDocumentsByIds(s.collection, [decision.supersedes!]).catch(() => []);
+        if (!target || target.metadata.archived === true || isMemoryKind(target.metadata.kind)) decision = { action: 'add', content: e.content };
+      }
+      decision = { ...decision, content: e.content };
       const options = candidateStoreOptions(candidate, decision, {
         collection: s.collection, maxSalience: config.CAPTURE_MAX_SALIENCE,
         extractorPromptVersion: SUMMARY_EXTRACTOR_PROMPT_VERSION,
-        provenance: { ...provenance(s.id, meta.session_id), harvest_reviewed: true },
+        provenance: { ...provenance(s.id, meta.session_id), harvest_reviewed: true, harvest_entry: key },
       });
       try {
         const r = await d.storeMemory(e.content, options);
+        applied.add(key);
         ids.push(...r.ids);
-        for (const id of [...r.ids, ...(supersedes ? [supersedes] : [])]) out.written.push({ collection: s.collection, id });
+        for (const id of [...r.ids, ...(options.supersedes ? [options.supersedes] : [])]) out.written.push({ collection: s.collection, id });
         out.stored++;
-        if (supersedes) out.superseded++;
+        if (options.supersedes) out.superseded++;
       } catch (err) {
-        failed = true;
-        out.errors.push(`${s.id}: ${err instanceof Error ? err.message : err}`);
+        failed = err instanceof Error ? err.message : String(err);
+        out.errors.push(`${s.id}: ${failed}`);
       }
     }
-    // Not marked done when an entry failed: the background job harvests it again, and what was stored dedupes.
-    if (failed) continue;
-    await d.markHarvest(s.collection, group.docs, {
+    if (failed !== undefined) {
+      // Not done: it stays where it was (a backlog summary stays in the review
+      // queue), with the error. Applying the file again stores only the rest.
+      await d.markHarvest(s.collection, group.docs, { harvest: prev === 'failed' ? 'failed' : failedState(prev), harvest_attempted_at: now, harvest_error: failed.slice(0, 300) })
+        .catch(err => d.log(`Recording the failed harvest of ${s.id} failed: ${err}`));
+      continue;
+    }
+    await finishDone(s.collection, group.docs, d, {
       harvest: 'done', harvest_attempts: (Number(meta.harvest_attempts) || 0) + 1, harvest_attempted_at: now, harvested_at: now,
-      harvest_prompt_version: SUMMARY_EXTRACTOR_PROMPT_VERSION, harvested_ids: ids, harvest_error: undefined,
+      harvest_prompt_version: SUMMARY_EXTRACTOR_PROMPT_VERSION, harvested_ids: [...metadataIds(meta), ...ids], harvest_error: undefined,
     });
     out.done.push(s.id);
   }

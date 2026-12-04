@@ -15,8 +15,10 @@ import { deleteDocument, getDocumentsByFilter, getDocumentsByIds, listCollection
 import { isDeletedUpstream, isSyncableCollection } from '../sync/syncable.js';
 import { getSyncBackend, isSyncConfigured, remoteDataRules, UnsupportedByRemoteError, type DataRules, type DeletedDocument, type RestoreResult } from '../sync/backend.js';
 import { getPendingPurges, queueSyncPurges } from '../sync/deletes.js';
-import { findDocGroup } from './chunks.js';
-import { awaitingIds, awaitsHarvest } from './summary-state.js';
+import { findDocGroup, joinChunks } from './chunks.js';
+import { HARVEST_DEVICE_KEY, isSessionSummary, localHarvestState } from './summaries.js';
+import { getDeviceId } from '../sync/device.js';
+import { awaitingIds, awaitsHarvest, harvestState } from './summary-state.js';
 import { normalizeSummaries } from './summaries.js';
 import { storeMemory } from './store.js';
 import { createTask } from '../tasks/create.js';
@@ -100,7 +102,11 @@ export async function keepDeletedUpstream(id: string, collection: string): Promi
       const chunks = m.parent_id
         ? (await getDocumentsByFilter(collection, { parent_id: base }, 1000)).sort((a, b) => (a.metadata.chunk_index ?? 0) - (b.metadata.chunk_index ?? 0))
         : [d];
-      newId = (await storeMemory(chunks.map(c => c.content).join('\n'), { collection, tags, salience: m.salience })).ids[0];
+      // A session summary stays one, with its harvest state, and becomes this machine's to harvest.
+      const summary = isSessionSummary(chunks[0].metadata, chunks[0].content)
+        ? { source: 'compaction', ...localHarvestState(chunks[0].metadata), harvest: harvestState(chunks[0].metadata), [HARVEST_DEVICE_KEY]: getDeviceId() }
+        : undefined;
+      newId = (await storeMemory(joinChunks(chunks), { collection, tags, salience: m.salience, ...(summary ? { sector: 'episodic' as const, metadata: summary } : {}) })).ids[0];
       for (const c of chunks) if (c.id !== id) await deleteDocument(collection, c.id);
     }
     await deleteDocument(collection, id);

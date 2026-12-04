@@ -181,8 +181,13 @@ The next pull then reads the new remote from the start and follows every
 collection you wrote to there. It leaves out `global`, `private-*` and
 `local-*` collections, journal drafts, read-only docs, teammates' docs (each
 teammate repushes their own) and raw session summaries (unless
-`YAPA_SYNC_SESSION_SUMMARIES`). `--dry-run` prints what it would send per
-collection, and `--collection C` limits it to one collection. It refuses while
+`YAPA_SYNC_SESSION_SUMMARIES`). A teammate's doc you edited is held back,
+from the repush and from every later push, until that teammate's copy exists
+on the new remote; the repush lists what it held (`held`). Pushing it first
+would insert it under your name. `--dry-run` prints what it would send per
+collection. `--collection C` limits it to one collection, and then only that
+collection is read again from the start on the next pull (the pull point of
+the others is kept). It refuses while
 a session summary in a shared collection is not harvested yet (summaries
 from before 1.21 included), since its facts would never reach the new
 remote: harvest them with `yapa memory harvest-summaries` first, or pass

@@ -22,6 +22,7 @@ import {
   stopSync,
   runJanitorIfDue,
   runSummaryHarvestIfDue,
+  normalizeAllSummaries,
   scheduleSyncSoon,
   flushPendingSync,
   consolidateSessionEverywhere,
@@ -142,6 +143,13 @@ async function main(): Promise<void> {
       }).catch(e => process.stderr.write(`[yapa] Janitor skipped: ${e}\n`));
     };
     setTimeout(() => { janitor(); setInterval(janitor, 3600_000).unref(); }, 10 * 60_000).unref();
+  }
+
+  // Stamp every legacy session summary soon after start, so dedupe, recall
+  // and session start see them as summaries (session start's own check has a
+  // short budget). Not in a hook's aux child.
+  if (process.env.YAPA_HOOK_CHILD !== '1') {
+    setTimeout(() => { normalizeAllSummaries().catch(e => process.stderr.write(`[yapa] Summary normalization skipped: ${e}\n`)); }, 5_000).unref();
   }
 
   // Session summaries still awaiting their harvest (the post-compact hook

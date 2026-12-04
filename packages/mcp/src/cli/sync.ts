@@ -10,7 +10,9 @@ export const SYNC_USAGE =
   'Usage: yapa sync repush [--collection C] [--dry-run] [--allow-unharvested] [--text]\n' +
   'repush marks every doc of yours in shared collections unsynced, drops what the store remembers about the\n' +
   '  previous remote (synced flags, links, refusals) and its pull point, then pushes everything. Teammates\' docs,\n' +
-  '  journal drafts, read-only docs and raw session summaries (unless YAPA_SYNC_SESSION_SUMMARIES) are left out.\n' +
+  '  journal drafts, read-only docs and raw session summaries (unless YAPA_SYNC_SESSION_SUMMARIES) are left out;\n' +
+  '  a teammate\'s doc you edited is held until their copy is on the remote. --collection C resets only that\n' +
+  '  collection\'s pull point.\n' +
   '  --dry-run prints what it would send per collection. It is refused while a session summary in a shared\n' +
   '  collection is not harvested yet (yapa memory harvest-summaries --apply), unless --allow-unharvested.\n';
 
@@ -27,7 +29,8 @@ function describe(r: RepushResult): string {
   const head = r.dry_run
     ? `Dry run: ${total} doc(s) in ${r.collections.length} shared collection(s) would be pushed again${r.unharvested ? `; refused until ${r.unharvested} session summar${r.unharvested === 1 ? 'y is' : 'ies are'} harvested (or --allow-unharvested)` : ''}`
     : `Marked ${r.marked} doc(s) unsynced and reset the pull point. ${r.push ? formatSyncStats({ push: r.push, pull: emptyPullStats() }).split(' | ')[0] : ''}${r.remaining ? `; ${r.remaining} still to push (the next sync retries)` : ''}`;
-  return [head, ...lines].join('\n');
+  const held = (r.held ?? []).map(h => `- held: ${h.collection}/${h.id}, ${h.owner}'s doc you edited; it goes out once ${h.owner}'s copy is on this remote`);
+  return [head, ...lines, ...held].join('\n');
 }
 
 export async function runSyncCli(sub: string | undefined, args: string[]): Promise<{ exit: number; json: Record<string, unknown>; text: string }> {

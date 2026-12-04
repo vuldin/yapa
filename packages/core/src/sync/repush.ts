@@ -11,7 +11,9 @@
  * drafts, sentinels, read-only docs, copies deleted upstream, teammates' docs
  * (theirs to push), and raw session summaries unless SYNC_SESSION_SUMMARIES.
  * A session summary not harvested yet never reaches the new remote, so a
- * repush is refused while one awaits its harvest, unless allowed.
+ * repush is refused while one awaits its harvest, unless allowed (or raw
+ * summaries sync). Teammates' docs you edited are held back afterwards until
+ * their owners' copies exist on the new remote (repush-hold.ts).
  *
  * @module @yapa/core/sync/repush
  */
@@ -19,10 +21,11 @@ import { getConfig } from '../config.js';
 import { getDocumentsByFilter, listCollections, patchDocuments, type DocumentResult } from '../store/index.js';
 import { isSessionSummary, normalizeSummaries } from '../memory/summaries.js';
 import { groupAwaiting } from '../memory/summary-state.js';
-import { getSyncBackend, isOwnAuthor } from './backend.js';
+import { getSyncBackend } from './backend.js';
 import { isDeletedUpstream, isReadOnlyDoc, isSyncableCollection } from './syncable.js';
-import { updateSyncPullTimestamp } from './sentinel.js';
-import { countUnpushed, emptyPushStats, type PushStats } from './push.js';
+import { addPendingBackfill, updateSyncPullTimestamp } from './sentinel.js';
+import { countUnpushed, emptyPushStats, isPushable, type PushStats } from './push.js';
+import { heldIds, isOwnDoc, setRepushHold } from './repush-hold.js';
 import { pushNow } from './index.js';
 
 export interface RepushCollection {
@@ -42,11 +45,13 @@ export interface RepushResult {
   collections: RepushCollection[];
   marked: number;
   unharvested: number;
-  /** The pull point was reset: the next pull reads the remote from the start. */
+  /** The pull point was reset: the next pull reads the remote from the start (with --collection, that collection only). */
   pull_reset: boolean;
   push?: PushStats;
-  /** Still unpushed after the push rounds (refused docs, errors). */
+  /** Still unpushed after the push rounds (refused docs, errors), held docs not counted. */
   remaining?: number;
+  /** Teammates' docs you edited, held back until their copy exists on the remote (repush-hold.ts). */
+  held?: Array<{ collection: string; id: string; owner: string }>;
 }
 
 export class RepushRefusedError extends Error {
@@ -64,7 +69,7 @@ function eligible(d: DocumentResult): boolean {
   return !d.id.startsWith('__') && d.metadata.type !== 'journal_draft' && !isReadOnlyDoc(d.metadata) && !isDeletedUpstream(d.metadata);
 }
 
-const mine = (m: Record<string, any>) => !(m.origin_user ?? m.username) || isOwnAuthor(m);
+const mine = isOwnDoc;
 
 export async function repush(opts: { collection?: string; dryRun?: boolean; allowUnharvested?: boolean } = {}): Promise<RepushResult> {
   if (opts.collection && !isSyncableCollection(opts.collection)) throw new Error(`${opts.collection} never syncs (private-*, local-* and global stay on this machine)`);
@@ -91,8 +96,10 @@ export async function repush(opts: { collection?: string; dryRun?: boolean; allo
     pull_reset: false,
   };
   if (opts.dryRun) return result;
-  if (unharvested && !opts.allowUnharvested) throw new RepushRefusedError(unharvested);
-  if (!(await getSyncBackend())) throw new Error('sync is not configured: set a sync remote first');
+  // With raw summaries syncing, an unharvested one reaches the new remote as it is.
+  if (unharvested && !opts.allowUnharvested && !syncSummaries) throw new RepushRefusedError(unharvested);
+  const backend = await getSyncBackend();
+  if (!backend) throw new Error('sync is not configured: set a sync remote first');
 
   const patch = { is_synced: false, ...Object.fromEntries(LOCAL_SYNC_STATE.map(k => [k, null])) };
   for (const p of plans) {
@@ -102,8 +109,12 @@ export async function repush(opts: { collection?: string; dryRun?: boolean; allo
       result.marked += ids.length;
     }
   }
-  await updateSyncPullTimestamp(0);
+  // One collection: only it backfills from the start; everything: the whole pull point resets.
+  if (opts.collection) await addPendingBackfill(opts.collection);
+  else await updateSyncPullTimestamp(0);
   result.pull_reset = true;
+  // Teammates' edited docs wait for their owners' copies (repush-hold.ts).
+  await setRepushHold();
 
   const total = emptyPushStats();
   for (let round = 0; round < MAX_PUSH_ROUNDS; round++) {
@@ -112,6 +123,14 @@ export async function repush(opts: { collection?: string; dryRun?: boolean; allo
     if (s.pushed + s.linked + s.renamed === 0) break;
   }
   result.push = total;
-  result.remaining = await countUnpushed().catch(() => undefined);
+  const held: NonNullable<RepushResult['held']> = [];
+  for (const p of plans) {
+    const dirty = (await getDocumentsByFilter(p.collection, { is_synced: false }, 100_000).catch((): DocumentResult[] => [])).filter(isPushable);
+    const ids = await heldIds(backend, dirty);
+    for (const d of dirty) if (ids.has(d.id)) held.push({ collection: p.collection, id: d.id, owner: String(d.metadata.origin_user ?? d.metadata.username ?? '') });
+  }
+  if (held.length) result.held = held;
+  const unpushed = await countUnpushed().catch(() => undefined);
+  result.remaining = unpushed === undefined ? undefined : Math.max(0, unpushed - held.length);
   return result;
 }

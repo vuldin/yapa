@@ -15,6 +15,7 @@ import { assertWritable } from '../sync/syncable.js';
 import { resolveWriteCollection } from '../sync/sentinel.js';
 import { normalizeTyped, type TypedFields } from './kinds.js';
 import { linkMemoryToTasks } from './links.js';
+import { pushMark } from './summaries.js';
 import { assertMayType } from './records-elsewhere.js';
 
 export interface MemoryUpdate extends TypedFields {
@@ -85,7 +86,8 @@ export async function updateMemory(id: string, patch: MemoryUpdate, collection?:
 
     let metadata: Record<string, any> = docs[docs.length - 1].metadata;
     for (const [i, d] of docs.entries()) {
-      metadata = { ...d.metadata, ...typed, ...(tags ? { tags } : {}), updated_at: now, is_synced: false };
+      metadata = { ...d.metadata, ...typed, ...(tags ? { tags } : {}), updated_at: now };
+      if (pushMark(d.metadata).is_synced === false) metadata.is_synced = false;
       if (salience !== undefined) Object.assign(metadata, { salience: Math.min(Math.max(salience, SALIENCE_FLOOR), SALIENCE_MAX), decayed_at: now });
       if (pinned === true) metadata.pinned = true;
       if (pinned === false) delete metadata.pinned;

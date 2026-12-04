@@ -38,6 +38,9 @@ import {
   captureTurn,
   storeMemory,
   harvestSummary,
+  SUMMARY_HARVEST_BUDGET_MS,
+  HARVEST_DEVICE_KEY,
+  getDeviceId,
   harvestBacklog,
   harvestBacklogLine,
   harvestReviewLine,
@@ -107,8 +110,6 @@ const STALE_JOURNAL_BUDGET_MS = 2000;
 /** Budgets for lease presence (session start) and the automatic heartbeat (prompt path). */
 const LEASE_LIST_BUDGET_MS = 1500;
 const HEARTBEAT_BUDGET_MS = 1500;
-/** The post-compact hook's harvest; its hook timeout (install-hooks.ts) leaves room to push after. */
-export const HOOK_HARVEST_BUDGET_MS = 240_000;
 /** Session start's check for summaries still awaiting their harvest. */
 const HARVEST_BACKLOG_BUDGET_MS = 1500;
 
@@ -807,7 +808,7 @@ export async function postCompact(input: PostCompactInput): Promise<void> {
       tags: ['compaction', 'journal'],
       salience: 1.5,
       sector: 'episodic',
-      metadata: { source: 'compaction', session_id: input.session_id, trigger: input.trigger, harvest: 'pending', harvest_attempts: 0 },
+      metadata: { source: 'compaction', session_id: input.session_id, trigger: input.trigger, harvest: 'pending', harvest_attempts: 0, [HARVEST_DEVICE_KEY]: getDeviceId() },
     });
     ids = written.ids;
     recordCapture({ kind: 'compaction' });
@@ -821,7 +822,8 @@ export async function postCompact(input: PostCompactInput): Promise<void> {
   if (!config.SUMMARY_HARVEST_ENABLED || !ids.length) return;
   try {
     useSubscriptionModelIfNoKey();
-    const r = await withTimeout(harvestSummary(collection, ids[0]), HOOK_HARVEST_BUDGET_MS);
+    // The hook timeout (install-hooks.ts, 300 s) leaves room to push after.
+    const r = await withTimeout(harvestSummary(collection, ids[0]), SUMMARY_HARVEST_BUDGET_MS);
     if (!r) {
       process.stderr.write('[yapa-hook] summary harvest ran out of time: left pending for the background job\n');
       return;

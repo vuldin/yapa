@@ -19,6 +19,8 @@ import { HOOK_CHILD_ENV, useSubscriptionModelIfNoKey, type HostLLMCaller } from 
 export const SUMMARY_HARVEST_JOB = 'summary-harvest';
 export const SUMMARY_HARVEST_INTERVAL_MS = 3600_000;
 export const HOOK_GRACE_SECONDS = 15 * 60;
+/** How long a host harvests the summary it just stored before leaving it to the job (well inside the grace). */
+export const SUMMARY_HARVEST_BUDGET_MS = 240_000;
 const STALE_LOCK_MS = 2 * 3600_000;
 const MAX_BACKOFF_SECONDS = 86400;
 

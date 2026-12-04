@@ -153,3 +153,58 @@ describe('nothing drops a summary before its harvest', () => {
     await expect(removeCollection(C)).rejects.toBeInstanceOf(CollectionDeleteRefusedError);
   });
 });
+
+describe('review fixes: delete paths, ownership, legacy neighbours', () => {
+  it('task_delete (deleteTask) cannot remove an unharvested summary either', async () => {
+    const { deleteTask } = await import('../tasks/delete.js');
+    await summary('mem-s1');
+    await expect(deleteTask('mem-s1')).rejects.toBeInstanceOf(UnharvestedSummaryError);
+    expect(await exists('mem-s1')).toBe(true);
+  });
+
+  it('ownership follows the local harvest_device marker, not the origin_device the service rewrites', async () => {
+    expect(awaitsHarvest({ source: 'compaction', username: 'tester', origin_device: 'dev-B', harvest_device: 'dev-A' })).toBe(true);
+    expect(awaitsHarvest({ source: 'compaction', username: 'tester', harvest_device: 'dev-B' })).toBe(false);
+    await summary('mem-s1');
+    await summary('mem-s2', { origin_device: 'dev-B' });
+    await normalizeSummaries(C, await getDocumentsByIds(C, ['mem-s1', 'mem-s2']));
+    const [a, b] = await getDocumentsByIds(C, ['mem-s1', 'mem-s2']);
+    expect(a.metadata.harvest_device).toBe('dev-A');
+    expect(b.metadata.harvest_device).toBeUndefined();
+  });
+
+  it('keeping a deleted summary keeps it a summary, whole, with its harvest state', async () => {
+    const { keepDeletedUpstream } = await import('./trash.js');
+    const { chunkText } = await import('../chunking.js');
+    const { findDocGroup, joinChunks } = await import('./chunks.js');
+    const full = `${HEADER}${'a'.repeat(1800)}${'b'.repeat(400)}`;
+    for (const c of chunkText(full)) {
+      await add(`mem-k-${c.index}`, c.content, {
+        source: 'compaction', tags: ['compaction', 'journal'], parent_id: 'mem-k', chunk_index: c.index, chunk_total: c.total, harvest: 'backlog',
+        username: 'dana', origin_user: 'dana', archived: true, deleted_upstream: true, deleted_upstream_at: OLD, deleted_upstream_by: 'dana',
+      });
+    }
+    const r = await keepDeletedUpstream('mem-k-0', C);
+    const g = (await findDocGroup(r.id))!;
+    expect(joinChunks(g.docs)).toBe(full);
+    expect(g.docs[0].metadata).toMatchObject({ source: 'compaction', harvest: 'backlog', harvest_device: 'dev-A' });
+    expect(awaitsHarvest(g.docs[0].metadata)).toBe(true);
+  });
+
+  it('a legacy summary\'s later chunk is no dedupe neighbour and no recall hit, before any normalization', async () => {
+    const { withoutSessionSummaries } = await import('./summaries.js');
+    const { decideCandidate } = await import('../curation/candidates.js');
+    await add('mem-old-0', `${HEADER}part 0`, { tags: 'compaction,journal', parent_id: 'mem-old', chunk_index: 0 });
+    await add('mem-old-1', 'the acme gateway times out', { tags: 'compaction,journal', parent_id: 'mem-old', chunk_index: 1 });
+    await add('mem-note', 'the acme gateway times out after 30 s', { tags: ['gateway', 'compaction'] });
+    const docs = await getDocumentsByIds(C, ['mem-old-1', 'mem-note']);
+    expect((await withoutSessionSummaries(docs, C)).map(d => d.id)).toEqual(['mem-note']);
+    const d = await decideCandidate(C, { content: 'the acme gateway times out', tags: [], sector: 'semantic', salience: 1, rationale: '' }, 0.25, {
+      queryDocuments: (async () => [{ ...docs[0], distance: 0.01 }]) as any,
+      resolveConflict: (async () => { throw new Error('should not be asked'); }) as any,
+      log: () => {},
+    });
+    expect(d).toMatchObject({ action: 'add' });
+    expect(d.nearest).toBeUndefined();
+  });
+});

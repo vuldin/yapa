@@ -13,7 +13,8 @@ import {
   getConfig, getDocumentsByFilter, listMemories, MemoryNotFoundError, putExternal, TypedMemoryError, sweepFindings, applySweep, type SweepItem, type SweepResult,
   recordLastWrite, updateMemory, waitingOn, formatWaiting, resolveWriteCollection, sessionFolder, SharedCollectionNotAllowedError, redirectNote, type TypedFields,
   RecordsElsewhereError, untypeCollection, sweepExpiredMemories, useSubscriptionModelIfNoKey,
-  forgetMemory, UnharvestedSummaryError, summariesAwaitingHarvest, harvestSummary, applyHarvestPlan,
+  forgetMemory, UnharvestedSummaryError, summariesAwaitingHarvest, harvestSummary, applyHarvestPlan, dedupePlan,
+  tryAcquireJob, SUMMARY_HARVEST_JOB, HOOK_GRACE_SECONDS,
   type HarvestPlanFile, type HarvestResult,
 } from '@yapa/core';
 
@@ -24,7 +25,7 @@ export const MEMORY_USAGE =
   '       yapa memory sweep-findings --collection C [--save FILE] [--apply [--from FILE [--ids a,b]]] [--limit N] [--min-age-days N] [--all-owners]\n' +
   '       yapa memory untype --collection C [--dry-run]\n' +
   '       yapa memory expire [--collection C] [--apply]\n' +
-  '       yapa memory harvest-summaries [--collection C] [--limit N] [--dry-run [--save FILE] | --apply [--from FILE]]\n' +
+  '       yapa memory harvest-summaries [--collection C] [--limit N] [--dry-run [--save FILE] | --apply [--from FILE] [--force]]\n' +
   '       yapa memory forget ID [--force]\n' +
   '       yapa waiting       [--collection C] [--for U | --everyone]\n' +
   'Typed fields: --kind finding|decision|limitation|question|idea --status S --owner U --task-ids a,b\n' +
@@ -42,7 +43,8 @@ export const MEMORY_USAGE =
   '  summaries stay on this machine; the facts are stored as memories, which sync). Without --apply it is a dry run:\n' +
   '  each candidate, what the resolver decided and the nearest memory (--save FILE keeps them for review). --apply\n' +
   '  --from FILE writes only the entries left in the file, as edited, and marks its summaries harvested; --apply alone\n' +
-  '  harvests in one step, like the background job.\n' +
+  '  harvests in one step, like the background job (a summary stored in the last 15 minutes is left to the hook unless\n' +
+  '  --force). Applying twice never stores an entry twice.\n' +
   'forget deletes a memory; a session summary not harvested yet needs --force.\n' +
   'Prints one JSON object (--text: a short summary). Exit: 0 done, 2 bad arguments, 1 other error.\n';
 
@@ -230,6 +232,13 @@ export async function runMemory(sub: string | undefined, args: string[]): Promis
         if (apply && args.includes('--dry-run')) throw new UsageError('--dry-run and --apply exclude each other');
         if (from && !apply) throw new UsageError('--from applies a saved dry run: add --apply');
         if (save && apply) throw new UsageError('--save keeps a dry run: drop --apply');
+        // Writing harvests: one at a time with the hourly job (its lock).
+        let release: (() => void) | undefined;
+        if (apply) {
+          release = tryAcquireJob(SUMMARY_HARVEST_JOB, 2 * 3600_000);
+          if (!release) return { exit: 3, json: { ok: false, refused: true, code: 'harvest_running', error: 'another session is harvesting summaries now' }, text: 'yapa memory harvest-summaries: another session is harvesting summaries now; try again in a few minutes' };
+        }
+        try {
         if (from) {
           let plan: HarvestPlanFile;
           try {
@@ -239,16 +248,21 @@ export async function runMemory(sub: string | undefined, args: string[]): Promis
           }
           if (!Array.isArray(plan?.summaries) || !Array.isArray(plan?.candidates)) throw new UsageError(`${from} is not a saved harvest dry run`);
           if (collection) plan = { ...plan, summaries: plan.summaries.filter(x => x.collection === collection), candidates: plan.candidates.filter(x => x.collection === collection) };
+          useSubscriptionModelIfNoKey();
           const r = await applyHarvestPlan(plan);
           for (const c of new Set(r.written.map(w => w.collection))) recordLastWrite(c);
           const lines = [
-            `${r.done.length} summar${r.done.length === 1 ? 'y' : 'ies'} marked harvested, ${r.stored} memor${r.stored === 1 ? 'y' : 'ies'} stored (${r.superseded} superseding)`,
+            `${r.done.length} summar${r.done.length === 1 ? 'y' : 'ies'} marked harvested, ${r.stored} memor${r.stored === 1 ? 'y' : 'ies'} stored (${r.superseded} superseding)${r.duplicates ? `, ${r.duplicates} already known` : ''}`,
             ...r.skipped.map(x => `- ${x.id} not applied: ${x.reason}`),
             ...r.errors.map(e => `- failed: ${e}`),
           ];
           return { exit: r.errors.length && !r.done.length ? 1 : 0, json: { ok: true, applied: true, ...r }, text: lines.join('\n') };
         }
-        const groups = (await summariesAwaitingHarvest({ collection })).slice(0, limit);
+        // One the post-compact hook stored minutes ago is the hook's to harvest (--force takes it anyway).
+        const nowS = Math.floor(Date.now() / 1000);
+        const fresh = (g: { state: string; attempts: number; attempted_at?: number; created_at: number }) =>
+          g.state === 'pending' && !g.attempts && g.attempted_at === undefined && nowS - g.created_at < HOOK_GRACE_SECONDS;
+        const groups = (await summariesAwaitingHarvest({ collection })).filter(g => !apply || args.includes('--force') || !fresh(g)).slice(0, limit);
         if (groups.length) useSubscriptionModelIfNoKey();
         const results: HarvestResult[] = [];
         for (const g of groups) results.push(await harvestSummary(g.collection, g.id, { dryRun: !apply }));
@@ -258,7 +272,8 @@ export async function runMemory(sub: string | undefined, args: string[]): Promis
           version: 1,
           created_at: Math.floor(Date.now() / 1000),
           summaries: results.map(r => ({ collection: r.collection, id: r.summary_id, windows: r.windows, ...(r.error ? { error: r.error } : {}) })),
-          candidates: results.flatMap(r => r.plan ?? []),
+          // The same fact from several summaries is listed (and stored) once.
+          candidates: dedupePlan(results.flatMap(r => r.plan ?? [])),
         };
         if (!apply && save) writeFileSync(save, JSON.stringify(plan, null, 2));
         const done = results.filter(r => r.state === 'done').length;
@@ -271,6 +286,9 @@ export async function runMemory(sub: string | undefined, args: string[]): Promis
           json: { ok: true, applied: apply, ...(apply ? { results: results.map(({ plan: _p, ...r }) => r) } : plan) },
           text: [head, ...results.map(r => `- ${harvestLine(r)}`)].join('\n'),
         };
+        } finally {
+          release?.();
+        }
       }
       case 'forget': {
         const id = positional(args);

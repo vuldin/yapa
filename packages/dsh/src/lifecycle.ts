@@ -12,6 +12,7 @@ import type {} from '@deepseek-ai/cordis-plugin-timer';
 import {
   runJanitorIfDue,
   runSummaryHarvestIfDue,
+  normalizeAllSummaries,
   journalConsolidate,
   markDecayRun,
   runDecaySweep,
@@ -105,6 +106,8 @@ export function registerLifecycle(ctx: Context, getResolved: () => ResolvedConfi
     }
   };
   ctx.interval(() => void runHarvest(), SUMMARY_HARVEST_CHECK_INTERVAL_MS);
+  // Legacy summaries stamped in the background, soon after start.
+  void normalizeAllSummaries().catch(e => log(`Summary normalization skipped: ${e}`));
 
   // --- Background sync ---------------------------------------------------------
   // Core's startSync/stopSync own the interval; we scope start/stop to this

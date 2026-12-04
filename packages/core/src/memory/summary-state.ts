@@ -18,10 +18,7 @@
  * @module @yapa/core/memory/summary-state
  */
 import { getDocumentsByFilter, listCollections, patchDocuments, type DocumentResult } from '../store/index.js';
-import { isOwnAuthor } from '../sync/backend.js';
-import { getDeviceId } from '../sync/device.js';
-import { isReadOnlyDoc } from '../sync/syncable.js';
-import { isSessionSummary, normalizeSummaries } from './summaries.js';
+import { harvestIsMine, isSessionSummary, normalizeSummaries, pushMark } from './summaries.js';
 import { getConfig, type YapaConfig } from '../config.js';
 
 export type HarvestState = 'backlog' | 'pending' | 'done' | 'failed';
@@ -45,8 +42,7 @@ export function harvestsAutomatically(state: HarvestState, config: Pick<YapaConf
  */
 export function awaitsHarvest(metadata: Record<string, any> | undefined | null, content?: string): boolean {
   if (!metadata || !isSessionSummary(metadata, content) || metadata.harvest === 'done') return false;
-  if (isReadOnlyDoc(metadata) || !isOwnAuthor(metadata)) return false;
-  return !metadata.origin_device || metadata.origin_device === getDeviceId();
+  return harvestIsMine(metadata);
 }
 
 export interface SummaryGroup {
@@ -137,6 +133,6 @@ export function harvestReviewLine(b: HarvestBacklog): string | undefined {
 
 /** Set harvest fields on every chunk of a summary (undefined removes a field). */
 export async function markHarvest(collection: string, docs: DocumentResult[], fields: Record<string, unknown>): Promise<void> {
-  const patch = Object.fromEntries(Object.entries({ ...fields, is_synced: false }).map(([k, v]) => [k, v ?? null]));
+  const patch = Object.fromEntries(Object.entries({ ...fields, ...pushMark(docs[0]?.metadata) }).map(([k, v]) => [k, v ?? null]));
   await patchDocuments(collection, docs.map(d => ({ id: d.id, patch })));
 }

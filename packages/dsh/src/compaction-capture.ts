@@ -14,7 +14,7 @@
 import type { Context } from '@deepseek-ai/cordis';
 // Loads the compaction event vocabulary into the session event map.
 import type {} from '@deepseek-ai/dsh-compaction';
-import { getConfig, harvestSummary, recordCapture, scheduleSyncSoon, storeMemory } from '@yapa/core';
+import { getConfig, getDeviceId, harvestSummary, HARVEST_DEVICE_KEY, recordCapture, scheduleSyncSoon, storeMemory, SUMMARY_HARVEST_BUDGET_MS } from '@yapa/core';
 import { detectCollection } from './injector.js';
 import type { ResolvedConfig } from './config.js';
 
@@ -47,7 +47,7 @@ export function registerCompactionCapture(ctx: Context, getResolved: () => Resol
             salience: 1.5,
             sector: 'episodic',
             collection,
-            metadata: { source: 'compaction', harvest: 'pending', harvest_attempts: 0 },
+            metadata: { source: 'compaction', harvest: 'pending', harvest_attempts: 0, [HARVEST_DEVICE_KEY]: getDeviceId() },
           },
         );
         recordCapture({ kind: 'compaction' });
@@ -55,9 +55,14 @@ export function registerCompactionCapture(ctx: Context, getResolved: () => Resol
         // The raw summary stays local: harvest its facts into memories that sync.
         // A failure leaves it pending for the lifecycle's hourly harvest job.
         if (getConfig().SUMMARY_HARVEST_ENABLED && stored.ids.length) {
-          const r = await harvestSummary(collection, stored.ids[0]);
-          if (r.state === 'done') log(`Harvested ${r.stored} memories from the compaction summary into ${collection}`);
-          if (r.written.length) scheduleSyncSoon();
+          // Bounded like the Claude Code hook, so the job's grace window holds.
+          const r = await Promise.race([
+            harvestSummary(collection, stored.ids[0]),
+            new Promise<undefined>(resolve => setTimeout(() => resolve(undefined), SUMMARY_HARVEST_BUDGET_MS).unref()),
+          ]);
+          if (!r) log('Summary harvest ran out of time: left pending for the hourly job');
+          else if (r.state === 'done') log(`Harvested ${r.stored} memories from the compaction summary into ${collection}`);
+          if (r?.written.length) scheduleSyncSoon();
         }
       } catch (e) {
         recordCapture({ kind: 'compaction', error: e });

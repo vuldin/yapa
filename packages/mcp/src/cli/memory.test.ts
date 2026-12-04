@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -146,11 +146,27 @@ describe('yapa memory harvest-summaries and forget', () => {
       r = await runMemory('forget', [s2]);
       expect(r).toMatchObject({ exit: 3, json: { refused: true, code: 'summary_not_harvested' } });
       r = await runMemory('harvest-summaries', ['--collection', H, '--apply']);
+      expect(r.text).toMatch(/^0 of 0 session summaries harvested/); // stored a minute ago: the hook's to harvest
+      r = await runMemory('harvest-summaries', ['--collection', H, '--apply', '--force']);
       expect(r.text).toMatch(/^1 of 1 session summary harvested/);
       expect((await runMemory('forget', [s2])).exit).toBe(0);
 
       expect((await runMemory('harvest-summaries', ['--from', file])).exit).toBe(2);
       expect((await runMemory('harvest-summaries', ['--apply', '--dry-run'])).exit).toBe(2);
+
+      // While the hourly job (or another session) holds the harvest lock, --apply waits its turn.
+      const { jobFiles } = await import('@yapa/core');
+      setConfig(createConfig({ YAPA_USERNAME: 'josh', YAPA_SYNC_HEALTH_FILE: join(dir, 'state', 'sync-health.json') }));
+      try {
+        const f = jobFiles('summary-harvest')!;
+        mkdirSync(join(dir, 'state'), { recursive: true });
+        writeFileSync(f.lock, JSON.stringify({ pid: process.pid, started_at: Date.now() }));
+        r = await runMemory('harvest-summaries', ['--apply']);
+        expect(r).toMatchObject({ exit: 3, json: { code: 'harvest_running' } });
+        expect((await runMemory('harvest-summaries', [])).exit).toBe(0); // a dry run needs no lock
+      } finally {
+        setConfig(createConfig({ YAPA_USERNAME: 'josh' }));
+      }
     } finally {
       setHostLLMCaller(undefined);
     }

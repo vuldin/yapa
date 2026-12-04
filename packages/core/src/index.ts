@@ -30,7 +30,8 @@ export * from './memory/decay.js';
 export * from './memory/compact.js';
 export * from './memory/journal.js';
 export * from './memory/filters.js';
-export { SUMMARY_HEADER, normalizeSummaries } from './memory/summaries.js';
+export { SUMMARY_HEADER, HARVEST_DEVICE_KEY, normalizeSummaries, normalizeAllSummaries, harvestIsMine, pushMark, withoutSessionSummaries } from './memory/summaries.js';
+export * from './sync/repush-hold.js';
 
 // Tasks.
 export * from './tasks/create.js';

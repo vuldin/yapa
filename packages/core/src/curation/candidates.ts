@@ -10,7 +10,7 @@
 import type { queryDocuments } from '../store/index.js';
 import type { StoreOptions } from '../memory/store.js';
 import { isMemoryKind } from '../memory/kinds.js';
-import { isSessionSummary } from '../memory/summaries.js';
+import { withoutSessionSummaries } from '../memory/summaries.js';
 import type { ExtractedMemory } from './extractor.js';
 import { RESOLVER_PROMPT_VERSION, type resolveConflict } from './resolver.js';
 
@@ -41,7 +41,8 @@ export async function decideCandidate(
 ): Promise<CandidateDecision> {
   // A raw session summary is no neighbor: it holds the fact without making it a memory.
   const live = await d.queryDocuments(collection, candidate.content, 6, { type: 'memory' })
-    .then(results => results.filter(r => r.metadata?.archived !== true && !isSessionSummary(r.metadata, r.content)).slice(0, 3))
+    .then(results => withoutSessionSummaries(results.filter(r => r.metadata?.archived !== true), collection))
+    .then(results => results.slice(0, 3))
     .catch(() => []); // collection may not exist yet → nothing to conflict with
   const nearest = live.length ? { id: live[0].id, distance: live[0].distance } : undefined;
   const neighbors = live.filter(r => r.distance < dedupeDistance);

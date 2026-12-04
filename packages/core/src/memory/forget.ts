@@ -17,12 +17,17 @@ function isSyncable(collection: string): boolean {
  * teammate's doc is only removed here (tombstoned so pull won't re-insert it),
  * never from the shared database. A memory stored in chunks goes whole,
  * addressed by its base id or any chunk's id (each chunk is its own row).
+ * A session summary not harvested yet needs `force` (every delete path,
+ * `memory_forget` and `task_delete` alike, comes through here).
  * Returns the collection it was found in.
  */
-export async function deleteDocumentEverywhere(id: string): Promise<string> {
+export async function deleteDocumentEverywhere(id: string, opts: { force?: boolean } = {}): Promise<string> {
   const group = await findDocGroup(id);
   if (!group) throw new Error(`Document '${id}' not found in any collection`);
   for (const d of group.docs) assertWritable(d.id, d.metadata);
+  if (!opts.force && (await normalizeSummaries(group.collection, group.docs)).some(d => awaitsHarvest(d.metadata, d.content))) {
+    throw new UnharvestedSummaryError(id);
+  }
   const { collection, docs } = group;
   for (const d of docs) await deleteDocument(collection, d.id);
   if (getConfig().SYNC_ENABLED && isSyncable(collection)) {
@@ -39,7 +44,7 @@ export async function deleteDocumentEverywhere(id: string): Promise<string> {
 export class UnharvestedSummaryError extends Error {
   readonly code = 'summary_not_harvested';
   constructor(readonly id: string) {
-    super(`${id} is a session summary whose facts have not been harvested yet, and it never synced: deleting it loses them. Run \`yapa memory harvest-summaries --apply\` first, or pass force to delete it anyway.`);
+    super(`${id} is a session summary whose facts have not been harvested yet, and raw summaries don't sync, so this machine may hold the only copy: deleting it loses them. Harvest it first with \`yapa memory harvest-summaries\` (--save FILE to review, or --apply), or pass force to delete it anyway.`);
     this.name = 'UnharvestedSummaryError';
   }
 }
@@ -49,9 +54,5 @@ export class UnharvestedSummaryError extends Error {
  * not yet harvested needs `force`.
  */
 export async function forgetMemory(id: string, opts: { force?: boolean } = {}): Promise<string> {
-  if (!opts.force) {
-    const group = await findDocGroup(id);
-    if (group && (await normalizeSummaries(group.collection, group.docs)).some(d => awaitsHarvest(d.metadata, d.content))) throw new UnharvestedSummaryError(id);
-  }
-  return deleteDocumentEverywhere(id);
+  return deleteDocumentEverywhere(id, opts);
 }

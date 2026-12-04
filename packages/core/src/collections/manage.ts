@@ -128,7 +128,7 @@ export async function removeCollection(name: string, opts: RemoveCollectionOptio
 
   const unharvested = groupAwaiting(name, await normalizeSummaries(name, docs)).length;
   if (unharvested && !confirmed) {
-    refuse(`${unharvested} session ${unharvested === 1 ? 'summary' : 'summaries'} in "${name}" ${unharvested === 1 ? 'is' : 'are'} not harvested yet and never synced: their facts exist only on this machine. Run \`yapa memory harvest-summaries --collection ${name} --apply\` first.`);
+    refuse(`${unharvested} session ${unharvested === 1 ? 'summary' : 'summaries'} in "${name}" ${unharvested === 1 ? 'is' : 'are'} not harvested yet, and raw summaries don't sync: their facts may exist only on this machine. Harvest them first with \`yapa memory harvest-summaries --collection ${name}\` (--save FILE to review, or --apply).`);
   }
   if (docs.length > 0 && !confirmed) {
     if (!shared) refuse(`"${name}" is local only, with ${n} and no copy anywhere else: deleting it is permanent.`);
