@@ -1,6 +1,6 @@
 import { awaitingIds, awaitsHarvest } from '../memory/summary-state.js';
 import { localHarvestState, normalizeSummaries } from '../memory/summaries.js';
-import { SEEN_ON_REMOTE_KEY, seenOn } from './repush-hold.js';
+import { isOwnDoc, SEEN_ON_REMOTE_KEY, seenOn } from './repush-hold.js';
 import { withDocLock } from '../doc-lock.js';
 import { getConfig } from '../config.js';
 import { listCollections, addDocument, deleteDocument, getOrCreateCollection, getDocumentsByIds, getDocumentsByFilter, queryDocuments, updateDocument, patchDocument } from '../store/index.js';
@@ -246,7 +246,13 @@ async function applyRemoteDeletion(collectionName: string, del: RemoteDeletion, 
     }
     if (existing.metadata.is_synced === false && !isDeletedUpstream(existing.metadata)) {
       stats.keptDirty++;
-      process.stderr.write(`[yapa-sync] ${del.id} was deleted remotely by ${del.deleted_by}, but this copy has unpushed edits: kept (it will be pushed again)\n`);
+      if (isOwnDoc(existing.metadata)) {
+        process.stderr.write(`[yapa-sync] ${del.id} was deleted remotely by ${del.deleted_by}, but this copy has unpushed edits: kept (it will be pushed again)\n`);
+      } else {
+        // The remote no longer has the teammate's row: held, never re-inserted under your name.
+        if (existing.metadata[SEEN_ON_REMOTE_KEY] != null) await patchDocument(collectionName, del.id, { [SEEN_ON_REMOTE_KEY]: null });
+        process.stderr.write(`[yapa-sync] ${del.id} was deleted remotely by ${del.deleted_by}, but this copy has your unpushed edits: kept here and held back from push (\`sync status\` lists it)\n`);
+      }
       return;
     }
     if (del.reason === 'retract' && del.deleted_by !== getConfig().USERNAME) {

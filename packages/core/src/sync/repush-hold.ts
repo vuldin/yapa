@@ -23,6 +23,8 @@ import { isSyncableCollection } from './syncable.js';
 export const SEEN_ON_REMOTE_KEY = 'seen_on_remote';
 /** Local only: when a push first held this doc back. */
 export const HELD_SINCE_KEY = 'push_held_since';
+/** Local only: why the remote couldn't confirm the row (its lookup failed). */
+export const HELD_REASON_KEY = 'push_held_reason';
 export const HOLD_LIMIT_DAYS = 14;
 
 export const isOwnDoc = (m: Record<string, any>) => !(m.origin_user ?? m.username) || isOwnAuthor(m);
@@ -51,12 +53,16 @@ export async function heldIds(backend: Pick<SyncBackend, 'ownersByIds' | 'target
   if (!unknown.length) return new Set();
   const stale = unknown.filter(d => expired(d, now));
   const ask = unknown.filter(d => !expired(d, now));
-  const remote = ask.length ? await backend.ownersByIds(ask.map(d => d.id)).catch(() => undefined) : new Map();
+  let lookupError: string | undefined;
+  const remote = ask.length
+    ? await backend.ownersByIds(ask.map(d => d.id)).catch(e => { lookupError = (e instanceof Error ? e.message : String(e)).slice(0, 200); return undefined; })
+    : new Map();
   // The remote can't say: hold them all, never risk the insert.
   const confirmed = remote ? ask.filter(d => remote.has(d.id)) : [];
-  await patchEach(confirmed, { ...seenOn(backend), [HELD_SINCE_KEY]: null });
+  await patchEach(confirmed, { ...seenOn(backend), [HELD_SINCE_KEY]: null, [HELD_REASON_KEY]: null });
   const held = [...stale, ...ask.filter(d => !confirmed.includes(d))];
   await patchEach(held.filter(d => d.metadata[HELD_SINCE_KEY] == null), { [HELD_SINCE_KEY]: now });
+  if (ask.length) await patchEach(ask.filter(d => !confirmed.includes(d)), { [HELD_REASON_KEY]: lookupError ? `the remote's row lookup failed: ${lookupError}` : null });
   return new Set(held.map(d => d.id));
 }
 
@@ -66,7 +72,7 @@ export async function heldForRepush<T extends DocumentResult>(backend: Pick<Sync
   return held.size ? docs.filter(d => !held.has(d.id)) : docs;
 }
 
-export interface HeldDoc { collection: string; id: string; owner: string; held_since: number; overdue: boolean }
+export interface HeldDoc { collection: string; id: string; owner: string; held_since: number; overdue: boolean; reason?: string }
 
 /** Teammates' docs you edited that pushes hold back (for `sync status`). */
 export async function listHeldDocs(now: number = Math.floor(Date.now() / 1000)): Promise<HeldDoc[]> {
@@ -74,7 +80,10 @@ export async function listHeldDocs(now: number = Math.floor(Date.now() / 1000)):
   for (const c of (await listCollections().catch(() => [])).map(x => x.name).filter(isSyncableCollection)) {
     for (const d of await getDocumentsByFilter(c, { is_synced: false }, 100_000).catch((): DocumentResult[] => [])) {
       if (d.metadata[HELD_SINCE_KEY] == null || isOwnDoc(d.metadata)) continue;
-      out.push({ collection: c, id: d.id, owner: String(d.metadata.origin_user ?? d.metadata.username ?? ''), held_since: Number(d.metadata[HELD_SINCE_KEY]), overdue: expired(d, now) });
+      out.push({
+        collection: c, id: d.id, owner: String(d.metadata.origin_user ?? d.metadata.username ?? ''), held_since: Number(d.metadata[HELD_SINCE_KEY]), overdue: expired(d, now),
+        ...(d.metadata[HELD_REASON_KEY] ? { reason: String(d.metadata[HELD_REASON_KEY]) } : {}),
+      });
     }
   }
   return out;
@@ -84,5 +93,6 @@ export async function listHeldDocs(now: number = Math.floor(Date.now() / 1000)):
 export function heldDocsLine(held: HeldDoc[]): string | undefined {
   if (!held.length) return undefined;
   const overdue = held.filter(h => h.overdue).length;
-  return `${held.length} teammate doc(s) you edited held back until their owners' copies reach this remote${overdue ? `; ${overdue} waiting over ${HOLD_LIMIT_DAYS} days need a decision (ask the owner to repush, or copy your edit into a doc of your own)` : ''}: ${held.slice(0, 5).map(h => `${h.collection}/${h.id} (${h.owner})`).join(', ')}${held.length > 5 ? ', ...' : ''}`;
+  const reason = held.find(h => h.reason)?.reason;
+  return `${held.length} teammate doc(s) you edited held back until their owners' copies reach this remote${reason ? ` (${reason})` : ''}${overdue ? `; ${overdue} waiting over ${HOLD_LIMIT_DAYS} days need a decision (ask the owner to repush, or copy your edit into a doc of your own)` : ''}: ${held.slice(0, 5).map(h => `${h.collection}/${h.id} (${h.owner})`).join(', ')}${held.length > 5 ? ', ...' : ''}`;
 }

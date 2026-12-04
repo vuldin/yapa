@@ -11,7 +11,7 @@ import { getDeviceId } from './device.js';
 
 import { isSyncableCollection as isSyncable, isDeletedUpstream, isReadOnlyDoc } from './syncable.js';
 import { HARVEST_DEVICE_KEY, isSessionSummary, normalizeSummaries } from '../memory/summaries.js';
-import { heldForRepush, HELD_SINCE_KEY, SEEN_ON_REMOTE_KEY } from './repush-hold.js';
+import { heldForRepush, HELD_REASON_KEY, HELD_SINCE_KEY, SEEN_ON_REMOTE_KEY } from './repush-hold.js';
 
 export interface PushStats {
   pushed: number;
@@ -40,7 +40,7 @@ const keptLocal = (m: Record<string, any>) => Object.fromEntries(KEPT_ON_WRITE_B
 const PUSH_BATCH = 500;
 
 /** Local bookkeeping that never leaves this machine. */
-const LOCAL_ONLY_KEYS = ['sync_rejected', 'sync_rejected_fp', 'sync_rejected_message', 'claim_unshared', HARVEST_DEVICE_KEY, SEEN_ON_REMOTE_KEY, HELD_SINCE_KEY];
+const LOCAL_ONLY_KEYS = ['sync_rejected', 'sync_rejected_fp', 'sync_rejected_message', 'claim_unshared', HARVEST_DEVICE_KEY, SEEN_ON_REMOTE_KEY, HELD_SINCE_KEY, HELD_REASON_KEY];
 
 /**
  * Fingerprint of a doc's syncable state. A rejected doc is retried only when

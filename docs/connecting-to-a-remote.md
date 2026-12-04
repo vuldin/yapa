@@ -189,7 +189,12 @@ until the owner's copy arrives, then goes out as an edit. The repush lists
 what it held (`held`), and `sync status` shows it while it waits. After 14
 days the remote is no longer asked about it every cycle: `sync status` marks
 it as needing a decision (ask its owner to repush, or copy your edit into a
-doc of your own). `--dry-run` prints what it would send per
+doc of your own).
+
+Run `yapa sync repush` also after the remote was reset or wiped behind the
+same URL. The local store remembers which teammates' docs that URL had;
+until the repush clears that, an edit to one of them would be inserted on
+the reset remote as yours. `--dry-run` prints what it would send per
 collection. `--collection C` limits it to one collection, and then only that
 collection is read again from the start on the next pull (the pull point of
 the others is kept). It refuses while

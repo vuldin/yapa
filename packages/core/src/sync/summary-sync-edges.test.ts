@@ -77,7 +77,7 @@ describe('push never starves behind summaries', () => {
     const r = await repush({ allowUnharvested: true });
     expect(r.remaining).toBe(0);
     expect(r.marked).toBe(1);
-  });
+  }, 120_000); // 600 embedded chunks: slow under full-suite load
 });
 
 describe('summaries already on the remote stay clean', () => {

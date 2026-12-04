@@ -112,6 +112,35 @@ describe('teammates\' docs go only to a remote known to have them', () => {
   });
 });
 
+describe('round 4', () => {
+  it('names a failed row lookup in the held line, and a teammate\'s doc deleted remotely with your edits is held, not pushed', async () => {
+    const failing = { ...stub(), ownersByIds: async () => { throw new Error('documents:owners is not forwarded by this gateway'); } } as unknown as SyncBackend;
+    setSyncBackend(failing);
+    await getStore().addDocument(C, 'mem-theirs', 'theirs, edited here', { type: 'memory', origin_user: 'dana', username: 'dana', is_synced: false, created_at: 1 });
+    await pushToRemote();
+    expect(upserts).toEqual([]);
+    expect(heldDocsLine(await listHeldDocs())).toMatch(/\(the remote's row lookup failed: documents:owners is not forwarded by this gateway\)/);
+
+    setSyncBackend(stub());
+    remoteRows = new Set(['mem-theirs']);
+    await pushToRemote();
+    expect(upserts.map(u => u.id)).toEqual(['mem-theirs']);
+    expect((await doc('mem-theirs')).metadata.push_held_reason).toBeUndefined();
+
+    await getStore().addDocument(C, 'mem-theirs', 'edited again', { ...(await doc('mem-theirs')).metadata, is_synced: false });
+    remoteRows = new Set();
+    const { pullCollection } = await import('./pull.js');
+    const deleting = { ...stub(), pull: async () => ({ documents: [], deletions: [{ id: 'mem-theirs', deleted_by: 'dana', deleted_at: 1 }], hasMore: false }) } as unknown as SyncBackend;
+    setSyncBackend(deleting);
+    await pullCollection(C, 0);
+    expect((await doc('mem-theirs')).metadata.seen_on_remote).toBeUndefined();
+    setSyncBackend(stub());
+    upserts = [];
+    await pushToRemote();
+    expect(upserts).toEqual([]);
+  });
+});
+
 describe('round 3', () => {
   it('a pulled move into another collection keeps the summary\'s harvest state and marker', async () => {
     const { pullCollection } = await import('./pull.js');
