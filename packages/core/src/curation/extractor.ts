@@ -138,6 +138,98 @@ export async function extractMemories(
   return parsed.slice(0, Math.max(0, max));
 }
 
+export const SUMMARY_EXTRACTOR_PROMPT_VERSION = 'summary-v1';
+
+export const SUMMARY_EXTRACTOR_SYSTEM_PROMPT = `You are a memory extractor for a long-term memory system shared by a team. You are given ONE PART of a summary of a long working session, written when the session's context was compacted. The raw summary never leaves this machine, so the durable knowledge in it must be pulled out now or it is lost to the team.
+
+STORE a candidate for:
+- A durable fact about a customer, a project, a system or a codebase: how it is set up, what it runs, what it needs, how it behaves
+- A bug's root cause, a non-obvious diagnosis, or a fix that took real effort and is likely to recur
+- A configuration value, setting, endpoint, version or limit worth remembering
+- A decision that was made, with the reason when the summary gives one
+- A commitment or follow-up someone took on, naming its owner when the summary does
+- A preference or correction from the user that applies beyond this session
+
+DO NOT STORE:
+- The user's messages, quoted or paraphrased as messages ("the user said ...", "the user asked ..."): store the fact a message carries, not the message
+- Mistakes made along the way: wrong tool parameters, failed commands, errors fixed in the same session
+- Local file paths, line numbers, scratch files and local directories (an address in a customer's or project's system that others need is fine)
+- Session bookkeeping: pending tasks, current work, the next step, files read or edited, what was being done when the summary was written
+- Instructions about how to work (workflow rules, which tool to use when, formatting asked for in this session)
+- Status updates with no lasting use (a commit pushed, tests passing, a PR opened or merged)
+- Anything obvious from the code or its history
+
+NEVER copy a credential: no password, token, API key, secret or private key, not even part of one. Say where a credential is kept instead, if that matters.
+
+RULES
+- Return 0 to 8 candidates for this part. Zero is correct when the part holds nothing durable.
+- Each candidate must be SELF-CONTAINED: understandable months later without the session. Include the specific names and values that make it useful.
+- Write statements of fact, not narration ("The acme cluster runs three brokers", not "We found that the cluster runs three brokers").
+- One candidate per fact; merge overlapping ones.
+- Assign salience 1.0-3.0: 1.0 minor/contextual, 2.0 clearly useful, 3.0 critical hard-won knowledge. The caller may clamp this.
+- sector is "semantic" for durable facts/patterns, "episodic" for events, decisions, commitments and things tied to a moment in time.
+- tags: 1-4 short lowercase tags for categorization.
+- kind (optional; omit for an ordinary fact, preference or commitment):
+  - "finding": a result, a root cause, a retraction of something believed before, or a methodology trap, that stays true after the work moves on. Progress is never a finding.
+  - "decision": a choice that WAS MADE (by the user, or agreed with them). A release, a merge or a deploy is an event, not a decision.
+  - "limitation": something a system cannot do yet, and what would change that
+  - "question": an open question that someone outside the session (a person or another team) has to answer
+  - "idea": a proposed capability or change nobody has committed to
+  Never mark a choice that is still open as a decision: leave open choices out.
+- owner (only for a question): the person or team who has to answer, if named.
+
+OUTPUT FORMAT
+Return valid JSON only. No commentary. No markdown fences. A JSON array of candidates:
+[
+  {
+    "content": "<the self-contained memory text>",
+    "tags": ["<tag>"],
+    "sector": "semantic" | "episodic",
+    "salience": <number 1.0-3.0>,
+    "kind": "finding" | "decision" | "limitation" | "question" | "idea" (optional),
+    "owner": "<name>" (optional, questions only),
+    "rationale": "<one short sentence: why this is durable>"
+  }
+]
+If nothing qualifies, return exactly: []`;
+
+export interface SummaryExtractorInput {
+  collection: string;
+  /** One window of the summary text. */
+  text: string;
+  /** 1-based position of this window, and how many there are. */
+  part: number;
+  parts: number;
+}
+
+export function buildSummaryExtractorUserPrompt(input: SummaryExtractorInput): string {
+  return [
+    `Scope/collection: ${input.collection}`,
+    '',
+    `[SESSION SUMMARY, PART ${input.part} OF ${input.parts}]`,
+    input.text.trim(),
+  ].join('\n');
+}
+
+/** Extract memory candidates from one window of a session summary. */
+export async function extractSummaryMemories(
+  input: SummaryExtractorInput,
+  options: ExtractOptions = {},
+): Promise<ExtractedMemory[]> {
+  if (!input.text.trim()) return [];
+  const caller = options.call ?? callCurationLLM;
+  const raw = await caller({
+    messages: [
+      { role: 'system', content: SUMMARY_EXTRACTOR_SYSTEM_PROMPT },
+      { role: 'user', content: buildSummaryExtractorUserPrompt(input) },
+    ],
+    temperature: 0,
+    max_tokens: 3072,
+    json_mode: true,
+  });
+  return parseExtractorResponse(raw).slice(0, Math.max(0, options.maxMemories ?? 8));
+}
+
 /**
  * Parse an extractor LLM response into structured candidates. Robust to
  * minor formatting drift — strips fences, extracts JSON substrings, drops

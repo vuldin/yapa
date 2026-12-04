@@ -1,0 +1,119 @@
+/**
+ * Where each session summary stands with its harvest (curation/harvest.ts).
+ * A summary is decided as a whole: every chunk carries the same `harvest`
+ * ('pending' | 'done' | 'failed'), `harvest_attempts`, `harvest_attempted_at`,
+ * `harvested_at`, `harvest_prompt_version` and `harvested_ids`. One with no
+ * `harvest` key predates harvesting and counts as pending.
+ *
+ * Raw summaries never sync by default, so until a summary is harvested its
+ * facts exist only here: retention, expiry, compaction, the janitor, the
+ * trash sweep, purge and collection delete leave it alone, and
+ * `memory_forget` needs `force`.
+ *
+ * @module @yapa/core/memory/summary-state
+ */
+import { getDocumentsByFilter, listCollections, patchDocuments, type DocumentResult } from '../store/index.js';
+import { isOwnAuthor } from '../sync/backend.js';
+import { getDeviceId } from '../sync/device.js';
+import { isReadOnlyDoc } from '../sync/syncable.js';
+import { isSessionSummary, normalizeSummaries } from './summaries.js';
+
+export type HarvestState = 'pending' | 'done' | 'failed';
+
+const DAY = 86400;
+
+export function harvestState(metadata: Record<string, any> | undefined | null): HarvestState {
+  return metadata?.harvest === 'done' ? 'done' : metadata?.harvest === 'failed' ? 'failed' : 'pending';
+}
+
+/**
+ * A session summary of yours, written on this machine, whose facts are not
+ * harvested yet. A copy pulled from your other machine is that machine's to
+ * harvest; a teammate's is theirs; a read-only one belongs to the remote.
+ */
+export function awaitsHarvest(metadata: Record<string, any> | undefined | null, content?: string): boolean {
+  if (!metadata || !isSessionSummary(metadata, content) || metadata.harvest === 'done') return false;
+  if (isReadOnlyDoc(metadata) || !isOwnAuthor(metadata)) return false;
+  return !metadata.origin_device || metadata.origin_device === getDeviceId();
+}
+
+export interface SummaryGroup {
+  collection: string;
+  /** The base id (parent_id for a chunked summary). */
+  id: string;
+  /** Every chunk, in order. */
+  docs: DocumentResult[];
+  /** Unix seconds. */
+  created_at: number;
+  state: HarvestState;
+  attempts: number;
+  /** Unix seconds of the last attempt. */
+  attempted_at?: number;
+}
+
+const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : Number(v) || 0);
+
+/** Group `docs` (one collection's, through normalizeSummaries) into the summaries that await their harvest. */
+export function groupAwaiting(collection: string, docs: DocumentResult[]): SummaryGroup[] {
+  const groups = new Map<string, DocumentResult[]>();
+  for (const d of docs) {
+    if (!isSessionSummary(d.metadata, d.content)) continue;
+    const key = String(d.metadata.parent_id ?? d.id);
+    groups.set(key, [...(groups.get(key) ?? []), d]);
+  }
+  const out: SummaryGroup[] = [];
+  for (const [id, chunks] of groups) {
+    if (!chunks.some(c => awaitsHarvest(c.metadata, c.content))) continue;
+    chunks.sort((a, b) => num(a.metadata.chunk_index) - num(b.metadata.chunk_index));
+    const m = chunks[0].metadata;
+    out.push({
+      collection, id, docs: chunks,
+      created_at: num(m.created_at),
+      state: harvestState(m),
+      attempts: num(m.harvest_attempts),
+      ...(m.harvest_attempted_at != null ? { attempted_at: num(m.harvest_attempted_at) } : {}),
+    });
+  }
+  return out;
+}
+
+/** Summaries awaiting their harvest, oldest first. */
+export async function summariesAwaitingHarvest(opts: { collection?: string; collections?: string[] } = {}): Promise<SummaryGroup[]> {
+  const names = opts.collection ? [opts.collection] : opts.collections ?? (await listCollections().catch(() => [])).map(c => c.name);
+  const out: SummaryGroup[] = [];
+  for (const c of names) {
+    const docs = await normalizeSummaries(c, await getDocumentsByFilter(c, { type: 'memory' }, 100_000).catch((): DocumentResult[] => []));
+    out.push(...groupAwaiting(c, docs));
+  }
+  return out.sort((a, b) => a.created_at - b.created_at);
+}
+
+/** The ids in `docs` (through normalizeSummaries) that belong to a summary awaiting its harvest (all its chunks). */
+export function awaitingIds(docs: DocumentResult[]): Set<string> {
+  const bases = new Set(docs.filter(d => awaitsHarvest(d.metadata, d.content)).map(d => String(d.metadata.parent_id ?? d.id)));
+  return new Set(docs.filter(d => bases.has(String(d.metadata.parent_id ?? d.id))).map(d => d.id));
+}
+
+export interface HarvestBacklog {
+  count: number;
+  /** Unix seconds the oldest was written. */
+  oldest?: number;
+}
+
+export async function harvestBacklog(opts: { collection?: string } = {}): Promise<HarvestBacklog> {
+  const groups = await summariesAwaitingHarvest(opts);
+  return { count: groups.length, ...(groups.length ? { oldest: groups[0].created_at } : {}) };
+}
+
+/** "N session summaries not yet harvested (oldest D days)", or undefined with none. */
+export function harvestBacklogLine(b: HarvestBacklog, now: number = Math.floor(Date.now() / 1000)): string | undefined {
+  if (!b.count) return undefined;
+  const days = b.oldest ? Math.max(0, Math.floor((now - b.oldest) / DAY)) : 0;
+  return `${b.count} session ${b.count === 1 ? 'summary' : 'summaries'} not yet harvested (oldest ${days} day${days === 1 ? '' : 's'})`;
+}
+
+/** Set harvest fields on every chunk of a summary (undefined removes a field). */
+export async function markHarvest(collection: string, docs: DocumentResult[], fields: Record<string, unknown>): Promise<void> {
+  const patch = Object.fromEntries(Object.entries({ ...fields, is_synced: false }).map(([k, v]) => [k, v ?? null]));
+  await patchDocuments(collection, docs.map(d => ({ id: d.id, patch })));
+}

@@ -66,7 +66,7 @@ export function pairKey(a: string, b: string): string {
   return [a, b].sort().join('|');
 }
 
-const pairable = (m: Record<string, any> | undefined | null) => !!m && isCuratable(m) && m.parent_id == null;
+const pairable = (m: Record<string, any> | undefined | null, content?: string) => !!m && isCuratable(m, content) && m.parent_id == null;
 const changedAt = (m: Record<string, any>) => Math.max(Number(m.created_at) || 0, Number(m.updated_at) || 0);
 
 interface Pair {
@@ -91,7 +91,7 @@ export async function findDuplicatePairs(
   // would change the id tasks wait on and drop the status. Nor are records
   // the remote owns (read_only), pinned memories or session summaries.
   const all = (await getDocumentsByFilter(collection, { type: 'memory' }, 10000))
-    .filter(d => pairable(d.metadata))
+    .filter(d => pairable(d.metadata, d.content))
     .filter(d => options.since === undefined || changedAt(d.metadata) > options.since)
     .sort((x, y) => changedAt(y.metadata) - changedAt(x.metadata))
     .slice(0, options.maxScan ?? 500);
@@ -102,7 +102,7 @@ export async function findDuplicatePairs(
     const neighbors = await queryDocuments(collection, doc.content, 4, { type: 'memory' })
       .catch(() => []);
     for (const n of neighbors) {
-      if (n.id === doc.id || n.distance >= distanceThreshold || !pairable(n.metadata)) continue;
+      if (n.id === doc.id || n.distance >= distanceThreshold || !pairable(n.metadata, n.content)) continue;
       // Neither side is ours: nothing this run could change.
       if (!isOwnAuthor(doc.metadata) && !isOwnAuthor(n.metadata)) continue;
       const key = pairKey(doc.id, n.id);

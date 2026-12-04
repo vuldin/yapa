@@ -9,11 +9,11 @@
  */
 import { getDocumentsByFilter, getDocumentsByIds, queryDocuments, type DocumentResult } from '../store/index.js';
 import { metadataList } from '../metadata-adapter.js';
-import { CHUNK_OVERLAP } from '../config.js';
 import { isReadOnlyDoc } from '../sync/syncable.js';
 import { isOwnAuthor } from '../sync/backend.js';
 import { callCurationLLM } from '../curation/provider.js';
 import { updateMemory } from './update.js';
+import { joinChunks } from './chunks.js';
 
 const DAY = 86400;
 
@@ -86,8 +86,7 @@ interface Candidate {
 async function wholeText(collection: string, f: DocumentResult): Promise<string> {
   if (!f.metadata.parent_id) return f.content;
   const parts = await getDocumentsByFilter(collection, { parent_id: f.metadata.parent_id }, 1000).catch(() => [f]);
-  return parts.sort((a, b) => Number(a.metadata.chunk_index ?? 0) - Number(b.metadata.chunk_index ?? 0))
-    .map((p, i) => (i ? p.content.slice(CHUNK_OVERLAP) : p.content)).join('');
+  return joinChunks(parts);
 }
 
 const lasting = (m: Record<string, any>) => NEIGHBOR_KINDS.includes(m.kind) && m.archived !== true

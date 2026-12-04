@@ -1,6 +1,8 @@
 import { getConfig } from '../config.js';
 import { deleteDocument } from '../store/index.js';
 import { findDocGroup } from './chunks.js';
+import { awaitsHarvest } from './summary-state.js';
+import { normalizeSummaries } from './summaries.js';
 
 import { addLocalTombstone, queueSyncDelete } from '../sync/deletes.js';
 import { assertWritable } from '../sync/syncable.js';
@@ -33,7 +35,23 @@ export async function deleteDocumentEverywhere(id: string): Promise<string> {
   return collection;
 }
 
-/** Delete a memory by ID. Searches across all collections. */
-export async function forgetMemory(id: string): Promise<string> {
+/** Refused: the memory is a session summary whose facts are not harvested yet (summary-state.ts). */
+export class UnharvestedSummaryError extends Error {
+  readonly code = 'summary_not_harvested';
+  constructor(readonly id: string) {
+    super(`${id} is a session summary whose facts have not been harvested yet, and it never synced: deleting it loses them. Run \`yapa memory harvest-summaries --apply\` first, or pass force to delete it anyway.`);
+    this.name = 'UnharvestedSummaryError';
+  }
+}
+
+/**
+ * Delete a memory by ID. Searches across all collections. A session summary
+ * not yet harvested needs `force`.
+ */
+export async function forgetMemory(id: string, opts: { force?: boolean } = {}): Promise<string> {
+  if (!opts.force) {
+    const group = await findDocGroup(id);
+    if (group && (await normalizeSummaries(group.collection, group.docs)).some(d => awaitsHarvest(d.metadata, d.content))) throw new UnharvestedSummaryError(id);
+  }
   return deleteDocumentEverywhere(id);
 }

@@ -77,9 +77,9 @@ export async function recallMemory(
   if (options.status) filter.status = options.status;
 
   const sessions = options.include_sessions === true;
-  const kept = <T extends { metadata: Record<string, any> }>(docs: T[]) => (sessions ? docs : docs.filter(d => !isSessionSummary(d.metadata)));
+  const kept = <T extends { metadata: Record<string, any>; content?: string }>(docs: T[]) => (sessions ? docs : docs.filter(d => !isSessionSummary(d.metadata, d.content)));
   // Without summaries, fetch more until enough are left or the store runs out.
-  const enough = async <T extends { metadata: Record<string, any> }>(want: number, get: (n: number) => Promise<T[]>): Promise<T[]> => {
+  const enough = async <T extends { metadata: Record<string, any>; content?: string }>(want: number, get: (n: number) => Promise<T[]>): Promise<T[]> => {
     if (sessions) return get(want);
     for (let n = want * 3; ; n *= 2) {
       const got = await get(n);

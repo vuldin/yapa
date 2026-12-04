@@ -1,0 +1,117 @@
+/**
+ * Repush: send everything of yours in shared collections to the remote
+ * again, as after switching to a new one. The local store remembers which
+ * docs are synced, their links to similar remote docs and the last pull
+ * point, and all of that belongs to the remote it synced with before: a
+ * repush marks your docs unsynced, drops that state, resets the pull point
+ * (the next pull rebuilds from the new remote's start, subscribing to every
+ * collection you wrote to there), then pushes until nothing is left.
+ *
+ * Left out: local-only collections (private-*, local-*, global), journal
+ * drafts, sentinels, read-only docs, copies deleted upstream, teammates' docs
+ * (theirs to push), and raw session summaries unless SYNC_SESSION_SUMMARIES.
+ * A session summary not harvested yet never reaches the new remote, so a
+ * repush is refused while one awaits its harvest, unless allowed.
+ *
+ * @module @yapa/core/sync/repush
+ */
+import { getConfig } from '../config.js';
+import { getDocumentsByFilter, listCollections, patchDocuments, type DocumentResult } from '../store/index.js';
+import { isSessionSummary, normalizeSummaries } from '../memory/summaries.js';
+import { groupAwaiting } from '../memory/summary-state.js';
+import { getSyncBackend, isOwnAuthor } from './backend.js';
+import { isDeletedUpstream, isReadOnlyDoc, isSyncableCollection } from './syncable.js';
+import { updateSyncPullTimestamp } from './sentinel.js';
+import { countUnpushed, emptyPushStats, type PushStats } from './push.js';
+import { pushNow } from './index.js';
+
+export interface RepushCollection {
+  collection: string;
+  /** Docs of yours marked (or, on a dry run, to be marked) for the push. */
+  docs: number;
+  /** Teammates' docs left alone. */
+  others: number;
+  /** Raw session summaries left alone (SYNC_SESSION_SUMMARIES off). */
+  summaries: number;
+  /** Session summaries of yours not harvested yet. */
+  unharvested: number;
+}
+
+export interface RepushResult {
+  dry_run: boolean;
+  collections: RepushCollection[];
+  marked: number;
+  unharvested: number;
+  /** The pull point was reset: the next pull reads the remote from the start. */
+  pull_reset: boolean;
+  push?: PushStats;
+  /** Still unpushed after the push rounds (refused docs, errors). */
+  remaining?: number;
+}
+
+export class RepushRefusedError extends Error {
+  readonly code = 'summaries_not_harvested';
+  constructor(readonly unharvested: number) {
+    super(`${unharvested} session ${unharvested === 1 ? 'summary' : 'summaries'} in shared collections ${unharvested === 1 ? 'is' : 'are'} not harvested yet: ${unharvested === 1 ? 'its' : 'their'} facts would not reach the new remote. Run \`yapa memory harvest-summaries --apply\` first, or pass --allow-unharvested.`);
+    this.name = 'RepushRefusedError';
+  }
+}
+
+const LOCAL_SYNC_STATE = ['related_ids', 'sync_rejected', 'sync_rejected_fp', 'sync_rejected_message'];
+const MAX_PUSH_ROUNDS = 50;
+
+function eligible(d: DocumentResult): boolean {
+  return !d.id.startsWith('__') && d.metadata.type !== 'journal_draft' && !isReadOnlyDoc(d.metadata) && !isDeletedUpstream(d.metadata);
+}
+
+const mine = (m: Record<string, any>) => !(m.origin_user ?? m.username) || isOwnAuthor(m);
+
+export async function repush(opts: { collection?: string; dryRun?: boolean; allowUnharvested?: boolean } = {}): Promise<RepushResult> {
+  if (opts.collection && !isSyncableCollection(opts.collection)) throw new Error(`${opts.collection} never syncs (private-*, local-* and global stay on this machine)`);
+  const syncSummaries = getConfig().SYNC_SESSION_SUMMARIES;
+  const names = opts.collection ? [opts.collection] : (await listCollections()).map(c => c.name).filter(isSyncableCollection);
+  const plans: Array<RepushCollection & { ids: string[] }> = [];
+  for (const collection of names) {
+    const docs = (await normalizeSummaries(collection, await getDocumentsByFilter(collection, {}, 100_000).catch((): DocumentResult[] => []))).filter(eligible);
+    const p = { collection, docs: 0, others: 0, summaries: 0, unharvested: groupAwaiting(collection, docs).length, ids: [] as string[] };
+    for (const d of docs) {
+      if (isSessionSummary(d.metadata, d.content) && !syncSummaries) p.summaries++;
+      else if (!mine(d.metadata)) p.others++;
+      else p.ids.push(d.id);
+    }
+    p.docs = p.ids.length;
+    if (p.docs || p.others || p.summaries) plans.push(p);
+  }
+  const unharvested = plans.reduce((n, p) => n + p.unharvested, 0);
+  const result: RepushResult = {
+    dry_run: !!opts.dryRun,
+    collections: plans.map(({ ids: _ids, ...p }) => p),
+    marked: 0,
+    unharvested,
+    pull_reset: false,
+  };
+  if (opts.dryRun) return result;
+  if (unharvested && !opts.allowUnharvested) throw new RepushRefusedError(unharvested);
+  if (!(await getSyncBackend())) throw new Error('sync is not configured: set a sync remote first');
+
+  const patch = { is_synced: false, ...Object.fromEntries(LOCAL_SYNC_STATE.map(k => [k, null])) };
+  for (const p of plans) {
+    for (let i = 0; i < p.ids.length; i += 500) {
+      const ids = p.ids.slice(i, i + 500);
+      await patchDocuments(p.collection, ids.map(id => ({ id, patch })));
+      result.marked += ids.length;
+    }
+  }
+  await updateSyncPullTimestamp(0);
+  result.pull_reset = true;
+
+  const total = emptyPushStats();
+  for (let round = 0; round < MAX_PUSH_ROUNDS; round++) {
+    const s = await pushNow();
+    for (const k of Object.keys(total) as Array<keyof PushStats>) total[k] += s[k] ?? 0;
+    if (s.pushed + s.linked + s.renamed === 0) break;
+  }
+  result.push = total;
+  result.remaining = await countUnpushed().catch(() => undefined);
+  return result;
+}

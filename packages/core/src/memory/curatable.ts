@@ -7,18 +7,19 @@
  * to keep.
  */
 import { isReadOnlyDoc } from '../sync/syncable.js';
-import { isSessionSummary } from './filters.js';
+import { isSessionSummary } from './summaries.js';
 import { isMemoryKind } from './kinds.js';
 
 export function isPinned(metadata: Record<string, any> | undefined | null): boolean {
   return metadata?.pinned === true;
 }
 
-export function isCuratable(metadata: Record<string, any> | undefined | null): boolean {
+/** `content`: the doc's own, so a legacy summary without its `source` is still recognized (summaries.ts). */
+export function isCuratable(metadata: Record<string, any> | undefined | null, content?: string): boolean {
   if (!metadata) return false;
   return metadata.archived !== true
     && !isMemoryKind(metadata.kind)
-    && !isSessionSummary(metadata)
+    && !isSessionSummary(metadata, content)
     && !isReadOnlyDoc(metadata)
     && !metadata.external_ref
     && !isPinned(metadata);

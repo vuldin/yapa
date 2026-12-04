@@ -30,6 +30,7 @@ export * from './memory/decay.js';
 export * from './memory/compact.js';
 export * from './memory/journal.js';
 export * from './memory/filters.js';
+export { SUMMARY_HEADER, normalizeSummaries } from './memory/summaries.js';
 
 // Tasks.
 export * from './tasks/create.js';
@@ -56,6 +57,9 @@ export * from './curation/janitor.js';
 export * from './curation/janitor-schedule.js';
 export * from './jobs.js';
 export * from './curation/capture.js';
+export * from './curation/candidates.js';
+export * from './curation/harvest.js';
+export * from './curation/harvest-schedule.js';
 export * from './curation/provider.js';
 export * from './curation/prompts.js';
 
@@ -78,6 +82,7 @@ export { PostgresBackend } from './sync/postgres-backend.js';
 export * from './sync/pull.js';
 export { isSyncableCollection, isReadOnlyDoc, assertWritable, looksPrivateButShared } from './sync/syncable.js';
 export * from './sync/push.js';
+export * from './sync/repush.js';
 export * from './sync/deletes.js';
 export * from './sync/sentinel.js';
 export * from './sync/health.js';
@@ -98,6 +103,7 @@ export * from './training/verification.js';
 export * from './memory/kinds.js';
 export * from './memory/sweep.js';
 export * from './memory/summary-retention.js';
+export * from './memory/summary-state.js';
 export * from './memory/expiry.js';
 export * from './memory/owners.js';
 export * from './memory/known-users.js';

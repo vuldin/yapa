@@ -16,6 +16,8 @@ import {
   getCollectionCount,
 } from '../store/index.js';
 import { isSyncableCollection, isReadOnlyDoc } from '../sync/syncable.js';
+import { groupAwaiting } from '../memory/summary-state.js';
+import { normalizeSummaries } from '../memory/summaries.js';
 import { isSyncConfigured, remoteDataRules } from '../sync/backend.js';
 
 export interface CollectionInfo {
@@ -124,6 +126,10 @@ export async function removeCollection(name: string, opts: RemoveCollectionOptio
   };
   const n = `${docs.length} document${docs.length === 1 ? '' : 's'}`;
 
+  const unharvested = groupAwaiting(name, await normalizeSummaries(name, docs)).length;
+  if (unharvested && !confirmed) {
+    refuse(`${unharvested} session ${unharvested === 1 ? 'summary' : 'summaries'} in "${name}" ${unharvested === 1 ? 'is' : 'are'} not harvested yet and never synced: their facts exist only on this machine. Run \`yapa memory harvest-summaries --collection ${name} --apply\` first.`);
+  }
   if (docs.length > 0 && !confirmed) {
     if (!shared) refuse(`"${name}" is local only, with ${n} and no copy anywhere else: deleting it is permanent.`);
     if (!syncOn) refuse(`"${name}" has ${n} and sync is off, so this machine holds the only copy: deleting it is permanent.`);
@@ -144,7 +150,7 @@ export async function removeCollection(name: string, opts: RemoveCollectionOptio
     // Everything else only this machine has reaches the team copy first:
     // your new docs, and your edits to teammates' docs (the service keeps
     // the owner and records you as the last editor).
-    const unpushed = docs.filter(isPushable).map(d => d.id);
+    const unpushed = (await normalizeSummaries(name, docs)).filter(isPushable).map(d => d.id);
     if (unpushed.length) {
       const r = await pushDocsNow(name, unpushed).catch(() => ({ pushed: [] as string[], errors: unpushed.length }));
       result.pushed = r.pushed.length;

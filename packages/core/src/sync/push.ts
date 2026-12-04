@@ -10,6 +10,7 @@ import { addSyncSubscriptions, getSyncSubscriptions, updateSyncSubscriptions, ge
 import { getDeviceId } from './device.js';
 
 import { isSyncableCollection as isSyncable, isDeletedUpstream, isReadOnlyDoc } from './syncable.js';
+import { isSessionSummary, normalizeSummaries } from '../memory/summaries.js';
 
 export interface PushStats {
   pushed: number;
@@ -66,13 +67,15 @@ export function isRejectedUnchanged(doc: DocumentResult): boolean {
 
 /**
  * Would a push send this doc? Unsynced, and not skipped for good: sentinels,
- * journal drafts (per-session scratch), docs the remote owns (read_only),
- * copies kept after their owner deleted them upstream, and docs it refused
- * that are unchanged since. One rule for every push path and
- * for anything that asks "is this only on this machine?".
+ * journal drafts (per-session scratch), raw session summaries (unless
+ * SYNC_SESSION_SUMMARIES: their facts sync as harvested memories), docs the
+ * remote owns (read_only), copies kept after their owner deleted them
+ * upstream, and docs it refused that are unchanged since. One rule for every
+ * push path and for anything that asks "is this only on this machine?".
  */
 export function isPushable(doc: DocumentResult): boolean {
   return doc.metadata.is_synced === false && !doc.id.startsWith('__') && doc.metadata.type !== 'journal_draft'
+    && (!isSessionSummary(doc.metadata, doc.content) || getConfig().SYNC_SESSION_SUMMARIES)
     && !isReadOnlyDoc(doc.metadata) && !isDeletedUpstream(doc.metadata) && !isRejectedUnchanged(doc);
 }
 
@@ -113,7 +116,7 @@ export function pushDocsNow(collection: string, ids: string[]): Promise<{ pushed
     const backend = await getSyncBackend();
     if (!backend) return out;
     await resolveSyncUsername();
-    const docs = (await getDocumentsByIds(collection, ids)).filter(isPushable);
+    const docs = (await normalizeSummaries(collection, await getDocumentsByIds(collection, ids))).filter(isPushable);
     const stats = emptyPushStats();
     const batch: Array<{ doc: DocumentResult; upsert: UpsertDoc }> = [];
     for (const unsynced of docs) {
@@ -231,12 +234,12 @@ async function pushAll(): Promise<PushStats> {
     if (!isSyncable(collection.name)) continue;
 
     try {
-      const unsyncedDocs = await getDocumentsByFilter(collection.name, { is_synced: false }, 500);
+      const unsyncedDocs = await normalizeSummaries(collection.name, await getDocumentsByFilter(collection.name, { is_synced: false }, 500));
       const before = stats.pushed + stats.linked;
       const batch: Array<{ doc: DocumentResult; upsert: UpsertDoc }> = [];
 
       for (const unsynced of unsyncedDocs) {
-        // Sentinels, journal drafts, read-only docs, copies deleted upstream, refused-and-unchanged docs (isPushable).
+        // Sentinels, journal drafts, session summaries, read-only docs, copies deleted upstream, refused-and-unchanged docs (isPushable).
         if (!isPushable(unsynced)) continue;
         // Stamp the last writer's device: pull on this device skips its own
         // echoes, while the same user's other devices still receive the row.
@@ -387,7 +390,7 @@ export async function countUnpushed(): Promise<number> {
   let n = 0;
   for (const col of await listCollections()) {
     if (!isSyncable(col.name)) continue;
-    const docs = await getDocumentsByFilter(col.name, { is_synced: false }, 100_000).catch(() => []);
+    const docs = await normalizeSummaries(col.name, await getDocumentsByFilter(col.name, { is_synced: false }, 100_000).catch(() => []));
     for (const d of docs) if (isPushable(d)) n++;
   }
   return n;

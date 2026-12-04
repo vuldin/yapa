@@ -33,12 +33,12 @@ export function toChroma(metadata: Record<string, any>): RawMetadata {
 }
 
 /** List fields: comma-separated, or JSON when an item holds a comma. */
-const ARRAY_FIELDS = new Set(['tags', 'depends_on', 'blocks', 'related_ids', 'claim_scope', 'task_ids', 'memory_ids', 'waits_on', 'options', 'disposition_ids']);
+const ARRAY_FIELDS = new Set(['tags', 'depends_on', 'blocks', 'related_ids', 'claim_scope', 'task_ids', 'memory_ids', 'waits_on', 'options', 'disposition_ids', 'harvested_ids']);
 /** Free text: always a string, even when it looks like JSON ("[2026] plan", a template starting with "{"). */
 const TEXT_FIELDS = new Set([
   'title', 'notes', 'recurrence_notes', 'blockedReason', 'blocked_reason', 'recommendation', 'exit_criteria',
   'disposition_reason', 'context', 'question', 'owner', 'external_ref', 'sync_rejected_message', 'customer', 'project',
-  'source', 'session_id', 'recurrence_tz',
+  'source', 'session_id', 'recurrence_tz', 'harvest_error', 'harvested_from',
 ]);
 
 /** A list field as stored (an array, or comma-separated), trimmed, without empty entries. */

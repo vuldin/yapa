@@ -64,7 +64,7 @@ describe('purge', () => {
     await s.addDocument('project-acme', 'mem-theirs', 'their note', { type: 'memory', origin_user: 'dana', is_synced: true });
     await s.addDocument('private-acme', 'mem-priv', 'private secret', { type: 'memory' });
     const r = await purgeDocuments(['mem-leak', 'mem-theirs', 'mem-priv']);
-    expect(r).toEqual({ queued: ['mem-leak'], local: ['mem-priv'], refused: [{ id: 'mem-theirs', collection: 'project-acme', owner: 'dana' }] });
+    expect(r).toEqual({ queued: ['mem-leak'], local: ['mem-priv'], refused: [{ id: 'mem-theirs', collection: 'project-acme', owner: 'dana' }], unharvested: [] });
     expect(await getDocumentsByIds('project-acme', ['mem-leak'])).toEqual([]);
     expect(await getDocumentsByIds('project-acme', ['mem-theirs'])).toHaveLength(1);
     expect(await getPendingPurges()).toEqual(['mem-leak']);
