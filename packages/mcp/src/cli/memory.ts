@@ -13,6 +13,8 @@ import {
   getConfig, getDocumentsByFilter, listMemories, MemoryNotFoundError, putExternal, TypedMemoryError, sweepFindings, applySweep, type SweepItem, type SweepResult,
   recordLastWrite, updateMemory, waitingOn, formatWaiting, resolveWriteCollection, sessionFolder, SharedCollectionNotAllowedError, redirectNote, type TypedFields,
   RecordsElsewhereError, untypeCollection, sweepExpiredMemories, useSubscriptionModelIfNoKey,
+  forgetMemory, UnharvestedSummaryError, summariesAwaitingHarvest, harvestSummary, applyHarvestPlan,
+  type HarvestPlanFile, type HarvestResult,
 } from '@yapa/core';
 
 export const MEMORY_USAGE =
@@ -22,6 +24,8 @@ export const MEMORY_USAGE =
   '       yapa memory sweep-findings --collection C [--save FILE] [--apply [--from FILE [--ids a,b]]] [--limit N] [--min-age-days N] [--all-owners]\n' +
   '       yapa memory untype --collection C [--dry-run]\n' +
   '       yapa memory expire [--collection C] [--apply]\n' +
+  '       yapa memory harvest-summaries [--collection C] [--limit N] [--dry-run [--save FILE] | --apply [--from FILE]]\n' +
+  '       yapa memory forget ID [--force]\n' +
   '       yapa waiting       [--collection C] [--for U | --everyone]\n' +
   'Typed fields: --kind finding|decision|limitation|question|idea --status S --owner U --task-ids a,b\n' +
   '  --option TEXT (repeat) --recommendation TEXT --disposition D --disposition-ids a,b --disposition-reason TEXT\n' +
@@ -33,6 +37,12 @@ export const MEMORY_USAGE =
   '  records elsewhere (yapa scope records-elsewhere add C): copies made before it was marked. --dry-run lists them.\n' +
   'expire lists your ordinary notes the daily sweep archives for age: not recalled or changed for YAPA_MEMORY_EXPIRY_DAYS\n' +
   '  (default 180) and below salience YAPA_MEMORY_EXPIRY_MAX_SALIENCE (0.2). --apply archives them now.\n' +
+  'harvest-summaries pulls the durable facts out of your session summaries not harvested yet, oldest first (raw\n' +
+  '  summaries stay on this machine; the facts are stored as memories, which sync). Without --apply it is a dry run:\n' +
+  '  each candidate, what the resolver decided and the nearest memory (--save FILE keeps them for review). --apply\n' +
+  '  --from FILE writes only the entries left in the file, as edited, and marks its summaries harvested; --apply alone\n' +
+  '  harvests in one step, like the background job.\n' +
+  'forget deletes a memory; a session summary not harvested yet needs --force.\n' +
   'Prints one JSON object (--text: a short summary). Exit: 0 done, 2 bad arguments, 1 other error.\n';
 
 export interface MemoryCliResult {
@@ -60,6 +70,15 @@ const VALUE_FLAGS = new Set([
   '--collection', '--kind', '--status', '--owner', '--tag', '--limit', '--ref', '--content', '--note', '--task-ids', '--option',
   '--recommendation', '--disposition', '--disposition-ids', '--disposition-reason', '--exit-criteria', '--tags', '--for', '--min-age-days', '--from', '--save', '--ids', '--salience',
 ]);
+
+function harvestLine(r: HarvestResult): string {
+  const head = `${r.summary_id} [${r.collection}] ${r.state}: ${r.windows} window(s), ${r.candidates} candidate(s)`;
+  if (r.plan) {
+    const by = (a: string) => r.plan!.filter(e => e.decision.action === a).length;
+    return `${head}, ${by('add')} to add, ${by('supersede')} to supersede, ${by('skip')} already known${r.error ? `; failed: ${r.error}` : ''}`;
+  }
+  return `${head}, ${r.stored} stored (${r.superseded} superseding), ${r.skipped} already known${r.error ? `; failed: ${r.error}` : ''}`;
+}
 
 function positional(args: string[]): string | undefined {
   return args.find((a, i) => !a.startsWith('--') && !(i > 0 && VALUE_FLAGS.has(args[i - 1])));
@@ -199,6 +218,66 @@ export async function runMemory(sub: string | undefined, args: string[]): Promis
           text: [`${n} memor${n === 1 ? 'y' : 'ies'} ${apply ? 'archived' : 'would be archived'}`, ...lines].join('\n'),
         };
       }
+      case 'harvest-summaries': {
+        const collection = flag(args, '--collection');
+        const apply = args.includes('--apply');
+        const from = flag(args, '--from');
+        const save = flag(args, '--save');
+        const limitArg = flag(args, '--limit');
+        const limit = limitArg === undefined ? undefined : Number(limitArg);
+        if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) throw new UsageError('--limit must be a positive integer');
+        if (apply && args.includes('--dry-run')) throw new UsageError('--dry-run and --apply exclude each other');
+        if (from && !apply) throw new UsageError('--from applies a saved dry run: add --apply');
+        if (save && apply) throw new UsageError('--save keeps a dry run: drop --apply');
+        if (from) {
+          let plan: HarvestPlanFile;
+          try {
+            plan = JSON.parse(readFileSync(from, 'utf8'));
+          } catch (e) {
+            throw new UsageError(`cannot read ${from}: ${e instanceof Error ? e.message : e}`);
+          }
+          if (!Array.isArray(plan?.summaries) || !Array.isArray(plan?.candidates)) throw new UsageError(`${from} is not a saved harvest dry run`);
+          if (collection) plan = { ...plan, summaries: plan.summaries.filter(x => x.collection === collection), candidates: plan.candidates.filter(x => x.collection === collection) };
+          const r = await applyHarvestPlan(plan);
+          for (const c of new Set(r.written.map(w => w.collection))) recordLastWrite(c);
+          const lines = [
+            `${r.done.length} summar${r.done.length === 1 ? 'y' : 'ies'} marked harvested, ${r.stored} memor${r.stored === 1 ? 'y' : 'ies'} stored (${r.superseded} superseding)`,
+            ...r.skipped.map(x => `- ${x.id} not applied: ${x.reason}`),
+            ...r.errors.map(e => `- failed: ${e}`),
+          ];
+          return { exit: r.errors.length && !r.done.length ? 1 : 0, json: { ok: true, applied: true, ...r }, text: lines.join('\n') };
+        }
+        const groups = (await summariesAwaitingHarvest({ collection })).slice(0, limit);
+        if (groups.length) useSubscriptionModelIfNoKey();
+        const results: HarvestResult[] = [];
+        for (const g of groups) results.push(await harvestSummary(g.collection, g.id, { dryRun: !apply }));
+        const written = results.flatMap(r => r.written);
+        for (const c of new Set(written.map(w => w.collection))) recordLastWrite(c);
+        const plan: HarvestPlanFile = {
+          version: 1,
+          created_at: Math.floor(Date.now() / 1000),
+          summaries: results.map(r => ({ collection: r.collection, id: r.summary_id, windows: r.windows, ...(r.error ? { error: r.error } : {}) })),
+          candidates: results.flatMap(r => r.plan ?? []),
+        };
+        if (!apply && save) writeFileSync(save, JSON.stringify(plan, null, 2));
+        const done = results.filter(r => r.state === 'done').length;
+        const head = apply
+          ? `${done} of ${results.length} session summar${results.length === 1 ? 'y' : 'ies'} harvested, ${results.reduce((n, r) => n + r.stored, 0)} memories stored`
+          : `${results.length} session summar${results.length === 1 ? 'y' : 'ies'} not harvested yet, ${plan.candidates.length} candidate(s) (dry run${save ? `, saved to ${save}; review it, then --apply --from ${save}` : ': --save FILE to review, or --apply'})`;
+        const failed = results.filter(r => r.error).length;
+        return {
+          exit: failed && failed === results.length ? 1 : 0,
+          json: { ok: true, applied: apply, ...(apply ? { results: results.map(({ plan: _p, ...r }) => r) } : plan) },
+          text: [head, ...results.map(r => `- ${harvestLine(r)}`)].join('\n'),
+        };
+      }
+      case 'forget': {
+        const id = positional(args);
+        if (!id) throw new UsageError('memory id required');
+        const collection = await forgetMemory(id, { force: args.includes('--force') });
+        recordLastWrite(collection);
+        return { exit: 0, json: { ok: true, id, collection }, text: `deleted ${id} from ${collection}` };
+      }
       case 'sweep-findings': {
         const collection = flag(args, '--collection');
         if (!collection) throw new UsageError('--collection is required');
@@ -284,5 +363,6 @@ function fail(what: string, e: unknown): MemoryCliResult {
   const code = e instanceof MemoryNotFoundError ? 'not_found' : e instanceof SharedCollectionNotAllowedError ? e.code : undefined;
   if (e instanceof RecordsElsewhereError) return { exit: 3, json: { ok: false, refused: true, error: message, code: e.code }, text: `${what}: ${message}` };
   if (e instanceof SharedCollectionNotAllowedError) return { exit: 3, json: { ok: false, refused: true, error: message, code }, text: `${what}: ${message}` };
+  if (e instanceof UnharvestedSummaryError) return { exit: 3, json: { ok: false, refused: true, error: message, code: e.code }, text: `${what}: ${message}` };
   return { exit: usage ? 2 : 1, json: { ok: false, error: message, ...(code ? { code } : {}) }, text: `${what}: ${message}` };
 }

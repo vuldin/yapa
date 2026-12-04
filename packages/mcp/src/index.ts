@@ -21,6 +21,7 @@ import {
   startUpdateChecks,
   stopSync,
   runJanitorIfDue,
+  runSummaryHarvestIfDue,
   scheduleSyncSoon,
   flushPendingSync,
   consolidateSessionEverywhere,
@@ -141,6 +142,18 @@ async function main(): Promise<void> {
       }).catch(e => process.stderr.write(`[yapa] Janitor skipped: ${e}\n`));
     };
     setTimeout(() => { janitor(); setInterval(janitor, 3600_000).unref(); }, 10 * 60_000).unref();
+  }
+
+  // Session summaries still awaiting their harvest (the post-compact hook
+  // ran out of time, failed, or they predate harvesting): a few an hour.
+  if (getConfig().SUMMARY_HARVEST_ENABLED && process.env.YAPA_HOOK_CHILD !== '1') {
+    const harvest = () => {
+      runSummaryHarvestIfDue({
+        version: YAPA_VERSION,
+        onChange: () => { if (getConfig().SYNC_ENABLED) scheduleSyncSoon(); },
+      }).catch(e => process.stderr.write(`[yapa] Summary harvest skipped: ${e}\n`));
+    };
+    setTimeout(() => { harvest(); setInterval(harvest, 3600_000).unref(); }, 12 * 60_000).unref();
   }
 
   const transport = new StdioServerTransport();

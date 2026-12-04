@@ -33,6 +33,8 @@ import {
   getDocumentsByFilter,
   getOrCreateCollection,
   getPendingDeletes,
+  harvestBacklog,
+  harvestBacklogLine,
   getSyncPullTimestamp,
   getSyncState,
   getSyncSubscriptions,
@@ -809,6 +811,10 @@ export function registerAdvancedTools(ctx: Context, getResolved: () => ResolvedC
           try {
             const pending = await getPendingDeletes();
             if (pending.length > 0) lines.push(`Pending deletes: ${pending.length}`);
+          } catch { /* ignore */ }
+          try {
+            const backlog = harvestBacklogLine(await harvestBacklog());
+            if (backlog) lines.push(backlog);
           } catch { /* ignore */ }
           try {
             const state = getSyncState();

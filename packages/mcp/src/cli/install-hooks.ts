@@ -13,7 +13,8 @@ export const HOOK_EVENTS: Array<{ event: string; sub: string; async?: boolean; t
   { event: 'UserPromptSubmit', sub: 'user-prompt-submit', timeout: 15 },
   // Response capture calls an aux LLM; never make the user wait on it.
   { event: 'Stop', sub: 'stop', async: true },
-  { event: 'PostCompact', sub: 'post-compact', async: true },
+  // Also harvests the summary's facts (hooks.ts HOOK_HARVEST_BUDGET_MS).
+  { event: 'PostCompact', sub: 'post-compact', async: true, timeout: 300 },
   { event: 'SessionEnd', sub: 'session-end' },
 ];
 

@@ -43,6 +43,9 @@ import {
   evalCompare,
   evalRun,
   forgetMemory,
+  UnharvestedSummaryError,
+  harvestBacklog,
+  harvestBacklogLine,
   formatDuration,
   formatTaskDate,
   getAdapter,
@@ -316,12 +319,19 @@ export function registerTools(server: McpServer): void {
 
   server.tool(
     'memory_forget',
-    'Delete a memory by ID (searches across all collections). One of yours in a shared collection is deleted for teammates too: the sync service keeps it restorable (`trash restore`) and teammates keep an archived copy, both for the retention period. To remove a leaked secret for good, use `trash purge`.',
+    'Delete a memory by ID (searches across all collections). One of yours in a shared collection is deleted for teammates too: the sync service keeps it restorable (`trash restore`) and teammates keep an archived copy, both for the retention period. To remove a leaked secret for good, use `trash purge`. A session summary whose facts are not harvested yet needs `force`.',
     {
       id: z.string().describe('Memory document ID to delete'),
+      force: z.boolean().optional().describe('Also delete a session summary not yet harvested (its facts are lost)'),
     },
-    async ({ id }) => {
-      const collection = await forgetMemory(id);
+    async ({ id, force }) => {
+      let collection: string;
+      try {
+        collection = await forgetMemory(id, { force });
+      } catch (e) {
+        if (e instanceof UnharvestedSummaryError) return { content: [{ type: 'text' as const, text: `Refused: ${e.message}` }], isError: true };
+        throw e;
+      }
       recordLastWrite(collection);
       return {
         content: [{ type: 'text' as const, text: `Deleted ${id} from collection "${collection}"` }],
@@ -1572,8 +1582,9 @@ export function registerTools(server: McpServer): void {
       collection: z.string().optional().describe('list: only this collection; keep: the copy\'s collection'),
       ids: z.array(z.string()).optional().describe('restore / purge: document ids'),
       id: z.string().optional().describe('keep: the copy to keep'),
+      force: z.boolean().optional().describe('purge: also a session summary not yet harvested'),
     },
-    async ({ action, collection, ids, id }) => {
+    async ({ action, collection, ids, id, force }) => {
       const text = (t: string, isError = false) => ({ content: [{ type: 'text' as const, text: t }], ...(isError ? { isError: true } : {}) });
       const when = (t: number) => new Date(t * 1000).toISOString().slice(0, 10);
       try {
@@ -1616,7 +1627,7 @@ export function registerTools(server: McpServer): void {
           await syncCycle().catch(() => undefined);
           return text(parts.join('\n'));
         }
-        const r = await purgeDocuments(ids);
+        const r = await purgeDocuments(ids, { force });
         // Purge on the service now rather than at the next timed sync.
         if (r.queued.length) await syncCycle().catch(() => undefined);
         const waiting = r.queued.length ? await stillQueuedForPurge(r.queued) : [];
@@ -1628,6 +1639,7 @@ export function registerTools(server: McpServer): void {
           waiting.length ? `Purged here; the sync service couldn't purge yet: ${waiting.join(', ')}. It stays queued and is retried on every sync.` : '',
           r.local.length ? `Removed for good (it never left this machine): ${r.local.join(', ')}.` : '',
           r.refused.length ? `Not yours, not purged: ${r.refused.map(x => `${x.id} (${x.owner})`).join(', ')}. Ask the owner to purge it.` : '',
+          r.unharvested.length ? `Not purged, session summaries whose facts are not harvested yet: ${r.unharvested.map(x => x.id).join(', ')}. Harvest them first (\`yapa memory harvest-summaries --apply\`), or pass force.` : '',
         ].filter(Boolean);
         return text(parts.join('\n'));
       } catch (e) {
@@ -1689,6 +1701,12 @@ export function registerTools(server: McpServer): void {
           try {
             const pending = await getPendingDeletes();
             if (pending.length > 0) lines.push(`Pending deletes: ${pending.length}`);
+          } catch {
+            // ignore
+          }
+          try {
+            const backlog = harvestBacklogLine(await harvestBacklog());
+            if (backlog) lines.push(`${backlog}; raw summaries stay on this machine${getConfig().SYNC_SESSION_SUMMARIES ? ' unless SYNC_SESSION_SUMMARIES (on here)' : ''}, only their harvested facts sync`);
           } catch {
             // ignore
           }

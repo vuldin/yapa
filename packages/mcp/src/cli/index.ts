@@ -16,8 +16,10 @@ const USAGE =
   '       yapa task <command> [options]             list, pick, claim and release tasks (yapa task help)\n' +
   '       yapa memory <command> [options]           list, put and update typed memories (yapa memory help)\n' +
   '       yapa waiting [--for U | --everyone]       decisions, questions and steps waiting on a person\n' +
-  '       yapa capture status [--days N]            whether the per-turn capture is working (counts, failures, last error)\n' +
+  '       yapa capture status [--days N]            whether the per-turn capture is working (counts, failures, last error,\n' +
+  '                                                 session summaries not harvested yet)\n' +
   '       yapa janitor status|run                   the duplicate janitor: last run and next due, or run it now\n' +
+  '       yapa sync repush [--collection C] [--dry-run] [--allow-unharvested]  push everything of yours again (a new remote)\n' +
   '       yapa scope [--cwd DIR] [--text]           the collection YAPA uses for a folder\n' +
   '       yapa scope <command> [options]            list and change the folder rules: project roots, customers, mappings (yapa scope help)\n';
 
@@ -245,7 +247,15 @@ async function main(): Promise<void> {
   if (command === 'capture') {
     adoptCliEnv(process.cwd());
     const { runCapture } = await import('./capture.js');
-    const r = runCapture(sub, rest);
+    const { harvestBacklog } = await import('@yapa/core');
+    const r = runCapture(sub, rest, Date.now(), sub === 'status' ? await harvestBacklog().catch(() => undefined) : undefined);
+    process.stdout.write((rest.includes('--text') ? r.text : JSON.stringify(r.json)) + '\n');
+    await exitAfterFlush(r.exit);
+  }
+  if (command === 'sync') {
+    adoptCliEnv(process.cwd());
+    const { runSyncCli } = await import('./sync.js');
+    const r = await runSyncCli(sub, rest);
     process.stdout.write((rest.includes('--text') ? r.text : JSON.stringify(r.json)) + '\n');
     await exitAfterFlush(r.exit);
   }

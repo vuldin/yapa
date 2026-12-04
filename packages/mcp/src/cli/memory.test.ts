@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -107,6 +107,52 @@ describe('yapa memory untype', () => {
       expect((await runMemory('untype', [])).exit).toBe(2);
     } finally {
       await editScopeSettings({ op: 'remove_records_elsewhere', collection: L });
+    }
+  });
+});
+
+describe('yapa memory harvest-summaries and forget', () => {
+  const H = 'project-harvest-cli';
+  it('dry run saves candidates for review, --apply --from writes only what is left, forget needs --force for an unharvested summary', async () => {
+    const { SUMMARY_EXTRACTOR_SYSTEM_PROMPT, getDocumentsByFilter } = await import('@yapa/core');
+    setHostLLMCaller(async o => o.messages[0].content === SUMMARY_EXTRACTOR_SYSTEM_PROMPT
+      ? JSON.stringify([
+        { content: 'The acme gateway times out after 30 seconds.', tags: ['gateway'], sector: 'semantic', salience: 2, rationale: 'config' },
+        { content: 'Acme deploys on Tuesdays.', tags: ['deploy'], sector: 'semantic', salience: 1, rationale: 'schedule' },
+      ])
+      : '{"action":"add","rationale":"distinct"}');
+    try {
+      const meta = { source: 'compaction', harvest: 'pending', harvest_attempts: 0 };
+      const { ids: [s1] } = await storeMemory('# Conversation compaction summary\n\nSession one about the acme gateway.', { collection: H, tags: ['compaction', 'journal'], metadata: meta });
+      await patchDocument(H, s1, { created_at: Math.floor(Date.now() / 1000) - 60 });
+      const { ids: [s2] } = await storeMemory('# Conversation compaction summary\n\nSession two.', { collection: H, tags: ['compaction', 'journal'], metadata: meta });
+
+      const file = join(dir, 'harvest.json');
+      let r = await runMemory('harvest-summaries', ['--collection', H, '--limit', '1', '--save', file]);
+      expect(r.exit).toBe(0);
+      expect(r.text).toMatch(/^1 session summary not harvested yet, 2 candidate\(s\) \(dry run, saved to/);
+      const plan = JSON.parse(readFileSync(file, 'utf8'));
+      expect(plan.summaries).toEqual([{ collection: H, id: s1, windows: 1 }]);
+      expect(plan.candidates[0]).toMatchObject({ summary_id: s1, decision: { action: 'add' } });
+      expect(plan.candidates[0]).toHaveProperty('nearest');
+      plan.candidates = plan.candidates.slice(0, 1);
+      writeFileSync(file, JSON.stringify(plan));
+
+      r = await runMemory('harvest-summaries', ['--apply', '--from', file]);
+      expect(r.text).toMatch(/^1 summary marked harvested, 1 memory stored/);
+      expect((await getDocumentsByIds(H, [s1]))[0].metadata.harvest).toBe('done');
+      expect((await getDocumentsByFilter(H, { source: 'summary-harvest' }, 10)).map(d => d.content)).toEqual(['The acme gateway times out after 30 seconds.']);
+
+      r = await runMemory('forget', [s2]);
+      expect(r).toMatchObject({ exit: 3, json: { refused: true, code: 'summary_not_harvested' } });
+      r = await runMemory('harvest-summaries', ['--collection', H, '--apply']);
+      expect(r.text).toMatch(/^1 of 1 session summary harvested/);
+      expect((await runMemory('forget', [s2])).exit).toBe(0);
+
+      expect((await runMemory('harvest-summaries', ['--from', file])).exit).toBe(2);
+      expect((await runMemory('harvest-summaries', ['--apply', '--dry-run'])).exit).toBe(2);
+    } finally {
+      setHostLLMCaller(undefined);
     }
   });
 });

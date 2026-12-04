@@ -6,13 +6,15 @@
  *
  * Conservative by default: salience 1.5, tagged `compaction`, sector episodic,
  * in the session's detected collection. Disable with `captureCompaction: false`.
+ * The raw summary never syncs (unless SYNC_SESSION_SUMMARIES); its durable
+ * facts are harvested into ordinary memories (core curation/harvest.ts).
  *
  * @module yapa/compaction-capture
  */
 import type { Context } from '@deepseek-ai/cordis';
 // Loads the compaction event vocabulary into the session event map.
 import type {} from '@deepseek-ai/dsh-compaction';
-import { recordCapture, storeMemory } from '@yapa/core';
+import { getConfig, harvestSummary, recordCapture, scheduleSyncSoon, storeMemory } from '@yapa/core';
 import { detectCollection } from './injector.js';
 import type { ResolvedConfig } from './config.js';
 
@@ -38,18 +40,25 @@ export function registerCompactionCapture(ctx: Context, getResolved: () => Resol
         if (!summaryText) return;
 
         const { collection } = await detectCollection(session.header.cwd);
-        await storeMemory(
+        const stored = await storeMemory(
           `# Conversation compaction summary\n\n${summaryText}`,
           {
             tags: ['compaction', 'journal'],
             salience: 1.5,
             sector: 'episodic',
             collection,
-            metadata: { source: 'compaction' },
+            metadata: { source: 'compaction', harvest: 'pending', harvest_attempts: 0 },
           },
         );
         recordCapture({ kind: 'compaction' });
         log(`Captured compaction summary (${data.shadowedTokenCount ?? '?'} shadowed tokens) into ${collection}`);
+        // The raw summary stays local: harvest its facts into memories that sync.
+        // A failure leaves it pending for the lifecycle's hourly harvest job.
+        if (getConfig().SUMMARY_HARVEST_ENABLED && stored.ids.length) {
+          const r = await harvestSummary(collection, stored.ids[0]);
+          if (r.state === 'done') log(`Harvested ${r.stored} memories from the compaction summary into ${collection}`);
+          if (r.written.length) scheduleSyncSoon();
+        }
       } catch (e) {
         recordCapture({ kind: 'compaction', error: e });
         log(`Compaction capture failed (non-fatal): ${e}`);
