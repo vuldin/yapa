@@ -27,7 +27,7 @@ afterAll(() => {
 async function scopeLine(agent: any, text: string): Promise<string | undefined> {
   const prompt = createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } as any });
   const decision = await preStep({ agent, messages: [prompt], signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [prompt] }));
-  const injected = decision.messages.find((m: any) => m.source?.plugin === 'yapa');
+  const injected = decision.messages.find((m: any) => m.source?.kind === 'yapa');
   const body = injected?.content.map((c: any) => c.text).join('') ?? '';
   return body.split('\n').find((l: string) => l.startsWith('**Scope:**'));
 }

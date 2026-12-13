@@ -22,6 +22,9 @@ import {
   bucketStatus,
   getSyncBackend,
   formatSyncStats,
+  emptyPullStats,
+  repush,
+  RepushRefusedError,
   classifyMemories,
   curationCycle,
   evalCompare,
@@ -774,10 +777,14 @@ export function registerAdvancedTools(ctx: Context, getResolved: () => ResolvedC
       'Team sync control (YAPA sync service, or a self-hosted database). Actions: `status` (health, last sync, pending), '
       + '`now` (run a push+pull cycle immediately), `collections` (list remote collections with '
       + 'subscription status), `subscribe` / `unsubscribe` (manage pull subscriptions — pass '
-      + '`collections`; unsubscribe keeps local data).',
+      + '`collections`; unsubscribe keeps local data), `repush` (send everything of yours in shared '
+      + 'collections again after switching or resetting a remote; `collection` limits it, `dryRun` previews).',
     parameters: {
-      action: { type: 'string', required: true, enum: ['status', 'now', 'collections', 'subscribe', 'unsubscribe'], description: 'Sync operation to perform' },
+      action: { type: 'string', required: true, enum: ['status', 'now', 'collections', 'subscribe', 'unsubscribe', 'repush'], description: 'Sync operation to perform' },
       collections: { type: 'array', items: { type: 'string' }, description: 'Collection names (required for subscribe/unsubscribe)' },
+      collection: { type: 'string', description: 'repush: only this collection (resets only its pull point)' },
+      dryRun: { type: 'boolean', description: 'repush: show what would be sent and change nothing' },
+      allowUnharvested: { type: 'boolean', description: 'repush: push even while session summaries in shared collections are not harvested yet' },
     },
     output: {
       schema: {
@@ -790,6 +797,28 @@ export function registerAdvancedTools(ctx: Context, getResolved: () => ResolvedC
     timeoutMs: 300_000,
     async execute(args) {
       const cfg = getConfig();
+      if (args.action === 'repush') {
+        try {
+          const r = await repush({
+            ...(args.collection ? { collection: args.collection } : {}),
+            ...(args.dryRun !== undefined ? { dryRun: args.dryRun } : {}),
+            ...(args.allowUnharvested !== undefined ? { allowUnharvested: args.allowUnharvested } : {}),
+          });
+          const lines = r.collections.map(c =>
+            `- ${c.collection}: ${c.docs} of yours${c.others ? `, ${c.others} of teammates' left out` : ''}${c.summaries ? `, ${c.summaries} raw summary chunk(s) left out` : ''}${c.unharvested ? `, ${c.unharvested} summar${c.unharvested === 1 ? 'y' : 'ies'} not harvested yet` : ''}`);
+          const total = r.collections.reduce((n, c) => n + c.docs, 0);
+          const head = r.dry_run
+            ? `Dry run: ${total} doc(s) in ${r.collections.length} shared collection(s) would be pushed again${r.unharvested ? `; refused until ${r.unharvested} session summar${r.unharvested === 1 ? 'y is' : 'ies are'} harvested (or allowUnharvested)` : ''}`
+            : `Marked ${r.marked} doc(s) unsynced and reset the pull point.${r.push ? ` ${formatSyncStats({ push: r.push, pull: emptyPullStats() }).split(' | ')[0]}` : ''}${r.remaining ? `; ${r.remaining} still to push (the next sync retries)` : ''}`;
+          const held = (r.held ?? []).map(h =>
+            `- held: ${h.collection}/${h.id}, ${h.owner}'s doc you edited; it goes out once ${h.owner}'s copy is on this remote`);
+          return { text: [head, ...lines, ...held].join('\n') };
+        } catch (e) {
+          if (e instanceof RepushRefusedError) return { text: `Refused: ${e.message}` };
+          const hint = !cfg.SYNC_ENABLED ? ' (sync is disabled: set syncEnabled and a remote, or use the CLI)' : '';
+          return { text: `Repush error: ${e instanceof Error ? e.message : e}${hint}` };
+        }
+      }
       if (!cfg.SYNC_ENABLED) return { text: 'Remote sync is disabled. Set syncEnabled in the plugin config or YAPA_SYNC_ENABLED=true to enable.' };
       let backend: Awaited<ReturnType<typeof getSyncBackend>>;
       try {

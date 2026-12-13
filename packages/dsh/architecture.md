@@ -10,14 +10,14 @@ layer works, how to run it, and how to verify it. For install steps see
 ┌──────────────────────────── DeepSeek Harness process ───────────────────────────┐
 │                                                                                 │
 │  yapa plugin (cordis, effect-scoped)                                            │
-│  ├── 25 yapa_* tools .............. ctx.tools.register(defineTool(...))         │
+│  ├── 35 yapa_* tools .............. ctx.tools.register(defineTool(...))         │
 │  │   (+18 ML-ops gated off by default — `trainingPipeline`)                     │
 │  ├── rules prompt section ......... ctx.systemPrompt.section (order 190)        │
 │  ├── promoted-memories section .... ctx.systemPrompt.section (order 50, cached) │
 │  ├── pre-step injector ............ ctx.on('agent/pre-step', ...) waterfall     │
 │  ├── session lifecycle ............ session/disposed → journal consolidate      │
 │  ├── skills ....................... ctx.skills.register ('yapa-standup')        │
-│  ├── settings namespace ........... ctx.settings.register('yapa', hot-reload)   │
+│  ├── plugin config ................ yapa row `config:` / native form           │
 │  ├── LLM bridge ................... aux calls (curation/judge) via ctx.llm      │
 │  ├── schedule bridge .............. due tasks → schedule_create reminders       │
 │  ├── compaction capture ........... compaction/summary → memory                 │
@@ -39,19 +39,20 @@ layer works, how to run it, and how to verify it. For install steps see
 
 | YAPA need | DSH seam | Notes |
 |---|---|---|
-| Tools | `ctx.tools.register(defineTool)` | Structured outputs validated against `output.schema`; `render()` projects to model-facing markdown (parity with the MCP server's text); `presentCall`/`presentResult` give GUI cards; `timeoutMs`, `isConcurrencySafe` opt into scheduling. 25 tools register by default; the 18-tool ML-ops subsystem (curation/buckets/system-prompt/training/eval/adapter) is gated behind `trainingPipeline` (default off) — the settings watcher disposes and re-registers the advanced group when the gate flips, hot-reloading the tool catalog. |
+| Tools | `ctx.tools.register(defineTool)` | Structured outputs validated against `output.schema`; `render()` projects to model-facing markdown (parity with the MCP server's text); `presentCall`/`presentResult` give GUI cards; `timeoutMs`, `isConcurrencySafe` opt into scheduling. 35 tools register by default; the 18-tool ML-ops subsystem (curation/buckets/system-prompt/training/eval/adapter) is gated behind `trainingPipeline` (default off) — flipping the gate restarts the plugin, which re-registers the catalog. The five maintenance tools (`yapa_capture_status`, `yapa_memory_expire`, `yapa_memory_harvest_summaries`, `yapa_memory_sweep_findings`, `yapa_janitor_status`) close the gap with the Claude Code CLI. |
 | Standing behavioral rules | `ctx.systemPrompt.section({name: 'yapa:rules', order: 190, text})` | Replaces the CLAUDE.md/AGENTS.md install block. Includes the boundary rules vs `todo_write` / `create_goal` / `schedule_create`. |
 | Promoted memories in the system prompt | second section, `yapa:promoted`, order 50 | Sections render synchronously, so content comes from a cache refreshed on activation, every 5 min, and after bucket tool calls (`tools/result` observer). |
-| Per-prompt recall + task surfacing | `agent/pre-step` waterfall | Runs after the inbox claim with the turn's actual messages. Splice position: immediately after the last claimed message (same pattern as `dsh-agent-instructions`). Injected as a durable `source: {kind: 'plugin', plugin: 'yapa', form: 'recall'}` message. Fail-open: store errors degrade to no context. **Not** `system-prompt/assemble` — the loop assembles before appending `user/message`, so the current prompt is invisible there (found in acceptance testing). |
+| Per-prompt recall + task surfacing | `agent/pre-step` waterfall | Runs after the inbox claim with the turn's actual messages. Splice position: immediately after the last claimed message (same pattern as `dsh-agent-instructions`). Injected as a durable `source: {kind: 'yapa', form: 'recall'}` message; DSH 0.3 removed the shared `plugin` kind, so `injector.ts` augments `MessageSourceMap` with `yapa`. Fail-open: store errors degrade to no context. **Not** `system-prompt/assemble` — the loop assembles before appending `user/message`, so the current prompt is invisible there (found in acceptance testing). |
 | Session lifecycle | `session/created` / `session/disposed` | Journal drafts are keyed by DSH session id (`exec.agent.id`); consolidation runs automatically on dispose. |
 | Background loops | `ctx.interval` (cordis timer, effect-scoped) | Decay (hourly due-check) and sync replace the MCP server's process-level `setInterval`; they die cleanly with the plugin (HMR-safe). |
-| User config | `ctx.settings.register('yapa', Config, {base, applies: 'live'})` | Three layers: env (`YAPA_*`) < cordis row `config:` < `~/.dsh/settings.yaml` `yapa:` (hot-reloaded; watchers re-resolve and re-apply store/sync). |
+| User config | The row's `Config` (exported as `Config`) | Two layers: env (`YAPA_*`) < the `yapa` row's `config:`. DSH 0.3 projects `Config` into the native **Plugins → Configuration** form; an ordinary field change restarts the plugin, which re-runs `apply`. DSH's settings migration imports a legacy `settings.yaml` `yapa:` section into the row once. |
 | Auxiliary LLM (curation, synthesis, judge) | `ctx.llm.stream()` | `setHostLLMCaller` in core funnels every aux call through one override; the plugin routes to `auxProvider`/`auxModel` or the harness default model. No separate API keys. |
+| Aux-LLM default route | `ctx.settings.describe()` | DSH 0.3 has no settings namespace lookup; the `agent-default-model` entry's live value supplies the route when `auxProvider`/`auxModel` are unset. Read-only: the plugin never writes profile state. |
 | Durable reminders | `schedule_create` tool dispatch | `tools/result` observer on `yapa_task_create`/`yapa_task_update` bridges due dates. Best-effort: absent schedule plugin or non-root agent → silent skip. |
 | Knowledge surviving context compaction | `session/event` → `compaction/summary` | The harness's own distilled summary is stored as an episodic memory (salience 1.5, tagged `compaction`). |
 | Capturing findings from agent responses | `session/event` → `user/message` / `assistant/message` / `turn/end` | Per-session turn buffer judged once per turn by the aux-LLM **extractor** (`curation/extractor.ts`, versioned prompt). Heuristic prefilter (min chars, skip blocked turns) gates the LLM call. Candidates then go through **retrieve-then-decide**: near neighbors are presented to the conservative **resolver** (`curation/resolver.ts`) which picks skip / add / supersede — a changed fact *replaces* the stale memory (old one archived with `superseded_by`, recoverable) instead of being lost to dedup; a mid-turn agent-side `yapa_memory_store` still dedupes to skip. Auto-captured memories are clamped (salience ≤ `captureMaxSalience`, default 2.0), tagged `auto-capture`, and carry provenance metadata (`session_id`, `turn`, prompt versions). The next injection surfaces a one-line capture notice. Fully async and fail-open — extraction never blocks the agent loop. |
 | Contradiction hygiene over time | `ctx.interval` (daily) + `yapa_janitor_now` tool | The **janitor** (`curation/janitor.ts`) scans for near-duplicate pairs already in the store (agent-side stores bypass the capture gate) and runs the same conservative resolver: same-fact duplicates archived (`duplicate_of`), stale memories superseded by merged updates, distinct facts kept. Bounded per run (`janitorMaxPairs`, default 20), fail-open per pair. Same reversible archive contract as memory compaction (`archived: true`, filtered from recall/list by default). |
-| Destructive-op safety | `tools/pre-execute` → `{kind: 'ask'}` | Gated list; only fires when the session's effective approval policy is `ask` (danger-full-access = `never` = no prompts). Headless without an answerer fails closed. |
+| Destructive-op safety | `tools/pre-execute` → `{kind: 'ask'}` | Gated list; only fires when the session's effective approval policy is `ask`. The policy comes from `ctx.approval.overrideOf(session)` (DSH 0.3), falling back to `DSH_PERMISSION_MODE`, which is how the base profile seeds `danger-full-access = never`. Headless without an answerer fails closed. |
 
 ## Storage layer
 
@@ -107,15 +108,14 @@ corpora.
 
 ## Startup
 
-DSH plugin (web profile shown):
+DSH plugin (desktop profile shown):
 
 ```sh
 # once:
-dsh plugin --profile web add yapa        # or the symlink route in install.md
-# cordis.patch.yml row:
-#   - insert: [{ id: yapa, name: 'yapa', config: { username: …, storage: local } }]
+dsh plugin add @vuldin/yapa              # or: dsh plugin add link:/path/to/yapa/packages/dsh
+# the bundle's cordis.patch.yml inserts its own `yapa` row; configure it in Plugins
 
-dsh web                                   # everything starts with the harness
+dsh                                       # everything starts with the harness
 ```
 
 No database to start under `storage: local`. Under `storage: chroma`, start
@@ -133,8 +133,8 @@ ChromaDB first (see install.md). The MCP server is unchanged:
    reminder; `yapa_task_list` shows the task in any later session.
 4. `yapa_collection_delete` (or another gated tool) → an approval prompt in
    ask-mode sessions; a clear fail-closed error headless.
-5. Settings hot reload: edit `~/.dsh/settings.yaml` `yapa:` (e.g.
-   `recallResults: 5`) → next prompt picks it up without a restart.
+5. Configuration: edit the `yapa` row in **Plugins → YAPA → Configuration**
+   (e.g. `recallResults: 5`) → the plugin restarts and the next prompt uses it.
 6. Data on disk: `~/.local/share/yapa/store/<collection>.json` is
    human-readable JSON (ids, content, metadata, 384-dim vectors).
 7. Tests: `npm test` at the repo root (core + plugin suites).
@@ -146,3 +146,8 @@ ChromaDB first (see install.md). The MCP server is unchanged:
   answerer; Chroma→local import with recall at cosine 0.354; all with
   ChromaDB stopped. The `system-prompt/assemble` → `agent/pre-step` injector
   fix and the chroma-adapter recursion bug were both caught by this loop.
+- DSH 0.3.0-rc.1: bundle install (`application: applied`), 35 `yapa_*` tools
+  visible, the `yapa` Config entry projected with a schema, `yapa-standup` /
+  `yapa-work` in the skill catalog, and the `# YAPA Context` block injected —
+  verified live in the Desktop profile. `tsc` against the 0.3 APIs plus the
+  plugin's 47-test suite pass.

@@ -1,7 +1,7 @@
 {
   "name": "yapa",
-  "version": "1.21.0",
-  "description": "YAPA \u2014 Memory & Task assistant: core library, MCP server, and DeepSeek Harness plugin",
+  "version": "1.22.0",
+  "description": "YAPA — Memory & Task assistant: core library, MCP server, and DeepSeek Harness plugin",
   "private": true,
   "type": "module",
   "workspaces": [

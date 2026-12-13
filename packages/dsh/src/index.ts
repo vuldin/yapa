@@ -4,30 +4,30 @@
  * Namespace plugin (named exports, no default export), matching the cordis
  * loader contract: `name` + `inject` + `Config` + `apply`. Lifecycle is
  * effect-scoped: disposal unregisters every tool, the prompt sections, the
- * pre-step injector, the settings namespace, skills, and background timers.
+ * pre-step injector, skills, and background timers.
  *
- * Install (see packages/dsh/install.md):
- *   dsh plugin --profile web add <path-or-spec>
- *   # then insert into the profile's cordis.patch.yml:
- *   - insert:
- *       - id: yapa
- *         name: 'yapa'
- *         config: { username: you }
+ * Install (see packages/dsh/install.md): the package declares a `dsh.bundle`
+ * patch, so `dsh plugin add @vuldin/yapa` (or a local `link:`) inserts its own
+ * `yapa` row. Configuration is that row's `config:`; the native Plugins
+ * configuration form edits it, and an ordinary field change restarts the
+ * plugin, re-running `apply`. `YAPA_*` environment variables stay the lowest
+ * configuration layer.
  *
  * @module yapa
  */
 import type { Context } from '@deepseek-ai/cordis';
 // Pull the cordis Context augmentations for the services this plugin uses.
-import { settingsNamespace } from '@deepseek-ai/dsh-settings';
 import type {} from '@deepseek-ai/dsh-system-prompt';
 import type {} from '@deepseek-ai/dsh-session';
 import type {} from '@deepseek-ai/dsh-tools';
 import type {} from '@deepseek-ai/dsh-llm';
 import type {} from '@deepseek-ai/dsh-skill';
-import { setConfig, setStore, chromaStore, createLocalStore, isSyncConfigured, type YapaConfig } from '@yapa/core';
-import { Config, resolveConfig, type ResolvedConfig } from './config.js';
+import type {} from '@deepseek-ai/dsh-user-approval';
+import { setConfig, setStore, chromaStore, createLocalStore, type YapaConfig } from '@yapa/core';
+import { Config, resolveConfig } from './config.js';
 import { registerTools } from './tools.js';
 import { registerAdvancedTools } from './tools-advanced.js';
+import { registerMaintenanceTools } from './tools-maintenance.js';
 import { registerInjector } from './injector.js';
 import { registerLifecycle } from './lifecycle.js';
 import { installLlmBridge } from './llm-bridge.js';
@@ -45,20 +45,16 @@ export { Config } from './config.js';
 export const name = 'yapa';
 
 /** Services required by this plugin (all composed by dsh-base). */
-export const inject = ['tools', 'systemPrompt', 'settings', 'sessions', 'timer', 'llm', 'skills'];
-
-/** Strip undefined values so a settings layer never clobbers with `undefined`. */
-function definedOnly(c: Config): Partial<Config> {
-  return Object.fromEntries(Object.entries(c).filter(([, v]) => v !== undefined)) as Partial<Config>;
-}
+export const inject = ['tools', 'systemPrompt', 'settings', 'sessions', 'timer', 'llm', 'skills', 'approval'];
 
 export function apply(ctx: Context, config: Config): void {
-  // --- Config resolution: env → cordis row → hot-reloaded settings layer ----
-  let currentConfig: Config = { ...config };
-  let resolved: ResolvedConfig = resolveConfig(currentConfig);
+  // --- Config resolution: env → cordis row ------------------------------------
+  // The row config is static for this activation; the native configuration
+  // form restarts the plugin for ordinary fields, which re-runs apply.
+  const resolved = resolveConfig(config);
   setConfig(resolved.core);
   const getResolved = () => resolved;
-  const getConfigValues = () => currentConfig;
+  const getConfigValues = () => config;
 
   // --- Storage backend (ChromaDB server or embedded local store) -------------
   const applyStore = (core: YapaConfig) => {
@@ -68,10 +64,10 @@ export function apply(ctx: Context, config: Config): void {
 
   // --- Model-facing surface ---------------------------------------------------
   registerTools(ctx);
-  // Advanced tools are re-registrable: the settings watcher disposes and
-  // re-registers this group when the `trainingPipeline` gate flips, so the
-  // tool catalog follows the knob without a process restart.
-  let disposeAdvanced = registerAdvancedTools(ctx, getResolved);
+  registerMaintenanceTools(ctx, getResolved);
+  // The 18 ML-ops tools are a static group for this activation; flipping
+  // `trainingPipeline` in the configuration form restarts the plugin.
+  registerAdvancedTools(ctx, getResolved);
   ctx.systemPrompt.section({
     name: RULES_SECTION_NAME,
     order: RULES_SECTION_ORDER,
@@ -89,30 +85,5 @@ export function apply(ctx: Context, config: Config): void {
 
   // --- Always-on context injection + session lifecycle + timers ---------------
   registerInjector(ctx, getResolved);
-  const lifecycle = registerLifecycle(ctx, getResolved);
-
-  // User overrides live in $DSH_HOME/settings.yaml under the `yapa:` section,
-  // hot-reloaded; the cordis row config becomes the composition `base` layer.
-  const scope = ctx.settings.register(settingsNamespace('yapa'), Config, { base: config, applies: 'live' });
-  scope.watch(next => {
-    const syncTarget = (c: typeof resolved.core) => isSyncConfigured(c) && (c.SYNC_MCP_URL || c.SYNC_SERVICE_URL || c.SYNC_DATABASE_URL);
-    const prevSync = syncTarget(resolved.core);
-    const prevInterval = resolved.core.SYNC_INTERVAL_MS;
-    const prevStore = `${resolved.core.STORAGE}:${resolved.core.LOCAL_STORE_PATH}`;
-    const prevPipeline = resolved.trainingPipeline;
-    currentConfig = { ...config, ...definedOnly(next as Config) };
-    resolved = resolveConfig(currentConfig);
-    setConfig(resolved.core);
-    if (prevStore !== `${resolved.core.STORAGE}:${resolved.core.LOCAL_STORE_PATH}`) {
-      applyStore(resolved.core);
-    }
-    if (prevPipeline !== resolved.trainingPipeline) {
-      disposeAdvanced();
-      disposeAdvanced = registerAdvancedTools(ctx, getResolved);
-    }
-    const nextSync = syncTarget(resolved.core);
-    if (prevSync !== nextSync || prevInterval !== resolved.core.SYNC_INTERVAL_MS) {
-      lifecycle.syncChanged();
-    }
-  });
+  registerLifecycle(ctx, getResolved);
 }

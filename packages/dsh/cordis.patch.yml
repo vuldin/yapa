@@ -1,0 +1,4 @@
+- insert:
+    - id: yapa
+      name: '@vuldin/yapa'
+      config: {}

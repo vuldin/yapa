@@ -11,7 +11,7 @@ YAPA gives your AI agent memory and tasks that last across sessions. It remember
 YAPA has two frontends over the same core:
 
 - **Claude Code plugin** — the MCP server, the always-on hooks, the status line and skills in one install. The same server also runs under other MCP hosts (Cursor, OpenCode, `claude mcp add`).
-- **DeepSeek Harness (DSH) plugin** — a native cordis plugin: the tools with a `yapa_` prefix (all but leases and counters, plus status and storage import), context injected at the turn seam, capture of every turn, and the daily contradiction janitor (which the Claude Code plugin runs too). No hooks and no MCP subprocess.
+- **DeepSeek Harness (DSH) bundle** — a native cordis plugin: the tools with a `yapa_` prefix (including capture status, age expiry, summary-harvest review, findings sweep, janitor status and sync repush; all but bare leases/counters and the CLI-only hook/status-line commands), context injected at the turn seam, capture of every turn, and the daily contradiction janitor (which the Claude Code plugin runs too). No hooks and no MCP subprocess.
 
 ## Install
 
@@ -28,7 +28,20 @@ For a whole team, add the marketplace and enable the plugin in managed or repo s
 
 ### DeepSeek Harness
 
-Add the package to a DSH profile and register the plugin row; the embedded store is the default, so there's nothing else to run. Steps and settings: [packages/dsh/install.md](packages/dsh/install.md). How it plugs into DSH: [packages/dsh/architecture.md](packages/dsh/architecture.md).
+`@vuldin/yapa` is a DSH bundle. Install it and it inserts its own `yapa` row; the embedded store is the default, so there's nothing else to run:
+
+```sh
+# once the package is published:
+dsh plugin add @vuldin/yapa
+# no build scripts (release tarball):
+dsh plugin add /path/to/vuldin-yapa-1.22.0-dsh.tgz
+# from this checkout instead:
+npm install && npm run build:all && dsh plugin add link:/absolute/path/to/yapa/packages/dsh
+```
+
+In the Desktop app, **Plugins → Add plugin** accepts the same local directory. Configure the `yapa` row through **Plugins → YAPA → Configuration** (ordinary changes restart the plugin), or with `YAPA_*` environment variables. Steps and settings: [packages/dsh/install.md](packages/dsh/install.md). How it plugs into DSH: [packages/dsh/architecture.md](packages/dsh/architecture.md). Feature parity and known DSH issues: [docs/dsh-parity.md](docs/dsh-parity.md).
+
+On a clean profile, approve the embedder's build scripts first (`onnxruntime-node` and `protobufjs` in the profile's `pnpm-workspace.yaml` `allowBuilds`) or the pnpm install exits with `ERR_PNPM_IGNORED_BUILDS`; the exact snippet is in [install.md](packages/dsh/install.md#clean-profile-build-approval-required-for-pnpm).
 
 ### Other MCP hosts (`claude mcp add`, Cursor, OpenCode)
 
@@ -181,7 +194,7 @@ Folder rules aren't options: they're in the scope file above. Everything else, i
 
 - `packages/core` (`@yapa/core`): all the logic (memory, tasks, collections, folder rules, capture, sync, curation), behind a storage port with a ChromaDB adapter and the embedded local store.
 - `packages/mcp` (`yapa-mcp`): the MCP server and the `yapa` CLI, which also runs the Claude Code hooks.
-- `packages/dsh` (`yapa`): the DeepSeek Harness plugin.
+- `packages/dsh` (`@vuldin/yapa`): the DeepSeek Harness bundle.
 - `packages/service` (`@yapa/service`): the YAPA sync service, Sync API v1 over HTTP ([README](packages/service/README.md)).
 - `packages/mcp-remote`: a read-only remote MCP server over a sync service's shared store, for agents that don't run YAPA locally.
 - `plugin/`: the Claude Code plugin, a prebuilt bundle of `packages/mcp` (`plugin/dist`), its manifest, hooks and skills, built by `npm run build:all`.

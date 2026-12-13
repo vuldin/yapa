@@ -2,16 +2,17 @@
 
 ## Tools
 
-The table below lists the **MCP** tool names. The DSH plugin has the same
-tools with a `yapa_` prefix (`memory_recall` → `yapa_memory_recall`), 30 by
-default: all but `lease`, `counter_next`, `setup_instructions` and `uninstall`,
-plus `yapa_status` and `yapa_storage_import`.
+The table below lists the **MCP** tool names. The DSH bundle has the same
+tools with a `yapa_` prefix (`memory_recall` → `yapa_memory_recall`), plus
+`yapa_status`, `yapa_storage_import` and five maintenance tools (below), and
+minus `lease`, `counter_next`, `setup_instructions` and `uninstall`: 35 by
+default. See [dsh-parity.md](dsh-parity.md) for the full matrix.
 
-**Tool surface, kept lean:** the 32 tools below are visible by default. The
+**Tool surface, kept lean:** the 32 MCP tools below are visible by default. The
 ML-ops subsystem (curation classifier, bucket routing, system-prompt
 companion, training, eval, adapter promotion — 18 more) is operator workflow,
-not daily agent surface: it appears only when `trainingPipeline: true` (DSH
-plugin config / settings) or `YAPA_TRAINING_PIPELINE=true` (MCP) is set. See
+not daily agent surface: it appears only when `trainingPipeline: true` (the
+DSH `yapa` row's config) or `YAPA_TRAINING_PIPELINE=true` (MCP) is set. See
 [training-pipeline.md](training-pipeline.md) for the full pipeline
 walkthrough and its tools.
 
@@ -47,8 +48,21 @@ walkthrough and its tools.
 | `collection_delete` | Remove a collection from this machine (`scope: "local"`, the default: a shared one stays with teammates, everything only this machine has is pushed first, and writes to it are refused until `sync subscribe` follows it again), or delete your documents in it for everyone (`scope: "everyone"`, needs `confirm: "<name>"`). A non-empty collection with no other copy (local-only, or sync off) needs `confirm` too. Not a merge |
 | `trash` | Deleted documents: `list` them, `restore` your own on the sync service, `keep` a copy someone else deleted, or `purge` one of yours for good (a leaked secret; a session summary not harvested yet needs `force: true`); see [Deleting, restoring and purging](sync.md#deleting-restoring-and-purging) |
 | `decay_sweep` | Manually trigger salience decay |
-| `sync` | Sync control via `action`: `status` (health, last pull, pending), `now` (push+pull cycle), `collections` (remote list + subscriptions), `subscribe` / `unsubscribe` (local data preserved) |
+| `sync` | Sync control via `action`: `status` (health, last pull, pending), `now` (push+pull cycle), `collections` (remote list + subscriptions), `subscribe` / `unsubscribe` (local data preserved); the DSH tool also takes `repush` (`collection`, `dryRun`, `allowUnharvested`) |
 | `uninstall` | Remove YAPA from your system |
+
+### DSH-only maintenance tools
+
+These close the gap with the Claude Code CLI; the MCP server and CLI expose
+the same operations as commands instead of tools.
+
+| DSH tool | Description |
+|---|---|
+| `yapa_capture_status` | Capture health over 1–14 days: turns judged, memories stored, items settled, failures by stage, last error, and session summaries not harvested yet (`yapa capture status`) |
+| `yapa_memory_expire` | Preview (`dryRun` default) or apply age-based archiving of old, low-salience notes (`yapa memory expire`) |
+| `yapa_memory_harvest_summaries` | Dry-run/save, then apply a reviewed harvest plan (`save` / `from`), or harvest directly with `apply: true` (`yapa memory harvest-summaries`) |
+| `yapa_memory_sweep_findings` | Judge open findings for progress-note/superseded verdicts; `save` → `from`, or `apply: true` (`yapa memory sweep-findings`) |
+| `yapa_janitor_status` | Last janitor run, next due, interval and max-pairs (`yapa janitor status`; `yapa_janitor_now` runs it) |
 
 ## Always-on hooks (Claude Code)
 

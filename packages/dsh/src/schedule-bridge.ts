@@ -10,13 +10,13 @@
  * @module yapa/schedule-bridge
  */
 import type { Context } from '@deepseek-ai/cordis';
-import type { CallId } from '@deepseek-ai/dsh-llm';
+import { ToolCallId } from '@deepseek-ai/dsh-llm';
 import { parseRelativeDate } from '@yapa/core';
 import type { ResolvedConfig } from './config.js';
 
 /** Mint a call id for a plugin-initiated tool dispatch. */
-function mintCallId(): CallId {
-  return `yapa-bridge-${crypto.randomUUID()}` as unknown as CallId;
+function mintCallId(): ReturnType<typeof ToolCallId> {
+  return ToolCallId(`yapa-bridge-${crypto.randomUUID()}`);
 }
 
 export function registerScheduleBridge(ctx: Context, getResolved: () => ResolvedConfig): void {
@@ -50,12 +50,15 @@ export function registerScheduleBridge(ctx: Context, getResolved: () => Resolved
         if (!ctx.tools.get('schedule_create', agent)) return;
 
         await ctx.tools.execute({
-          callId: mintCallId(),
-          name: 'schedule_create',
-          arguments: {
-            prompt: `YAPA task ${taskId} is due${title ? `: ${title}` : ''}. Check it with yapa_task_list({ id }) and nudge or act as appropriate.`,
-            at: new Date(dueSeconds * 1000).toISOString(),
-          },
+          calls: [{
+            type: 'tool-call',
+            id: mintCallId(),
+            name: 'schedule_create',
+            arguments: JSON.stringify({
+              prompt: `YAPA task ${taskId} is due${title ? `: ${title}` : ''}. Check it with yapa_task_list({ id }) and nudge or act as appropriate.`,
+              at: new Date(dueSeconds * 1000).toISOString(),
+            }),
+          }],
           agent,
           signal: AbortSignal.timeout(10_000),
         });

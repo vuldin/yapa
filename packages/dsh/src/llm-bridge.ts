@@ -11,22 +11,24 @@
  */
 import type { Context } from '@deepseek-ai/cordis';
 import type { Message } from '@deepseek-ai/dsh-llm';
-import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm';
-import { settingsNamespace } from '@deepseek-ai/dsh-settings';
+import { ReasoningEffortId, createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm';
+// Loads the Context `settings` augmentation used by the default-route lookup.
+import type {} from '@deepseek-ai/dsh-settings';
 import { setHostLLMCaller, type LLMRequestOptions } from '@yapa/core';
-import type { Config } from './config.js';
+import { PLUGIN_DEFAULTS, type Config } from './config.js';
 
-/** Read the deployment's default agent route from settings (defensive narrowing). */
+/** Read the deployment's default agent route from the live settings form. */
 function defaultRoute(ctx: Context): { provider?: string; model?: string } {
   try {
-    const v = ctx.settings.get(settingsNamespace('agent-default-model')) as
-      | { provider?: unknown; model?: unknown }
-      | undefined;
+    const entry = ctx.settings.describe().find(d => d.ns === 'agent-default-model');
+    const v = entry?.value as { provider?: unknown; model?: unknown } | undefined;
     return {
       provider: typeof v?.provider === 'string' ? v.provider : undefined,
       model: typeof v?.model === 'string' ? v.model : undefined,
     };
-  } catch {
+  } catch (e) {
+    // Keep the diagnostic: a broken settings read must not look like "no route".
+    process.stderr.write(`[yapa] could not read the harness default model route from settings: ${e}\n`);
     return {};
   }
 }
@@ -44,8 +46,8 @@ export function installLlmBridge(ctx: Context, getConfigValues: () => Config): v
     };
     if (!route.provider || !route.model) {
       throw new Error(
-        'YAPA auxiliary LLM has no route: set `auxProvider`/`auxModel` in the plugin '
-        + 'config (or settings.yaml `yapa:` section), or configure the harness default model.',
+        'YAPA auxiliary LLM has no route: set `auxProvider`/`auxModel` in the `yapa` '
+        + 'row\'s config, or configure the harness default model.',
       );
     }
 
@@ -59,7 +61,7 @@ export function installLlmBridge(ctx: Context, getConfigValues: () => Config): v
       } else if (m.role === 'user') {
         messages.push(createUserMessage({
           content: [{ type: 'text', text: m.content }],
-          source: { kind: 'plugin', plugin: 'yapa' },
+          source: { kind: 'aux' },
         }));
       } else {
         messages.push(createAssistantMessage({
@@ -69,6 +71,11 @@ export function installLlmBridge(ctx: Context, getConfigValues: () => Config): v
       }
     }
 
+    // Aux calls produce JSON for extraction, follow-through and curation. A
+    // reasoning pass can spend the whole output cap and return no text (the
+    // "finished without content" failure), so default to `off`; the model
+    // route can override the effort with `auxReasoningEffort`.
+    const effort = configured.auxReasoningEffort ?? PLUGIN_DEFAULTS.auxReasoningEffort;
     let text = '';
     const stream = ctx.llm.stream({
       provider: route.provider,
@@ -76,12 +83,14 @@ export function installLlmBridge(ctx: Context, getConfigValues: () => Config): v
       messages,
       ...(systemParts.length && { system: systemParts.join('\n\n') }),
       temperature: options.temperature ?? 0,
-      maxTokens: options.max_tokens ?? 4096,
+      maxTokens: options.max_tokens ?? 8192,
+      ...(effort && effort !== 'default' ? { reasoningEffort: ReasoningEffortId(effort) } : {}),
     });
     for await (const chunk of stream) {
       if (chunk.type === 'text-delta') text += chunk.text;
       if (chunk.type === 'finish' && !text) {
-        throw new Error(`YAPA auxiliary LLM call finished without content (reason: ${chunk.reason})`);
+        const reason = (chunk.reason as { kind?: string } | undefined)?.kind ?? JSON.stringify(chunk.reason);
+        throw new Error(`YAPA auxiliary LLM call finished without content (finish reason: ${reason})`);
       }
     }
     return text;
