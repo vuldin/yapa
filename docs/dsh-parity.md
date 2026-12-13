@@ -166,7 +166,9 @@ a documentation preference.
   - the exact release URL
     `https://github.com/vuldin/yapa/releases/download/v1.22.0/vuldin-yapa-1.22.0-dsh.tgz`
     installs in a fresh profile as `@vuldin/yapa 1.22.0`.
-  `npm publish --dry-run` shows `@vuldin/yapa@1.22.0` with public access.
+  `@vuldin/yapa@1.22.0` is published (public) and installs from the registry
+  in a fresh profile with the documented `allowBuilds`; the listing preflight
+  passes.
 
 ## 6. Deliberate differences
 
@@ -203,14 +205,12 @@ Checklist against the guide:
 - Repository older than one day, real working code, actively maintained: yes.
 - `dsh-plugin` topic on the GitHub repo: added (live).
 - Prebuilt tarball attached to the `v1.22.0` release and install-tested from
-  its release URL (live). npm publish is pending (it requires an interactive npm
-  login); a storefront install should prefer npm once published (the guide's
-  24-hour pnpm delay applies; name the version to test immediately).
+  its release URL (live). npm `@vuldin/yapa@1.22.0` is published (public); a
+  storefront install can use it (the guide's 24-hour pnpm delay applies; name
+  the version to test immediately).
 - Listing PR: [awesome-dsh-plugin/awesome-dsh-plugin#22857](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/22857)
-  is **closed pending npm publication only** (the tag, assets, and topic already
-  pass the release preflight). Reopen it after
-  `node scripts/release-preflight.mjs 1.22.0 --listing` passes and the body
-  references live artifacts.
+  is **reopened** after `node scripts/release-preflight.mjs 1.22.0 --listing`
+  passed; its body references the published npm package and the tarball.
 - Publication gate: release/tag/assets, then npm publish and verification,
   then any listing/marketplace PR. `CLAUDE.md` and
   `scripts/release-preflight.mjs` record and enforce the order.
