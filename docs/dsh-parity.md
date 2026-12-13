@@ -1,0 +1,283 @@
+# YAPA × DSH — feature parity and integration notes
+
+What the DeepSeek Harness bundle covers relative to the Claude Code plugin,
+what was found while making `@vuldin/yapa` a first-class DSH bundle on DSH
+0.3.0-rc.1, and what is deliberately different. Keep this current when either
+frontend gains a capability: a gap here is a bug report against the bundle, not
+a documentation preference.
+
+## 1. Surface matrix
+
+| Capability | Claude Code | DSH bundle | Status |
+|---|---|---|---|
+| Tools | MCP server (`mcp__yapa__*`) | `ctx.tools.register`, `yapa_*` names | Parity (names differ by prefix only) |
+| Always-on rules | MCP server instructions + `CLAUDE.md` block | `systemPrompt.section` order 190 | Parity |
+| Prompt recall | `UserPromptSubmit` hook | `agent/pre-step` injector, `source: {kind:'yapa', form:'recall'}` | Parity |
+| Session start | `SessionStart` hook | first `agent/pre-step` per scope | Parity |
+| Capture after each turn | `Stop` hook → extractor | `session/event` → `turn/end` → extractor | Parity |
+| Compaction capture + harvest | `PostCompact` hook | `session/event` → `compaction/summary` | Parity |
+| Session end | `SessionEnd` hook → journal | `session/disposed` → journal | Parity |
+| Skills | `/yapa:standup`, `/yapa:work`, `/yapa:statusline` | `yapa-standup`, `yapa-work` | Status line N/A on DSH |
+| Status line | `yapa statusline …` | none | Not applicable: DSH has no status-line surface. Version/sync health via `yapa_status`; capture health via `yapa_capture_status`. |
+| Sync | background cycle + prompt-hook pull | background cycle; `yapa_sync` | Parity except the per-prompt pull (DSH pulls in its 5-minute cycle) |
+| `yapa scope` | CLI + MCP scope tool | `yapa_scope` | Parity |
+| `yapa task …` | CLI | `yapa_task_*` tools | Parity (CLI's JSON/exit-code contract is for scripts) |
+| `yapa memory expire` | CLI | `yapa_memory_expire` | Parity (new in this change) |
+| `yapa memory harvest-summaries` | CLI, `--save`/`--apply --from` | `yapa_memory_harvest_summaries`, `save`/`from` params | Parity (new in this change) |
+| `yapa capture status` | CLI | `yapa_capture_status` | Parity (new in this change) |
+| `yapa janitor status` | CLI | `yapa_janitor_status` | Parity (new in this change) |
+| `yapa janitor run` | CLI | `yapa_janitor_now` | Parity |
+| `yapa sync repush` | CLI | `yapa_sync` action `repush` | Parity (new in this change) |
+| `yapa waiting` | CLI + `waiting` tool | `yapa_waiting` | Parity |
+| `yapa coord …` (bare leases/counters) | CLI | none | Deliberate gap: task claims cover the agent-facing need; bare leases are for scripts. Tracked below. |
+| `yapa memory sweep-findings` | CLI | `yapa_memory_sweep_findings`, `save`/`from` params | Parity (new in this change); the `yapa-work` skill's `cleanup:findings` now works without the CLI |
+| `yapa hooks install/uninstall/print` | CLI | none | Not applicable: DSH is a native plugin with no hook CLI. |
+| Status / storage import | `status` tool, `storage_import` | `yapa_status`, `yapa_storage_import` | Parity |
+| Display metadata | Claude Code plugin manifest | `locale/{en,zh}.json`, `icon.svg`, `docs/DETAIL.md` | Present; rendered display not verified (no browser control) |
+
+## 2. What changed to make it a first-class bundle
+
+- `packages/dsh/package.json` now declares `dsh.bundle.patch =
+  ./cordis.patch.yml`, `engines.dsh: ^0.3.0-rc.1`, the display exports, and its
+  own `repository`/`homepage`.
+- `cordis.patch.yml` inserts the `yapa` row. Users no longer edit the profile
+  patch by hand.
+- The package is named `@vuldin/yapa` (see issue 7).
+- `scripts/build-dsh-plugin.mjs` bundles `@yapa/core` into `dist/index.js`, so
+  the published package needs no unpublished workspace dependency. `pg` and
+  `@huggingface/transformers` stay external and are declared as dependencies.
+- DSH peer ranges were moved to `^0.3.0-rc.1`, with the prerelease branch
+  explicit (the guide's node-semver warning).
+- The plugin was ported to DSH 0.3 APIs (issues 1–6 below) and five
+  maintenance tools plus the `repush` action were added (section 1).
+
+## 3. DSH 0.3 API changes and how YAPA adapted
+
+1. **Settings namespaces are gone.** `settingsNamespace` and
+   `ctx.settings.register(ns, Config, {applies:'live'})` no longer exist;
+   `ctx.settings` is now `SettingsForms` (native config forms). YAPA's config
+   is the `yapa` row's `config:`; an ordinary field change restarts the plugin
+   and re-runs `apply`. The old `~/.dsh/settings.yaml` `yapa:` section is
+   imported into the row once by DSH's migration. The aux-LLM default route is
+   read from `ctx.settings.describe()` (`agent-default-model`).
+2. **Approval policy moved.** `effectiveApprovalPolicy(session.events)` is
+   gone; the service exposes `ctx.approval.overrideOf(session)`. The fallback
+   for a session without an override remains `DSH_PERMISSION_MODE`
+   (`danger-full-access` = `never`), matching the base profile.
+3. **Message sources are per-producer.** The shared `{kind:'plugin'}` source
+   was removed. `injector.ts` augments `MessageSourceMap` with a `yapa` kind
+   (`form: 'recall'`); the session validator only requires a non-empty string
+   kind, so resumed sessions keep working. Existing messages written with
+   `kind:'plugin'` by older versions remain readable (unknown kinds fall
+   through); new injections use `yapa`.
+4. **`ctx.tools.execute` is a batch API.** It takes
+   `{calls: ToolCallBlock[], signal, agent?}`, not `{callId, name, arguments}`.
+   The schedule bridge now mints a `ToolCallId` and JSON-encodes its arguments.
+5. **`CallId` → `ToolCallId`** in `@deepseek-ai/dsh-llm`.
+6. **Content blocks are readonly.** `response-capture.ts` casts now use readonly
+   arrays; behavior is unchanged.
+7. **The npm name `yapa` is taken** (`yapa@0.2.0` on the registry, not this
+   project). The DSH package is `@vuldin/yapa`; the loader row id stays `yapa`, and
+   the display title comes from `locale/en.json`.
+8. **`@yapa/core` is unpublished.** The bundle build inlines it, so an npm
+   install has no 404 dependency. Core stays a devDependency for types/build.
+9. **Linked-peer warning from pnpm.** Installing a local `link:` prints a
+   warning that peer dependencies will not resolve from the target
+   `node_modules`. In this checkout the linked package resolves them from the
+   workspace and loaded correctly; a published install resolves them from the
+   DSH installation. Worth reporting to the guide: the warning is noisy for
+   `link:` and the guide's install section could mention it.
+10. **`onnxruntime-node` has a postinstall.** DSH's pnpm can report pending
+    build scripts. The package ships prebuilt binaries and loads without the
+    script (verified), but a profile that blocks builds may need
+    `allowBuilds`. The install doc says so.
+
+## 4. Open issues to report upstream
+
+- **No plugin-owned hot-reloaded settings namespace in 0.3.** Restart-on-change
+  is workable, but long-lived plugins that watch values (sync interval, store
+  path) lost the in-place re-apply seam. A volatile-field read helper or a
+  documented replacement would help; YAPA's docs now describe the restart
+  behavior.
+- **`ctx.tools.execute` batch migration is a breaking change** for plugins that
+  dispatch one tool (the schedule bridge pattern). A single-call overload or a
+  migration note in the upgrade guide would help.
+- **No registered message-source vocabulary.** The augmentation works, but
+  producers must edit a module augmentation to get a typed source; a runtime
+  registration surface (or a documented `kind: 'plugin'` replacement) would be
+  clearer. The session validator accepts unknown kinds, so this is type-only.
+- **Config forms show field names, not descriptions.** Schemastery fields in
+  `packages/dsh/src/config.ts` carry no descriptions, so the native form is
+  less readable than the Claude Code plugin's `userConfig` labels. Add
+  `.description()` if schemastery supports it, or ship a UI card once the
+  client build is available.
+- **Secret config fields.** `fireworksApiKey`, `openaiApiKey`,
+  `anthropicApiKey`, `voyageApiKey` and `syncDatabaseUrl` now declare
+  schemastery's `role('secret')`, so form projections redact them. Confirm the
+  native form honors the role (not rendered here); storing them in the
+  credentials service would be stronger.
+- **`yapa coord …`** (bare leases/counters for resources that aren't tasks) is
+  intentionally not exposed. Revisit if agent workflows need non-task leases.
+- **No status line.** DSH has no equivalent surface; `yapa_status` and
+  `yapa_capture_status` cover the information. If DSH later grows a status-line
+  slot, expose the same `renderSegment` core uses.
+- **A linked local bundle does not hot-reload after its `dist` changes.**
+  `install_bundle` applied the first time (`application: applied`), but after
+  rebuilding the linked checkout, `set_plugin` on `include:yapa` returned
+  `application: restart-required` / `restartReason: "module-comparison"`
+  ("DSH could not compare loaded plugins with their files"). Restart the app to
+  pick up later builds of a `link:` install. A published package that changes
+  version should take the normal bundle path; this is specific to a linked
+  local directory whose files changed in place.
+
+## 5. Verification log
+
+- `npm run build` and `npm test` at the repo root after the port.
+- `packages/dsh` `tsc` against DSH 0.3.0-rc.1 packages; bundle build
+  (`scripts/build-dsh-plugin.mjs`).
+- `packages/dsh` suite: 48 tests pass (including the new maintenance tools).
+- `plugin_manager install_bundle` on `/home/vuldin/projects/yapa/packages/dsh`:
+  `application: applied`, no warnings; live `Tool.listTools` showed the 34
+  `yapa_*` tools available before the findings-sweep tool was added (35 in the
+  rebuilt bundle); `Config.listConfigs name=@vuldin/yapa` shows the `yapa` entry
+  with a projected schema; `yapa-standup` / `yapa-work` appear in the skill
+  catalog; the injected context renders the `# YAPA Context` block. After the
+  rebuild, `set_plugin` reported `restart-required` (section 4); after the
+  restart, the updated rules and the `yapa_memory_sweep_findings` tool schema
+  are live in the running session, and `Config.listConfigs name=@vuldin/yapa`
+  still shows the `yapa` entry on DSH 0.3.0-rc.1.
+- Rendered display (icon, locale title/description, detail page) was not
+  verified: no browser control in this session. The files and declarations
+  were checked directly.
+- After the aux-LLM routing and capture-status wording fixes, `npm run
+  build:all && npm test` passes again with the same counts, and the shared
+  store's `vuldin-5` task and the two review memories are updated (task
+  complete; old-source question answered; cumulative-counter finding
+  resolved).
+- Clean-profile install tests (temporary `DSH_HOME`, `dsh plugin --profile …
+  add <tarball>`):
+  - the npm tarball exits with `ERR_PNPM_IGNORED_BUILDS` for
+    `onnxruntime-node`/`protobufjs`; after adding the documented
+    `allowBuilds` to the profile's `pnpm-workspace.yaml` it installs and runs
+    the postinstall scripts;
+  - the bundled release tarball (`vuldin-yapa-1.22.0-dsh.tgz`, 153 MB)
+    installs with no `allowBuilds` and its `pg`, `@huggingface/transformers`
+    and `onnxruntime-node` resolve from the package's own `node_modules`.
+  `npm publish --dry-run` shows `@vuldin/yapa@1.22.0` with public access.
+
+## 6. Deliberate differences
+
+- **No per-prompt remote pull.** Claude Code's hook pulls the active collection
+  before each prompt; DSH pulls in its background cycle, so a teammate's
+  just-written memory can be up to one cycle late. This is a DSH design point,
+  not a regression.
+- **No status line or hook CLI.** Those are Claude Code surfaces.
+- **Aux-LLM routing is the harness's.** Claude Code falls back to
+  `claude -p --model haiku`; DSH routes through `ctx.llm` (or the configured
+  default model). This is the intended platform difference.
+
+## 7. Registry submission (awesome-dsh-plugin)
+
+The guide's listing is one YAML file in
+[`awesome-dsh-plugin/awesome-dsh-plugin`](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin):
+`data/plugins/vuldin__yapa--packages-dsh.yml` (a monorepo subpackage entry).
+The listing name stays `vuldin/yapa#dsh` (the GitHub repo); the npm package is
+`@vuldin/yapa`, installed with `dsh plugin add @vuldin/yapa`.
+
+```yaml
+url: https://github.com/vuldin/yapa/tree/main/packages/dsh
+name: vuldin/yapa#dsh
+category: memory
+description:
+  en: Durable, project-scoped memory and tasks with per-prompt recall, turn capture, summary harvest and optional team sync.
+  zh: 持久、按项目归类的记忆与任务，含逐提示召回、逐轮捕获、摘要梳理与可选团队同步。
+tarball: https://github.com/vuldin/yapa/releases/download/v1.22.0/vuldin-yapa-1.22.0-dsh.tgz
+```
+
+Checklist against the guide:
+
+- `dsh.bundle` in `packages/dsh/package.json` with `cordis.patch.yml`: yes.
+- Repository older than one day, real working code, actively maintained: yes.
+- `dsh-plugin` topic on the GitHub repo: **not added by this change** (a repo
+  setting; add it before submitting).
+- Publish `@vuldin/yapa` to npm, or attach a prebuilt `.tgz` to a GitHub Release
+  and add its `tarball:` — not done here; the local `link:` install is verified
+  instead. A storefront install should prefer npm (the guide's 24-hour pnpm
+  delay applies; name the version to test immediately).
+- Icon: optional for the listing (it needs a GitHub-hosted raster PNG/JPEG/WebP;
+  the bundle's own `icon.svg` is for the DSH plugin manager, not the list).
+- One entry, under the three-entry limit; `category: memory` matches what the
+  plugin does.
+
+## 8. Review notes (resolved or accepted)
+
+An independent review of this change split the diff by file. Three findings
+were checked against the core/DSH sources:
+
+- **`sweepExpiredMemories(undefined, …)` is safe.** A JavaScript default
+  parameter applies to an explicit `undefined`; a fresh note is not a
+  candidate (verified directly against core). No change needed.
+- **Saved-plan `yapa_memory_sweep_findings` follows the CLI.** It drops `keep`
+  entries before `applySweep`; a newer note demoted to `keep` stays open, and
+  `applySweep` re-checks the newer note and the current "already superseded"
+  set. Closing the older finding therefore keeps the knowledge in the open
+  newer note. This is the CLI's behavior too.
+- **`Last harvest job: … 0 of 0` is cosmetic.** The line appears whenever the
+  hourly job has a record, matching `yapa capture status`; it is not a failure
+  signal.
+
+Accepted as minor/no action:
+
+- The four API keys and `syncDatabaseUrl` carry `role('secret')`; whether the
+  native form round-trips a redacted secret across an unrelated edit is
+  unverified here. DSH's form contract says path edits preserve fields the
+  client did not receive; confirm in the UI before relying on it.
+- `@deepseek-ai/dsh-compaction`, `dsh-skill` and `dsh-user-approval` are
+  type-only imports and sit in `devDependencies`; add them to peers if the
+  manifest policy tightens. They are provided by the host.
+- `@huggingface/transformers` and `pg` stay in `dependencies` even though the
+  bundle's own source never imports them: the bundled core does (a dynamic
+  import and a static `pg` import), so the published package needs them.
+
+### Aux-LLM empty-content capture failures (fixed)
+
+A second active session reported `YAPA auxiliary LLM call finished without
+content (reason: [object Object])` and extractor JSON parse failures. The
+0.3 default route (`deepseek-flash`, reasoning `high`) could spend the
+4,096-token aux output cap on reasoning, returning no text or truncated JSON;
+the error also interpolated the finish-reason object as `[object Object]`.
+This was not caused by the bundle conversion — the 0.1 plugin had the same
+`ctx.llm.stream` call — but the DSH 0.3 route made it visible.
+
+Fixed in `llm-bridge.ts`: aux calls default to `reasoningEffort: 'off'`
+(overridable with `auxReasoningEffort`), the output cap fallback is 8,192, and
+the failure names the finish reason (`max-tokens`, `stop`, …). `tsc` and the
+48 DSH tests pass; a restart applies the bridge change. The other session's
+task `vuldin-5` records the same diagnosis.
+
+### Capture-status counters are cumulative (fixed)
+
+`yapa_capture_status` (and `yapa capture status`) summed the whole window, so
+the failures from before the bridge fix kept looking current even after a
+clean run. The output now labels those counts **cumulative** and always prints
+`Status: OK` or `Status: FAILING`; `Last success`/`Last error` remain the
+current-health signal. The same wording is in the CLI.
+
+### Old `{kind:'plugin'}` session messages (answered)
+
+The review lane asked whether DSH 0.3 session format V4 rejects the old
+`{kind:'plugin', plugin:'yapa'}` source at admission and whether
+`{kind:'yapa', form:'recall'}` survives resume. Verified against the running
+DSH 0.3.0-rc.1:
+
+- `assertMessageEventShape` only requires `source.kind` to be a non-empty
+  string; it has no allowlist. Old `plugin` messages remain readable, and the
+  new `yapa`/`aux` kinds pass the same check.
+- `tsc` accepts the `MessageSourceMap` augmentation in `injector.ts` (module
+  augmentations are program-global, so `index.ts` does not need a duplicate).
+- A live session log contains `{kind:'yapa', form:'recall'}` messages across a
+  resume and the session continues, so the shape is accepted.
+
+No migration is needed for old YAPA logs on this DSH version. If a future DSH
+release starts rejecting unknown source kinds, a one-time rewrite of the old
+`plugin` source in stored logs would be required.

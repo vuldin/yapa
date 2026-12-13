@@ -73,5 +73,5 @@ When injected context flags a "compaction candidate" collection, call \`yapa_com
 - Always pass the inferred collection explicitly on yapa tool calls.
 
 ### Removal
-To remove YAPA from this harness, the user runs \`dsh plugin --profile <name> remove yapa\` and deletes the plugin's row from the profile's \`cordis.patch.yml\`. Collections (memories/tasks) are preserved unless the user explicitly deletes them.
+To remove YAPA from this harness, the user removes the \`@vuldin/yapa\` bundle (\`dsh plugin remove @vuldin/yapa\`, or Plugins → YAPA → Remove) and restarts. The bundle owns its \`yapa\` row, so there is no row to delete by hand. Collections (memories/tasks) are preserved unless the user explicitly deletes them.
 `;

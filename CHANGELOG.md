@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.22.0 (2026-12-13)
+
+YAPA installs in the DeepSeek Harness as a first-class npm bundle, `@vuldin/yapa`. The bundle inserts its own `yapa` row, ships display metadata, targets DSH 0.3, and adds the maintenance tools that bring the DSH surface to parity with the Claude Code CLI. Aux-LLM capture no longer loses turns to a reasoning budget.
+
+**Upgrading:** DSH users install `@vuldin/yapa` (or the bundled release tarball) and restart. On a clean profile, approve the `onnxruntime-node` and `protobufjs` build scripts (`allowBuilds` in the profile's `pnpm-workspace.yaml`) before `dsh plugin add`, or use the tarball, which needs no build scripts. The old local `yapa-dsh` link is retired. Claude Code users update and restart as usual. There is no schema change.
+
+### Features
+- **A first-class DSH bundle.**
+  - `packages/dsh` is `@vuldin/yapa`: it declares `dsh.bundle.patch`, inserts its own `cordis.patch.yml` row, pins `engines.dsh: ^0.3.0-rc.1`, and ships locale metadata, an icon, and a detail page.
+  - Install with `dsh plugin add @vuldin/yapa`; the bundle owns the `yapa` row, so the profile patch is not edited by hand.
+  - A release tarball bundles the runtime dependencies, so a clean profile needs no build-script approval.
+- **DSH 0.3 support.** The removed settings namespace is replaced by the row's config and the native configuration form; approval policy comes from `ctx.approval.overrideOf`; injected messages declare `yapa`/`aux` source kinds; the schedule bridge uses the batch `ctx.tools.execute`. The bundle inlines `@yapa/core`, so it has no unpublished workspace dependency.
+- **DSH tool parity with the Claude Code CLI.**
+  - `yapa_capture_status`, `yapa_memory_expire`, `yapa_memory_harvest_summaries` (with `save`/`from` review), `yapa_memory_sweep_findings` (with `save`/`from`), and `yapa_janitor_status`.
+  - `yapa_sync` gains the `repush` action; `yapa-work`'s `cleanup:findings` uses the native sweep.
+
+### Fixes
+- Aux-LLM calls default to `reasoningEffort: off` (overridable with `auxReasoningEffort`), use an 8,192-token output cap, and name the finish reason. A reasoning budget could previously consume the cap and leave no text or truncated extractor JSON.
+- `yapa capture status` and the DSH `yapa_capture_status` label the failure counters as cumulative and always print `Status: OK` or `Status: FAILING`.
+- API keys and `syncDatabaseUrl` are marked secret in the configuration schema.
+
 ## 1.21.0 (2026-12-04)
 
 Session summaries now stay on your machine, and the facts in them become ordinary memories that sync. A context-compaction summary holds your own messages, local file paths and tool errors, and it also holds facts that the capture after each turn never sees. YAPA now reads each new summary, keeps what lasts, and makes sure no summary is removed before that is done. `yapa sync repush` sends your shared data to a new remote.

@@ -14002,7 +14002,7 @@ var SCRIPT_VERSION, SEMVER2, DEFAULT_INTERVAL_MS, STALE_INTERVALS, WRAP_TIMEOUT_
 var init_statusline = __esm({
   "packages/mcp/src/cli/statusline.ts"() {
     "use strict";
-    SCRIPT_VERSION = true ? "1.21.0" : void 0;
+    SCRIPT_VERSION = true ? "1.22.0" : void 0;
     SEMVER2 = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
     DEFAULT_INTERVAL_MS = 3e5;
     STALE_INTERVALS = 3;
@@ -14031,7 +14031,7 @@ var YAPA_VERSION;
 var init_version = __esm({
   "packages/mcp/src/version.ts"() {
     "use strict";
-    YAPA_VERSION = true ? "1.21.0" : fromPackage();
+    YAPA_VERSION = true ? "1.22.0" : fromPackage();
   }
 });
 
@@ -15461,10 +15461,10 @@ function runCapture2(sub, args, now = Date.now(), backlog) {
   const s = summarizeCapture(readCaptureHealth(file), now, days);
   const lines = [
     `Capture over the last ${days} day(s): ${s.turns} turn(s) judged, ${s.stored} stored, ${s.skipped} skipped as known, ${s.settled} settled of ${s.judged} open item(s) judged`,
-    `Failures: ${s.failed} extraction, ${s.store_failed} store, ${s.follow_through_failed} follow-through, ${s.compactions_failed} of ${s.compactions} compaction capture(s)`,
+    `Failures in the last ${days} day(s) (cumulative; Last success/Last error is the current health signal): ${s.failed} extraction, ${s.store_failed} store, ${s.follow_through_failed} follow-through, ${s.compactions_failed} of ${s.compactions} compaction capture(s)`,
     `Last success: ${when(s.last_ok_at, now)}`,
     ...s.last_error ? [`Last error (${s.last_error.stage}, ${when(s.last_error.at, now)}): ${s.last_error.message}`] : [],
-    ...s.failing ? ["Status: FAILING"] : [],
+    `Status: ${s.failing ? "FAILING" : "OK"}`,
     ...harvestLines(backlog, now),
     ...file ? [] : ["(no health file: SYNC_HEALTH_FILE is off)"]
   ];

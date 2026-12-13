@@ -29,7 +29,7 @@ const agent = () => ({ id: 'agent-r', session: { id: 'agent-r', header: { cwd: j
 async function injected(text: string): Promise<string> {
   const prompt = createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } as any });
   const decision = await handlers['agent/pre-step']({ agent: agent(), messages: [prompt], signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [prompt] }));
-  const m = decision.messages.find((x: any) => x.source?.plugin === 'yapa');
+  const m = decision.messages.find((x: any) => x.source?.kind === 'yapa');
   return m ? m.content.map((c: any) => c.text).join('') : '';
 }
 
@@ -58,7 +58,7 @@ describe('DSH recall when the injected context is truncated', () => {
       const prompt = createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } as any });
       const a = { id: 'agent-t', session: { id: 'agent-t', header: { cwd: join(dir, 'projects', 'acme') } } };
       const decision = await own['agent/pre-step']({ agent: a, messages: [prompt], signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [prompt] }));
-      const m = decision.messages.find((x: any) => x.source?.plugin === 'yapa');
+      const m = decision.messages.find((x: any) => x.source?.kind === 'yapa');
       return m ? m.content.map((c: any) => c.text).join('') : '';
     };
     const first = await ask('where is the acme staging config?');

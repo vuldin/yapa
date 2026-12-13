@@ -70,7 +70,7 @@ export function takeCaptureNotice(sessionId: string): string | undefined {
 }
 
 /** Extract visible text from an assistant message's content blocks. */
-function assistantText(message: { content?: Array<{ type?: string; text?: string }> }): string {
+function assistantText(message: { content?: readonly { type?: string; text?: string }[] }): string {
   return (message.content ?? [])
     .filter(b => b.type === 'text' && b.text)
     .map(b => b.text!)
@@ -102,7 +102,10 @@ export function registerResponseCapture(ctx: Context, getResolved: () => Resolve
       if (event.type === 'user/message') {
         // Only the direct human prompt — plugin-injected context, goal
         // rounds, and tool results are user-ROLE but not user-SOURCED.
-        const msg = event.data as { source?: { kind?: string }; content?: Array<{ type?: string; text?: string }> };
+        const msg = event.data as {
+          source?: { kind?: string };
+          content?: readonly { type?: string; text?: string }[];
+        };
         if (msg.source?.kind !== 'user') return;
         const buffer = buffers.get(session.id);
         if (!buffer) return;
@@ -114,7 +117,9 @@ export function registerResponseCapture(ctx: Context, getResolved: () => Resolve
       }
 
       if (event.type === 'assistant/message') {
-        const data = event.data as { message?: { content?: Array<{ type?: string; text?: string }> } };
+        const data = event.data as {
+          message?: { content?: readonly { type?: string; text?: string }[] };
+        };
         const text = data.message ? assistantText(data.message) : '';
         const buffer = buffers.get(session.id);
         if (buffer && text.trim()) buffer.assistantParts.push(text);

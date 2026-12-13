@@ -13,7 +13,7 @@
  */
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-tools';
-import { effectiveApprovalPolicy } from '@deepseek-ai/dsh-user-approval';
+import type {} from '@deepseek-ai/dsh-user-approval';
 import type { ResolvedConfig } from './config.js';
 
 /** Irreversible or money-spending tools gated behind approval. */
@@ -32,10 +32,9 @@ const GATED = new Set([
 ]);
 
 /** Resolve the effective approval policy for the calling agent's session. */
-function effectivePolicy(exec: { agent?: { session: { events: readonly any[] } } }): 'ask' | 'never' {
-  const override = exec.agent
-    ? effectiveApprovalPolicy(exec.agent.session.events as never)
-    : undefined;
+function effectivePolicy(ctx: Context, exec: { agent?: { session: unknown } }): 'ask' | 'never' {
+  const session = exec.agent?.session as Parameters<Context['approval']['overrideOf']>[0] | undefined;
+  const override = session && ctx.approval ? ctx.approval.overrideOf(session) : undefined;
   // No session override → deployment default, derived from DSH_PERMISSION_MODE
   // exactly like the base profile's approval row.
   return override
@@ -51,7 +50,7 @@ export function registerApprovalGate(ctx: Context, getResolved: () => ResolvedCo
       const args = (exec as { args?: { action?: unknown }; input?: { action?: unknown } }).args ?? (exec as { input?: { action?: unknown } }).input;
       if (args && args.action !== 'purge') return next();
     }
-    if (effectivePolicy(exec as never) !== 'ask') return next();
+    if (effectivePolicy(ctx, exec as never) !== 'ask') return next();
     return {
       kind: 'ask',
       reason: `YAPA: "${exec.name}" is destructive or incurs external cost.`,

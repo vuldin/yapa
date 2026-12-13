@@ -25,7 +25,7 @@ Set at install (`claude plugin install yapa@yapa --config key=value`, repeatable
 
 ## Environment variables
 
-All options use the `YAPA_` prefix and are set as environment variables in your MCP host config. Under the DSH plugin, the same values live in the cordis row `config:` or the hot-reloaded `yapa:` section of `~/.dsh/settings.yaml` (camelCase: `chromaUrl`, `syncEnabled`, …). See `.env.example` for the full list.
+All options use the `YAPA_` prefix and are set as environment variables in your MCP host config. Under the DSH bundle, the same values live in the `yapa` row's `config:` (camelCase: `chromaUrl`, `syncEnabled`, …), which the native **Plugins → YAPA → Configuration** form edits; an ordinary field change restarts the plugin, and `YAPA_*` environment variables stay the lowest layer. A `yapa:` section left in `~/.dsh/settings.yaml` by an earlier DSH version is imported into the row once. See `.env.example` for the full list.
 
 | Variable | Description | Default |
 |----------|-------------|---------|

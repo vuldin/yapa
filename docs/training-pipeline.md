@@ -1,6 +1,7 @@
 # YAPA Training Pipeline (gated ML-ops subsystem)
 
-YAPA's default tool surface is memory & task management (25 tools). On top of
+YAPA's default tool surface is memory & task management plus maintenance and
+diagnosis (35 tools). On top of
 that sits an optional **ML-ops pipeline** — 18 additional tools that turn
 curated memories into (a) a versioned system-prompt companion and (b) a
 fine-tuned adapter. These are *operator workflows*: deliberate, occasional,
@@ -9,9 +10,9 @@ only when explicitly enabled.
 
 ## Enabling the tools
 
-- **DSH plugin:** set `trainingPipeline: true` in the plugin's cordis row
-  `config:` or the `yapa:` section of `~/.dsh/settings.yaml` (hot-reloaded —
-  the tool catalog updates without a restart).
+- **DSH bundle:** set `trainingPipeline: true` in the `yapa` row's `config:`
+  (the native **Plugins → YAPA → Configuration** form edits it; the plugin
+  restarts and the tool catalog updates).
 - **MCP server:** set `YAPA_TRAINING_PIPELINE=true` in the server env.
 
 ## How the pipeline fits together
@@ -77,7 +78,7 @@ memories ──► (1) classify ──► (2) route to buckets ──► (3a) sy
 Every auxiliary LLM step (classifier, synthesis, judge, and — under DSH — the
 response-capture extractor/resolver) goes through one seam:
 
-- **DSH plugin:** the harness's model registry via `ctx.llm` — plugin config
+- **DSH bundle:** the harness's model registry via `ctx.llm` — the `yapa` row's
   `auxProvider`/`auxModel`, falling back to the harness default model. No
   separate API keys.
 - **MCP server:** `YAPA_CURATION_LLM_PROVIDER` + provider key
@@ -93,7 +94,7 @@ frontend.
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `YAPA_TRAINING_PIPELINE` | Expose the 18 ML-ops tools (DSH plugin: `trainingPipeline: true`) | `false` |
+| `YAPA_TRAINING_PIPELINE` | Expose the 18 ML-ops tools (DSH bundle: `trainingPipeline: true`) | `false` |
 | `YAPA_CURATION_ENABLED` | Enable the background classifier (weekly timer) | `false` |
 | `YAPA_CURATION_INTERVAL_MS` | Background curation interval in ms | `604800000` (7 days) |
 | `YAPA_CURATION_LLM_PROVIDER` | `fireworks` \| `openai` \| `anthropic` \| `ollama` (MCP; DSH uses the aux route) | `anthropic` |

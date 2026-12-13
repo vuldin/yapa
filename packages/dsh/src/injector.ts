@@ -8,7 +8,7 @@
  * listener cannot see the current prompt. `agent/pre-step` runs after the
  * inbox claim with the actual messages in hand — including the just-submitted
  * human prompt — and lets us splice an injected context message into the
- * durable batch (source `{kind: 'plugin', plugin: 'yapa', form: 'recall'}`).
+ * durable batch (source `{kind: 'yapa', form: 'recall'}`).
  *
  * Every store call is fail-open: a ChromaDB outage degrades to no injected
  * context, never a blocked or failed step.
@@ -22,6 +22,18 @@ import type {} from '@deepseek-ai/dsh-compaction';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { UserMessage } from '@deepseek-ai/dsh-session';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
+import type { ContextFormed } from '@deepseek-ai/dsh-llm';
+
+// DSH 0.3 removed the shared catch-all `plugin` source kind: each producer
+// declares its own. YAPA's injected context is durable session data, so the
+// kind is registered here and survives resume.
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    yapa: { kind: 'yapa' } & ContextFormed;
+    /** Synthetic messages built for an auxiliary LLM request (never persisted). */
+    aux: { kind: 'aux' };
+  }
+}
 import {
   recallMemory,
   listTasks,
@@ -238,7 +250,7 @@ export function registerInjector(ctx: Context, getResolved: () => ResolvedConfig
 
       const injected = createUserMessage({
         content: [{ type: 'text', text }],
-        source: { kind: 'plugin', plugin: 'yapa', form: 'recall' },
+        source: { kind: 'yapa', form: 'recall' },
       });
       // Splice immediately after the last claimed message (the pattern used by
       // dsh-agent-instructions), so the context lands right behind the prompt

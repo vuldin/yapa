@@ -1,6 +1,6 @@
 # YAPA × DSH — Session Flow
 
-How every default-visible `yapa_*` tool (25) and every automatic plugin hook
+How every default-visible `yapa_*` tool (35) and every automatic plugin hook
 fits into a normal agent–human session inside the DeepSeek Harness. Source of
 truth: `packages/dsh/src/{index,tools,tools-advanced,injector,lifecycle,
 response-capture,compaction-capture,schedule-bridge,approval-gate}.ts`.
@@ -123,6 +123,11 @@ requires `confirm: true`.
 | 23 | `yapa_janitor_now` | ⑦ | agent/user | Manual contradiction sweep; daily timer runs it otherwise |
 | 24 | `yapa_sync` | ⑦ | agent/user | `status` / `now` / `collections` / `subscribe` / `unsubscribe` against the remote pgvector DB |
 | 25 | `yapa_storage_import` ⛨ | ⑧ | user-driven | One-off ChromaDB → embedded-local migration (`confirm: true` required) |
+| 26 | `yapa_capture_status` | ⑦ | agent/user | Capture looks wrong, or the injected context warns it is failing; also lists summaries not harvested yet (Claude Code: `yapa capture status`) |
+| 27 | `yapa_memory_expire` | ⑦ | agent/user | Preview or apply age-based archiving of old, low-salience notes (Claude Code: `yapa memory expire`) |
+| 28 | `yapa_memory_harvest_summaries` | ⑧ | agent/user | Review/apply the session-summary harvest; `save` → review → `from` maps the CLI's `--save`/`--apply --from` flow (Claude Code: `yapa memory harvest-summaries`) |
+| 29 | `yapa_janitor_status` | ⑦ | agent/user | Last janitor run, next due, and the enabled/interval/max-pairs settings (Claude Code: `yapa janitor status`) |
+| 30 | `yapa_memory_sweep_findings` | ⑦ | agent/user | The `cleanup:findings` step: judge open findings for progress-note/superseded verdicts; `save` → review → `from` (Claude Code: `yapa memory sweep-findings`) |
 
 ## Automatic hooks that never appear as tool calls
 
@@ -136,7 +141,7 @@ requires `confirm: true`.
 | `tools/pre-execute` (approval-gate) | `ask` verdict for gated tools under ask-policy | GUI approval prompt / fail-closed headless |
 | `session/disposed` (lifecycle) | Consolidates the session's journal drafts into one `journal` memory | Recalled by future sessions |
 | `ctx.interval` hourly (lifecycle) | Salience decay sweep when due | — |
-| `ctx.interval` daily (lifecycle) | Contradiction janitor (bounded, conservative) | — |
+| `ctx.interval` daily (lifecycle) | Contradiction janitor (bounded, conservative); `yapa_janitor_status` reports it | — |
 | core `startSync` interval (lifecycle) | Push/pull against remote PostgreSQL+pgvector when enabled | — |
 | `systemPrompt.section` order 50 (promoted-section) | Promoted memories pinned in the system prompt (cache refreshed on activate / 5 min / after bucket calls) | Always in system prompt |
 | `systemPrompt.section` order 190 (rules) | Standing behavioral rules (replaces the CLAUDE.md install block) | Always in system prompt |
@@ -145,5 +150,12 @@ requires `confirm: true`.
 
 The 18 ML-ops tools (`yapa_curation_*`, `yapa_bucket_*`,
 `yapa_system_prompt_*`, `yapa_training_*`, `yapa_eval_*`, `yapa_adapter_*`)
-register only when `trainingPipeline: true` (settings hot-reload re-registers
-the group without a restart).
+register only when `trainingPipeline: true` (flipping the row's config restarts
+the plugin, which re-registers the group).
+
+## DSH ↔ Claude Code parity
+
+The maintenance tools above mirror the Claude Code CLI, and `yapa_sync` adds
+the `repush` action so `yapa sync repush` has a tool equivalent. The full
+matrix, and the DSH issues found while closing it, are in
+[dsh-parity.md](dsh-parity.md).

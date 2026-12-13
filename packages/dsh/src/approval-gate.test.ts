@@ -5,7 +5,16 @@ import { PLUGIN_DEFAULTS } from './config.js';
 
 function setup(policy: 'ask' | 'never', gate = true) {
   let listener: any;
-  const ctx = { on: (name: string, fn: any) => { if (name === 'tools/pre-execute') listener = fn; } };
+  const ctx = {
+    on: (name: string, fn: any) => { if (name === 'tools/pre-execute') listener = fn; },
+    approval: {
+      overrideOf: (session: { events?: Array<{ type: string; data?: { policy?: string } }> }) => {
+        let policy: 'ask' | 'never' | undefined;
+        for (const e of session.events ?? []) if (e.type === 'approval/policy') policy = e.data?.policy as 'ask' | 'never';
+        return policy;
+      },
+    },
+  };
   const resolved = { ...PLUGIN_DEFAULTS, approvalGate: gate } as unknown as ResolvedConfig;
   registerApprovalGate(ctx as any, () => resolved);
 

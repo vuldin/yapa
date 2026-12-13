@@ -2,13 +2,17 @@
 
 What we learned about DSH while building the plugin, what we shipped on top of
 it, what is blocked upstream, and what could come next. Written so nobody has
-to re-derive the seams. Dates refer to the 2026-08 investigation; DSH
-0.1.0-rc.7/rc.8 packages.
+to re-derive the seams. The original investigation ran against DSH
+0.1.0-rc.7/rc.8; the plugin now targets DSH 0.3.0-rc.1, and the API changes
+and current parity gaps are tracked in [dsh-parity.md](dsh-parity.md).
 
 ## Part 1 — The DSH extension map (as discovered)
 
-Facts verified against the installed packages (`~/.npm/_npx/.../@deepseek-ai/*`
-type surfaces and bundles):
+The first two rows are the 0.1 seams the plugin was built on. DSH 0.3 replaced
+the injected-message, settings and approval contracts; the exact changes and
+the current matrix are in [dsh-parity.md](dsh-parity.md). Facts verified
+against the installed packages (`~/.npm/_npx/.../@deepseek-ai/*` type surfaces
+and bundles):
 
 | Seam | API | What yapa uses it for |
 |---|---|---|
@@ -18,11 +22,11 @@ type surfaces and bundles):
 | Prompt assembly | `system-prompt/assemble` waterfall (async, mutable assembly) | **Not** usable for per-prompt recall: the loop assembles before appending `user/message`. (Learned by acceptance-test failure.) |
 | Turn seam | `agent/pre-step` waterfall: `{agent, messages, turn, step, signal}` after inbox claim | The correct recall/injection point. Splice after the last claimed message (pattern from `dsh-agent-instructions`). |
 | Sessions | `session/created`, `session/event`, `session/disposed`, `session/flush`; `session.header.cwd`; `session.id` | Journal keying, scope detection, compaction capture, injector state cleanup. |
-| Injected messages | `createUserMessage({content, source: {kind:'plugin', plugin:'yapa', form:'recall'}})` | `form: 'recall'` exists in the ContextFormed vocabulary — UIs can render it specially. |
+| Injected messages | `createUserMessage({content, source: {kind:'plugin', plugin:'yapa', form:'recall'}})` | 0.1 only. 0.3 removed the shared `plugin` kind; YAPA now augments `MessageSourceMap` with `kind:'yapa'`. |
 | Skills | `ctx.skills.register({name, description, whenToUse?, content, source, provider})` | `yapa-standup`. Programmatic (runtime) skills need no filesystem. |
-| Settings | `ctx.settings.register(ns, schema, {base, applies})` → `SettingsScope.get/watch/update/replace` | `yapa:` namespace in `$DSH_HOME/settings.yaml`, hot-reloaded; cordis row config = composition `base`; env = lowest layer. |
+| Settings | `ctx.settings.register(ns, schema, {base, applies})` → `SettingsScope.get/watch/update/replace` | 0.1 only. 0.3 has `SettingsForms` (native config forms) and no plugin-owned namespace; the `yapa` row's `config:` is the source and edits restart the plugin. |
 | LLM routes | `ctx.llm.stream({provider, model, messages, system?, temperature, maxTokens, signal})` | Aux calls (curation/judge/synthesis) via `setHostLLMCaller` in core. Route: `auxProvider`/`auxModel` → `agent-default-model` settings value. |
-| Approval | `tools/pre-execute → {kind:'ask'}`; policy `ask`\|`never`; `effectiveApprovalPolicy(session.events)` | Gate only under `ask`; `never` = user opted out of prompts; headless with no answerer fails closed. |
+| Approval | `tools/pre-execute → {kind:'ask'}`; policy `ask`\|`never`; `effectiveApprovalPolicy(session.events)` | 0.1 helper; 0.3 exposes `ctx.approval.overrideOf(session)`. Gate only under `ask`; `never` = user opted out of prompts; headless with no answerer fails closed. |
 | Background work | `ctx.interval` (cordis-plugin-timer, effect-scoped); `ctx.jobs` (`dsh-jobs-local`) | Decay/sync timers. Jobs (agent-visible, GUI-listed) are available for sync cycles if desired. |
 | Goals | `dsh-goal` + `tool-goal` + `/goal` | One persisted same-session objective with autonomous continuation rounds. Distinct from yapa tasks (durable, cross-session, passive). |
 | Todos | `todo_write` (`dsh-tool-todo`) | Session-scoped ephemeral checklist; session-log-owned. |
@@ -35,7 +39,8 @@ type surfaces and bundles):
 ## Part 2 — Shipped as a result of the investigation
 
 Always-on pre-step injection; rules + promoted-memories prompt sections;
-settings namespace with hot reload; LLM bridge; schedule bridge; compaction
+settings namespace with hot reload (superseded in 0.3 by the row config and
+native form); LLM bridge; schedule bridge; compaction
 capture; **response capture** (per-turn aux-LLM extraction from
 `assistant/message` buffers, retrieve-then-decide conflict resolution —
 skip/add/supersede — salience-capped `auto-capture` memories with
@@ -51,15 +56,18 @@ freshness); Chroma→local importer.
 
 ## Part 3 — Blocked upstream (revisit when DSH changes)
 
-1. **GUI settings card** for the `yapa` namespace. The Plugins → configuration
-   tab supports third-party cards, but the browser bundle must be built in the
-   lazy-CJS factory format whose preset (`packages/client/tsdown.client.ts`) is
-   not published. `settings.yaml` editing + hot reload covers the need today.
+1. **GUI settings card** for the `yapa` row. DSH 0.3 projects the row's
+   `Config` into the native **Plugins → Configuration** form, which replaced
+   the old `settings.yaml` namespace and covers basic editing. A custom card
+   with descriptions and secret masking still needs the client build format;
+   the form shows field names and plain values today (see
+   [dsh-parity.md](dsh-parity.md) sections 3–4).
 2. **Session-log traceability markers** (`yapa/mutation` log-only events).
    `Session.append` cannot set `ignorable: true`, and the persistence read path
    refuses logs containing unregistered types on resume. Upstream defers a
    plugin-event registration surface "until such a consumer exists" — yapa is
-   that consumer; proposing it upstream would unblock this.
+   that consumer; proposing it upstream would unblock this. DSH 0.3 added
+   per-producer message-source augmentation, but not event-type registration.
 3. **`vector` facet on the storage hub.** Only `kv` exists. A facet proposal
    (embed-agnostic: `upsert(vector, record)`, `query(vector, k, filter)`)
    would let yapa's local store become a hub backend others could reuse.

@@ -3,15 +3,15 @@
  *
  * Resolution order (lowest to highest precedence):
  *   1. environment (`YAPA_*` / bare env vars, via `createConfig`)
- *   2. this plugin's cordis `Config` (the profile's cordis.patch.yml row)
- *   3. the hot-reloaded `yapa` settings namespace (`$DSH_HOME/settings.yaml`)
+ *   2. the `yapa` row's `config:` (profile patch; the native Plugins form
+ *      edits it, and an ordinary field change restarts the plugin)
  *
  * @module yapa/config
  */
 import z from '@deepseek-ai/schemastery';
 import { createConfig, importLegacyScope, type YapaConfig } from '@yapa/core';
 
-/** User-facing plugin configuration (cordis patch row + settings namespace). */
+/** User-facing plugin configuration (the `yapa` cordis row's config). */
 export interface Config {
   /** Storage backend: 'chroma' (ChromaDB server) or 'local' (embedded JSON store, no server). */
   storage?: 'chroma' | 'local';
@@ -59,6 +59,13 @@ export interface Config {
   auxProvider?: string;
   /** Model for auxiliary LLM calls. Default: harness default model. */
   auxModel?: string;
+  /**
+   * Reasoning effort for auxiliary LLM calls. Default `off`: extraction,
+   * follow-through and curation need JSON, not deliberation, and a reasoning
+   * budget can consume the whole output cap and return no text. Set a route
+   * value (`low`, `high`, `max`) if the aux model rejects `off`.
+   */
+  auxReasoningEffort?: 'default' | 'off' | 'low' | 'high' | 'max';
   /** Bridge due-dated tasks into schedule_create reminders (when the schedule plugin is loaded). */
   scheduleBridge?: boolean;
   /** Store harness compaction summaries as memories before history is replaced. */
@@ -103,13 +110,13 @@ export const Config: z<Config> = z.object({
     z.const('voyage'), z.const('ollama'),
   ]),
   embeddingModel: z.string(),
-  fireworksApiKey: z.string(),
-  openaiApiKey: z.string(),
-  anthropicApiKey: z.string(),
-  voyageApiKey: z.string(),
+  fireworksApiKey: z.string().role('secret'),
+  openaiApiKey: z.string().role('secret'),
+  anthropicApiKey: z.string().role('secret'),
+  voyageApiKey: z.string().role('secret'),
   ollamaUrl: z.string(),
   syncEnabled: z.boolean(),
-  syncDatabaseUrl: z.string(),
+  syncDatabaseUrl: z.string().role('secret'),
   syncMcpUrl: z.string(),
   syncMcpTokenCmd: z.string(),
   syncMcpTool: z.string(),
@@ -125,6 +132,7 @@ export const Config: z<Config> = z.object({
   decayOnStartup: z.boolean(),
   auxProvider: z.string(),
   auxModel: z.string(),
+  auxReasoningEffort: z.union([z.const('default'), z.const('off'), z.const('low'), z.const('high'), z.const('max')]),
   scheduleBridge: z.boolean(),
   captureCompaction: z.boolean(),
   captureResponses: z.boolean(),
@@ -158,6 +166,7 @@ export const PLUGIN_DEFAULTS = {
   captureMaxMemories: 3,
   captureMaxSalience: 2.0,
   captureDedupeDistance: 0.25,
+  auxReasoningEffort: 'off',
   janitorEnabled: true,
   trainingPipeline: false,
   janitorMaxPairs: 20,
@@ -182,6 +191,7 @@ export interface ResolvedConfig {
   captureMaxMemories: number;
   captureMaxSalience: number;
   captureDedupeDistance: number;
+  auxReasoningEffort: string;
   janitorEnabled: boolean;
   janitorMaxPairs: number;
   trainingPipeline: boolean;
@@ -246,6 +256,7 @@ export function resolveConfig(plugin: Config, settings?: Partial<Config>): Resol
     captureMaxMemories: merged.captureMaxMemories ?? PLUGIN_DEFAULTS.captureMaxMemories,
     captureMaxSalience: merged.captureMaxSalience ?? PLUGIN_DEFAULTS.captureMaxSalience,
     captureDedupeDistance: merged.captureDedupeDistance ?? PLUGIN_DEFAULTS.captureDedupeDistance,
+    auxReasoningEffort: merged.auxReasoningEffort ?? PLUGIN_DEFAULTS.auxReasoningEffort,
     janitorEnabled: merged.janitorEnabled ?? PLUGIN_DEFAULTS.janitorEnabled,
     trainingPipeline: merged.trainingPipeline ?? PLUGIN_DEFAULTS.trainingPipeline,
     janitorMaxPairs: merged.janitorMaxPairs ?? PLUGIN_DEFAULTS.janitorMaxPairs,
