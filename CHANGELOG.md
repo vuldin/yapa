@@ -4,7 +4,7 @@
 
 YAPA installs in the DeepSeek Harness as a first-class npm bundle, `@vuldin/yapa`. The bundle inserts its own `yapa` row, ships display metadata, targets DSH 0.3, and adds the maintenance tools that bring the DSH surface to parity with the Claude Code CLI. Aux-LLM capture no longer loses turns to a reasoning budget.
 
-**Upgrading:** DSH users install `@vuldin/yapa` (or the bundled release tarball) and restart. On a clean profile, approve the `onnxruntime-node` and `protobufjs` build scripts (`allowBuilds` in the profile's `pnpm-workspace.yaml`) before `dsh plugin add`, or use the tarball, which needs no build scripts. The old local `yapa-dsh` link is retired. Claude Code users update and restart as usual. There is no schema change.
+**Upgrading:** DSH users install `@vuldin/yapa` once it is published (or the bundled release tarball now) and restart. On a clean profile, approve the `onnxruntime-node` and `protobufjs` build scripts (`allowBuilds` in the profile's `pnpm-workspace.yaml`) before `dsh plugin add`, or use the tarball, which needs no build scripts. The old local `yapa-dsh` link is retired. Claude Code users update and restart as usual. There is no schema change.
 
 ### Features
 - **A first-class DSH bundle.**
