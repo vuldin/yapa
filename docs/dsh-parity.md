@@ -201,12 +201,19 @@ Checklist against the guide:
 
 - `dsh.bundle` in `packages/dsh/package.json` with `cordis.patch.yml`: yes.
 - Repository older than one day, real working code, actively maintained: yes.
-- `dsh-plugin` topic on the GitHub repo: added.
+- `dsh-plugin` topic on the GitHub repo: added (live).
 - Prebuilt tarball attached to the `v1.22.0` release and install-tested from
-  its release URL. npm publish is pending (it requires an interactive npm
+  its release URL (live). npm publish is pending (it requires an interactive npm
   login); a storefront install should prefer npm once published (the guide's
   24-hour pnpm delay applies; name the version to test immediately).
-- Listing PR: [awesome-dsh-plugin/awesome-dsh-plugin#22857](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/22857).
+- Listing PR: [awesome-dsh-plugin/awesome-dsh-plugin#22857](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/22857)
+  is **closed pending npm publication only** (the tag, assets, and topic already
+  pass the release preflight). Reopen it after
+  `node scripts/release-preflight.mjs 1.22.0 --listing` passes and the body
+  references live artifacts.
+- Publication gate: release/tag/assets, then npm publish and verification,
+  then any listing/marketplace PR. `CLAUDE.md` and
+  `scripts/release-preflight.mjs` record and enforce the order.
 - Icon: optional for the listing (it needs a GitHub-hosted raster PNG/JPEG/WebP;
   the bundle's own `icon.svg` is for the DSH plugin manager, not the list).
 - One entry, under the three-entry limit; `category: memory` matches what the

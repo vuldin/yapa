@@ -28,6 +28,15 @@ headings stay `## X.Y.Z (date)`. Before creating a release, run
 `gh release list` and `git tag` and match the existing tag/title/notes format;
 all tags have been `vX.Y.Z`.
 
+**Publication order:** merge the release PR, tag and create the GitHub release
+with its assets, publish npm and verify `npm view @vuldin/yapa@X.Y.Z version
+dist.tarball`, and only then open a listing or marketplace PR. Run
+`node scripts/release-preflight.mjs X.Y.Z` before the release and
+`node scripts/release-preflight.mjs X.Y.Z --listing` before a listing PR; the
+`--listing` check fails until the npm version and its tarball are live. A
+public PR must reference only live artifacts; if a prerequisite is missing,
+keep the PR draft or closed and state what is missing.
+
 1. Bump `"version"` in the eight manifests: `package.json`, `packages/{core,dsh,mcp,service,mcp-remote}/package.json`, `plugin/package.json` and `plugin/.claude-plugin/plugin.json`.
 2. Bump the matching seven lines in `package-lock.json` by hand: the root's top-level `version`, its `packages[""]` entry, and the five workspace entries (core, dsh, mcp, mcp-remote, service). Leave every dependency's version alone.
 3. Run `npm run build:all` and `npm test`.
