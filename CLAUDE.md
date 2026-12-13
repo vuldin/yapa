@@ -22,11 +22,17 @@ That way open PRs don't conflict with each other and can merge in any order.
 
 ## Releasing
 
+**Naming:** tags and GitHub release titles are both `vX.Y.Z` (for example
+`v1.22.0`). Do not prefix the title with `YAPA` or drop the `v`. CHANGELOG
+headings stay `## X.Y.Z (date)`. Before creating a release, run
+`gh release list` and `git tag` and match the existing tag/title/notes format;
+all tags have been `vX.Y.Z`.
+
 1. Bump `"version"` in the eight manifests: `package.json`, `packages/{core,dsh,mcp,service,mcp-remote}/package.json`, `plugin/package.json` and `plugin/.claude-plugin/plugin.json`.
 2. Bump the matching seven lines in `package-lock.json` by hand: the root's top-level `version`, its `packages[""]` entry, and the five workspace entries (core, dsh, mcp, mcp-remote, service). Leave every dependency's version alone.
 3. Run `npm run build:all` and `npm test`.
 4. Add the dated CHANGELOG section, with an **Upgrading** note when users must do anything.
 5. Open the release PR with the bumped files and the rebuilt bundles.
-6. After it merges, tag the merge commit (`git tag -a vX.Y.Z`), push the tag, and publish the GitHub release with the CHANGELOG section as its notes.
+6. After it merges, tag the merge commit (`git tag -a vX.Y.Z`), push the tag, and publish the GitHub release titled `vX.Y.Z` with the CHANGELOG section as its notes. Upload the npm tarball and, when the runtime dependencies need build scripts, the bundled `vX.Y.Z-dsh.tgz` tarball.
 
 Users pick it up with `claude plugin marketplace update yapa && claude plugin update yapa@yapa`, then a restart.
