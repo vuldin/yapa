@@ -163,6 +163,9 @@ a documentation preference.
   - the bundled release tarball (`vuldin-yapa-1.22.0-dsh.tgz`, 153 MB)
     installs with no `allowBuilds` and its `pg`, `@huggingface/transformers`
     and `onnxruntime-node` resolve from the package's own `node_modules`.
+  - the exact release URL
+    `https://github.com/vuldin/yapa/releases/download/v1.22.0/vuldin-yapa-1.22.0-dsh.tgz`
+    installs in a fresh profile as `@vuldin/yapa 1.22.0`.
   `npm publish --dry-run` shows `@vuldin/yapa@1.22.0` with public access.
 
 ## 6. Deliberate differences
@@ -198,16 +201,19 @@ Checklist against the guide:
 
 - `dsh.bundle` in `packages/dsh/package.json` with `cordis.patch.yml`: yes.
 - Repository older than one day, real working code, actively maintained: yes.
-- `dsh-plugin` topic on the GitHub repo: **not added by this change** (a repo
-  setting; add it before submitting).
-- Publish `@vuldin/yapa` to npm, or attach a prebuilt `.tgz` to a GitHub Release
-  and add its `tarball:` — not done here; the local `link:` install is verified
-  instead. A storefront install should prefer npm (the guide's 24-hour pnpm
-  delay applies; name the version to test immediately).
+- `dsh-plugin` topic on the GitHub repo: added.
+- Prebuilt tarball attached to the `v1.22.0` release and install-tested from
+  its release URL. npm publish is pending (it requires an interactive npm
+  login); a storefront install should prefer npm once published (the guide's
+  24-hour pnpm delay applies; name the version to test immediately).
+- Listing PR: [awesome-dsh-plugin/awesome-dsh-plugin#22857](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/22857).
 - Icon: optional for the listing (it needs a GitHub-hosted raster PNG/JPEG/WebP;
   the bundle's own `icon.svg` is for the DSH plugin manager, not the list).
 - One entry, under the three-entry limit; `category: memory` matches what the
   plugin does.
+- Release naming: tag and title are `vX.Y.Z` (`v1.22.0`); all historical
+  release titles were normalized to their tags, and `CLAUDE.md` records the
+  convention.
 
 ## 8. Review notes (resolved or accepted)
 
