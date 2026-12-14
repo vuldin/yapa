@@ -7002,7 +7002,8 @@ function utc(t, now = Math.floor(Date.now() / 1e3)) {
   return day2 === new Date(now * 1e3).toISOString().slice(0, 10) ? `${hm} UTC` : `${day2} ${hm} UTC`;
 }
 function describeHolder(l, me = getConfig().USERNAME, mySession, now = Math.floor(Date.now() / 1e3)) {
-  const who2 = l.holder.user === me ? mySession && l.holder.session === mySession ? "you (this session)" : `you (another session, ${l.holder.session})` : `${l.holder.user} (session ${l.holder.session.slice(0, 8)})`;
+  const mine2 = mySession?.replace(SESSION_SAFE, "-").slice(0, 128);
+  const who2 = l.holder.user === me ? mine2 && l.holder.session === mine2 ? "you (this session)" : `you (another session, ${l.holder.session})` : `${l.holder.user} (session ${l.holder.session.slice(0, 8)})`;
   return `${who2} since ${utc(l.acquired_at, now)}`;
 }
 function describeRefusal(r) {
@@ -8143,7 +8144,7 @@ async function nextTasks(opts) {
     }
     const held2 = claims?.get(d.id);
     if (held2) {
-      skipped.push({ id: d.id, reason: `claimed by ${describeHolder(held2)}` });
+      skipped.push({ id: d.id, reason: `claimed by ${describeHolder(held2, void 0, opts.session)}` });
       continue;
     }
     if (status === "in_progress" && !claims) {
@@ -8192,8 +8193,8 @@ async function nextTasks(opts) {
   const created = (id) => Number(byId.get(id)?.metadata.created_at ?? 0);
   ready.sort((a, b) => (a.near.length ? 1 : 0) - (b.near.length ? 1 : 0) || (PRIORITY_RANK[a.priority] ?? 2) - (PRIORITY_RANK[b.priority] ?? 2) || (a.due_date ?? Infinity) - (b.due_date ?? Infinity) || b.unblocks - a.unblocks || created(a.id) - created(b.id));
   const result = { ready, skipped, claimsKnown: claims !== void 0, cleanup: [] };
-  if (!ready.length || opts.includeCleanup) result.cleanup = await cleanupItems(opts.collection, open2, claims);
-  else result.cleanup = (await cleanupItems(opts.collection, open2, claims, ["cleanup:findings"])).filter((c) => c.count >= getConfig().FINDINGS_CLEANUP_THRESHOLD);
+  if (!ready.length || opts.includeCleanup) result.cleanup = await cleanupItems(opts.collection, open2, claims, void 0, opts.session);
+  else result.cleanup = (await cleanupItems(opts.collection, open2, claims, ["cleanup:findings"], opts.session)).filter((c) => c.count >= getConfig().FINDINGS_CLEANUP_THRESHOLD);
   if (!opts.claim) return result;
   const { collection: _c, tags: _t, excludeTags: _x, claim: _k, autoOnly: _a, includeCleanup: _i, ...claimOpts } = opts;
   for (const r of ready) {
@@ -8214,11 +8215,11 @@ async function nextTasks(opts) {
     const r = await claimKey(opts.collection, c.key, claimOpts);
     result.claimed = r;
     if (r.kind !== "refused") return result;
-    c.held_by = r.conflicts.map((x) => describeHolder(x.lease)).join("; ");
+    c.held_by = r.conflicts.map((x) => describeHolder(x.lease, void 0, opts.session)).join("; ");
   }
   return result;
 }
-async function cleanupItems(collection, open2, claims, only) {
+async function cleanupItems(collection, open2, claims, only, session) {
   const items = [];
   const want = (key) => !only || only.includes(key);
   const triageTag = (tags) => tags.includes("auto") || tags.includes("needs-human") || tags.some((t) => t.startsWith("needs:"));
@@ -8238,7 +8239,7 @@ async function cleanupItems(collection, open2, claims, only) {
   if (want("cleanup:compaction") && size >= getConfig().COMPACTION_THRESHOLD) items.push({ key: "cleanup:compaction", title: `Compact the collection (${size} memories): compaction_suggest, then compaction_apply`, count: size });
   for (const it of items) {
     const l = claims?.get(it.key);
-    if (l) it.held_by = describeHolder(l);
+    if (l) it.held_by = describeHolder(l, void 0, session);
   }
   return items;
 }
@@ -14002,7 +14003,7 @@ var SCRIPT_VERSION, SEMVER2, DEFAULT_INTERVAL_MS, STALE_INTERVALS, WRAP_TIMEOUT_
 var init_statusline = __esm({
   "packages/mcp/src/cli/statusline.ts"() {
     "use strict";
-    SCRIPT_VERSION = true ? "1.22.0" : void 0;
+    SCRIPT_VERSION = true ? "1.22.1" : void 0;
     SEMVER2 = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
     DEFAULT_INTERVAL_MS = 3e5;
     STALE_INTERVALS = 3;
@@ -14031,7 +14032,7 @@ var YAPA_VERSION;
 var init_version = __esm({
   "packages/mcp/src/version.ts"() {
     "use strict";
-    YAPA_VERSION = true ? "1.22.0" : fromPackage();
+    YAPA_VERSION = true ? "1.22.1" : fromPackage();
   }
 });
 
