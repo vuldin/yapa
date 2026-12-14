@@ -150,7 +150,7 @@ export async function nextTasks(opts: NextOptions): Promise<NextResult> {
     }
     const held = claims?.get(d.id);
     if (held) {
-      skipped.push({ id: d.id, reason: `claimed by ${describeHolder(held)}` });
+      skipped.push({ id: d.id, reason: `claimed by ${describeHolder(held, undefined, opts.session)}` });
       continue;
     }
     if (status === 'in_progress' && !claims) {
@@ -206,8 +206,8 @@ export async function nextTasks(opts: NextOptions): Promise<NextResult> {
     || created(a.id) - created(b.id));
 
   const result: NextResult = { ready, skipped, claimsKnown: claims !== undefined, cleanup: [] };
-  if (!ready.length || opts.includeCleanup) result.cleanup = await cleanupItems(opts.collection, open, claims);
-  else result.cleanup = (await cleanupItems(opts.collection, open, claims, ['cleanup:findings']))
+  if (!ready.length || opts.includeCleanup) result.cleanup = await cleanupItems(opts.collection, open, claims, undefined, opts.session);
+  else result.cleanup = (await cleanupItems(opts.collection, open, claims, ['cleanup:findings'], opts.session))
     .filter(c => c.count >= getConfig().FINDINGS_CLEANUP_THRESHOLD);
   if (!opts.claim) return result;
 
@@ -232,14 +232,15 @@ export async function nextTasks(opts: NextOptions): Promise<NextResult> {
     const r = await claimKey(opts.collection, c.key, claimOpts);
     result.claimed = r;
     if (r.kind !== 'refused') return result;
-    c.held_by = r.conflicts.map(x => describeHolder(x.lease)).join('; ');
+    c.held_by = r.conflicts.map(x => describeHolder(x.lease, undefined, opts.session)).join('; ');
   }
   return result;
 }
 
 
 async function cleanupItems(
-  collection: string, open: Array<{ id: string; metadata: Record<string, any> }>, claims: Map<string, Lease> | undefined, only?: string[],
+  collection: string, open: Array<{ id: string; metadata: Record<string, any> }>, claims: Map<string, Lease> | undefined,
+  only?: string[], session?: string,
 ): Promise<CleanupItem[]> {
   const items: CleanupItem[] = [];
   const want = (key: string) => !only || only.includes(key);
@@ -259,7 +260,7 @@ async function cleanupItems(
   if (want('cleanup:compaction') && size >= getConfig().COMPACTION_THRESHOLD) items.push({ key: 'cleanup:compaction', title: `Compact the collection (${size} memories): compaction_suggest, then compaction_apply`, count: size });
   for (const it of items) {
     const l = claims?.get(it.key);
-    if (l) it.held_by = describeHolder(l);
+    if (l) it.held_by = describeHolder(l, undefined, session);
   }
   return items;
 }

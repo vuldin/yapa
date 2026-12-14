@@ -78,9 +78,11 @@ function utc(t: number, now = Math.floor(Date.now() / 1000)): string {
 
 /** "alex (session 1234abcd) since 09:12 UTC" */
 export function describeHolder(l: Lease, me = getConfig().USERNAME, mySession?: string, now = Math.floor(Date.now() / 1000)): string {
+  // Claim holders are stored sanitized (claimSession), so compare sanitized.
+  const mine = mySession?.replace(SESSION_SAFE, '-').slice(0, 128);
   const who = l.holder.user === me
     // Your own sessions in full: an abbreviated id gets copied back as a session name.
-    ? (mySession && l.holder.session === mySession ? 'you (this session)' : `you (another session, ${l.holder.session})`)
+    ? (mine && l.holder.session === mine ? 'you (this session)' : `you (another session, ${l.holder.session})`)
     : `${l.holder.user} (session ${l.holder.session.slice(0, 8)})`;
   return `${who} since ${utc(l.acquired_at, now)}`;
 }

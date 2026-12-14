@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.22.1 (2026-12-13)
+
+Fixes two DeepSeek Harness defects found in 1.22.0 and closes the DSH/MCP parity gaps from the same audit.
+
+**Upgrading:** update to 1.22.1 and restart DSH. `@vuldin/yapa@1.22.0` should not be used for DSH task coordination. There is no schema change.
+
+### Fixes
+- **`yapa_collection_list` no longer fails DSH output validation.** The tool's result exposes `name` and `documentCount`; the internal collection id no longer leaks into the validated output.
+- **DSH task claims use the DSH session id.** The task tools now pass `exec.agent.id` to `updateTask`, `completeTask`, `requestDecision`, `nextTasks` and `deleteTask`, instead of falling back to `deviceId:pid`. Concurrent DSH sessions in one process no longer share a claim identity, and `yapa_task_next` names this session or the other session correctly.
+- **Session holders are compared sanitized.** `describeHolder` normalizes the caller's session id the same way claim storage does, so a session id with a non-safe character is recognized as this session.
+- **DSH/MCP parity.** `yapa_task_update` exposes `reclaim` and `claim_scope`; `yapa_task_next` exposes `include_cleanup` and `limit`; the `learned` field description explains the finding `disposition` requirement.
+
 ## 1.22.0 (2026-12-13)
 
 YAPA installs in the DeepSeek Harness as a first-class npm bundle, `@vuldin/yapa`. The bundle inserts its own `yapa` row, ships display metadata, targets DSH 0.3, and adds the maintenance tools that bring the DSH surface to parity with the Claude Code CLI. Aux-LLM capture no longer loses turns to a reasoning budget.

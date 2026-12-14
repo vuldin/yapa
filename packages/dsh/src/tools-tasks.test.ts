@@ -8,9 +8,9 @@ import { registerTools } from './tools.js';
 let dir: string;
 const tools = new Map<string, any>();
 const exec = { signal: new AbortController().signal } as any;
-const run = async (name: string, args: Record<string, any>) => {
+const run = async (name: string, args: Record<string, any>, ex: any = exec) => {
   const def = tools.get(name);
-  const value = await def.execute(args, exec);
+  const value = await def.execute(args, ex);
   return { value, text: def.output.render(args, value)[0].text as string };
 };
 
@@ -37,7 +37,11 @@ describe('DSH recurring tasks', () => {
     const update = tools.get('yapa_task_update').parameters.properties;
     expect(update.recurrence_pattern.enum).toContain('none');
     expect(update.series_notes).toBeDefined();
+    expect(update.reclaim).toBeDefined();
+    expect(update.claim_scope).toBeDefined();
     expect(tools.get('yapa_task_list').parameters.properties.include_upcoming).toBeDefined();
+    expect(tools.get('yapa_task_next').parameters.properties.include_cleanup).toBeDefined();
+    expect(tools.get('yapa_task_next').parameters.properties.limit).toBeDefined();
   });
 
   it('creates, lists (upcoming hidden unless asked), updates and completes a series', async () => {
@@ -82,5 +86,59 @@ describe('DSH recurring tasks', () => {
     expect(lead.text.split('\n')[1]).toBe('Repeats monthly, opens 4 day(s) before it is due.');
     expect((await getTask(lead.value.regenerated_id))?.metadata.lead_days).toBe(4);
     expect((await run('yapa_task_list', { collection: C })).text).not.toContain(lead.value.regenerated_id);
+  });
+});
+
+describe('DSH task claims and collection output', () => {
+  const ex = (id: string) => ({
+    signal: new AbortController().signal,
+    agent: { id, session: { header: { cwd: dir } } },
+  });
+
+  it('claims under the DSH session id and names this session as the holder', async () => {
+    const C = 'private-claim-session';
+    const execA = ex('session-a');
+    const execB = ex('session-b');
+    const created = await run('yapa_task_create', { title: 'claim smoke test', collection: C }, execA);
+    await run('yapa_task_update', { id: created.value.id, status: 'in_progress' }, execA);
+
+    const mine = await run('yapa_task_next', { collection: C }, execA);
+    expect(mine.text).toContain('claimed by you (this session)');
+
+    const other = await run('yapa_task_next', { collection: C }, execB);
+    expect(other.text).toContain('claimed by you (another session, session-a)');
+
+    // reclaim is wired through: the same user's other session can take over.
+    await run('yapa_task_update', { id: created.value.id, status: 'in_progress', reclaim: true }, execB);
+    expect((await run('yapa_task_next', { collection: C }, execB)).text).toContain('claimed by you (this session)');
+  });
+
+  it('refuses another session without reclaim and stores claim_scope', async () => {
+    const C = 'private-claim-refusal';
+    const execA = ex('session-a');
+    const execB = ex('session-b');
+    const created = await run('yapa_task_create', { title: 'refusal smoke test', collection: C }, execA);
+    await run('yapa_task_update', { id: created.value.id, status: 'in_progress', claim_scope: ['repo:infra'] }, execA);
+    expect(String((await getTask(created.value.id))?.metadata.claim_scope)).toContain('repo:infra');
+    await expect(run('yapa_task_update', { id: created.value.id, status: 'in_progress' }, execB))
+      .rejects.toThrow(/another session, session-a/);
+  });
+
+  it('limits the ready list and says how many were hidden', async () => {
+    const C = 'private-next-limit';
+    for (const title of ['one', 'two', 'three']) {
+      await run('yapa_task_create', { title, collection: C }, ex('session-a'));
+    }
+    const r = await run('yapa_task_next', { collection: C, limit: 1 }, ex('session-a'));
+    expect(r.text).toContain('…2 more');
+  });
+
+  it('lists collections without leaking the internal collection id', async () => {
+    await run('yapa_task_create', { title: 'list smoke test', collection: 'private-list-output' });
+    const list = await run('yapa_collection_list', {});
+    expect(list.value.collections.some((c: any) => c.name === 'private-list-output')).toBe(true);
+    for (const c of list.value.collections) {
+      expect(Object.keys(c).sort()).toEqual(['documentCount', 'name']);
+    }
   });
 });

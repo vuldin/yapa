@@ -104,7 +104,10 @@ const TYPED_KEYS = Object.keys(typedParams);
 const closeParams = {
   learned: {
     type: 'array',
-    description: 'What this task produced, stored as typed memories linked to it (findings, decisions made, limitations, questions, ideas)',
+    description:
+      'What this task produced, stored as typed memories linked to it (findings, decisions made, limitations, questions, ideas). '
+      + 'A finding with status "resolved" must also set disposition (and disposition_ids or disposition_reason); '
+      + 'never set disposition on a decision — answer a decision with status.',
     items: { type: 'object', additionalProperties: true, properties: { content: { type: 'string', required: true }, ...typedParams } },
   },
   follow_ups: {
@@ -122,7 +125,7 @@ const closeParams = {
   },
 } as const;
 
-type ExecLike = { agent?: { session: { header: { cwd?: string } } } } | undefined;
+type ExecLike = { agent?: { id?: string; session: { header: { cwd?: string } } } } | undefined;
 /** The session's folder, for the new-shared-collection rule. */
 const folderOf = (exec: ExecLike) => exec?.agent?.session.header.cwd || sessionFolder();
 const writeTarget = (name: string, exec: ExecLike) => resolveWriteCollection(name, { folder: folderOf(exec) });
@@ -959,6 +962,8 @@ export function registerTools(ctx: Context): void {
       recurrence_interval: { type: 'integer', description: 'Every N periods, at least 1 (re-anchors the series at the due date)' },
       lead_days: { type: 'integer', description: 'Days (0 or more) before its due day an occurrence opens' },
       series_notes: { type: 'string', description: 'Replace the notes each new occurrence starts with' },
+      reclaim: { type: 'boolean', description: 'With status in_progress: take over a claim held by another session of your own user (e.g. after a resume or crash). Confirm with the user first.' },
+      claim_scope: { type: 'array', items: { type: 'string' }, description: 'Soft scope: what the task touches (e.g. "repo:infra"); task_next ranks tasks near live claims last' },
       decision_needed: {
         type: 'object',
         additionalProperties: false,
@@ -985,7 +990,7 @@ export function registerTools(ctx: Context): void {
       render: (_args, v) => text(v.completed && v.summary ? v.summary
         : `Updated task ${v.id}${v.recurrence ? `\n${v.recurrence}` : ''}${v.decision ? `\nRecorded decision ${v.decision}; the task waits on it.` : ''}${v.claim ? `\n${v.claim}` : ''}${v.recorded ? `\n${v.recorded}` : ''}`),
     },
-    async execute(args) {
+    async execute(args, exec) {
       const updates: Record<string, any> = {};
       if (args.title?.trim()) updates.title = args.title.trim();
       if (args.status) updates.status = args.status;
@@ -997,6 +1002,7 @@ export function registerTools(ctx: Context): void {
       if (args.recurrence_interval !== undefined) updates.recurrence_interval = args.recurrence_interval;
       if (args.lead_days !== undefined) updates.lead_days = args.lead_days;
       if (args.series_notes !== undefined) updates.series_notes = args.series_notes;
+      if (args.claim_scope) updates.claim_scope = args.claim_scope;
       if (args.due) {
         const ts = parseRelativeDate(args.due);
         if (ts) updates.due_date = ts;
@@ -1010,18 +1016,25 @@ export function registerTools(ctx: Context): void {
       const changesSeries = seriesChanged(args);
       let decision: string | undefined;
       let r;
+      const claimCtx = { session: exec.agent?.id, reclaim: args.reclaim };
       if (args.decision_needed) {
         const { status: _s, ...rest } = updates;
-        const d = await requestDecision(args.id, args.decision_needed, {}, rest);
+        const d = await requestDecision(args.id, args.decision_needed, claimCtx, rest);
         decision = d.decision;
         r = d;
       } else if (args.status === 'complete') {
         // A completion, the other fields written with it: a recurring task's series goes on.
         const { status: _s, ...rest } = updates;
-        const c = await completeTask(args.id, undefined, {}, { learned: args.learned, follow_ups: args.follow_ups }, rest);
+        const c = await completeTask(
+          args.id,
+          undefined,
+          claimCtx,
+          { learned: args.learned, follow_ups: args.follow_ups },
+          rest,
+        );
         return { id: args.id, completed: true, ...completion(args.id, c, changesSeries) };
       } else {
-        r = await updateTask(args.id, updates);
+        r = await updateTask(args.id, updates, claimCtx);
       }
       const recorded = args.learned?.length || args.follow_ups?.length
         ? await recordForTask({ id: r.id, collection: r.collection! }, { learned: args.learned, follow_ups: args.follow_ups })
@@ -1052,8 +1065,13 @@ export function registerTools(ctx: Context): void {
       },
       render: (_args, v) => text(v.summary ?? `Completed task ${v.id}`),
     },
-    async execute(args) {
-      const result = await completeTask(args.id, undefined, {}, { learned: args.learned, follow_ups: args.follow_ups });
+    async execute(args, exec) {
+      const result = await completeTask(
+        args.id,
+        undefined,
+        { session: exec.agent?.id },
+        { learned: args.learned, follow_ups: args.follow_ups },
+      );
       return { id: args.id, ...completion(args.id, result) };
     },
     presentCall: args => ({ card: 'generic', title: `Complete task ${args.id}`, kind: 'edit' }),
@@ -1070,6 +1088,8 @@ export function registerTools(ctx: Context): void {
       tags: { type: 'array', items: { type: 'string' }, description: 'Only tasks carrying all of these tags' },
       exclude_tags: { type: 'array', items: { type: 'string' }, description: 'Skip tasks carrying any of these tags' },
       auto_only: { type: 'boolean', description: 'Only tasks tagged auto (for unattended work)' },
+      include_cleanup: { type: 'boolean', description: 'List cleanup items even when tasks are ready' },
+      limit: { type: 'integer', description: 'Ready tasks to show (default 5)' },
       claim: { type: 'boolean', description: 'Claim the first ready task' },
     },
     output: {
@@ -1080,12 +1100,22 @@ export function registerTools(ctx: Context): void {
       },
       render: (_args, v) => text(v.summary),
     },
-    async execute(args) {
-      const r = await nextTasks({ collection: args.collection, tags: args.tags, excludeTags: args.exclude_tags, autoOnly: args.auto_only, claim: args.claim });
+    async execute(args, exec) {
+      const r = await nextTasks({
+        collection: args.collection,
+        tags: args.tags,
+        excludeTags: args.exclude_tags,
+        autoOnly: args.auto_only,
+        claim: args.claim,
+        session: exec.agent?.id,
+        includeCleanup: args.include_cleanup,
+      });
       const lines: string[] = [];
       if (args.claim) lines.push(r.claimed ? (describeClaim(r.claimed) || `Started ${r.claimed.id}.`) : 'Nothing ready to claim.');
       if (r.ready.length) {
-        lines.push('', '**Ready:**', ...r.ready.slice(0, 5).map(t => `- **${t.id}** [${t.priority}] ${t.title}${t.unblocks ? ` (unblocks ${t.unblocks})` : ''}`));
+        const shown = r.ready.slice(0, args.limit ?? 5);
+        lines.push('', '**Ready:**', ...shown.map(t => `- **${t.id}** [${t.priority}] ${t.title}${t.unblocks ? ` (unblocks ${t.unblocks})` : ''}`));
+        if (r.ready.length > shown.length) lines.push(`- _…${r.ready.length - shown.length} more_`);
       } else if (!args.claim) lines.push('No ready tasks.');
       if (r.cleanup.length) lines.push('', '**Cleanup:**', ...r.cleanup.map(c => `- **${c.key}** ${c.title}${c.held_by ? ` (held by ${c.held_by})` : ''}`));
       if (r.skipped.length) lines.push('', '**Skipped:**', ...r.skipped.slice(0, 15).map(x => `- ${x.id}: ${x.reason}`));
@@ -1111,8 +1141,8 @@ export function registerTools(ctx: Context): void {
       },
       render: (_args, v) => text(`Deleted task ${v.id} from collection "${v.collection}"`),
     },
-    async execute(args) {
-      const collection = await deleteTask(args.id);
+    async execute(args, exec) {
+      const collection = await deleteTask(args.id, exec.agent?.id);
       return { id: args.id, collection };
     },
     presentCall: args => ({ card: 'generic', title: `Delete task ${args.id}`, kind: 'delete' }),
@@ -1257,7 +1287,11 @@ export function registerTools(ctx: Context): void {
     },
     isConcurrencySafe: () => true,
     async execute() {
-      return { collections: await listCollectionsWithCounts() };
+      // The tool's output schema exposes name + documentCount; the internal
+      // collection id must not leak into the validated result.
+      return {
+        collections: (await listCollectionsWithCounts()).map(({ name, documentCount }) => ({ name, documentCount })),
+      };
     },
     presentCall: () => ({ card: 'generic', title: 'List collections', kind: 'search' }),
   }));
