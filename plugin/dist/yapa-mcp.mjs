@@ -7317,6 +7317,11 @@ function createConfig(env = process.env) {
     CONTRADICTION_MAX_RESULTS: parseInt(get(env, "CONTRADICTION_MAX_RESULTS", "3"), 10),
     COMPACTION_THRESHOLD: parseInt(get(env, "COMPACTION_THRESHOLD", "50"), 10),
     FINDINGS_CLEANUP_THRESHOLD: parseInt(get(env, "FINDINGS_CLEANUP_THRESHOLD", "20"), 10),
+    TASK_RECONCILE_AGE_DAYS: (() => {
+      const n = parseInt(get(env, "TASK_RECONCILE_AGE_DAYS", "14"), 10);
+      return Number.isFinite(n) ? Math.max(0, n) : 14;
+    })(),
+    TASK_RECONCILE_BATCH: Math.max(1, parseInt(get(env, "TASK_RECONCILE_BATCH", "10"), 10) || 10),
     COMPACTION_MIN_GROUP_SIZE: parseInt(get(env, "COMPACTION_MIN_GROUP_SIZE", "3"), 10),
     COMPACTION_SIMILARITY_DISTANCE: parseFloat(get(env, "COMPACTION_SIMILARITY_DISTANCE", "0.30")),
     FINDINGS_SWEEP_ENABLED: get(env, "FINDINGS_SWEEP_ENABLED", "true") !== "false",
@@ -7396,7 +7401,7 @@ function createConfig(env = process.env) {
       const n = parseInt(get(env, "CAPTURE_MAX_TASKS", "5"), 10);
       return Number.isFinite(n) ? Math.max(0, Math.min(10, n)) : 5;
     })(),
-    CAPTURE_TASK_DEDUPE_DISTANCE: parseFloat(get(env, "CAPTURE_TASK_DEDUPE_DISTANCE", "0.20")),
+    CAPTURE_TASK_DEDUPE_DISTANCE: parseFloat(get(env, "CAPTURE_TASK_DEDUPE_DISTANCE", "0.05")),
     CAPTURE_COMPACTION: get(env, "CAPTURE_COMPACTION", "true") === "true",
     SUMMARY_HARVEST_ENABLED: get(env, "SUMMARY_HARVEST_ENABLED", "true") !== "false",
     SUMMARY_HARVEST_MAX_PER_RUN: Math.max(1, parseInt(get(env, "SUMMARY_HARVEST_MAX_PER_RUN", "5"), 10) || 5),
@@ -8827,6 +8832,51 @@ async function editScopeSettings(edit, opts = {}) {
     return { changed, settings: after, ...warning ? { warning } : {} };
   });
 }
+function autoProjectCollection(folder) {
+  if (!folder) return void 0;
+  const base = path.basename(path.resolve(folder));
+  if (!base || base.startsWith(".")) return void 0;
+  let segment = base.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[^A-Za-z0-9]+/, "").replace(/[^A-Za-z0-9]+$/, "");
+  const max = 63 - "project-".length;
+  if (segment.length > max) segment = segment.slice(0, max).replace(/[^A-Za-z0-9]+$/, "");
+  if (!segment) return void 0;
+  const name = `project-${segment}`;
+  return COLLECTION_NAME_RE.test(name) ? name : void 0;
+}
+async function ensureAutoScope(folder, opts = {}) {
+  const file2 = opts.file ?? getConfig().SCOPE_FILE;
+  if (!folder) return { changed: false, settings: readScopeSettings({ file: file2 }) };
+  const dir = path.resolve(scopePath(folder));
+  const explicit = opts.collection?.trim();
+  const collection = explicit || autoProjectCollection(dir);
+  if (!collection || dir === path.parse(dir).root || dir === path.resolve(homedir3())) {
+    return { changed: false, settings: readScopeSettings({ file: file2 }) };
+  }
+  if (!COLLECTION_NAME_RE.test(collection)) throw new ScopeFileError(`"${collection}" is not a valid collection name`);
+  const covered = (s) => {
+    const mapped = !!matchCollectionMap(dir, collectionMapEntries(s));
+    return explicit ? mapped : mapped || s.project_roots.some((r) => pathWithin(dir, r));
+  };
+  const current = readScopeSettings({ file: file2 });
+  if (covered(current)) return { changed: false, settings: current };
+  mkdirSync3(path.dirname(file2), { recursive: true });
+  return withFileLock(lockFileFor(file2), () => {
+    let before;
+    try {
+      before = existsSync2(file2) ? parse3(readFileSync3(file2, "utf8"), file2) : empty();
+    } catch {
+      return { changed: false, settings: readScopeSettings({ file: file2 }) };
+    }
+    if (covered(before)) return { changed: false, settings: before };
+    const s = copy(before);
+    s.collection_map[dir] = collection;
+    const after = normalize(s, file2);
+    const changed = JSON.stringify(after) !== JSON.stringify(before);
+    if (changed) writeJsonAtomic(file2, after, 420);
+    cache = void 0;
+    return { changed, settings: after, collection };
+  });
+}
 function matchCollectionMap(cwd, entries, opts = {}) {
   const P = opts.path ?? path;
   const real = opts.realpath ?? realpathOrUndefined;
@@ -8857,7 +8907,8 @@ function mayCreateSharedFrom(folder, collection, s = readScopeSettings()) {
   if (!isSyncableCollection(collection)) return true;
   const dir = path.resolve(folder);
   if (s.project_roots.some((r) => pathWithin(dir, r))) return true;
-  return matchCollectionMap(dir, collectionMapEntries(s)) === collection;
+  if (matchCollectionMap(dir, collectionMapEntries(s)) === collection) return true;
+  return Object.values(s.collection_map).includes(collection);
 }
 function formatScopeSettings(s, file2 = getConfig().SCOPE_FILE) {
   const lines = [`Folder rules (${file2}):`];
@@ -8902,7 +8953,7 @@ var init_scope_file = __esm({
       constructor(collection, folder) {
         const local2 = `private-${collection.replace(/^(project|customer)-/, "")}`;
         super(
-          `Refused: "${collection}" does not exist here, and creating it would start a new shared collection that syncs to the team remote. New shared collections are only created from a session under a project root, and the folder YAPA checked for this session, ${folder}, is not under one. Use a local-only collection such as "${local2}" instead. If "${collection}" already exists on the remote, run sync subscribe ${collection} first. Only if the user explicitly asks, allow this folder with the scope tool (add_root for a folder of projects, or map this folder to the collection), then write again.`
+          `Refused: "${collection}" does not exist here, and creating it would start a new shared collection that syncs to the team remote. New shared collections are only created from a session under a project root, or for a collection that is mapped to a project scope on this machine, and the folder YAPA checked for this session, ${folder}, is neither. Use a local-only collection such as "${local2}" instead. If "${collection}" already exists on the remote, run sync subscribe ${collection} first. Only if the user explicitly asks, allow this folder with the scope tool (add_root for a folder of projects, or map this folder to the collection), or map the collection to a project folder first, then write again.`
         );
         this.collection = collection;
         this.folder = folder;
@@ -9356,8 +9407,11 @@ async function getRemoteCollectionsByIds(ids) {
 async function getRemoteMaxTaskNumber(user) {
   const p = getPool();
   const result = await p.query(
-    `SELECT COALESCE(MAX(substring(id from $2)::bigint), 0) AS n FROM documents WHERE id ~ $1`,
-    [`^${user.replace(/[^A-Za-z0-9_-]/g, "")}-[0-9]+$`, `^${user.replace(/[^A-Za-z0-9_-]/g, "")}-([0-9]+)$`]
+    `SELECT COALESCE(MAX(substring(id from char_length($1) + 2)::bigint), 0) AS n
+       FROM documents
+      WHERE left(id, char_length($1) + 1) = $1 || '-'
+        AND substring(id from char_length($1) + 2) ~ '^[0-9]+$'`,
+    [user]
   );
   return Number(result.rows[0]?.n ?? 0);
 }
@@ -9543,6 +9597,922 @@ CREATE INDEX IF NOT EXISTS idx_docs_embedding ON documents USING ivfflat (embedd
   }
 });
 
+// packages/core/src/sync/local-coordination.ts
+import { readdirSync as readdirSync2, readFileSync as readFileSync7 } from "node:fs";
+import { join as join5 } from "node:path";
+function assertMatch(v, re, what) {
+  if (typeof v !== "string" || !re.test(v)) throw bad(`${what} must match ${re.source}`);
+  return v;
+}
+function assertScope(v) {
+  if (v === void 0) return void 0;
+  if (!Array.isArray(v) || v.length > MAX_SCOPE) throw bad(`scope must be an array of at most ${MAX_SCOPE} strings`);
+  return [...new Set(v.map((s) => assertMatch(s, KEY_RE, "scope entries")))].sort();
+}
+function assertTtl(v) {
+  if (v === void 0) return void 0;
+  if (typeof v !== "number" || !Number.isInteger(v) || v < LEASE_TTL_MIN || v > LEASE_TTL_MAX) {
+    throw bad(`ttl_seconds must be an integer from ${LEASE_TTL_MIN} to ${LEASE_TTL_MAX}`);
+  }
+  return v;
+}
+function assertFloor(v) {
+  if (v === void 0 || v === null) return 0;
+  if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 0) throw bad("floor must be a non-negative integer");
+  return v;
+}
+function effectiveScope(key, scope) {
+  return [.../* @__PURE__ */ new Set([`key:${key}`, ...scope])].sort();
+}
+function localCoordinationDir() {
+  return getConfig().LOCAL_COORD_DIR;
+}
+function stateFile(dir, collection) {
+  return join5(dir, `${encodeURIComponent(collection)}.json`);
+}
+function readState2(file2) {
+  try {
+    const s = JSON.parse(readFileSync7(file2, "utf-8"));
+    return { leases: s?.leases ?? {}, counters: s?.counters ?? {} };
+  } catch (e) {
+    if (e.code === "ENOENT") return { leases: {}, counters: {} };
+    throw new Error(`local coordination state ${file2} is unreadable (${e.message}). It holds only this collection's leases and counters on this machine: move it aside (mv "${file2}" "${file2}.bad") to start fresh. Live claims are then forgotten, and counters restart above the floor callers pass.`);
+  }
+}
+function toLease(collection, l, now) {
+  return {
+    collection,
+    key: l.key,
+    holder: { user: l.user, session: l.session, device: l.device },
+    title: l.title,
+    scope: l.scope,
+    ttl_seconds: l.ttl_seconds,
+    acquired_at: l.acquired_at,
+    heartbeat_at: l.heartbeat_at,
+    expires_at: l.expires_at,
+    expired: l.expires_at <= now,
+    took_over_from: l.took_over_from
+  };
+}
+function createLocalCoordination(opts = {}) {
+  const dir = () => opts.dir ?? localCoordinationDir();
+  const user = () => opts.user ?? getConfig().USERNAME;
+  const clock = () => opts.now ? opts.now() : Math.floor(Date.now() / 1e3);
+  function update(collection, fn, reserved = false) {
+    if (!(reserved && RESERVED_RE.test(collection))) assertMatch(collection, COLLECTION_RE, "collection");
+    const file2 = stateFile(dir(), collection);
+    return withFileLockSync(lockFileFor(file2), () => {
+      const s = readState2(file2);
+      const { result, changed } = fn(s, clock());
+      if (changed) writeJsonAtomic(file2, s);
+      return result;
+    });
+  }
+  function collections() {
+    try {
+      return readdirSync2(dir()).filter((f) => f.endsWith(".json")).map((f) => decodeURIComponent(f.slice(0, -5))).filter((name) => !name.startsWith("@"));
+    } catch {
+      return [];
+    }
+  }
+  function bump2(collection, name, floor, reserved) {
+    assertMatch(name, COUNTER_RE, "name");
+    const f = assertFloor(floor);
+    return update(collection, (s) => {
+      const value = Math.max(s.counters[name] ?? 0, f) + 1;
+      s.counters[name] = value;
+      return { result: value, changed: true };
+    }, reserved);
+  }
+  const prune = (s, now) => {
+    let changed = false;
+    for (const [k, l] of Object.entries(s.leases)) {
+      if (l.expires_at < now - EXPIRED_KEEP_SECONDS) {
+        delete s.leases[k];
+        changed = true;
+      }
+    }
+    return changed;
+  };
+  const api = {
+    local: true,
+    async leaseAcquire(req) {
+      const key = assertMatch(req.key, KEY_RE, "key");
+      const session = assertMatch(req.session, SESSION_RE, "session");
+      const reqScope = assertScope(req.scope);
+      const reqTtl = assertTtl(req.ttlSeconds);
+      if (req.title !== void 0 && req.title !== null && (typeof req.title !== "string" || req.title.length > 300)) {
+        throw bad("title must be a string of at most 300 characters");
+      }
+      if (req.reclaim !== void 0 && typeof req.reclaim !== "boolean") throw bad("reclaim must be a boolean");
+      const me = user();
+      return update(req.collection, (s, now) => {
+        prune(s, now);
+        const prev = s.leases[key];
+        const renewed = prev !== void 0 && isMine(prev, me, session);
+        const scope = reqScope !== void 0 ? effectiveScope(key, reqScope) : renewed ? effectiveScope(key, prev.scope) : effectiveScope(key, []);
+        const ttl = reqTtl ?? (renewed ? prev.ttl_seconds : LEASE_TTL_DEFAULT);
+        const live = Object.values(s.leases).filter((l) => l.expires_at > now && (l.key === key || l.scope.some((x) => scope.includes(x))));
+        const conflicts = live.filter((l) => !isMine(l, me, session) && !(req.reclaim && l.user === me)).map((l) => ({ lease: toLease(req.collection, l, now), overlap: l.key === key ? [`key:${key}`] : l.scope.filter((x) => scope.includes(x)) }));
+        if (conflicts.length) return { result: { granted: false, conflicts }, changed: false };
+        const reclaimed = !renewed && live.some((l) => l.key === key);
+        const takeover = prev !== void 0 && !renewed ? {
+          user: prev.user,
+          session: prev.session,
+          device: prev.device,
+          expired_at: prev.expires_at,
+          acquired_at: prev.acquired_at,
+          ...reclaimed ? { reclaim: true } : {}
+        } : void 0;
+        const lease = {
+          key,
+          user: me,
+          session,
+          device: safeDeviceId(),
+          // As the service's COALESCE: a takeover without a title keeps the old one.
+          title: req.title ?? prev?.title ?? null,
+          scope,
+          ttl_seconds: ttl,
+          acquired_at: renewed ? prev.acquired_at : now,
+          heartbeat_at: now,
+          expires_at: now + ttl,
+          took_over_from: renewed ? prev.took_over_from : takeover ?? null
+        };
+        s.leases[key] = lease;
+        return {
+          result: { granted: true, lease: toLease(req.collection, lease, now), renewed, ...takeover ? { took_over_from: takeover } : {} },
+          changed: true
+        };
+      });
+    },
+    async leaseHeartbeat(collection, session, keys) {
+      assertMatch(session, SESSION_RE, "session");
+      if (keys && collection === void 0) throw bad("keys needs a collection");
+      const me = user();
+      const renewed = [];
+      for (const c of collection !== void 0 ? [collection] : collections()) {
+        renewed.push(...update(c, (s, now) => {
+          const out = [];
+          for (const l of Object.values(s.leases)) {
+            if (!isMine(l, me, session) || keys && !keys.includes(l.key)) continue;
+            l.heartbeat_at = now;
+            l.expires_at = now + l.ttl_seconds;
+            out.push(toLease(c, l, now));
+          }
+          return { result: out, changed: out.length > 0 };
+        }));
+      }
+      const lost = (keys ?? []).filter((k) => !renewed.some((l) => l.key === k));
+      return { renewed, lost };
+    },
+    async leaseRelease(collection, key, session, outcome) {
+      assertMatch(key, KEY_RE, "key");
+      assertMatch(session, SESSION_RE, "session");
+      if (outcome !== void 0) assertMatch(outcome, OUTCOME_RE, "outcome");
+      const me = user();
+      return update(collection, (s, now) => {
+        const l = s.leases[key];
+        if (!l) return { result: { released: false, reason: "not_held" }, changed: false };
+        if (!isMine(l, me, session)) return { result: { released: false, reason: "held_by_other", lease: toLease(collection, l, now) }, changed: false };
+        delete s.leases[key];
+        return { result: { released: true, lease: toLease(collection, l, now) }, changed: true };
+      });
+    },
+    async leaseList(collection, includeExpired = false) {
+      assertMatch(collection, COLLECTION_RE, "collection");
+      const now = clock();
+      const s = readState2(stateFile(dir(), collection));
+      const leases = Object.values(s.leases).filter((l) => includeExpired || l.expires_at > now).sort((a, b) => a.acquired_at - b.acquired_at || a.key.localeCompare(b.key)).map((l) => toLease(collection, l, now));
+      return { leases, now };
+    },
+    async counterNext(collection, name, floor) {
+      return bump2(collection, name, floor, false);
+    },
+    async nextTaskId(floor) {
+      const me = user();
+      const n = bump2(TASK_COUNTER_COLLECTION, assertMatch(me, COUNTER_RE, "username"), floor, true);
+      return `${me}-${n}`;
+    }
+  };
+  return api;
+}
+function safeDeviceId() {
+  try {
+    return getDeviceId();
+  } catch {
+    return null;
+  }
+}
+var LEASE_TTL_MIN, LEASE_TTL_MAX, LEASE_TTL_DEFAULT, MAX_SCOPE, EXPIRED_KEEP_SECONDS, TASK_COUNTER_COLLECTION, KEY_RE, SESSION_RE, COUNTER_RE, OUTCOME_RE, COLLECTION_RE, RESERVED_RE, LocalCoordinationError, bad, isMine;
+var init_local_coordination = __esm({
+  "packages/core/src/sync/local-coordination.ts"() {
+    "use strict";
+    init_config();
+    init_fs_lock();
+    init_device();
+    LEASE_TTL_MIN = 30;
+    LEASE_TTL_MAX = 24 * 3600;
+    LEASE_TTL_DEFAULT = 2 * 3600;
+    MAX_SCOPE = 64;
+    EXPIRED_KEEP_SECONDS = 7 * 24 * 3600;
+    TASK_COUNTER_COLLECTION = "@tasks";
+    KEY_RE = /^[A-Za-z0-9._:@/-]{1,200}$/;
+    SESSION_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+    COUNTER_RE = /^[A-Za-z0-9._:-]{1,64}$/;
+    OUTCOME_RE = /^[A-Za-z0-9._ :-]{0,64}$/;
+    COLLECTION_RE = /^[A-Za-z0-9._-]{1,200}$/;
+    RESERVED_RE = /^@[a-z]+$/;
+    LocalCoordinationError = class extends Error {
+      constructor(code, message) {
+        super(message);
+        this.code = code;
+        this.name = "LocalCoordinationError";
+      }
+      code;
+      status = 400;
+    };
+    bad = (message) => new LocalCoordinationError("invalid_request", message);
+    isMine = (l, user, session) => l.user === user && l.session === session;
+  }
+});
+
+// packages/core/src/tasks/claim-meta.ts
+function claimMetadataFromLease(lease) {
+  return {
+    user: lease.holder.user,
+    session: lease.holder.session,
+    device: lease.holder.device ?? null,
+    acquired_at: lease.acquired_at,
+    heartbeat_at: lease.heartbeat_at,
+    expires_at: lease.expires_at,
+    ttl_seconds: lease.ttl_seconds,
+    shared: true
+  };
+}
+function claimMetadataOf(metadata) {
+  let raw = metadata?.claim;
+  if (typeof raw === "string") {
+    try {
+      raw = JSON.parse(raw);
+    } catch {
+      return void 0;
+    }
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return void 0;
+  if (raw.shared === false) return void 0;
+  const user = typeof raw.user === "string" ? raw.user : "";
+  const session = typeof raw.session === "string" ? raw.session : "";
+  if (!user || !session) return void 0;
+  const acquired = Number(raw.acquired_at);
+  if (!Number.isFinite(acquired)) return void 0;
+  const ttl = Number(raw.ttl_seconds);
+  const expires = Number(raw.expires_at);
+  const heartbeat = Number(raw.heartbeat_at);
+  return {
+    user,
+    session,
+    device: typeof raw.device === "string" ? raw.device : null,
+    acquired_at: acquired,
+    heartbeat_at: Number.isFinite(heartbeat) ? heartbeat : acquired,
+    expires_at: Number.isFinite(expires) ? expires : acquired + (Number.isFinite(ttl) && ttl > 0 ? ttl : 7200),
+    ttl_seconds: Number.isFinite(ttl) && ttl > 0 ? ttl : 7200,
+    shared: true
+  };
+}
+function claimLeaseFromTask(task, nowSeconds = Math.floor(Date.now() / 1e3)) {
+  const claim2 = claimMetadataOf(task.metadata);
+  if (!claim2) return void 0;
+  return {
+    collection: task.collection,
+    key: task.id,
+    holder: { user: claim2.user, session: claim2.session, device: claim2.device },
+    title: null,
+    scope: [`key:${task.id}`],
+    ttl_seconds: claim2.ttl_seconds,
+    acquired_at: claim2.acquired_at,
+    heartbeat_at: claim2.heartbeat_at,
+    expires_at: claim2.expires_at,
+    expired: claim2.expires_at <= nowSeconds,
+    took_over_from: null
+  };
+}
+var init_claim_meta = __esm({
+  "packages/core/src/tasks/claim-meta.ts"() {
+    "use strict";
+  }
+});
+
+// packages/core/src/sync/coordination.ts
+import { readdirSync as readdirSync3, readFileSync as readFileSync8, rmSync as rmSync2 } from "node:fs";
+import { join as join6 } from "node:path";
+function currentSession(explicit, env = process.env) {
+  for (const v of [explicit, env.YAPA_SESSION, env.CLAUDE_CODE_SESSION_ID]) {
+    if (v && SESSION_RE2.test(v)) return v;
+  }
+  return void 0;
+}
+function markerPath(session) {
+  return join6(getConfig().LEASE_STATE_DIR, `${session.replace(/[^A-Za-z0-9._-]/g, "_")}.json`);
+}
+function readMarker(session) {
+  try {
+    return JSON.parse(readFileSync8(markerPath(session), "utf-8"));
+  } catch {
+    return void 0;
+  }
+}
+function writeMarker(m) {
+  try {
+    writeJsonAtomic(markerPath(m.session), m);
+  } catch {
+  }
+}
+function withMarker(session, fn, fallback) {
+  try {
+    return withFileLockSync(lockFileFor(markerPath(session)), fn, { waitMs: 2e3 });
+  } catch {
+    return fallback;
+  }
+}
+function noteLeaseHeld(session, ttlSeconds, now = Math.floor(Date.now() / 1e3), held2) {
+  withMarker(session, () => {
+    const prev = readMarker(session);
+    const keys = new Set(prev?.keys ?? []);
+    if (held2) keys.add(heldKey(held2.collection, held2.key));
+    writeMarker({ session, min_ttl: Math.min(prev?.min_ttl ?? ttlSeconds, ttlSeconds), last_beat: now, ...keys.size ? { keys: [...keys] } : {} });
+  }, void 0);
+}
+function noteLeaseReleased(session, collection, key) {
+  withMarker(session, () => {
+    const prev = readMarker(session);
+    if (!prev?.keys) return;
+    const keys = prev.keys.filter((k) => k !== heldKey(collection, key));
+    writeMarker({ ...prev, keys });
+  }, void 0);
+}
+function noticesPath() {
+  return join6(getConfig().LEASE_STATE_DIR, "notices.state");
+}
+function addClaimNotice(text, now = Math.floor(Date.now() / 1e3)) {
+  try {
+    withFileLockSync(lockFileFor(noticesPath()), () => {
+      let list = [];
+      try {
+        list = JSON.parse(readFileSync8(noticesPath(), "utf-8"));
+      } catch {
+      }
+      if (!Array.isArray(list)) list = [];
+      if (list.some((n) => n.text === text)) return;
+      list.push({ at: now, text });
+      writeJsonAtomic(noticesPath(), list.slice(-20));
+    }, { waitMs: 2e3 });
+  } catch {
+  }
+}
+async function serviceCoordination() {
+  if (!isSyncConfigured()) {
+    throw new CoordinationUnavailableError("not_configured", "leases and counters need the YAPA sync service (sync_enabled + sync_service_url or sync_mcp_url)");
+  }
+  const backend = await getSyncBackend();
+  if (!backend?.coordination) {
+    throw new CoordinationUnavailableError("unsupported", "leases and counters need a sync backend with coordination");
+  }
+  return wrap(backend.coordination);
+}
+function localCoordination() {
+  if (!local) {
+    const dir = getConfig().LOCAL_COORD_DIR;
+    sweepLockDebris(dir);
+    sweepLockDebris(join6(dir, "locks"));
+    sweepLockDebris(getConfig().LEASE_STATE_DIR);
+    local = guardLocal(createLocalCoordination());
+  }
+  return local;
+}
+function coordinatedLocally(collection) {
+  return !isSyncableCollection(collection) || !isSyncConfigured();
+}
+async function requireCoordination() {
+  const pick2 = async (collection) => coordinatedLocally(collection) ? localCoordination() : serviceCoordination();
+  return {
+    leaseAcquire: async (req) => (await pick2(req.collection)).leaseAcquire(req),
+    leaseHeartbeat: async (collection, session, keys) => {
+      if (collection !== void 0) return (await pick2(collection)).leaseHeartbeat(collection, session, keys);
+      const mine = await localCoordination().leaseHeartbeat(void 0, session);
+      if (!isSyncConfigured()) return mine;
+      try {
+        const theirs = await (await serviceCoordination()).leaseHeartbeat(void 0, session);
+        return { renewed: [...mine.renewed, ...theirs.renewed], lost: [] };
+      } catch (e) {
+        if (mine.renewed.length && isCoordinationUnavailable(e)) return { ...mine, unreachable: e.message };
+        throw e;
+      }
+    },
+    leaseRelease: async (collection, key, session, outcome) => (await pick2(collection)).leaseRelease(collection, key, session, outcome),
+    leaseList: async (collection, includeExpired) => (await pick2(collection)).leaseList(collection, includeExpired),
+    counterNext: async (collection, name, floor) => (await pick2(collection)).counterNext(collection, name, floor),
+    nextTaskId: async (floor) => (isSyncConfigured() ? serviceCoordination() : Promise.resolve(localCoordination())).then((c) => c.nextTaskId(floor))
+  };
+}
+function isCoordinationUnavailable(e) {
+  if (e instanceof CoordinationUnavailableError) return true;
+  const err = e;
+  return isCycleFatal(e) || err?.status === 404 && err?.code === "not_found";
+}
+function guardLocal(c) {
+  const guard = (fn) => async (...a) => {
+    try {
+      return await fn(...a);
+    } catch (e) {
+      if (e?.code === "lock_timeout") {
+        throw new CoordinationUnavailableError("unreachable", `this machine's coordination is busy: ${e.message}`);
+      }
+      throw e;
+    }
+  };
+  return {
+    leaseAcquire: guard(c.leaseAcquire),
+    leaseHeartbeat: guard(c.leaseHeartbeat),
+    leaseRelease: guard(c.leaseRelease),
+    leaseList: guard(c.leaseList),
+    counterNext: guard(c.counterNext),
+    nextTaskId: guard(c.nextTaskId)
+  };
+}
+function wrap(c) {
+  const guard = (fn) => async (...a) => {
+    try {
+      return await fn(...a);
+    } catch (e) {
+      if (isCoordinationUnavailable(e)) {
+        throw new CoordinationUnavailableError("unreachable", `YAPA sync service could not coordinate: ${e.message}`);
+      }
+      throw e;
+    }
+  };
+  return {
+    leaseAcquire: guard(c.leaseAcquire),
+    leaseHeartbeat: guard(c.leaseHeartbeat),
+    leaseRelease: guard(c.leaseRelease),
+    leaseList: guard(c.leaseList),
+    counterNext: guard(c.counterNext),
+    nextTaskId: guard(c.nextTaskId)
+  };
+}
+async function moveOwnLeases(from, into, keys, now = Math.floor(Date.now() / 1e3)) {
+  const out = { moved: 0, kept: [] };
+  let coord;
+  let leases;
+  const wanted = new Set(keys);
+  if (!wanted.size) return out;
+  try {
+    coord = await requireCoordination();
+    leases = (await coord.leaseList(from)).leases;
+  } catch {
+    return { ...out, unchecked: true };
+  }
+  const me = getConfig().USERNAME.toLowerCase();
+  for (const l of leases) {
+    if (l.expired || l.holder.user.toLowerCase() !== me || !wanted.has(l.key)) continue;
+    try {
+      const r = await coord.leaseAcquire({
+        collection: into,
+        key: l.key,
+        session: l.holder.session,
+        scope: l.scope,
+        ttlSeconds: Math.max(LEASE_TTL_MIN, l.expires_at - now),
+        ...l.title ? { title: l.title } : {}
+      });
+      if (!r.granted) {
+        out.kept.push(l.key);
+        continue;
+      }
+      await coord.leaseRelease(from, l.key, l.holder.session).catch(() => void 0);
+      noteLeaseReleased(l.holder.session, from, l.key);
+      noteLeaseHeld(l.holder.session, r.lease.ttl_seconds, now, { collection: into, key: l.key });
+      out.moved++;
+    } catch {
+      out.kept.push(l.key);
+    }
+  }
+  return out;
+}
+var SESSION_RE2, heldKey, CoordinationUnavailableError, local;
+var init_coordination = __esm({
+  "packages/core/src/sync/coordination.ts"() {
+    "use strict";
+    init_config();
+    init_fs_lock();
+    init_store();
+    init_backend();
+    init_local_coordination();
+    init_syncable();
+    init_claim_meta();
+    SESSION_RE2 = /^[A-Za-z0-9._:-]{1,128}$/;
+    heldKey = (collection, key) => `${collection}\0${key}`;
+    CoordinationUnavailableError = class extends Error {
+      constructor(reason, message) {
+        super(message);
+        this.reason = reason;
+        this.name = "CoordinationUnavailableError";
+      }
+      reason;
+      code = "coordination_unavailable";
+    };
+  }
+});
+
+// packages/core/src/sync/postgres-coordination.ts
+import { randomUUID as randomUUID2 } from "node:crypto";
+function assertMatch2(value, re, what) {
+  if (typeof value !== "string" || !re.test(value)) throw bad2(`${what} must match ${re.source}`);
+  return value;
+}
+function assertCollection(value) {
+  return assertMatch2(value, COLLECTION_RE2, "collection");
+}
+function assertKey(value, what = "key") {
+  return assertMatch2(value, KEY_RE2, what);
+}
+function assertSession(value) {
+  return assertMatch2(value, SESSION_RE3, "session");
+}
+function assertScope2(value) {
+  if (value === void 0) return void 0;
+  if (!Array.isArray(value) || value.length > MAX_SCOPE) throw bad2(`scope must be an array of at most ${MAX_SCOPE} strings`);
+  return [...new Set(value.map((v) => assertKey(v, "scope entries")))].sort();
+}
+function assertTtl2(value) {
+  if (value === void 0) return void 0;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < LEASE_TTL_MIN || value > LEASE_TTL_MAX) {
+    throw bad2(`ttl_seconds must be an integer from ${LEASE_TTL_MIN} to ${LEASE_TTL_MAX}`);
+  }
+  return value;
+}
+function assertFloor2(value) {
+  if (value === void 0 || value === null) return 0;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) throw bad2("floor must be a non-negative integer");
+  return value;
+}
+function assertCounterName(value) {
+  return assertMatch2(value, COUNTER_RE2, "name");
+}
+function assertOutcome(value) {
+  if (value === void 0) return "done";
+  return assertMatch2(value, OUTCOME_RE2, "outcome");
+}
+function assertReclaim(value) {
+  if (value === void 0) return false;
+  if (typeof value !== "boolean") throw bad2("reclaim must be a boolean");
+  return value;
+}
+function assertTitle(value) {
+  if (value === void 0 || value === null) return null;
+  if (typeof value !== "string" || value.length > 300) throw bad2("title must be a string of at most 300 characters");
+  return value;
+}
+function toLease2(row) {
+  return {
+    collection: row.collection,
+    key: row.key,
+    holder: { user: row.holder_user, session: row.holder_session, device: row.holder_device ?? null },
+    title: row.title ?? null,
+    scope: row.scope ?? [],
+    ttl_seconds: Number(row.ttl_seconds),
+    acquired_at: Number(row.acquired_at),
+    heartbeat_at: Number(row.heartbeat_at),
+    expires_at: Number(row.expires_at),
+    expired: Boolean(row.expired),
+    took_over_from: row.took_over_from ?? null
+  };
+}
+function ensureCoordinationSchema() {
+  if (!schemaReady) {
+    schemaReady = (async () => {
+      const pool2 = getPool();
+      const existing = await pool2.query(
+        `SELECT to_regclass('public.leases') IS NOT NULL AS leases,
+                to_regclass('public.lease_log') IS NOT NULL AS lease_log,
+                to_regclass('public.counters') IS NOT NULL AS counters`
+      );
+      const row = existing.rows[0] ?? {};
+      if (row.leases && row.lease_log && row.counters) return;
+      await pool2.query(COORDINATION_SCHEMA);
+    })().catch((error62) => {
+      schemaReady = void 0;
+      throw error62;
+    });
+  }
+  return schemaReady;
+}
+function unavailable(error62) {
+  if (error62 instanceof CoordinationUnavailableError || error62 instanceof LocalCoordinationError) return error62;
+  const message = error62 instanceof Error ? error62.message : String(error62);
+  return new CoordinationUnavailableError("unreachable", `direct Postgres coordination failed: ${message}`);
+}
+async function run(work) {
+  try {
+    await ensureCoordinationSchema();
+    return await work();
+  } catch (error62) {
+    throw unavailable(error62);
+  }
+}
+async function transaction(work) {
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN");
+    const result = await work(client);
+    await client.query("COMMIT");
+    return result;
+  } catch (error62) {
+    try {
+      await client.query("ROLLBACK");
+    } catch {
+    }
+    throw error62;
+  } finally {
+    client.release();
+  }
+}
+async function lockCollection(client, collection) {
+  await client.query("SELECT pg_advisory_xact_lock(hashtextextended('yapa-lease:' || $1, 0))", [collection]);
+}
+async function logLease(client, me, collection, key, action, session, detail) {
+  await client.query(
+    `INSERT INTO lease_log (collection, key, action, actor, device, session, request_id, detail)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)`,
+    [collection, key, action, me, getDeviceId(), session, randomUUID2(), detail ? JSON.stringify(detail) : null]
+  );
+}
+async function bump(client, collection, name, floor, me) {
+  const result = await client.query(
+    `INSERT INTO counters (collection, name, value, updated_by) VALUES ($1, $2, $3::bigint + 1, $4)
+     ON CONFLICT (collection, name) DO UPDATE
+       SET value = GREATEST(counters.value, $3::bigint) + 1, updated_at = clock_timestamp(), updated_by = $4
+     RETURNING value::text`,
+    [collection, name, floor, me]
+  );
+  return Number(result.rows[0].value);
+}
+async function maxTaskNumber(client, user) {
+  const result = await client.query(
+    `SELECT COALESCE(MAX(substring(id from char_length($1) + 2)::bigint), 0) AS n
+       FROM documents
+      WHERE left(id, char_length($1) + 1) = $1 || '-'
+        AND substring(id from char_length($1) + 2) ~ '^[0-9]+$'
+        AND collection <> 'global'
+        AND collection NOT LIKE 'private-%'
+        AND collection NOT LIKE 'local-%'`,
+    [user]
+  );
+  return Number(result.rows[0]?.n ?? 0);
+}
+function createPostgresCoordination() {
+  return {
+    async leaseAcquire(req) {
+      assertCollection(req.collection);
+      const key = assertKey(req.key);
+      const session = assertSession(req.session);
+      const requestedScope = assertScope2(req.scope);
+      const requestedTtl = assertTtl2(req.ttlSeconds);
+      const title = assertTitle(req.title);
+      const reclaim = assertReclaim(req.reclaim);
+      const me = getConfig().USERNAME;
+      const device = getDeviceId();
+      return run(() => transaction(async (client) => {
+        await lockCollection(client, req.collection);
+        await client.query(
+          `DELETE FROM leases WHERE collection = $1 AND expires_at < clock_timestamp() - make_interval(secs => $2)`,
+          [req.collection, EXPIRED_KEEP_SECONDS]
+        );
+        const prevRow = (await client.query(
+          `SELECT ${LEASE_COLS} FROM leases WHERE collection = $1 AND key = $2 FOR UPDATE`,
+          [req.collection, key]
+        )).rows[0];
+        const prev = prevRow ? toLease2(prevRow) : void 0;
+        const renewed = prev !== void 0 && isMine2(prev, me, session);
+        const scope = requestedScope !== void 0 ? effectiveScope(key, requestedScope) : renewed ? effectiveScope(key, prev.scope) : effectiveScope(key, []);
+        const ttlSeconds = requestedTtl ?? (renewed ? prev.ttl_seconds : LEASE_TTL_DEFAULT);
+        const live = (await client.query(
+          `SELECT ${LEASE_COLS} FROM leases
+            WHERE collection = $1 AND expires_at > clock_timestamp() AND (key = $2 OR scope && $3::text[])`,
+          [req.collection, key, scope]
+        )).rows.map(toLease2);
+        const conflicts = live.filter((lease2) => !isMine2(lease2, me, session) && !(reclaim && lease2.holder.user === me)).map((lease2) => ({
+          lease: lease2,
+          overlap: lease2.key === key ? [`key:${key}`] : lease2.scope.filter((entry) => scope.includes(entry))
+        }));
+        if (conflicts.length) {
+          await logLease(client, me, req.collection, key, "refused", session, {
+            conflicts: conflicts.map((x) => ({ key: x.lease.key, holder: x.lease.holder, overlap: x.overlap })),
+            ...reclaim ? { reclaim: true } : {}
+          });
+          return { granted: false, conflicts };
+        }
+        const reclaimed = !renewed && live.some((lease2) => lease2.key === key);
+        const takeover = prev !== void 0 && !renewed ? {
+          user: prev.holder.user,
+          session: prev.holder.session,
+          device: prev.holder.device,
+          expired_at: prev.expires_at,
+          acquired_at: prev.acquired_at,
+          ...reclaimed ? { reclaim: true } : {}
+        } : void 0;
+        const result = await client.query(
+          `INSERT INTO leases (collection, key, holder_user, holder_device, holder_session, title, scope, ttl_seconds,
+                               acquired_at, heartbeat_at, expires_at, took_over_from)
+           VALUES ($1, $2, $3, $4, $5, $6, $7::text[], $8::int, clock_timestamp(), clock_timestamp(),
+                   clock_timestamp() + make_interval(secs => $8::int), $9::jsonb)
+           ON CONFLICT (collection, key) DO UPDATE SET
+             holder_user = EXCLUDED.holder_user, holder_device = EXCLUDED.holder_device,
+             holder_session = EXCLUDED.holder_session, title = COALESCE(EXCLUDED.title, leases.title),
+             scope = EXCLUDED.scope, ttl_seconds = EXCLUDED.ttl_seconds,
+             acquired_at = CASE WHEN $10::boolean THEN leases.acquired_at ELSE EXCLUDED.acquired_at END,
+             heartbeat_at = EXCLUDED.heartbeat_at, expires_at = EXCLUDED.expires_at,
+             took_over_from = CASE WHEN $10::boolean THEN leases.took_over_from ELSE EXCLUDED.took_over_from END
+           RETURNING ${LEASE_COLS}`,
+          [
+            req.collection,
+            key,
+            me,
+            device,
+            session,
+            title,
+            scope,
+            ttlSeconds,
+            takeover ? JSON.stringify(takeover) : null,
+            renewed
+          ]
+        );
+        const lease = toLease2(result.rows[0]);
+        await logLease(
+          client,
+          me,
+          req.collection,
+          key,
+          renewed ? "reacquire" : takeover ? "takeover" : "acquire",
+          session,
+          { scope, ttl_seconds: ttlSeconds, ...takeover ? { took_over_from: takeover } : {}, ...reclaimed ? { reclaim: true } : {} }
+        );
+        return { granted: true, lease, renewed, ...takeover ? { took_over_from: takeover } : {} };
+      }));
+    },
+    async leaseHeartbeat(collection, session, keys) {
+      const sessionId2 = assertSession(session);
+      if (keys && collection === void 0) throw bad2("keys needs a collection");
+      if (collection !== void 0) assertCollection(collection);
+      const keyList = keys === void 0 ? void 0 : assertScope2(keys);
+      const me = getConfig().USERNAME;
+      return run(() => transaction(async (client) => {
+        const values = [me, sessionId2];
+        let where = "holder_user = $1 AND holder_session = $2";
+        if (collection !== void 0) {
+          values.push(collection);
+          where += ` AND collection = $${values.length}`;
+        }
+        if (keyList) {
+          values.push(keyList);
+          where += ` AND key = ANY($${values.length}::text[])`;
+        }
+        const result = await client.query(
+          `UPDATE leases SET heartbeat_at = clock_timestamp(), expires_at = clock_timestamp() + make_interval(secs => ttl_seconds)
+            WHERE ${where}
+            RETURNING ${LEASE_COLS}`,
+          values
+        );
+        const renewed = result.rows.map(toLease2);
+        const lost = (keyList ?? []).filter((key) => !renewed.some((lease) => lease.key === key));
+        return { renewed, lost };
+      }));
+    },
+    async leaseRelease(collection, key, session, outcome) {
+      assertCollection(collection);
+      const leaseKey = assertKey(key);
+      const sessionId2 = assertSession(session);
+      const releaseOutcome = assertOutcome(outcome);
+      const me = getConfig().USERNAME;
+      return run(() => transaction(async (client) => {
+        await lockCollection(client, collection);
+        const row = (await client.query(
+          `SELECT ${LEASE_COLS} FROM leases WHERE collection = $1 AND key = $2 FOR UPDATE`,
+          [collection, leaseKey]
+        )).rows[0];
+        if (!row) return { released: false, reason: "not_held" };
+        const lease = toLease2(row);
+        if (!isMine2(lease, me, sessionId2)) {
+          return { released: false, reason: "held_by_other", lease };
+        }
+        await client.query("DELETE FROM leases WHERE collection = $1 AND key = $2", [collection, leaseKey]);
+        await logLease(client, me, collection, leaseKey, "release", sessionId2, {
+          outcome: releaseOutcome,
+          held_seconds: Math.max(0, Math.floor(Date.now() / 1e3) - lease.acquired_at)
+        });
+        return { released: true, lease };
+      }));
+    },
+    async leaseList(collection, includeExpired = false) {
+      assertCollection(collection);
+      return run(() => transaction(async (client) => {
+        const result = await client.query(
+          `SELECT ${LEASE_COLS} FROM leases WHERE collection = $1
+           ${includeExpired ? "" : "AND expires_at > clock_timestamp()"}
+           ORDER BY acquired_at, key`,
+          [collection]
+        );
+        const now = await client.query(
+          `SELECT floor(extract(epoch from clock_timestamp()))::bigint AS now`
+        );
+        return {
+          leases: result.rows.map(toLease2),
+          now: Number(now.rows[0]?.now ?? Math.floor(Date.now() / 1e3))
+        };
+      }));
+    },
+    async counterNext(collection, name, floor) {
+      assertCollection(collection);
+      const counter = assertCounterName(name);
+      const lowerFloor = assertFloor2(floor);
+      const me = getConfig().USERNAME;
+      return run(() => transaction((client) => bump(client, collection, counter, lowerFloor, me)));
+    },
+    async nextTaskId(floor) {
+      const lowerFloor = assertFloor2(floor);
+      const me = getConfig().USERNAME;
+      return run(() => transaction(async (client) => {
+        const serverMax = await maxTaskNumber(client, me);
+        const number4 = await bump(client, TASK_COUNTER_COLLECTION, me, Math.max(lowerFloor, serverMax), me);
+        return `${me}-${number4}`;
+      }));
+    }
+  };
+}
+var COLLECTION_RE2, KEY_RE2, SESSION_RE3, COUNTER_RE2, OUTCOME_RE2, COORDINATION_SCHEMA, LEASE_COLS, bad2, isMine2, schemaReady;
+var init_postgres_coordination = __esm({
+  "packages/core/src/sync/postgres-coordination.ts"() {
+    "use strict";
+    init_config();
+    init_device();
+    init_postgres();
+    init_coordination();
+    init_local_coordination();
+    COLLECTION_RE2 = /^[A-Za-z0-9._-]{1,200}$/;
+    KEY_RE2 = /^[A-Za-z0-9._:@/-]{1,200}$/;
+    SESSION_RE3 = /^[A-Za-z0-9._:-]{1,128}$/;
+    COUNTER_RE2 = /^[A-Za-z0-9._:-]{1,64}$/;
+    OUTCOME_RE2 = /^[A-Za-z0-9._ :-]{0,64}$/;
+    COORDINATION_SCHEMA = `
+CREATE TABLE IF NOT EXISTS leases (
+  collection      TEXT NOT NULL,
+  key             TEXT NOT NULL,
+  holder_user     TEXT NOT NULL,
+  holder_device   TEXT,
+  holder_session  TEXT NOT NULL,
+  title           TEXT,
+  scope           TEXT[] NOT NULL,
+  ttl_seconds     INTEGER NOT NULL CHECK (ttl_seconds > 0),
+  acquired_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+  heartbeat_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+  expires_at      TIMESTAMPTZ NOT NULL,
+  took_over_from  JSONB,
+  PRIMARY KEY (collection, key)
+);
+CREATE INDEX IF NOT EXISTS idx_leases_scope ON leases USING gin (scope);
+CREATE INDEX IF NOT EXISTS idx_leases_holder ON leases (collection, holder_user, holder_session);
+
+CREATE TABLE IF NOT EXISTS lease_log (
+  seq             BIGSERIAL PRIMARY KEY,
+  at              TIMESTAMPTZ NOT NULL DEFAULT now(),
+  collection      TEXT NOT NULL,
+  key             TEXT NOT NULL,
+  action          TEXT NOT NULL,
+  actor           TEXT NOT NULL,
+  device          TEXT,
+  session         TEXT NOT NULL,
+  request_id      TEXT NOT NULL,
+  detail          JSONB
+);
+CREATE INDEX IF NOT EXISTS idx_lease_log_key ON lease_log (collection, key, seq);
+
+CREATE TABLE IF NOT EXISTS counters (
+  collection  TEXT NOT NULL,
+  name        TEXT NOT NULL,
+  value       BIGINT NOT NULL CHECK (value >= 0),
+  updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_by  TEXT NOT NULL,
+  PRIMARY KEY (collection, name)
+);
+`;
+    LEASE_COLS = `collection, key, holder_user, holder_device, holder_session, title, scope, ttl_seconds,
+  floor(extract(epoch from acquired_at))::bigint AS acquired_at,
+  floor(extract(epoch from heartbeat_at))::bigint AS heartbeat_at,
+  floor(extract(epoch from expires_at))::bigint AS expires_at,
+  (expires_at <= clock_timestamp()) AS expired, took_over_from`;
+    bad2 = (message) => new LocalCoordinationError("invalid_request", message);
+    isMine2 = (lease, me, session) => lease.holder.user === me && lease.holder.session === session;
+  }
+});
+
 // packages/core/src/sync/postgres-backend.ts
 var postgres_backend_exports = {};
 __export(postgres_backend_exports, {
@@ -9556,6 +10526,7 @@ var init_postgres_backend = __esm({
     init_device();
     init_postgres();
     init_schema();
+    init_postgres_coordination();
     TLS_LABEL = {
       "verify-ca": "encrypted, server verified",
       unverified: "encrypted, server NOT verified (set sync_ca_cert)",
@@ -9564,6 +10535,7 @@ var init_postgres_backend = __esm({
     PostgresBackend = class {
       kind = "postgres";
       capabilities = { deletionsFeed: false };
+      coordination = createPostgresCoordination();
       get target() {
         return getConfig().SYNC_DATABASE_URL.replace(/:[^:@/]*@/, ":***@");
       }
@@ -9635,6 +10607,10 @@ var init_postgres_backend = __esm({
       async prepare() {
         const h = await checkRemoteHealth();
         if (!h.ok) await migrateSchema();
+        await ensureCoordinationSchema().catch((error62) => {
+          process.stderr.write(`[yapa-sync] coordination tables unavailable: ${error62 instanceof Error ? error62.message : String(error62)}
+`);
+        });
       }
       maintain() {
         return ensureVectorIndex();
@@ -9680,10 +10656,10 @@ __export(http_backend_exports, {
   redactTokens: () => redactTokens,
   runCommand: () => runCommand
 });
-import { readFileSync as readFileSync7, writeFileSync as writeFileSync4, mkdirSync as mkdirSync6, rmSync as rmSync2, renameSync as renameSync3 } from "node:fs";
+import { readFileSync as readFileSync9, writeFileSync as writeFileSync4, mkdirSync as mkdirSync6, rmSync as rmSync3, renameSync as renameSync3 } from "node:fs";
 import { dirname as dirname4 } from "node:path";
 import { exec, execFile } from "node:child_process";
-import { randomUUID as randomUUID2 } from "node:crypto";
+import { randomUUID as randomUUID3 } from "node:crypto";
 function decodeJwtPayload(token) {
   const parts = token.split(".");
   if (parts.length < 2) return void 0;
@@ -9853,7 +10829,7 @@ var init_http_backend = __esm({
       invalidate() {
         this.token = void 0;
         this.validUntil = 0;
-        if (this.cachePath) rmSync2(this.cachePath, { force: true });
+        if (this.cachePath) rmSync3(this.cachePath, { force: true });
       }
       validity(token, now) {
         const exp = Number(decodeJwtPayload(token)?.exp);
@@ -9865,7 +10841,7 @@ var init_http_backend = __esm({
       loadCached() {
         if (!this.cachePath) return false;
         try {
-          const [first = "", stored] = readFileSync7(this.cachePath, "utf-8").split("\n");
+          const [first = "", stored] = readFileSync9(this.cachePath, "utf-8").split("\n");
           const token = first.trim();
           if (!token) return false;
           const jwt2 = Number.isFinite(Number(decodeJwtPayload(token)?.exp));
@@ -9989,7 +10965,7 @@ ${this.validUntil}` : token, { mode: 384 });
         throw err;
       }
       async request(method, path2, opts = {}) {
-        const idemKey = opts.idempotent ? randomUUID2() : void 0;
+        const idemKey = opts.idempotent ? randomUUID3() : void 0;
         for (let attempt2 = 0; ; attempt2++) {
           let token;
           try {
@@ -10255,11 +11231,11 @@ __export(mcp_transport_exports, {
   pickSyncTool: () => pickSyncTool,
   readSse: () => readSse
 });
-import { join as join5, dirname as dirname5 } from "node:path";
-import { randomUUID as randomUUID3 } from "node:crypto";
+import { join as join7, dirname as dirname5 } from "node:path";
+import { randomUUID as randomUUID4 } from "node:crypto";
 function mcpTokenProvider(config2) {
   const cmd = config2.SYNC_MCP_TOKEN_CMD.trim();
-  const cache3 = config2.SYNC_ID_TOKEN_CACHE ? join5(dirname5(config2.SYNC_ID_TOKEN_CACHE), "mcp-token") : "";
+  const cache3 = config2.SYNC_ID_TOKEN_CACHE ? join7(dirname5(config2.SYNC_ID_TOKEN_CACHE), "mcp-token") : "";
   const fix = "Sign in to the MCP gateway again (or fix YAPA_SYNC_MCP_TOKEN_CMD).";
   return new IdTokenProvider(async () => {
     if (!cmd) throw new Error("sync over MCP needs a token command: set YAPA_SYNC_MCP_TOKEN_CMD (plugin option sync_mcp_token_cmd) to a command that prints your bearer token for the MCP gateway.");
@@ -10401,7 +11377,7 @@ var init_mcp_transport = __esm({
           ...req.body === void 0 ? {} : { body: req.body },
           device: req.device,
           ...req.idempotencyKey ? { idempotency_key: req.idempotencyKey } : {},
-          request_id: randomUUID3()
+          request_id: randomUUID4()
         };
         for (let attempt2 = 0; ; attempt2++) {
           const reused = this.session?.token === req.token;
@@ -10912,463 +11888,6 @@ var init_deletes = __esm({
   }
 });
 
-// packages/core/src/sync/local-coordination.ts
-import { readdirSync as readdirSync2, readFileSync as readFileSync8 } from "node:fs";
-import { join as join6 } from "node:path";
-function assertMatch(v, re, what) {
-  if (typeof v !== "string" || !re.test(v)) throw bad(`${what} must match ${re.source}`);
-  return v;
-}
-function assertScope(v) {
-  if (v === void 0) return void 0;
-  if (!Array.isArray(v) || v.length > MAX_SCOPE) throw bad(`scope must be an array of at most ${MAX_SCOPE} strings`);
-  return [...new Set(v.map((s) => assertMatch(s, KEY_RE, "scope entries")))].sort();
-}
-function assertTtl(v) {
-  if (v === void 0) return void 0;
-  if (typeof v !== "number" || !Number.isInteger(v) || v < LEASE_TTL_MIN || v > LEASE_TTL_MAX) {
-    throw bad(`ttl_seconds must be an integer from ${LEASE_TTL_MIN} to ${LEASE_TTL_MAX}`);
-  }
-  return v;
-}
-function assertFloor(v) {
-  if (v === void 0 || v === null) return 0;
-  if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 0) throw bad("floor must be a non-negative integer");
-  return v;
-}
-function effectiveScope(key, scope) {
-  return [.../* @__PURE__ */ new Set([`key:${key}`, ...scope])].sort();
-}
-function localCoordinationDir() {
-  return getConfig().LOCAL_COORD_DIR;
-}
-function stateFile(dir, collection) {
-  return join6(dir, `${encodeURIComponent(collection)}.json`);
-}
-function readState2(file2) {
-  try {
-    const s = JSON.parse(readFileSync8(file2, "utf-8"));
-    return { leases: s?.leases ?? {}, counters: s?.counters ?? {} };
-  } catch (e) {
-    if (e.code === "ENOENT") return { leases: {}, counters: {} };
-    throw new Error(`local coordination state ${file2} is unreadable (${e.message}). It holds only this collection's leases and counters on this machine: move it aside (mv "${file2}" "${file2}.bad") to start fresh. Live claims are then forgotten, and counters restart above the floor callers pass.`);
-  }
-}
-function toLease(collection, l, now) {
-  return {
-    collection,
-    key: l.key,
-    holder: { user: l.user, session: l.session, device: l.device },
-    title: l.title,
-    scope: l.scope,
-    ttl_seconds: l.ttl_seconds,
-    acquired_at: l.acquired_at,
-    heartbeat_at: l.heartbeat_at,
-    expires_at: l.expires_at,
-    expired: l.expires_at <= now,
-    took_over_from: l.took_over_from
-  };
-}
-function createLocalCoordination(opts = {}) {
-  const dir = () => opts.dir ?? localCoordinationDir();
-  const user = () => opts.user ?? getConfig().USERNAME;
-  const clock = () => opts.now ? opts.now() : Math.floor(Date.now() / 1e3);
-  function update(collection, fn, reserved = false) {
-    if (!(reserved && RESERVED_RE.test(collection))) assertMatch(collection, COLLECTION_RE, "collection");
-    const file2 = stateFile(dir(), collection);
-    return withFileLockSync(lockFileFor(file2), () => {
-      const s = readState2(file2);
-      const { result, changed } = fn(s, clock());
-      if (changed) writeJsonAtomic(file2, s);
-      return result;
-    });
-  }
-  function collections() {
-    try {
-      return readdirSync2(dir()).filter((f) => f.endsWith(".json")).map((f) => decodeURIComponent(f.slice(0, -5)));
-    } catch {
-      return [];
-    }
-  }
-  function bump(collection, name, floor, reserved) {
-    assertMatch(name, COUNTER_RE, "name");
-    const f = assertFloor(floor);
-    return update(collection, (s) => {
-      const value = Math.max(s.counters[name] ?? 0, f) + 1;
-      s.counters[name] = value;
-      return { result: value, changed: true };
-    }, reserved);
-  }
-  const prune = (s, now) => {
-    let changed = false;
-    for (const [k, l] of Object.entries(s.leases)) {
-      if (l.expires_at < now - EXPIRED_KEEP_SECONDS) {
-        delete s.leases[k];
-        changed = true;
-      }
-    }
-    return changed;
-  };
-  const api = {
-    local: true,
-    async leaseAcquire(req) {
-      const key = assertMatch(req.key, KEY_RE, "key");
-      const session = assertMatch(req.session, SESSION_RE, "session");
-      const reqScope = assertScope(req.scope);
-      const reqTtl = assertTtl(req.ttlSeconds);
-      if (req.title !== void 0 && req.title !== null && (typeof req.title !== "string" || req.title.length > 300)) {
-        throw bad("title must be a string of at most 300 characters");
-      }
-      if (req.reclaim !== void 0 && typeof req.reclaim !== "boolean") throw bad("reclaim must be a boolean");
-      const me = user();
-      return update(req.collection, (s, now) => {
-        prune(s, now);
-        const prev = s.leases[key];
-        const renewed = prev !== void 0 && isMine(prev, me, session);
-        const scope = reqScope !== void 0 ? effectiveScope(key, reqScope) : renewed ? effectiveScope(key, prev.scope) : effectiveScope(key, []);
-        const ttl = reqTtl ?? (renewed ? prev.ttl_seconds : LEASE_TTL_DEFAULT);
-        const live = Object.values(s.leases).filter((l) => l.expires_at > now && (l.key === key || l.scope.some((x) => scope.includes(x))));
-        const conflicts = live.filter((l) => !isMine(l, me, session) && !(req.reclaim && l.user === me)).map((l) => ({ lease: toLease(req.collection, l, now), overlap: l.key === key ? [`key:${key}`] : l.scope.filter((x) => scope.includes(x)) }));
-        if (conflicts.length) return { result: { granted: false, conflicts }, changed: false };
-        const reclaimed = !renewed && live.some((l) => l.key === key);
-        const takeover = prev !== void 0 && !renewed ? {
-          user: prev.user,
-          session: prev.session,
-          device: prev.device,
-          expired_at: prev.expires_at,
-          acquired_at: prev.acquired_at,
-          ...reclaimed ? { reclaim: true } : {}
-        } : void 0;
-        const lease = {
-          key,
-          user: me,
-          session,
-          device: safeDeviceId(),
-          // As the service's COALESCE: a takeover without a title keeps the old one.
-          title: req.title ?? prev?.title ?? null,
-          scope,
-          ttl_seconds: ttl,
-          acquired_at: renewed ? prev.acquired_at : now,
-          heartbeat_at: now,
-          expires_at: now + ttl,
-          took_over_from: renewed ? prev.took_over_from : takeover ?? null
-        };
-        s.leases[key] = lease;
-        return {
-          result: { granted: true, lease: toLease(req.collection, lease, now), renewed, ...takeover ? { took_over_from: takeover } : {} },
-          changed: true
-        };
-      });
-    },
-    async leaseHeartbeat(collection, session, keys) {
-      assertMatch(session, SESSION_RE, "session");
-      if (keys && collection === void 0) throw bad("keys needs a collection");
-      const me = user();
-      const renewed = [];
-      for (const c of collection !== void 0 ? [collection] : collections()) {
-        renewed.push(...update(c, (s, now) => {
-          const out = [];
-          for (const l of Object.values(s.leases)) {
-            if (!isMine(l, me, session) || keys && !keys.includes(l.key)) continue;
-            l.heartbeat_at = now;
-            l.expires_at = now + l.ttl_seconds;
-            out.push(toLease(c, l, now));
-          }
-          return { result: out, changed: out.length > 0 };
-        }));
-      }
-      const lost = (keys ?? []).filter((k) => !renewed.some((l) => l.key === k));
-      return { renewed, lost };
-    },
-    async leaseRelease(collection, key, session, outcome) {
-      assertMatch(key, KEY_RE, "key");
-      assertMatch(session, SESSION_RE, "session");
-      if (outcome !== void 0) assertMatch(outcome, OUTCOME_RE, "outcome");
-      const me = user();
-      return update(collection, (s, now) => {
-        const l = s.leases[key];
-        if (!l) return { result: { released: false, reason: "not_held" }, changed: false };
-        if (!isMine(l, me, session)) return { result: { released: false, reason: "held_by_other", lease: toLease(collection, l, now) }, changed: false };
-        delete s.leases[key];
-        return { result: { released: true, lease: toLease(collection, l, now) }, changed: true };
-      });
-    },
-    async leaseList(collection, includeExpired = false) {
-      assertMatch(collection, COLLECTION_RE, "collection");
-      const now = clock();
-      const s = readState2(stateFile(dir(), collection));
-      const leases = Object.values(s.leases).filter((l) => includeExpired || l.expires_at > now).sort((a, b) => a.acquired_at - b.acquired_at || a.key.localeCompare(b.key)).map((l) => toLease(collection, l, now));
-      return { leases, now };
-    },
-    async counterNext(collection, name, floor) {
-      return bump(collection, name, floor, false);
-    },
-    async nextTaskId(floor) {
-      const me = user();
-      const n = bump(TASK_COUNTER_COLLECTION, assertMatch(me, COUNTER_RE, "username"), floor, true);
-      return `${me}-${n}`;
-    }
-  };
-  return api;
-}
-function safeDeviceId() {
-  try {
-    return getDeviceId();
-  } catch {
-    return null;
-  }
-}
-var LEASE_TTL_MIN, LEASE_TTL_MAX, LEASE_TTL_DEFAULT, MAX_SCOPE, EXPIRED_KEEP_SECONDS, TASK_COUNTER_COLLECTION, KEY_RE, SESSION_RE, COUNTER_RE, OUTCOME_RE, COLLECTION_RE, RESERVED_RE, LocalCoordinationError, bad, isMine;
-var init_local_coordination = __esm({
-  "packages/core/src/sync/local-coordination.ts"() {
-    "use strict";
-    init_config();
-    init_fs_lock();
-    init_device();
-    LEASE_TTL_MIN = 30;
-    LEASE_TTL_MAX = 24 * 3600;
-    LEASE_TTL_DEFAULT = 2 * 3600;
-    MAX_SCOPE = 64;
-    EXPIRED_KEEP_SECONDS = 7 * 24 * 3600;
-    TASK_COUNTER_COLLECTION = "@tasks";
-    KEY_RE = /^[A-Za-z0-9._:@/-]{1,200}$/;
-    SESSION_RE = /^[A-Za-z0-9._:-]{1,128}$/;
-    COUNTER_RE = /^[A-Za-z0-9._:-]{1,64}$/;
-    OUTCOME_RE = /^[A-Za-z0-9._ :-]{0,64}$/;
-    COLLECTION_RE = /^[A-Za-z0-9._-]{1,200}$/;
-    RESERVED_RE = /^@[a-z]+$/;
-    LocalCoordinationError = class extends Error {
-      constructor(code, message) {
-        super(message);
-        this.code = code;
-        this.name = "LocalCoordinationError";
-      }
-      code;
-      status = 400;
-    };
-    bad = (message) => new LocalCoordinationError("invalid_request", message);
-    isMine = (l, user, session) => l.user === user && l.session === session;
-  }
-});
-
-// packages/core/src/sync/coordination.ts
-import { readdirSync as readdirSync3, readFileSync as readFileSync9, rmSync as rmSync3 } from "node:fs";
-import { join as join7 } from "node:path";
-function currentSession(explicit, env = process.env) {
-  for (const v of [explicit, env.YAPA_SESSION, env.CLAUDE_CODE_SESSION_ID]) {
-    if (v && SESSION_RE2.test(v)) return v;
-  }
-  return void 0;
-}
-function markerPath(session) {
-  return join7(getConfig().LEASE_STATE_DIR, `${session.replace(/[^A-Za-z0-9._-]/g, "_")}.json`);
-}
-function readMarker(session) {
-  try {
-    return JSON.parse(readFileSync9(markerPath(session), "utf-8"));
-  } catch {
-    return void 0;
-  }
-}
-function writeMarker(m) {
-  try {
-    writeJsonAtomic(markerPath(m.session), m);
-  } catch {
-  }
-}
-function withMarker(session, fn, fallback) {
-  try {
-    return withFileLockSync(lockFileFor(markerPath(session)), fn, { waitMs: 2e3 });
-  } catch {
-    return fallback;
-  }
-}
-function noteLeaseHeld(session, ttlSeconds, now = Math.floor(Date.now() / 1e3), held2) {
-  withMarker(session, () => {
-    const prev = readMarker(session);
-    const keys = new Set(prev?.keys ?? []);
-    if (held2) keys.add(heldKey(held2.collection, held2.key));
-    writeMarker({ session, min_ttl: Math.min(prev?.min_ttl ?? ttlSeconds, ttlSeconds), last_beat: now, ...keys.size ? { keys: [...keys] } : {} });
-  }, void 0);
-}
-function noteLeaseReleased(session, collection, key) {
-  withMarker(session, () => {
-    const prev = readMarker(session);
-    if (!prev?.keys) return;
-    const keys = prev.keys.filter((k) => k !== heldKey(collection, key));
-    writeMarker({ ...prev, keys });
-  }, void 0);
-}
-function noticesPath() {
-  return join7(getConfig().LEASE_STATE_DIR, "notices.state");
-}
-function addClaimNotice(text, now = Math.floor(Date.now() / 1e3)) {
-  try {
-    withFileLockSync(lockFileFor(noticesPath()), () => {
-      let list = [];
-      try {
-        list = JSON.parse(readFileSync9(noticesPath(), "utf-8"));
-      } catch {
-      }
-      if (!Array.isArray(list)) list = [];
-      if (list.some((n) => n.text === text)) return;
-      list.push({ at: now, text });
-      writeJsonAtomic(noticesPath(), list.slice(-20));
-    }, { waitMs: 2e3 });
-  } catch {
-  }
-}
-async function serviceCoordination() {
-  if (!isSyncConfigured()) {
-    throw new CoordinationUnavailableError("not_configured", "leases and counters need the YAPA sync service (sync_enabled + sync_service_url or sync_mcp_url)");
-  }
-  const backend = await getSyncBackend();
-  if (!backend?.coordination) {
-    throw new CoordinationUnavailableError("unsupported", "leases and counters need the YAPA sync service; a direct Postgres sync target has none");
-  }
-  return wrap(backend.coordination);
-}
-function localCoordination() {
-  if (!local) {
-    const dir = getConfig().LOCAL_COORD_DIR;
-    sweepLockDebris(dir);
-    sweepLockDebris(join7(dir, "locks"));
-    sweepLockDebris(getConfig().LEASE_STATE_DIR);
-    local = guardLocal(createLocalCoordination());
-  }
-  return local;
-}
-function coordinatedLocally(collection) {
-  return !isSyncableCollection(collection) || !isSyncConfigured();
-}
-async function requireCoordination() {
-  const pick2 = async (collection) => coordinatedLocally(collection) ? localCoordination() : serviceCoordination();
-  return {
-    leaseAcquire: async (req) => (await pick2(req.collection)).leaseAcquire(req),
-    leaseHeartbeat: async (collection, session, keys) => {
-      if (collection !== void 0) return (await pick2(collection)).leaseHeartbeat(collection, session, keys);
-      const mine = await localCoordination().leaseHeartbeat(void 0, session);
-      if (!isSyncConfigured()) return mine;
-      try {
-        const theirs = await (await serviceCoordination()).leaseHeartbeat(void 0, session);
-        return { renewed: [...mine.renewed, ...theirs.renewed], lost: [] };
-      } catch (e) {
-        if (mine.renewed.length && isCoordinationUnavailable(e)) return { ...mine, unreachable: e.message };
-        throw e;
-      }
-    },
-    leaseRelease: async (collection, key, session, outcome) => (await pick2(collection)).leaseRelease(collection, key, session, outcome),
-    leaseList: async (collection, includeExpired) => (await pick2(collection)).leaseList(collection, includeExpired),
-    counterNext: async (collection, name, floor) => (await pick2(collection)).counterNext(collection, name, floor),
-    nextTaskId: async (floor) => (isSyncConfigured() ? serviceCoordination() : Promise.resolve(localCoordination())).then((c) => c.nextTaskId(floor))
-  };
-}
-function isCoordinationUnavailable(e) {
-  if (e instanceof CoordinationUnavailableError) return true;
-  const err = e;
-  return isCycleFatal(e) || err?.status === 404 && err?.code === "not_found";
-}
-function guardLocal(c) {
-  const guard = (fn) => async (...a) => {
-    try {
-      return await fn(...a);
-    } catch (e) {
-      if (e?.code === "lock_timeout") {
-        throw new CoordinationUnavailableError("unreachable", `this machine's coordination is busy: ${e.message}`);
-      }
-      throw e;
-    }
-  };
-  return {
-    leaseAcquire: guard(c.leaseAcquire),
-    leaseHeartbeat: guard(c.leaseHeartbeat),
-    leaseRelease: guard(c.leaseRelease),
-    leaseList: guard(c.leaseList),
-    counterNext: guard(c.counterNext),
-    nextTaskId: guard(c.nextTaskId)
-  };
-}
-function wrap(c) {
-  const guard = (fn) => async (...a) => {
-    try {
-      return await fn(...a);
-    } catch (e) {
-      if (isCoordinationUnavailable(e)) {
-        throw new CoordinationUnavailableError("unreachable", `YAPA sync service could not coordinate: ${e.message}`);
-      }
-      throw e;
-    }
-  };
-  return {
-    leaseAcquire: guard(c.leaseAcquire),
-    leaseHeartbeat: guard(c.leaseHeartbeat),
-    leaseRelease: guard(c.leaseRelease),
-    leaseList: guard(c.leaseList),
-    counterNext: guard(c.counterNext),
-    nextTaskId: guard(c.nextTaskId)
-  };
-}
-async function moveOwnLeases(from, into, keys, now = Math.floor(Date.now() / 1e3)) {
-  const out = { moved: 0, kept: [] };
-  let coord;
-  let leases;
-  const wanted = new Set(keys);
-  if (!wanted.size) return out;
-  try {
-    coord = await requireCoordination();
-    leases = (await coord.leaseList(from)).leases;
-  } catch {
-    return { ...out, unchecked: true };
-  }
-  const me = getConfig().USERNAME.toLowerCase();
-  for (const l of leases) {
-    if (l.expired || l.holder.user.toLowerCase() !== me || !wanted.has(l.key)) continue;
-    try {
-      const r = await coord.leaseAcquire({
-        collection: into,
-        key: l.key,
-        session: l.holder.session,
-        scope: l.scope,
-        ttlSeconds: Math.max(LEASE_TTL_MIN, l.expires_at - now),
-        ...l.title ? { title: l.title } : {}
-      });
-      if (!r.granted) {
-        out.kept.push(l.key);
-        continue;
-      }
-      await coord.leaseRelease(from, l.key, l.holder.session).catch(() => void 0);
-      noteLeaseReleased(l.holder.session, from, l.key);
-      noteLeaseHeld(l.holder.session, r.lease.ttl_seconds, now, { collection: into, key: l.key });
-      out.moved++;
-    } catch {
-      out.kept.push(l.key);
-    }
-  }
-  return out;
-}
-var SESSION_RE2, heldKey, CoordinationUnavailableError, local;
-var init_coordination = __esm({
-  "packages/core/src/sync/coordination.ts"() {
-    "use strict";
-    init_config();
-    init_fs_lock();
-    init_backend();
-    init_local_coordination();
-    init_syncable();
-    SESSION_RE2 = /^[A-Za-z0-9._:-]{1,128}$/;
-    heldKey = (collection, key) => `${collection}\0${key}`;
-    CoordinationUnavailableError = class extends Error {
-      constructor(reason, message) {
-        super(message);
-        this.reason = reason;
-        this.name = "CoordinationUnavailableError";
-      }
-      reason;
-      code = "coordination_unavailable";
-    };
-  }
-});
-
 // packages/core/src/tasks/dates.ts
 function parseRelativeDate(phrase) {
   const now = /* @__PURE__ */ new Date();
@@ -11757,6 +12276,111 @@ var init_recurrence = __esm({
   }
 });
 
+// packages/core/src/tasks/status.ts
+function isTaskClosed(metadata) {
+  return metadata?.status === "complete";
+}
+function taskResolution(metadata) {
+  if (!isTaskClosed(metadata)) return void 0;
+  const r = metadata?.resolution;
+  return TASK_RESOLUTIONS.includes(r) ? r : "done";
+}
+function taskStatusText(status, resolution) {
+  const s = typeof status === "string" && status ? status : "pending";
+  if (s !== "complete") return s;
+  return typeof resolution === "string" && resolution && resolution !== "done" ? `closed (${resolution})` : "complete";
+}
+var TASK_RESOLUTIONS, CLOSE_RESOLUTIONS, TaskResolutionError;
+var init_status = __esm({
+  "packages/core/src/tasks/status.ts"() {
+    "use strict";
+    TASK_RESOLUTIONS = ["done", "cancelled", "duplicate", "superseded"];
+    CLOSE_RESOLUTIONS = ["cancelled", "duplicate", "superseded"];
+    TaskResolutionError = class extends Error {
+      code = "task_resolution";
+      constructor(message) {
+        super(message);
+        this.name = "TaskResolutionError";
+      }
+    };
+  }
+});
+
+// packages/core/src/tasks/duplicates.ts
+function tokenOverlap(a, b) {
+  if (!a.length || !b.length) return 0;
+  const setB = new Set(b);
+  const shared = a.filter((t) => setB.has(t)).length;
+  const union2 = (/* @__PURE__ */ new Set([...a, ...b])).size;
+  return shared / union2;
+}
+function duplicateTaskInNeighbors(neighbors, title, opts) {
+  const norm = normalizeTaskTitle(title);
+  if (!norm) return void 0;
+  const open3 = neighbors.filter((n) => n.id !== opts.excludeId && n.metadata?.archived !== true && !isTaskClosed(n.metadata));
+  const exact = open3.find((n) => normalizeTaskTitle(n.content) === norm);
+  if (exact) {
+    return {
+      id: exact.id,
+      title: exact.content,
+      metadata: exact.metadata,
+      match: "title",
+      ...typeof exact.distance === "number" ? { distance: exact.distance } : {}
+    };
+  }
+  const candidateTokens = titleTokens(title);
+  const similar = open3.find((n) => {
+    if (typeof n.distance !== "number" || n.distance >= opts.distance) return false;
+    const tokens = titleTokens(n.content);
+    if (tokenOverlap(candidateTokens, tokens) < 0.6) return false;
+    return numericTokens(candidateTokens) === numericTokens(tokens);
+  });
+  if (similar) {
+    return {
+      id: similar.id,
+      title: similar.content,
+      metadata: similar.metadata,
+      match: "similar",
+      distance: similar.distance
+    };
+  }
+  return void 0;
+}
+async function findDuplicateTask(collection, title, opts = {}) {
+  if (!normalizeTaskTitle(title)) return void 0;
+  const distance = opts.distance ?? getConfig().CAPTURE_TASK_DEDUPE_DISTANCE;
+  let near = [];
+  try {
+    near = await queryDocuments2(collection, title, 8, { type: "task" });
+  } catch (e) {
+    process.stderr.write(`[yapa] Task duplicate check could not embed ${collection}: ${e}
+`);
+  }
+  const similar = duplicateTaskInNeighbors(near, title, { distance, excludeId: opts.excludeId });
+  if (similar) return similar;
+  try {
+    const tasks = await getDocumentsByFilter2(collection, { type: "task" }, 1e4);
+    return duplicateTaskInNeighbors(tasks, title, { distance: 0, excludeId: opts.excludeId });
+  } catch (e) {
+    process.stderr.write(`[yapa] Task duplicate check could not scan ${collection}: ${e}
+`);
+    return void 0;
+  }
+}
+var normalizeTaskTitle, STOPWORDS, titleTokens, numericTokens;
+var init_duplicates = __esm({
+  "packages/core/src/tasks/duplicates.ts"() {
+    "use strict";
+    init_config();
+    init_store();
+    init_status();
+    normalizeTaskTitle = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+    STOPWORDS = /* @__PURE__ */ new Set(["a", "an", "the", "of", "for", "to", "in", "on", "at", "and", "or", "is", "are", "be", "by", "from", "with", "as", "it", "its", "this", "that", "when", "only", "one"]);
+    titleTokens = (title) => normalizeTaskTitle(title).split(" ").filter((t) => t && !STOPWORDS.has(t));
+    numericTokens = (tokens) => tokens.filter((t) => /^\d+$/.test(t)).join(",");
+  }
+});
+
 // packages/core/src/tasks/create.ts
 var create_exports = {};
 __export(create_exports, {
@@ -11829,17 +12453,17 @@ async function idTaken(id) {
   }
   return false;
 }
-async function freshTaskId() {
+async function freshTaskId(localOnly = false) {
   let floor = 0;
-  let id = await getNextTaskId();
+  let id = await getNextTaskId(0, localOnly);
   for (let i = 1; i < ID_ATTEMPTS && await idTaken(id); i++) {
     floor = Math.max(floor, Number(id.slice(id.lastIndexOf("-") + 1)) || 0);
     id = await getNextTaskId(floor, true);
   }
   return id;
 }
-async function createTask(title, options = {}, requested = "global") {
-  return (await createTaskWithMetadata(title, options, requested)).id;
+async function createTask(title, options = {}, requested = "global", opts = {}) {
+  return (await createTaskWithMetadata(title, options, requested, opts)).id;
 }
 async function createTaskWithMetadata(title, options = {}, requested = "global", opts = {}) {
   if (options.is_recurring === false && options.recurrence_pattern !== void 0) {
@@ -11854,16 +12478,49 @@ async function createTaskWithMetadata(title, options = {}, requested = "global",
   }
   if (recurring && options.recurrence_interval !== void 0) checkInterval(options.recurrence_interval);
   if (recurring && options.lead_days !== void 0) checkLeadDays(options.lead_days);
+  if (options.resolution !== void 0) {
+    if (options.status !== "complete") throw new TaskResolutionError("a task resolution requires status complete");
+    if (!TASK_RESOLUTIONS.includes(options.resolution)) throw new TaskResolutionError(`unknown task resolution: ${options.resolution}`);
+    if (options.resolution === "duplicate" && !options.duplicate_of?.trim()) throw new TaskResolutionError("resolution duplicate needs duplicate_of: the task that stays");
+    if (options.resolution === "superseded" && !options.superseded_by?.trim()) throw new TaskResolutionError("resolution superseded needs superseded_by: the task that replaces it");
+    if ((options.duplicate_of || options.superseded_by) && !options.resolution) throw new TaskResolutionError("duplicate_of/superseded_by need a resolution");
+    if (options.resolution !== "duplicate" && options.duplicate_of) throw new TaskResolutionError("duplicate_of goes with resolution duplicate");
+    if (options.resolution !== "superseded" && options.superseded_by) throw new TaskResolutionError("superseded_by goes with resolution superseded");
+    if (options.resolution === "cancelled" && !options.close_reason?.trim()) throw new TaskResolutionError("resolution cancelled needs close_reason");
+  }
+  if ((options.duplicate_of || options.superseded_by) && options.status !== "complete") throw new TaskResolutionError("duplicate_of/superseded_by require a closed task");
+  if ((options.duplicate_of || options.superseded_by) && !options.resolution) throw new TaskResolutionError("duplicate_of/superseded_by need a resolution");
   const { collection } = opts.exactCollection ? { collection: requested } : await resolveWriteCollection(requested);
   await getOrCreateCollection2(collection);
-  let id = opts.id ?? await freshTaskId();
-  for (let attempt2 = 1; ; attempt2++) {
-    const at = id;
-    const made = await withDocLock(collection, at, async () => (await getDocumentsByIds2(collection, [at])).length ? void 0 : writeTask(collection, at, title, options, recurring));
-    if (made) return made;
-    if (attempt2 >= ID_ATTEMPTS) throw new TaskIdTakenError(at);
-    id = await localFreeTaskId(Number(at.slice(at.lastIndexOf("-") + 1)) || 0);
-  }
+  const dedupe = !opts.id && !opts.exactCollection && opts.allowDuplicate !== true && options.status !== "complete" && options.resolution === void 0;
+  const create = async () => {
+    if (dedupe) {
+      const duplicate = await findDuplicateTask(collection, title, { distance: opts.dedupeDistance });
+      if (duplicate) {
+        return {
+          id: duplicate.id,
+          collection,
+          metadata: duplicate.metadata,
+          created: false,
+          existing: {
+            id: duplicate.id,
+            title: duplicate.title,
+            match: duplicate.match,
+            ...duplicate.distance !== void 0 ? { distance: duplicate.distance } : {}
+          }
+        };
+      }
+    }
+    let id = opts.id ?? await freshTaskId(coordinatedLocally(collection));
+    for (let attempt2 = 1; ; attempt2++) {
+      const at = id;
+      const made = await withDocLock(collection, at, async () => (await getDocumentsByIds2(collection, [at])).length ? void 0 : writeTask(collection, at, title, options, recurring));
+      if (made) return { ...made, created: true };
+      if (attempt2 >= ID_ATTEMPTS) throw new TaskIdTakenError(at);
+      id = await localFreeTaskId(Number(at.slice(at.lastIndexOf("-") + 1)) || 0);
+    }
+  };
+  return dedupe ? withDocLock(collection, TASK_CREATE_LOCK, create) : create();
 }
 async function localFreeTaskId(floor = 0) {
   let id = await getNextTaskId(floor, true);
@@ -11882,6 +12539,8 @@ async function writeTask(collection, id, title, options, recurring) {
     status: options.status ?? "pending",
     priority: options.priority ?? "medium",
     due_date: options.due_date,
+    ...options.reviewed_at !== void 0 ? { reviewed_at: options.reviewed_at } : {},
+    ...options.verified_commit ? { verified_commit: options.verified_commit } : {},
     customer: options.customer,
     project: options.project,
     depends_on: options.depends_on ?? [],
@@ -11891,10 +12550,20 @@ async function writeTask(collection, id, title, options, recurring) {
     created_at: now,
     updated_at: now,
     accessed_at: now,
-    completed_at: options.completed_at ?? null,
+    // A non-done closure is not a completion.
+    completed_at: options.resolution && options.resolution !== "done" ? null : options.completed_at ?? null,
     duration_minutes: options.duration_minutes ?? null,
     salience: options.salience ?? PRIORITY_SALIENCE[options.priority ?? "medium"],
-    sector: "semantic"
+    sector: "semantic",
+    ...options.created_by_session ? { created_by_session: options.created_by_session } : {},
+    ...options.created_by_actor ? { created_by_actor: options.created_by_actor } : {},
+    ...options.resolution ? { resolution: options.resolution } : {},
+    ...options.closed_at !== void 0 ? { closed_at: options.closed_at } : {},
+    ...options.closed_by_session ? { closed_by_session: options.closed_by_session } : {},
+    ...options.closed_by_actor ? { closed_by_actor: options.closed_by_actor } : {},
+    ...options.close_reason ? { close_reason: options.close_reason } : {},
+    ...options.duplicate_of ? { duplicate_of: options.duplicate_of } : {},
+    ...options.superseded_by ? { superseded_by: options.superseded_by } : {}
   };
   if (recurring) {
     const pattern = options.recurrence_pattern;
@@ -11919,7 +12588,7 @@ async function writeTask(collection, id, title, options, recurring) {
   await addDocument2(collection, id, title, metadata);
   return { id, collection, metadata };
 }
-var PRIORITY_SALIENCE, ID_ATTEMPTS, TaskIdTakenError;
+var TASK_CREATE_LOCK, PRIORITY_SALIENCE, ID_ATTEMPTS, TaskIdTakenError;
 var init_create = __esm({
   "packages/core/src/tasks/create.ts"() {
     "use strict";
@@ -11930,6 +12599,9 @@ var init_create = __esm({
     init_coordination();
     init_doc_lock();
     init_recurrence();
+    init_status();
+    init_duplicates();
+    TASK_CREATE_LOCK = "__task_create__";
     PRIORITY_SALIENCE = {
       critical: 3,
       high: 2.5,
@@ -12047,9 +12719,9 @@ function pushToRemote() {
   return serialized(pushAll);
 }
 function serialized(fn) {
-  const run2 = pushChain.then(fn, fn);
-  pushChain = run2.catch(() => void 0);
-  return run2;
+  const run3 = pushChain.then(fn, fn);
+  pushChain = run3.catch(() => void 0);
+  return run3;
 }
 function pushDocsNow(collection, ids) {
   return serialized(async () => {
@@ -12424,6 +13096,10 @@ function describeRefusal(r) {
 async function claimTask(id, collection, metadata, opts = {}) {
   if (!claimsApply(collection)) return { kind: "local", id };
   const session = claimSession(opts.session);
+  const carried = claimLeaseFromTask({ id, collection, metadata });
+  if (metadata.status === "in_progress" && carried && !carried.expired && carried.holder.session !== session && !opts.reclaim) {
+    return { kind: "refused", id, collection, session, conflicts: [{ lease: carried, overlap: [`key:${id}`] }] };
+  }
   const localHolder = metadata.status === "in_progress" && typeof metadata.claim_unshared === "string" ? metadata.claim_unshared : "";
   if (localHolder && localHolder !== session && !opts.reclaim) {
     const at = Number(metadata.updated_at ?? Math.floor(Date.now() / 1e3));
@@ -12465,11 +13141,11 @@ async function claimTask(id, collection, metadata, opts = {}) {
     noteLeaseHeld(session, r.lease.ttl_seconds, void 0, { collection, key });
     return { kind: "granted", id: key, collection, session, lease: r.lease, renewed: r.renewed, ...r.took_over_from ? { tookOverFrom: r.took_over_from } : {} };
   } catch (e) {
-    if (isCoordinationUnavailable(e)) return unavailable(e, key, collection, session);
+    if (isCoordinationUnavailable(e)) return unavailable2(e, key, collection, session);
     throw e;
   }
 }
-function unavailable(e, key, collection, session) {
+function unavailable2(e, key, collection, session) {
   if (coordinatedLocally(collection)) throw new ClaimBusyError(key, collection, e.message);
   return { kind: "unshared", id: key, collection, session, reason: e.message };
 }
@@ -12491,7 +13167,7 @@ async function claimKey(collection, key, opts = {}) {
     noteLeaseHeld(session, r.lease.ttl_seconds, void 0, { collection, key });
     return { kind: "granted", id: key, collection, session, lease: r.lease, renewed: r.renewed, ...r.took_over_from ? { tookOverFrom: r.took_over_from } : {} };
   } catch (e) {
-    if (isCoordinationUnavailable(e)) return unavailable(e, key, collection, session);
+    if (isCoordinationUnavailable(e)) return unavailable2(e, key, collection, session);
     throw e;
   }
 }
@@ -12541,10 +13217,15 @@ async function retryUnsharedClaims() {
         continue;
       }
       if (r.kind === "unshared" || r.kind === "local") return out;
-      await patchDocument(col.name, r.id, { claim_unshared: "" }).catch(() => void 0);
       if (r.kind === "granted") {
+        await patchDocument(col.name, r.id, {
+          claim_unshared: "",
+          claim: claimMetadataFromLease(r.lease),
+          is_synced: false
+        }).catch(() => void 0);
         out.granted++;
       } else {
+        await patchDocument(col.name, r.id, { claim_unshared: "", claim: null }).catch(() => void 0);
         out.refused++;
         addClaimNotice(`While you were offline, ${r.conflicts.map((c) => describeHolder(c.lease, void 0, r.session)).join("; ")} claimed ${r.id} (${col.name}). Your claim was not shared: coordinate before continuing that work.`);
       }
@@ -12584,6 +13265,7 @@ var init_claim = __esm({
     init_coordination();
     init_push();
     init_syncable();
+    init_claim_meta();
     TaskClaimedError = class extends Error {
       constructor(result) {
         super(describeRefusal(result));
@@ -12609,7 +13291,7 @@ var init_claim = __esm({
 });
 
 // packages/mcp/src/version.ts
-var YAPA_VERSION = true ? "1.23.0" : fromPackage();
+var YAPA_VERSION = true ? "1.24.0" : fromPackage();
 
 // node_modules/zod/v3/helpers/util.js
 var util;
@@ -33287,7 +33969,7 @@ function visit(schema, fnOrHandlers) {
     return h ? h(node2, rewritten) : node2;
   };
   const cache3 = /* @__PURE__ */ new Map();
-  function run2(s) {
+  function run3(s) {
     const cached3 = cache3.get(s);
     if (cached3 === RESOLVING) {
       return new $ZodLazy({
@@ -33313,21 +33995,21 @@ function visit(schema, fnOrHandlers) {
         let changed = false;
         const newShape = {};
         for (const k of keys) {
-          const mapped = run2(oldShape[k]);
+          const mapped = run3(oldShape[k]);
           if (mapped !== oldShape[k])
             changed = true;
           newShape[k] = mapped;
         }
         let newCatchall = def.catchall;
         if (def.catchall) {
-          newCatchall = run2(def.catchall);
+          newCatchall = run3(def.catchall);
           if (newCatchall !== def.catchall)
             changed = true;
         }
         return changed ? clone(s, { ...def, shape: newShape, catchall: newCatchall }) : s;
       }
       case "array": {
-        const mapped = run2(def.element);
+        const mapped = run3(def.element);
         return mapped === def.element ? s : clone(s, { ...def, element: mapped });
       }
       case "tuple": {
@@ -33335,14 +34017,14 @@ function visit(schema, fnOrHandlers) {
         let changed = false;
         const newItems = [];
         for (const item of oldItems) {
-          const mapped = run2(item);
+          const mapped = run3(item);
           if (mapped !== item)
             changed = true;
           newItems.push(mapped);
         }
         let newRest = def.rest;
         if (def.rest) {
-          newRest = run2(def.rest);
+          newRest = run3(def.rest);
           if (newRest !== def.rest)
             changed = true;
         }
@@ -33350,12 +34032,12 @@ function visit(schema, fnOrHandlers) {
       }
       case "record":
       case "map": {
-        const newKey = run2(def.keyType);
-        const newVal = run2(def.valueType);
+        const newKey = run3(def.keyType);
+        const newVal = run3(def.valueType);
         return newKey === def.keyType && newVal === def.valueType ? s : clone(s, { ...def, keyType: newKey, valueType: newVal });
       }
       case "set": {
-        const newVal = run2(def.valueType);
+        const newVal = run3(def.valueType);
         return newVal === def.valueType ? s : clone(s, { ...def, valueType: newVal });
       }
       case "union": {
@@ -33363,7 +34045,7 @@ function visit(schema, fnOrHandlers) {
         let changed = false;
         const newOptions = [];
         for (const opt of oldOptions) {
-          const mapped = run2(opt);
+          const mapped = run3(opt);
           if (mapped !== opt)
             changed = true;
           newOptions.push(mapped);
@@ -33371,8 +34053,8 @@ function visit(schema, fnOrHandlers) {
         return changed ? clone(s, { ...def, options: newOptions }) : s;
       }
       case "intersection": {
-        const newLeft = run2(def.left);
-        const newRight = run2(def.right);
+        const newLeft = run3(def.left);
+        const newRight = run3(def.right);
         return newLeft === def.left && newRight === def.right ? s : clone(s, { ...def, left: newLeft, right: newRight });
       }
       case "optional":
@@ -33384,23 +34066,23 @@ function visit(schema, fnOrHandlers) {
       case "nonoptional":
       case "promise":
       case "success": {
-        const newInner = run2(def.innerType);
+        const newInner = run3(def.innerType);
         return newInner === def.innerType ? s : clone(s, { ...def, innerType: newInner });
       }
       case "pipe": {
-        const newIn = run2(def.in);
-        const newOut = run2(def.out);
+        const newIn = run3(def.in);
+        const newOut = run3(def.out);
         return newIn === def.in && newOut === def.out ? s : clone(s, { ...def, in: newIn, out: newOut });
       }
       case "function": {
-        const newInput = run2(def.input);
-        const newOutput = run2(def.output);
+        const newInput = run3(def.input);
+        const newOutput = run3(def.output);
         return newInput === def.input && newOutput === def.output ? s : clone(s, { ...def, input: newInput, output: newOutput });
       }
       case "lazy": {
         const original = def.getter;
         const { _cachedInner, ...rest } = def;
-        return clone(s, { ...rest, getter: () => run2(original()) });
+        return clone(s, { ...rest, getter: () => run3(original()) });
       }
       // A leaf by choice: `parts` are regex fragments, not data positions.
       case "template_literal":
@@ -33431,7 +34113,7 @@ function visit(schema, fnOrHandlers) {
       }
     }
   }
-  return run2(schema);
+  return run3(schema);
 }
 
 // node_modules/@modelcontextprotocol/sdk/dist/esm/server/zod-compat.js
@@ -42098,8 +42780,14 @@ already captured in git history or in an existing memory.
   session's recall will surface it.
 
 ### Task Management Lifecycle
+- If creating a task returns an existing open task, use that task instead of
+  making another; pass \`allow_duplicate\` only for genuinely separate work
 - On completion: \`task_complete\`, recording what the task produced in the same
   call: \`learned\` (typed memories linked to it) and \`follow_ups\` (new tasks)
+- On redundant or abandoned work: \`task_close\` with resolution \`cancelled\`,
+  \`duplicate\` or \`superseded\` (with a \`reason\`, and \`duplicate_of\` /
+  \`superseded_by\` for the linked resolutions). Closing keeps the task in
+  history and releases its claim; do not use \`task_delete\` for a duplicate
 - On blocker: \`task_update\` with status \`blocked\` and a note explaining the block;
   when the blocker is a person's choice, \`decision_needed\` instead (the task
   waits on the decision and comes back once it is recorded)
@@ -42337,7 +43025,8 @@ async function runScopeAction(a, folder) {
   if (a.action === "show") {
     const s = readScopeSettings({ strict: true });
     const d = await detectCollection(folder);
-    const shared = s.project_roots.some((r2) => pathWithin(folder, r2)) ? "may create new shared collections (it is under a project root)" : d.mapped && isSyncableCollection(d.collection) && mayCreateSharedFrom(folder, d.collection, s) ? `may create only its mapped shared collection, ${d.collection}` : "may not create new shared collections (not under a project root)";
+    const mappedTargets = new Set(Object.values(s.collection_map).filter((c) => isSyncableCollection(c)));
+    const shared = s.project_roots.some((r2) => pathWithin(folder, r2)) ? "may create new shared collections (it is under a project root)" : d.mapped && isSyncableCollection(d.collection) && mayCreateSharedFrom(folder, d.collection, s) ? `may create only its mapped shared collection, ${d.collection}` : mappedTargets.size ? "may not create new shared collections, except ones mapped to a project scope on this machine" : "may not create new shared collections (not under a project root)";
     return { ok: true, text: `${formatScopeSettings(s)}
 
 This session's folder, ${folder}: collection ${d.collection}${scopeNotes(d)}; it ${shared}.` };
@@ -43067,7 +43756,7 @@ async function keepDeletedUpstream(id, collection) {
     let newId;
     if (m.type === "task") {
       newId = await createTask(d.content, { priority: m.priority, tags, notes: m.notes ? `${m.notes}
-(kept from ${id}, deleted by ${m.deleted_upstream_by})` : `(kept from ${id}, deleted by ${m.deleted_upstream_by})` }, collection);
+(kept from ${id}, deleted by ${m.deleted_upstream_by})` : `(kept from ${id}, deleted by ${m.deleted_upstream_by})` }, collection, { allowDuplicate: true });
     } else {
       const base = m.parent_id ?? d.id;
       const chunks = m.parent_id ? (await getDocumentsByFilter2(collection, { parent_id: base }, 1e3)).sort((a, b) => (a.metadata.chunk_index ?? 0) - (b.metadata.chunk_index ?? 0)) : [d];
@@ -43204,13 +43893,14 @@ init_config();
 init_metadata_adapter();
 init_store();
 init_backend();
+init_status();
 var DAY4 = 86400;
 var num2 = (v) => typeof v === "number" && Number.isFinite(v) ? v : Number(v) || 0;
 async function linkedFromOpenTasks(collection) {
   const tasks = await getDocumentsByFilter2(collection, { type: "task" }, 1e5).catch(() => []);
   const ids = /* @__PURE__ */ new Set();
   for (const t of tasks) {
-    if (t.metadata.status === "complete") continue;
+    if (isTaskClosed(t.metadata)) continue;
     for (const id of [...metadataList(t.metadata.memory_ids), ...metadataList(t.metadata.waits_on)]) ids.add(id);
   }
   return ids;
@@ -43487,67 +44177,12 @@ async function consolidateSessionEverywhere(sessionId2 = SESSION_ID) {
 init_summaries();
 init_repush_hold();
 init_create();
+init_status();
+init_duplicates();
 
-// packages/core/src/tasks/list.ts
-init_store();
-init_recurrence();
-init_metadata_adapter();
-var PRIORITY_ORDER = { critical: 4, high: 3, medium: 2, low: 1 };
-var READ_LIMIT = 1e4;
-async function listTasks(filters = {}) {
-  return (await listTasksCounted(filters)).tasks;
-}
-async function listTasksCounted(filters = {}) {
-  const collectionNames = filters.collection ? [filters.collection] : (await listCollections2()).map((c) => c.name);
-  const allTasks = [];
-  const now = Math.floor(Date.now() / 1e3);
-  let upcomingHidden = 0;
-  for (const name of collectionNames) {
-    const where = { type: "task" };
-    if (filters.status) where.status = filters.status;
-    if (filters.priority) where.priority = filters.priority;
-    if (filters.customer) where.customer = filters.customer;
-    if (filters.project) where.project = filters.project;
-    try {
-      const tasks = await getDocumentsByFilter2(name, where, READ_LIMIT);
-      for (const task of tasks) {
-        if (!filters.includeComplete && task.metadata.status === "complete") continue;
-        if (task.metadata.archived === true && !filters.includeArchived) continue;
-        if (filters.tags?.length) {
-          const tags = metadataList(task.metadata.tags);
-          if (!filters.tags.every((t) => tags.includes(t))) continue;
-        }
-        if (!filters.includeUpcoming && isUpcoming(task.metadata, now)) {
-          upcomingHidden++;
-          continue;
-        }
-        allTasks.push({
-          id: task.id,
-          title: task.content,
-          collection: name,
-          metadata: task.metadata
-        });
-      }
-    } catch {
-      continue;
-    }
-  }
-  const sorted = allTasks.sort((a, b) => {
-    const pA = PRIORITY_ORDER[a.metadata.priority] ?? 0;
-    const pB = PRIORITY_ORDER[b.metadata.priority] ?? 0;
-    if (pB !== pA) return pB - pA;
-    return (b.metadata.salience ?? 0) - (a.metadata.salience ?? 0);
-  });
-  return { tasks: filters.limit !== void 0 ? sorted.slice(0, filters.limit) : sorted, upcomingHidden };
-}
-async function getDueTasks(includeOverdue = true) {
-  const now = Math.floor(Date.now() / 1e3);
-  const tasks = await listTasks({ includeComplete: false, includeUpcoming: true });
-  return tasks.filter((t) => t.metadata.due_date).map((t) => {
-    const daysUntil = Math.ceil((t.metadata.due_date - now) / (24 * 60 * 60));
-    return { ...t, daysUntil };
-  }).filter((t) => includeOverdue || t.daysUntil >= 0).sort((a, b) => a.daysUntil - b.daysUntil);
-}
+// packages/core/src/tasks/supervise.ts
+init_create();
+init_claim();
 
 // packages/core/src/tasks/update.ts
 init_config();
@@ -43694,6 +44329,14 @@ function completedText(id, result, opts = {}) {
   lines.push(releaseText(result.release), closeText(result));
   return lines.filter(Boolean).join("\n");
 }
+function closedTaskText(id, result) {
+  const r = result.resolution;
+  const m = result.metadata ?? {};
+  const link = r === "duplicate" ? m.duplicate_of : r === "superseded" ? m.superseded_by : void 0;
+  let head = r === "duplicate" ? `Closed task ${id} as a duplicate of ${link}` : r === "superseded" ? `Closed task ${id} as superseded by ${link}` : `Closed task ${id} as cancelled`;
+  if (m.close_reason) head += `: ${m.close_reason}`;
+  return [head, releaseText(result.release), closeText({ recorded: result.recorded })].filter(Boolean).join("\n");
+}
 
 // packages/core/src/tasks/update.ts
 init_store();
@@ -43701,10 +44344,13 @@ init_doc_lock();
 init_syncable();
 init_create();
 init_sentinel();
+init_coordination();
 init_claim();
+init_claim_meta();
 init_push();
 init_recurrence();
 init_metadata_adapter();
+init_status();
 async function getTask(id) {
   const collections = await listCollections2();
   for (const collection of collections) {
@@ -43725,6 +44371,7 @@ async function getTask(id) {
   return null;
 }
 var RELEASE_OUTCOME = { complete: "done", blocked: "blocked", pending: "pending" };
+var CLOSURE_FIELDS = ["resolution", "closed_at", "closed_by_session", "closed_by_actor", "close_reason", "duplicate_of", "superseded_by"];
 async function updateTask(id, updates, ctx = {}, hooks = {}) {
   let task = await getTask(id);
   if (!task) throw new Error(`Task ${id} not found`);
@@ -43747,7 +44394,7 @@ async function updateTask(id, updates, ctx = {}, hooks = {}) {
       result.id = task.id;
     }
   }
-  const structuralKeys = ["status", "priority", "title", "notes", "tags", "due_date", "customer", "project", "depends_on", "blocks", ...SERIES_PARAMS, "completed_at", "duration_minutes", "claim_scope", "blockedReason", "waits_on", "memory_ids"];
+  const structuralKeys = ["status", "priority", "title", "notes", "tags", "due_date", "reviewed_at", "verified_commit", "customer", "project", "depends_on", "blocks", ...SERIES_PARAMS, "completed_at", "duration_minutes", "claim_scope", "blockedReason", "waits_on", "memory_ids", ...CLOSURE_FIELDS];
   const hasStructuralChange = getConfig().SYNC_ENABLED && Object.keys(updates).some((k) => structuralKeys.includes(k));
   const t = task;
   const fields = { ...updates };
@@ -43767,8 +44414,19 @@ async function updateTask(id, updates, ctx = {}, hooks = {}) {
     if (updates.status !== void 0 && updates.status !== "blocked" && updates.blockedReason === void 0 && cur.metadata.blockedReason) {
       updatedMetadata.blockedReason = "";
     }
-    if (result.claim?.kind === "unshared") updatedMetadata.claim_unshared = result.claim.session;
-    else if (updates.status !== void 0 && updatedMetadata.claim_unshared) updatedMetadata.claim_unshared = "";
+    if (updates.status !== void 0 && updates.status !== "complete" && cur.metadata.status === "complete") {
+      for (const k of CLOSURE_FIELDS) delete updatedMetadata[k];
+    }
+    if (result.claim?.kind === "granted") {
+      updatedMetadata.claim = claimMetadataFromLease(result.claim.lease);
+      updatedMetadata.claim_unshared = "";
+    } else if (result.claim?.kind === "unshared") {
+      updatedMetadata.claim_unshared = result.claim.session;
+      delete updatedMetadata.claim;
+    } else if (updates.status !== void 0) {
+      delete updatedMetadata.claim;
+      if (updatedMetadata.claim_unshared) updatedMetadata.claim_unshared = "";
+    }
     if (hooks.beforeWrite) {
       const extra = await hooks.beforeWrite({ current: cur.metadata, content: updates.title ?? cur.content, metadata: updatedMetadata });
       if (extra === null) return { status: cur.metadata.status, metadata: cur.metadata };
@@ -43793,25 +44451,55 @@ async function updateTask(id, updates, ctx = {}, hooks = {}) {
   if (outcome && prevStatus === "in_progress") {
     result.release = await releaseTaskClaim(task.id, task.collection, outcome, ctx.session).catch(() => void 0);
   }
+  if (updates.status === "in_progress" && result.claim && ctx.claimDependents !== false) {
+    const claimed = await claimDirectDependents(result.id, metadataList(result.metadata?.blocks), ctx);
+    if (claimed.length) result.claimedDependents = claimed;
+  }
   return result;
+}
+async function claimDirectDependents(taskId, blocks, ctx) {
+  const claimed = [];
+  for (const dependentId of blocks) {
+    if (!dependentId || dependentId === taskId) continue;
+    const dependent = await getTask(dependentId).catch(() => null);
+    if (!dependent || isTaskClosed(dependent.metadata) || dependent.metadata.status === "in_progress") continue;
+    try {
+      await updateTask(dependent.id, { status: "in_progress" }, { ...ctx, claimDependents: false });
+      claimed.push(dependent.id);
+    } catch {
+    }
+  }
+  return claimed;
 }
 async function completeTask(id, durationMinutes, ctx = {}, record2 = {}, fields = {}) {
   validateLearned(record2.learned);
   const task = await getTask(id);
   if (!task) throw new Error(`Task ${id} not found`);
+  const closed = taskResolution(task.metadata);
+  if (closed && closed !== "done") {
+    throw new TaskResolutionError(`${id} is closed as ${closed}; reopen it (status pending) before completing it`);
+  }
   const collection = task.collection;
   await resolveWriteCollection(collection);
   const { status: _s, ...rest } = fields;
   const given = { ...rest, ...durationMinutes != null ? { duration_minutes: durationMinutes } : {} };
   const willRecur = rest.recurrence_pattern !== void 0 ? rest.recurrence_pattern !== "none" : isRecurring(task.metadata);
-  const nextId = task.metadata.status !== "complete" && willRecur && !await successorOf(collection, task.id) ? await freshTaskId() : void 0;
+  const nextId = task.metadata.status !== "complete" && willRecur && !await successorOf(collection, task.id) ? await freshTaskId(coordinatedLocally(collection)) : void 0;
   let closing = false;
   let successor;
+  const closedAt = Math.floor(Date.now() / 1e3);
   const u = await updateTask(id, { ...given, status: "complete" }, ctx, {
     beforeWrite: async ({ current, content, metadata }) => {
       if (current.status === "complete") return Object.keys(given).length ? {} : null;
       closing = true;
-      const close = { salience: (current.salience ?? 2) * 0.5, completed_at: current.completed_at ?? Math.floor(Date.now() / 1e3) };
+      const close = {
+        salience: (current.salience ?? 2) * 0.5,
+        completed_at: current.completed_at ?? closedAt,
+        resolution: "done",
+        closed_at: closedAt,
+        ...ctx.session ? { closed_by_session: ctx.session } : {},
+        ...ctx.actor ? { closed_by_actor: ctx.actor } : {}
+      };
       if (!isRecurring(metadata)) return close;
       successor = await successorOf(collection, task.id) ?? await createSuccessor(collection, task.id, content, { ...metadata, ...close }, nextId ?? await localFreeTaskId());
       return { ...close, next_occurrence: successor.id };
@@ -43827,6 +44515,54 @@ async function completeTask(id, durationMinutes, ctx = {}, record2 = {}, fields 
     ...nudge ? { nudge } : {},
     ...successor?.created ? { regeneratedId: successor.id, next: { due_date: successor.due_date, opens_at: successor.opens_at } } : {},
     ...successor && !successor.created && successor.status !== "complete" ? { existingNext: successor.id } : {}
+  };
+}
+async function closeTask(id, options, ctx = {}, record2 = {}) {
+  const resolution = options.resolution;
+  if (!TASK_RESOLUTIONS.includes(resolution)) throw new TaskResolutionError(`unknown task resolution: ${resolution}`);
+  validateLearned(record2.learned);
+  if (resolution === "done") {
+    const reason2 = options.reason?.trim();
+    const r = await completeTask(id, void 0, ctx, record2, reason2 ? { close_reason: reason2 } : {});
+    return { ...r, resolution: "done" };
+  }
+  if (!CLOSE_RESOLUTIONS.includes(resolution)) throw new TaskResolutionError(`unknown task resolution: ${resolution}`);
+  const task = await getTask(id);
+  if (!task) throw new Error(`Task ${id} not found`);
+  await resolveWriteCollection(task.collection);
+  const link = resolution === "duplicate" ? options.duplicate_of?.trim() : resolution === "superseded" ? options.superseded_by?.trim() : void 0;
+  if (resolution === "duplicate" && !link) throw new TaskResolutionError("resolution duplicate needs duplicate_of: the task that stays");
+  if (resolution === "superseded" && !link) throw new TaskResolutionError("resolution superseded needs superseded_by: the task that replaces it");
+  if (link) {
+    if (link === id) throw new TaskResolutionError(`a task cannot be closed as ${resolution} of itself`);
+    if (!await getTask(link)) throw new TaskResolutionError(`Task ${link} not found: duplicate_of/superseded_by must name an existing task`);
+  }
+  const reason = options.reason?.trim() ?? "";
+  if (resolution === "cancelled" && !reason) throw new TaskResolutionError("closing a task as cancelled needs a reason");
+  const closedAt = Math.floor(Date.now() / 1e3);
+  const u = await updateTask(id, { status: "complete" }, ctx, {
+    beforeWrite: async ({ current }) => {
+      const close = {
+        resolution,
+        closed_at: closedAt,
+        completed_at: null,
+        close_reason: reason || null,
+        duplicate_of: resolution === "duplicate" ? link : null,
+        superseded_by: resolution === "superseded" ? link : null,
+        closed_by_session: ctx.session ?? null,
+        closed_by_actor: ctx.actor ?? null
+      };
+      if (current.status !== "complete") close.salience = (current.salience ?? 2) * 0.5;
+      return close;
+    }
+  });
+  const recorded = record2.learned?.length || record2.follow_ups?.length ? await recordForTask({ id: task.id, collection: task.collection }, record2) : void 0;
+  return {
+    metadata: u.metadata,
+    collection: task.collection,
+    resolution,
+    ...u.release ? { release: u.release } : {},
+    ...recorded ? { recorded } : {}
   };
 }
 async function successorOf(collection, id) {
@@ -43879,8 +44615,74 @@ async function checkSeriesUpdate(task, updates) {
 }
 var notOpen = (id, open3) => new RecurrenceError(`${id} isn't the open occurrence of its series: change the series on ${open3}`);
 
+// packages/core/src/tasks/supervise.ts
+init_status();
+
+// packages/core/src/tasks/list.ts
+init_store();
+init_recurrence();
+init_metadata_adapter();
+init_status();
+var PRIORITY_ORDER = { critical: 4, high: 3, medium: 2, low: 1 };
+var READ_LIMIT = 1e4;
+async function listTasks(filters = {}) {
+  return (await listTasksCounted(filters)).tasks;
+}
+async function listTasksCounted(filters = {}) {
+  const collectionNames = filters.collection ? [filters.collection] : (await listCollections2()).map((c) => c.name);
+  const allTasks = [];
+  const now = Math.floor(Date.now() / 1e3);
+  let upcomingHidden = 0;
+  for (const name of collectionNames) {
+    const where = { type: "task" };
+    if (filters.status) where.status = filters.status;
+    if (filters.priority) where.priority = filters.priority;
+    if (filters.customer) where.customer = filters.customer;
+    if (filters.project) where.project = filters.project;
+    try {
+      const tasks = await getDocumentsByFilter2(name, where, READ_LIMIT);
+      for (const task of tasks) {
+        if (!filters.includeComplete && isTaskClosed(task.metadata)) continue;
+        if (task.metadata.archived === true && !filters.includeArchived) continue;
+        if (filters.tags?.length) {
+          const tags = metadataList(task.metadata.tags);
+          if (!filters.tags.every((t) => tags.includes(t))) continue;
+        }
+        if (!filters.includeUpcoming && isUpcoming(task.metadata, now)) {
+          upcomingHidden++;
+          continue;
+        }
+        allTasks.push({
+          id: task.id,
+          title: task.content,
+          collection: name,
+          metadata: task.metadata
+        });
+      }
+    } catch {
+      continue;
+    }
+  }
+  const sorted = allTasks.sort((a, b) => {
+    const pA = PRIORITY_ORDER[a.metadata.priority] ?? 0;
+    const pB = PRIORITY_ORDER[b.metadata.priority] ?? 0;
+    if (pB !== pA) return pB - pA;
+    return (b.metadata.salience ?? 0) - (a.metadata.salience ?? 0);
+  });
+  return { tasks: filters.limit !== void 0 ? sorted.slice(0, filters.limit) : sorted, upcomingHidden };
+}
+async function getDueTasks(includeOverdue = true) {
+  const now = Math.floor(Date.now() / 1e3);
+  const tasks = await listTasks({ includeComplete: false, includeUpcoming: true });
+  return tasks.filter((t) => t.metadata.due_date).map((t) => {
+    const daysUntil = Math.ceil((t.metadata.due_date - now) / (24 * 60 * 60));
+    return { ...t, daysUntil };
+  }).filter((t) => includeOverdue || t.daysUntil >= 0).sort((a, b) => a.daysUntil - b.daysUntil);
+}
+
 // packages/core/src/index.ts
 init_claim();
+init_claim_meta();
 
 // packages/core/src/memory/sweep.ts
 init_store();
@@ -44401,6 +45203,7 @@ async function knownUsers() {
 init_config();
 init_recurrence();
 init_metadata_adapter();
+init_status();
 var firstLine = (s) => {
   const line = s.split("\n").find((l) => l.trim()) ?? "";
   const t = line.replace(/^#+\s*/, "").trim();
@@ -44427,7 +45230,7 @@ async function waitingOn(opts = {}) {
   for (const r of read) for (const u of usersIn([...r.decisions, ...r.questions, ...r.tasks])) known.add(u);
   for (const { collection, decisions, questions, tasks } of read) {
     const now = Math.floor(Date.now() / 1e3);
-    const open3 = tasks.filter((t) => t.metadata.status !== "complete" && t.metadata.archived !== true && !isUpcoming(t.metadata, now));
+    const open3 = tasks.filter((t) => !isTaskClosed(t.metadata) && t.metadata.archived !== true && !isUpcoming(t.metadata, now));
     const waitingOnIt = /* @__PURE__ */ new Map();
     for (const t of open3) for (const m of metadataList(t.metadata.waits_on)) waitingOnIt.set(m, [...waitingOnIt.get(m) ?? [], t.id]);
     const seen = /* @__PURE__ */ new Set();
@@ -44530,6 +45333,7 @@ ${items.map((i) => waitingLine(i, opts)).join("\n")}`);
 // packages/core/src/tasks/next.ts
 init_recurrence();
 init_metadata_adapter();
+init_status();
 var PRIORITY_RANK = { critical: 0, high: 1, medium: 2, low: 3 };
 async function expiredLeaseKeys(collection) {
   try {
@@ -44542,7 +45346,7 @@ async function expiredLeaseKeys(collection) {
 async function nextTasks(opts) {
   const docs = (await getDocumentsByFilter2(opts.collection, { type: "task" }, 5e3).catch(() => [])).filter((d) => d.metadata.archived !== true);
   const nowS = Math.floor(Date.now() / 1e3);
-  const open3 = docs.filter((d) => d.metadata.status !== "complete" && !isUpcoming(d.metadata, nowS));
+  const open3 = docs.filter((d) => !isTaskClosed(d.metadata) && !isUpcoming(d.metadata, nowS));
   const byId = new Map(docs.map((d) => [d.id, d]));
   const claims = await claimsFor(opts.collection);
   const live = claims ? [...claims.values()] : [];
@@ -44633,23 +45437,26 @@ async function nextTasks(opts) {
   }
   const created = (id) => Number(byId.get(id)?.metadata.created_at ?? 0);
   ready.sort((a, b) => (a.near.length ? 1 : 0) - (b.near.length ? 1 : 0) || (PRIORITY_RANK[a.priority] ?? 2) - (PRIORITY_RANK[b.priority] ?? 2) || (a.due_date ?? Infinity) - (b.due_date ?? Infinity) || b.unblocks - a.unblocks || created(a.id) - created(b.id));
-  const result = { ready, skipped, claimsKnown: claims !== void 0, cleanup: [] };
-  if (!ready.length || opts.includeCleanup) result.cleanup = await cleanupItems(opts.collection, open3, claims, void 0, opts.session);
+  const result = { ready: opts.cleanupKey ? [] : ready, skipped, claimsKnown: claims !== void 0, cleanup: [] };
+  if (opts.cleanupKey) result.cleanup = await cleanupItems(opts.collection, open3, claims, [opts.cleanupKey], opts.session);
+  else if (!ready.length || opts.includeCleanup) result.cleanup = await cleanupItems(opts.collection, open3, claims, void 0, opts.session);
   else result.cleanup = (await cleanupItems(opts.collection, open3, claims, ["cleanup:findings"], opts.session)).filter((c) => c.count >= getConfig().FINDINGS_CLEANUP_THRESHOLD);
   if (!opts.claim) return result;
-  const { collection: _c, tags: _t, excludeTags: _x, claim: _k, autoOnly: _a3, includeCleanup: _i, ...claimOpts } = opts;
-  for (const r of ready) {
-    try {
-      const u = await updateTask(r.id, { status: "in_progress" }, claimOpts);
-      result.claimed = u.claim ?? { kind: "local", id: u.id };
-      return result;
-    } catch (e) {
-      if (e instanceof TaskClaimedError) {
-        result.claimed = e.result;
-        skipped.push({ id: r.id, reason: `claim refused: ${e.message}` });
-        continue;
+  const { collection: _c, tags: _t, excludeTags: _x, claim: _k, autoOnly: _a3, includeCleanup: _i, cleanupKey: _ck, ...claimOpts } = opts;
+  if (!opts.cleanupKey) {
+    for (const r of ready) {
+      try {
+        const u = await updateTask(r.id, { status: "in_progress" }, claimOpts);
+        result.claimed = u.claim ?? { kind: "local", id: u.id };
+        return result;
+      } catch (e) {
+        if (e instanceof TaskClaimedError) {
+          result.claimed = e.result;
+          skipped.push({ id: r.id, reason: `claim refused: ${e.message}` });
+          continue;
+        }
+        throw e;
       }
-      throw e;
     }
   }
   for (const c of result.cleanup.filter((x) => !x.held_by)) {
@@ -44678,6 +45485,19 @@ async function cleanupItems(collection, open3, claims, only, session) {
   }
   const size = want("cleanup:compaction") ? await collectionSize(collection).catch(() => 0) : 0;
   if (want("cleanup:compaction") && size >= getConfig().COMPACTION_THRESHOLD) items.push({ key: "cleanup:compaction", title: `Compact the collection (${size} memories): compaction_suggest, then compaction_apply`, count: size });
+  if (want("cleanup:reconcile")) {
+    const now = Math.floor(Date.now() / 1e3);
+    const cutoff = now - getConfig().TASK_RECONCILE_AGE_DAYS * 86400;
+    const stale2 = open3.filter((d) => d.metadata.status !== "in_progress" && !claims?.has(d.id) && (!Number.isFinite(Number(d.metadata.reviewed_at)) || Number(d.metadata.reviewed_at ?? 0) <= 0 || Number(d.metadata.reviewed_at) < cutoff)).sort((a, b) => Number(a.metadata.reviewed_at ?? 0) - Number(b.metadata.reviewed_at ?? 0) || Number(a.metadata.updated_at ?? 0) - Number(b.metadata.updated_at ?? 0));
+    if (stale2.length) {
+      items.push({
+        key: "cleanup:reconcile",
+        count: stale2.length,
+        title: `Reconcile ${stale2.length} open task(s) with actual state: verify done, duplicate or stale, then mark each reviewed`,
+        task_ids: stale2.slice(0, getConfig().TASK_RECONCILE_BATCH).map((d) => d.id)
+      });
+    }
+  }
   for (const it of items) {
     const l = claims?.get(it.key);
     if (l) it.held_by = describeHolder(l, void 0, session);
@@ -45004,6 +45824,12 @@ function mergeReportLines(r) {
   }
   return lines;
 }
+
+// packages/core/src/collections/move.ts
+init_doc_lock();
+init_summaries();
+init_coordination();
+init_store();
 
 // packages/core/src/curation/index.ts
 init_config();
@@ -45335,12 +46161,21 @@ function parseExtractorTurn(raw, options = {}) {
   const parsed = extractJsonValue(raw);
   let memoryEntries;
   let taskEntries = [];
+  let workEntries = [];
+  let primary;
   if (Array.isArray(parsed)) {
     memoryEntries = parsed;
   } else if (parsed && typeof parsed === "object") {
     const obj = parsed;
     memoryEntries = Array.isArray(obj.memories) ? obj.memories : Array.isArray(obj.candidates) ? obj.candidates : [];
     taskEntries = Array.isArray(obj.tasks) ? obj.tasks : [];
+    workEntries = Array.isArray(obj.work) ? obj.work : [];
+    if (obj.primary && typeof obj.primary === "object" && !Array.isArray(obj.primary)) {
+      const p = obj.primary;
+      const done = p.done === true;
+      const evidence = typeof p.evidence === "string" && p.evidence.trim() ? p.evidence.trim() : void 0;
+      primary = { done, certain: done && p.certain === true, ...evidence ? { evidence } : {} };
+    }
   } else {
     throw new ExtractorParseError(`Extractor response was not a JSON array or object: ${raw.slice(0, 200)}`);
   }
@@ -45380,9 +46215,37 @@ function parseExtractorTurn(raw, options = {}) {
       ...notes ? { notes } : {}
     });
   }
+  const WORK_STATES = ["done", "in_progress", "planned"];
+  const work = [];
+  for (const entry of workEntries) {
+    if (!entry || typeof entry !== "object") continue;
+    const title = typeof entry.title === "string" ? entry.title.trim() : "";
+    if (!title) continue;
+    const stateRaw = entry.state;
+    const state = WORK_STATES.includes(stateRaw) ? stateRaw : "planned";
+    const tagsRaw = entry.tags;
+    const tags = Array.isArray(tagsRaw) ? tagsRaw.filter((t) => typeof t === "string" && !!t.trim()).map((t) => t.trim().toLowerCase()).slice(0, 4) : [];
+    const priority = TASK_PRIORITIES.includes(entry.priority) ? entry.priority : void 0;
+    const notes = typeof entry.notes === "string" && entry.notes.trim() ? entry.notes.trim() : void 0;
+    const evidence = typeof entry.evidence === "string" && entry.evidence.trim() ? entry.evidence.trim() : void 0;
+    const taskId = typeof entry.task_id === "string" && entry.task_id.trim() ? entry.task_id.trim() : void 0;
+    work.push({
+      title,
+      state,
+      // Only a done item can be certain.
+      certain: state === "done" && entry.certain === true,
+      tags,
+      ...priority ? { priority } : {},
+      ...notes ? { notes } : {},
+      ...evidence ? { evidence } : {},
+      ...taskId ? { task_id: taskId } : {}
+    });
+  }
   return {
     memories: results.slice(0, Math.max(0, options.maxMemories ?? 3)),
-    tasks: tasks.slice(0, Math.max(0, options.maxTasks ?? 5))
+    tasks: tasks.slice(0, Math.max(0, options.maxTasks ?? 5)),
+    work: work.slice(0, Math.max(0, options.maxWork ?? 6)),
+    ...primary ? { primary } : {}
   };
 }
 function parseExtractorResponse(raw) {
@@ -45750,17 +46613,17 @@ function refreshJobLock(name, now = Date.now(), config2 = getConfig()) {
   const f = jobFiles(name, config2);
   if (f) refreshFileLock(f.lock, now);
 }
-function recordJob(name, run2, config2 = getConfig()) {
+function recordJob(name, run3, config2 = getConfig()) {
   const f = jobFiles(name, config2);
   if (!f) return;
   const prev = readJson(f.record);
   const next = {
-    started_at: run2.startedAt,
-    finished_at: run2.finishedAt ?? Date.now(),
+    started_at: run3.startedAt,
+    finished_at: run3.finishedAt ?? Date.now(),
     pid: process.pid,
     runs: (typeof prev?.runs === "number" ? prev.runs : 0) + 1,
-    ...run2.version ? { version: run2.version } : {},
-    ...run2.result !== void 0 ? { result: run2.result } : {}
+    ...run3.version ? { version: run3.version } : {},
+    ...run3.result !== void 0 ? { result: run3.result } : {}
   };
   writeJson(f.record, next);
 }
@@ -46030,6 +46893,7 @@ function candidateStoreOptions(candidate, decision, o) {
 
 // packages/core/src/curation/capture.ts
 init_create();
+init_duplicates();
 var MAX_EXTRACT_CHARS = 12e3;
 
 // packages/core/src/curation/harvest.ts
@@ -47059,19 +47923,19 @@ function tryAcquireCycle(opts = {}, config2 = getConfig()) {
   const staleAfter = Math.max(2 * config2.SYNC_INTERVAL_MS, MIN_STALE_LOCK_MS);
   return tryAcquireFileLock(p.lock, staleAfter, opts);
 }
-function recordCycle(run2, config2 = getConfig()) {
+function recordCycle(run3, config2 = getConfig()) {
   const p = paths(config2);
   if (!p) return;
   const prev = readJson(p.record);
-  const finished = run2.finishedAt ?? Date.now();
+  const finished = run3.finishedAt ?? Date.now();
   const next = {
-    started_at: run2.startedAt,
+    started_at: run3.startedAt,
     finished_at: finished,
     pid: process.pid,
     cycles: (typeof prev?.cycles === "number" ? prev.cycles : 0) + 1,
-    ...run2.version ? { version: run2.version } : {}
+    ...run3.version ? { version: run3.version } : {}
   };
-  const okAt = run2.ok ? finished : prev?.ok_at;
+  const okAt = run3.ok ? finished : prev?.ok_at;
   if (okAt) next.ok_at = okAt;
   writeJson(p.record, next);
 }
@@ -48489,7 +49353,7 @@ function describeLease(l, now = Math.floor(Date.now() / 1e3)) {
   const state = l.expired ? `EXPIRED ${ago(now, l.expires_at)} ago` : `expires in ${ago(l.expires_at, now)}`;
   return `${l.key} held by ${l.holder.user} (session ${l.holder.session}${l.holder.device ? `, ${l.holder.device}` : ""}) since ${new Date(l.acquired_at * 1e3).toISOString()}, ${state}; scope ${l.scope.join(", ")}` + (l.title ? `; "${l.title}"` : "");
 }
-async function run(fn) {
+async function run2(fn) {
   try {
     return await fn();
   } catch (e) {
@@ -48506,7 +49370,7 @@ async function run(fn) {
   }
 }
 function leaseAcquire(a) {
-  return run(async () => {
+  return run2(async () => {
     const session = a.session ?? defaultSession();
     const r = await (await requireCoordination()).leaseAcquire({ ...a, session });
     if (!r.granted) {
@@ -48526,7 +49390,7 @@ function leaseAcquire(a) {
   });
 }
 function leaseHeartbeat(collection, session, keys) {
-  return run(async () => {
+  return run2(async () => {
     const s = session ?? defaultSession();
     const r = await (await requireCoordination()).leaseHeartbeat(collection, s, keys);
     if (r.renewed.length) noteLeaseHeld(s, Math.min(...r.renewed.map((l) => l.ttl_seconds)));
@@ -48542,7 +49406,7 @@ function leaseHeartbeat(collection, session, keys) {
   });
 }
 function leaseRelease(collection, key, session, outcome) {
-  return run(async () => {
+  return run2(async () => {
     const s = session ?? defaultSession();
     const r = await (await requireCoordination()).leaseRelease(collection, key, s, outcome);
     if (r.released) {
@@ -48554,14 +49418,14 @@ function leaseRelease(collection, key, session, outcome) {
   });
 }
 function leaseList(collection, includeExpired = false) {
-  return run(async () => {
+  return run2(async () => {
     const r = await (await requireCoordination()).leaseList(collection, includeExpired);
     const text = r.leases.length ? r.leases.map((l) => `- ${describeLease(l, r.now)}`).join("\n") : `no ${includeExpired ? "" : "live "}leases in ${collection}`;
     return { exit: EXIT.ok, json: { ok: true, ...r }, text };
   });
 }
 function counterNext(collection, name, floor) {
-  return run(async () => {
+  return run2(async () => {
     const value = await (await requireCoordination()).counterNext(collection, name, floor);
     recordLastWrite(collection);
     return { exit: EXIT.ok, json: { ok: true, value, local: coordinatedLocally(collection) }, text: String(value) };
@@ -48579,6 +49443,7 @@ var SYNC_ON_WRITE_TOOLS = /* @__PURE__ */ new Set([
   "task_create",
   "task_update",
   "task_complete",
+  "task_close",
   "task_delete",
   "task_add_dependency",
   "task_next",
@@ -48637,8 +49502,13 @@ var CLOSE_PARAMS = {
 };
 var writeTarget = (name) => resolveWriteCollection(name, { folder: sessionFolder() });
 var checkFollowUps = (followUps) => checkFollowUpCollections(followUps, sessionFolder());
+async function sessionCollection() {
+  const folder = sessionFolder();
+  await ensureAutoScope(folder).catch(() => void 0);
+  return (await detectCollection(folder)).collection;
+}
 function typedError(e) {
-  if (e instanceof TypedMemoryError || e instanceof MemoryNotFoundError || e instanceof RecordsElsewhereError || e instanceof RecurrenceError) {
+  if (e instanceof TypedMemoryError || e instanceof MemoryNotFoundError || e instanceof RecordsElsewhereError || e instanceof RecurrenceError || e instanceof TaskResolutionError) {
     return { content: [{ type: "text", text: e.message }], isError: true };
   }
   throw e;
@@ -48675,13 +49545,13 @@ ${result.instructions}`
       pinned: external_exports.boolean().optional().describe("Pin it: it never decays, and compaction, the janitor and expiry leave it alone"),
       sector: external_exports.enum(["semantic", "episodic"]).optional().describe("Memory type (auto-detected if omitted)"),
       supersedes: external_exports.string().optional().describe("ID of an existing memory this one corrects/replaces \u2014 the old memory is archived (filtered from recall, recoverable), never hard-deleted"),
-      collection: external_exports.string().optional().describe("Collection name (default: global)"),
+      collection: external_exports.string().optional().describe("Collection name (default: this session's collection)"),
       ...TYPED_PARAMS
     },
     async ({ content, tags, salience, pinned, sector, collection, supersedes, ...typedArgs }) => {
       const typed = Object.fromEntries(Object.entries(typedArgs).filter(([, v]) => v !== void 0));
       let result;
-      const target = await writeTarget(collection ?? "global");
+      const target = await writeTarget(collection ?? await sessionCollection());
       try {
         result = await storeMemory(content, { tags, salience, pinned, sector, collection: target.collection, supersedes, ...Object.keys(typed).length ? { typed } : {} });
         recordLastWrite(target.collection);
@@ -48908,10 +49778,10 @@ ${redirectNote(target)}` : "";
     "Append a one-line draft entry to the current session's journal. Call this whenever a meaningful step completes (decision made, finding confirmed, task closed). Drafts are consolidated into a single `journal`-tagged memory at session end via `journal_consolidate`.",
     {
       entry: external_exports.string().describe("One-line summary of what just happened"),
-      collection: external_exports.string().optional().describe('Collection to scope the draft to. Defaults to "global".')
+      collection: external_exports.string().optional().describe("Collection to scope the draft to. Defaults to this session's collection.")
     },
     async ({ entry, collection }) => {
-      const target = await writeTarget(collection ?? "global");
+      const target = await writeTarget(collection ?? await sessionCollection());
       const id = await journalAppend(entry, target.collection);
       recordLastWrite(target.collection);
       const moved = target.redirectedFrom ? `
@@ -48923,11 +49793,11 @@ ${redirectNote(target)}` : "";
     "journal_consolidate",
     "Consolidate the current session's journal drafts into a single memory tagged `journal` (salience 1.5), then delete the drafts. Call this before the session ends so the next session's recall surfaces the summary.",
     {
-      collection: external_exports.string().optional().describe('Collection the drafts live in. Defaults to "global".'),
+      collection: external_exports.string().optional().describe("Collection the drafts live in. Defaults to this session's collection."),
       summary: external_exports.string().optional().describe("Optional final summary text. If omitted, the consolidated content is the concatenation of all drafts in chronological order.")
     },
     async ({ collection, summary }) => {
-      const target = await writeTarget(collection ?? "global");
+      const target = await writeTarget(collection ?? await sessionCollection());
       const result = await journalConsolidate({ collection: target.collection, summary });
       recordLastWrite(target.collection);
       if (!result) {
@@ -49439,7 +50309,7 @@ Last automatic run: ${new Date(last.finished_at).toISOString()}.` : getConfig().
   }
   server2.tool(
     "task_create",
-    "Create a task with title, priority, due date, tags, and collection",
+    "Create a task with title, priority, due date, tags, and collection. If an open task already covers the same work (normalized title or very close wording), returns that task instead of making a duplicate; pass allow_duplicate for genuinely separate work.",
     {
       title: external_exports.string().describe("Task title"),
       priority: external_exports.enum(["critical", "high", "medium", "low"]).optional().describe("Priority level (default: medium)"),
@@ -49448,16 +50318,17 @@ Last automatic run: ${new Date(last.finished_at).toISOString()}.` : getConfig().
       notes: external_exports.string().optional().describe("Additional notes"),
       customer: external_exports.string().optional().describe("Customer name"),
       project: external_exports.string().optional().describe("Project name"),
-      collection: external_exports.string().optional().describe("Collection (default: global)"),
+      collection: external_exports.string().optional().describe("Collection (default: this session's collection)"),
       is_recurring: external_exports.boolean().optional().describe("Whether task recurs (implied by recurrence_pattern)"),
       recurrence_pattern: external_exports.enum(RECURRENCE_PATTERNS).optional().describe("Repeat on this period: completing an occurrence creates the next one in its calendar slot. Due defaults to today"),
       recurrence_interval: external_exports.number().int().min(1).optional().describe("Every N periods, e.g. 2 with weekly for every two weeks (default 1)"),
       lead_days: external_exports.number().int().min(0).optional().describe("Days before its due day an occurrence opens; until then task lists hide it (default: daily 0, weekly 2, monthly 7, quarterly 14, yearly 30)"),
-      claim_scope: external_exports.array(external_exports.string()).optional().describe('Soft scope: what the task touches (e.g. "repo:infra"); task_next ranks tasks near live claims last')
+      claim_scope: external_exports.array(external_exports.string()).optional().describe('Soft scope: what the task touches (e.g. "repo:infra"); task_next ranks tasks near live claims last'),
+      allow_duplicate: external_exports.boolean().optional().describe("Create a separate task even when an open task looks like the same work (the default returns that task instead of creating a near-copy)")
     },
-    async ({ title, priority, due, tags, notes, customer, project, collection, is_recurring, recurrence_pattern, recurrence_interval, lead_days, claim_scope }) => {
+    async ({ title, priority, due, tags, notes, customer, project, collection, is_recurring, recurrence_pattern, recurrence_interval, lead_days, claim_scope, allow_duplicate }) => {
       const due_date = due ? parseRelativeDate(due) ?? void 0 : void 0;
-      const target = await writeTarget(collection ?? "global");
+      const target = await writeTarget(collection ?? await sessionCollection());
       let made;
       try {
         made = await createTaskWithMetadata(title, {
@@ -49471,13 +50342,17 @@ Last automatic run: ${new Date(last.finished_at).toISOString()}.` : getConfig().
           recurrence_pattern,
           recurrence_interval,
           lead_days,
-          claim_scope
-        }, target.collection);
+          claim_scope,
+          created_by_actor: "agent"
+        }, target.collection, { allowDuplicate: allow_duplicate === true });
       } catch (e) {
         return typedError(e);
       }
-      recordLastWrite(made.collection);
-      const { id, metadata: m } = made;
+      if (made.created) recordLastWrite(made.collection);
+      const { id, metadata: m, created, existing } = made;
+      if (!created && existing) {
+        return { content: [{ type: "text", text: `Task ${existing.id} already exists: "${existing.title}" (${existing.match} match). Use it instead of creating a duplicate; pass allow_duplicate: true only if this is genuinely separate work.` }] };
+      }
       let text = `Created task ${id}: "${title}"`;
       if (m.due_date) text += ` (due: ${formatTaskDate(m.due_date)})`;
       if (recurrenceNote(m)) text += `
@@ -49497,7 +50372,7 @@ ${redirectNote(target)}`;
       customer: external_exports.string().optional(),
       project: external_exports.string().optional(),
       collection: external_exports.string().optional(),
-      include_complete: external_exports.boolean().optional().describe("Include completed tasks (default: false)"),
+      include_complete: external_exports.boolean().optional().describe("Include completed and closed tasks (done, cancelled, duplicate, superseded); default: false"),
       include_upcoming: external_exports.boolean().optional().describe("Include recurring occurrences that have not opened yet (default: false)")
     },
     async ({ id, status, priority, customer, project, collection, include_complete, include_upcoming }) => {
@@ -49508,10 +50383,14 @@ ${redirectNote(target)}`;
         }
         const lines2 = [
           `**${task.id}**: ${task.title}`,
-          `Status: ${task.metadata.status} | Priority: ${task.metadata.priority}`,
+          `Status: ${taskStatusText(task.metadata.status, task.metadata.resolution)} | Priority: ${task.metadata.priority}`,
           `Collection: ${task.collection}`
         ];
         if (task.metadata.due_date) lines2.push(`Due: ${formatTaskDate(task.metadata.due_date)}`);
+        if (task.metadata.closed_at) lines2.push(`Closed: ${formatTaskDate(task.metadata.closed_at)}`);
+        if (task.metadata.duplicate_of) lines2.push(`Duplicate of: ${task.metadata.duplicate_of}`);
+        if (task.metadata.superseded_by) lines2.push(`Superseded by: ${task.metadata.superseded_by}`);
+        if (task.metadata.close_reason) lines2.push(`Close reason: ${task.metadata.close_reason}`);
         const series = seriesInfo(task.metadata, task.id);
         if (series) {
           const upcoming = upcomingNote(task.metadata);
@@ -49554,7 +50433,7 @@ ${hiddenLine}` : "No tasks found." }] };
       const shown = tasks.slice(0, SHOWN);
       const claims = await claimsByCollection(shown.filter((t) => t.metadata.status !== "complete").map((t) => t.collection));
       const lines = shown.map((t) => {
-        let line = `- **${t.id}** [${t.metadata.status}] ${t.metadata.priority} | ${t.title}`;
+        let line = `- **${t.id}** [${taskStatusText(t.metadata.status, t.metadata.resolution)}] ${t.metadata.priority} | ${t.title}`;
         const held2 = t.metadata.status === "complete" ? "" : claimNote(t, claims.get(t.collection));
         if (held2) line += ` (${held2})`;
         const upcoming = upcomingNote(t.metadata);
@@ -49572,7 +50451,7 @@ ${hiddenLine}` : "No tasks found." }] };
   );
   server2.tool(
     "task_update",
-    "Update task fields (title, status, priority, notes, due, tags), or set, change or stop recurrence. status complete completes the task as task_complete does (a recurring one gets its next occurrence)",
+    "Update task fields (title, status, priority, notes, due, tags), or set, change or stop recurrence. status complete completes the task as task_complete does (a recurring one gets its next occurrence); setting status pending/in_progress/blocked on a closed task reopens it",
     {
       id: external_exports.string().describe("Task ID"),
       title: external_exports.string().trim().min(1).optional().describe("New task title (rename)"),
@@ -49638,16 +50517,16 @@ ${hiddenLine}` : "No tasks found." }] };
         let r;
         if (decision_needed) {
           const { status: _s, ...rest } = updates;
-          const d = await requestDecision(id, decision_needed, { reclaim }, rest);
+          const d = await requestDecision(id, decision_needed, { reclaim, actor: "agent" }, rest);
           decision = d.decision;
           r = d;
         } else if (status === "complete") {
           const { status: _s, duration_minutes: minutes, ...rest } = updates;
-          const c = await completeTask(id, minutes, { reclaim }, { learned, follow_ups }, rest);
+          const c = await completeTask(id, minutes, { reclaim, actor: "agent" }, { learned, follow_ups }, rest);
           recordLastWrite(c.collection);
           return { content: [{ type: "text", text: completedText(id, c, { durationMinutes: minutes, seriesChanged: changesSeries }) }] };
         } else {
-          r = await updateTask(id, updates, { reclaim });
+          r = await updateTask(id, updates, { reclaim, actor: "agent" });
         }
         const taskCollection = r.collection;
         recordLastWrite(taskCollection);
@@ -49693,12 +50572,39 @@ ${rec}`;
       }
       let result;
       try {
-        result = await completeTask(id, durationMinutes, {}, { learned, follow_ups });
+        result = await completeTask(id, durationMinutes, { actor: "agent" }, { learned, follow_ups });
         recordLastWrite(result.collection);
       } catch (e) {
         return typedError(e);
       }
       return { content: [{ type: "text", text: completedText(id, result, { durationMinutes }) }] };
+    }
+  );
+  server2.tool(
+    "task_close",
+    "Close a task without completing it: resolution cancelled, duplicate or superseded. The task stays in history (unlike task_delete) with its reason and, for duplicate/superseded, a link to the canonical task (duplicate_of/superseded_by). Closing releases the claim. Use this for redundant or abandoned work; use task_complete when the work was done.",
+    {
+      id: external_exports.string().describe("Task ID to close"),
+      resolution: external_exports.enum(["cancelled", "duplicate", "superseded"]).describe("How the task closed; done is task_complete"),
+      duplicate_of: external_exports.string().optional().describe("With resolution duplicate: the task that stays (must exist)"),
+      superseded_by: external_exports.string().optional().describe("With resolution superseded: the task that replaces this one (must exist)"),
+      reason: external_exports.string().optional().describe("Why it closed; required for cancelled, optional with a duplicate/superseded link"),
+      ...CLOSE_PARAMS
+    },
+    async ({ id, resolution, duplicate_of, superseded_by, reason, learned, follow_ups }) => {
+      await checkFollowUps(follow_ups);
+      try {
+        const result = await closeTask(
+          id,
+          { resolution, reason, duplicate_of, superseded_by },
+          { actor: "agent" },
+          { learned, follow_ups }
+        );
+        recordLastWrite(result.collection);
+        return { content: [{ type: "text", text: closedTaskText(id, result) }] };
+      } catch (e) {
+        return typedError(e);
+      }
     }
   );
   server2.tool(
@@ -49751,7 +50657,7 @@ ${rec}`;
   );
   server2.tool(
     "task_delete",
-    "Delete a task. One of yours in a shared collection is deleted for teammates too, restorable on the sync service (`trash restore`) for the retention period.",
+    "Delete a task. One of yours in a shared collection is deleted for teammates too, restorable on the sync service (`trash restore`) for the retention period. Prefer task_close for redundant or abandoned work: deletion erases history.",
     {
       id: external_exports.string().describe("Task ID to delete")
     },
@@ -49778,7 +50684,7 @@ ${rec}`;
         return { content: [{ type: "text", text: "No matching tasks found." }] };
       }
       const text = results.map(
-        (r) => `- **${r.id}** [${r.metadata.status}] ${r.title} (similarity: ${r.similarity.toFixed(3)}) [${r.collection}]`
+        (r) => `- **${r.id}** [${taskStatusText(r.metadata.status, r.metadata.resolution)}] ${r.title} (similarity: ${r.similarity.toFixed(3)}) [${r.collection}]`
       ).join("\n");
       return { content: [{ type: "text", text }] };
     }
