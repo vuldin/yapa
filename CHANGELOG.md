@@ -1,5 +1,90 @@
 # Changelog
 
+## 1.24.0 (2026-12-14)
+
+Tasks gain a lifecycle (close without deleting, dedupe on create) and the DSH
+plugin supervises each session's work. The DSH Session panel gets a YAPA
+section, workspaces map themselves to project scopes, direct PostgreSQL
+collections coordinate claims, and due-date reminders work again with current
+DSH schedule tools.
+
+**Upgrading:** update and restart DSH (or every open Claude Code session).
+There is no schema change; existing tasks, memories and scope rules remain.
+Automatic workspace mappings are written to `scope.json` on first use, and
+explicit rules still win. DSH's task supervisor and weekly reconciliation
+schedule are on by default (`taskSupervisor`, `taskReconcileSchedule`).
+
+### Features
+- **Close tasks without deleting them.** `task_close` closes work in place as
+  `cancelled`, `duplicate` or `superseded`, with a reason and a link to the
+  surviving/replacement task. History, notes, tags and links are kept, claims
+  are released, and closed tasks are hidden from open views unless
+  `include_complete`; reopening clears the closure. `task_complete` records
+  `resolution: done`.
+- **No silent duplicate tasks.** Creating a task returns an existing open task
+  when its normalized title matches or its wording is near-identical; pass
+  `allow_duplicate` for genuinely separate work. The check runs atomically
+  across sessions and paths, and skips explicit `exactCollection` writes. The
+  default similarity distance is now `0.05`.
+- **Task claims that travel with the task.** A granted claim's holder, session
+  and expiry are written to the task's `claim` metadata and synced with it, so
+  local views such as the DSH panel show the claim without asking a remote
+  service. Offline claims use `claim_unshared`; expired local claims show as
+  open. Claiming a task also claims its direct `blocks` dependents.
+- **Direct PostgreSQL coordination.** The direct PostgreSQL backend creates
+  `leases`, `lease_log` and `counters` tables on first use, giving shared
+  collections atomic task claims and task-id allocation without the sync
+  service.
+- **DSH task supervision.** The DSH plugin tracks each session's task
+  automatically (on by default): adopts or creates the session task, claims it
+  when work starts, turns the turn's work items into claimed, closed or planned
+  tasks, closes only certain completions with evidence, records completed
+  untracked work as closed ledger tasks, leaves doubtful work open, and
+  releases unfinished claims at session end. Turn off with
+  `taskSupervisor: false`; it fails open and never deletes. Claude Code hooks
+  do not pass tool/todo context or apply work items yet.
+- **Task-backlog reconciliation.** `task_next` offers a claimable
+  `cleanup:reconcile` batch of unreviewed or aged open tasks; the
+  `yapa-reconcile` skill verifies them against code, tests and git history,
+  closes only with evidence, and marks each inspected task reviewed
+  (`reviewed_at`, optional `verified_commit`). DSH also ensures a weekly audit
+  schedule per project workspace, titled
+  `YAPA task reconciliation: <collection>`; set `taskReconcileSchedule: false`
+  to turn it off.
+- **DSH Session panel YAPA section.** The bundle's client half adds
+  version/release-hint, sync/remote, collection, capture-health and task status
+  to the DSH Session panel, with this session's claimed tasks and up to 12
+  unclaimed open tasks behind a toggle. It reads local data via
+  `GET /api/yapa.status`; 30-second polling plus focus/visibility refresh,
+  English and Chinese copy. Set `remoteName` on the DSH row to name the remote.
+- **Automatic workspace scopes.** Claude Code project folders and DSH
+  workspaces auto-map to `project-{folder name}` on first use when no rule
+  covers them; DSH's `<Documents>/deepseek-harness/default-workspace` maps to
+  `global` instead. Home, filesystem roots, hidden folders and invalid names
+  stay `global`; explicit rules win, and mapping a folder to `global` opts out.
+  New shared collections can be created from a project-mapped collection.
+
+### Fixes
+- **Due-date DSH reminders work again.** The schedule bridge now calls the
+  current `schedule_create` tool with `title`, `prompt`, a one-time `rrule` at
+  the task's due time, and `target: 'this_session'`, instead of the obsolete
+  `{ prompt, at }` arguments that failed with `INVALID_ARGS`.
+- **Expired local claims stay open.** Expired claim metadata no longer hides an
+  `in_progress` task from the open group, and legacy held markers still work.
+- **Claim metadata is cleared correctly.** A status change that does not grant
+  a shared claim removes the task's `claim` metadata, and offline/unshared
+  retries are tracked separately.
+- **Closed task handling in memory and recurrence.** Expiry, trash and
+  recurring-task paths treat cancelled/duplicate/superseded closures as
+  terminal like completions.
+
+### Configuration
+- `YAPA_TASK_RECONCILE_AGE_DAYS` (default `14`),
+  `YAPA_TASK_RECONCILE_BATCH` (default `10`).
+- `YAPA_CAPTURE_TASK_DEDUPE_DISTANCE` default is now `0.05` (was `0.20`).
+- DSH row options: `taskSupervisor` (default on), `taskReconcileSchedule`
+  (default on), `remoteName`.
+
 ## 1.23.0 (2026-12-13)
 
 Automatic curation: the findings backlog and memory compaction now run as
