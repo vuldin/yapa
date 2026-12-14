@@ -45,6 +45,13 @@ memories remain restorable with `memory_update` `restore: true`.
   as `findingsSweepEnabled`, `autoCompaction`, `captureTasksEnabled` and
   `captureMaxTasks`.
 
+### Packaging
+- The bundled DSH tarball is built CPU-only: onnxruntime's optional GPU
+  provider libraries are removed, keeping it at the same ~152 MB shape as
+  1.22.0. `npm run release:assets -- X.Y.Z` builds both assets, verifies
+  `bundledDependencies`, and fails on a leaked provider library or an
+  oversized bundle.
+
 ## 1.22.1 (2026-12-13)
 
 Fixes two DeepSeek Harness defects found in 1.22.0 and closes the DSH/MCP parity gaps from the same audit.
