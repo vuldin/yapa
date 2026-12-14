@@ -8,7 +8,9 @@
  *
  * Fail open, loudly: offline or signed out, the status still changes locally
  * and the caller is told the claim is not shared; the claim is retried when
- * sync is back, and a clash found then is reported on the next prompt.
+ * sync is back, and a clash found then is reported on the next prompt. A
+ * granted claim's holder and expiry are also written to the task document
+ * (claim-meta.ts), so local views do not need a remote/MCP read.
  */
 import { getConfig } from '../config.js';
 import { getDocumentsByFilter, getDocumentsByIds, listCollections, patchDocument } from '../store/index.js';
@@ -19,6 +21,7 @@ import {
 } from '../sync/coordination.js';
 import { pushDocsNow } from '../sync/push.js';
 import { isSyncableCollection } from '../sync/syncable.js';
+import { claimLeaseFromTask, claimMetadataFromLease } from './claim-meta.js';
 
 export interface ClaimOptions {
   /** Holder inside the user; defaults to YAPA_SESSION / the Claude Code session, else this process. */
@@ -105,6 +108,14 @@ export function describeRefusal(r: Extract<ClaimResult, { kind: 'refused' }>): s
 export async function claimTask(id: string, collection: string, metadata: Record<string, any>, opts: ClaimOptions = {}): Promise<ClaimResult> {
   if (!claimsApply(collection)) return { kind: 'local', id };
   const session = claimSession(opts.session);
+  // A shared claim already carried on the local task document is this
+  // machine's best evidence while the service is unreachable. Do not let a
+  // different session overwrite it without reclaim, even offline.
+  const carried = claimLeaseFromTask({ id, collection, metadata });
+  if (metadata.status === 'in_progress' && carried && !carried.expired
+      && carried.holder.session !== session && !opts.reclaim) {
+    return { kind: 'refused', id, collection, session, conflicts: [{ lease: carried, overlap: [`key:${id}`] }] };
+  }
   // Another session on this machine claimed it while offline: the service
   // has not heard of that claim yet, so this store is the authority for it.
   const localHolder = metadata.status === 'in_progress' && typeof metadata.claim_unshared === 'string' ? metadata.claim_unshared : '';
@@ -240,11 +251,15 @@ export async function retryUnsharedClaims(): Promise<{ granted: number; refused:
         continue;
       }
       if (r.kind === 'unshared' || r.kind === 'local') return out; // still offline: try again later
-      // Only the marker: the rest of the task is left as it is now.
-      await patchDocument(col.name, r.id, { claim_unshared: '' }).catch(() => undefined);
       if (r.kind === 'granted') {
+        await patchDocument(col.name, r.id, {
+          claim_unshared: '',
+          claim: claimMetadataFromLease(r.lease),
+          is_synced: false,
+        }).catch(() => undefined);
         out.granted++;
       } else {
+        await patchDocument(col.name, r.id, { claim_unshared: '', claim: null }).catch(() => undefined);
         out.refused++;
         addClaimNotice(`While you were offline, ${r.conflicts.map(c => describeHolder(c.lease, undefined, r.session)).join('; ')} claimed ${r.id} (${col.name}). Your claim was not shared: coordinate before continuing that work.`);
       }

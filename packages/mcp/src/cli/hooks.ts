@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -22,6 +22,7 @@ import {
   recordCapture,
   staleFindings,
   detectCollection,
+  ensureAutoScope,
   scopeNotes,
   pullCollection,
   getSyncPullTimestamp,
@@ -78,6 +79,12 @@ interface BaseHookInput {
   transcript_path?: string;
   cwd?: string;
   hook_event_name?: string;
+}
+
+/** The folder Claude Code considers its project: CLAUDE_PROJECT_DIR when set, else the hook's cwd. */
+function hookFolder(input: BaseHookInput): string | undefined {
+  const project = process.env.CLAUDE_PROJECT_DIR;
+  return project ? resolve(project) : input.cwd;
 }
 
 interface SessionStartInput extends BaseHookInput {
@@ -566,7 +573,13 @@ export async function sessionStart(input: SessionStartInput): Promise<void> {
   // A resumed conversation still holds the hits it was shown; a new, cleared or compacted one doesn't.
   if (input.source !== 'resume') clearRecalled(input.session_id);
   if (input.source === 'startup') sweepRecalled();
-  const detection = await detectCollection(input.cwd);
+  const folder = hookFolder(input);
+  if (folder) {
+    await ensureAutoScope(folder).catch(e => {
+      process.stderr.write(`[yapa-hook] could not create an automatic workspace scope for ${folder}: ${e}\n`);
+    });
+  }
+  const detection = await detectCollection(folder);
   const collection = detection.collection;
   recordSessionScope(input.session_id, collection);
   const pulled = await freshenFromRemote(collection);
@@ -707,7 +720,7 @@ export async function userPromptSubmit(input: UserPromptSubmitInput): Promise<vo
     if (raw) await keepLeasesAlive(input);
     return;
   }
-  const detection = await detectCollection(input.cwd);
+  const detection = await detectCollection(hookFolder(input));
   const collection = detection.collection;
   recordSessionScope(input.session_id, collection);
   recordPrompt(input.session_id, prompt);
@@ -768,7 +781,7 @@ export async function stop(input: StopInput): Promise<void> {
   useSubscriptionModelIfNoKey();
 
   try {
-    const { collection } = await detectCollection(input.cwd);
+    const { collection } = await detectCollection(hookFolder(input));
     const result = await captureTurn(
       { collection, sessionId: input.session_id, turn: turn?.turn ?? 0, userText, assistantText },
       {
@@ -804,7 +817,7 @@ export async function postCompact(input: PostCompactInput): Promise<void> {
   let collection: string;
   let ids: string[];
   try {
-    collection = (await detectCollection(input.cwd)).collection;
+    collection = (await detectCollection(hookFolder(input))).collection;
     const written = await storeMemory(`# Conversation compaction summary\n\n${summary}`, {
       collection,
       tags: ['compaction', 'journal'],

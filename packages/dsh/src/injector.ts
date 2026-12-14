@@ -37,12 +37,14 @@ declare module '@deepseek-ai/dsh-llm' {
 import {
   recallMemory,
   listTasks,
+  getTask,
+  taskStatusText,
   listCollections,
   collectionSize,
   getConfig,
   claimNote,
   claimSession,
-  claimsFor,
+  localClaimsFor,
   heartbeatIfDue,
   takeClaimNotices,
   waitingOn,
@@ -59,13 +61,16 @@ import {
 } from '@yapa/core';
 import type { ResolvedConfig } from './config.js';
 import { takeCaptureNotice } from './response-capture.js';
-import { detectCollection, isDetectionStale, scopeFileVersion, scopeNotes, type CollectionDetection } from './scope.js';
+import { detectCollection, ensureSessionScope, isDetectionStale, scopeFileVersion, scopeNotes, type CollectionDetection } from './scope.js';
+import type { TaskSupervisor } from './task-supervisor.js';
 
 interface AgentState {
   /** Cache of the detected collection for this agent's session. */
   detection?: CollectionDetection;
   /** The scope file version `detection` was made with. */
   scopeVersion?: string;
+  /** An automatic workspace scope has been offered for this session once. */
+  scopeEnsured?: boolean;
   /** Recall hits already put in this session's context (core shownKey), until a compaction drops them. */
   recalled?: Set<string>;
   /** ID of the human message the last recall injection ran for. */
@@ -94,7 +99,7 @@ export { detectCollection } from './scope.js';
  * Register the pre-step injector. State is keyed by agent (== session) id and
  * dropped on session disposal; registration is effect-scoped to the plugin.
  */
-export function registerInjector(ctx: Context, getResolved: () => ResolvedConfig): void {
+export function registerInjector(ctx: Context, getResolved: () => ResolvedConfig, supervisor?: TaskSupervisor): void {
   const states = new Map<string, AgentState>();
 
   ctx.on('session/disposed', session => {
@@ -112,7 +117,9 @@ export function registerInjector(ctx: Context, getResolved: () => ResolvedConfig
 
     // Keep this process's task claims alive while the agent is working (no
     // network unless it holds leases and one is due). Never awaited.
-    heartbeatIfDue([claimSession()]).catch(() => undefined);
+    // DSH tools key claims by the DSH agent/session id (exec.agent.id), not
+    // by the generic Claude hook session; renew that marker as well.
+    heartbeatIfDue([agent.id, claimSession()]).catch(() => undefined);
 
     try {
       const resolved = getResolved();
@@ -124,7 +131,16 @@ export function registerInjector(ctx: Context, getResolved: () => ResolvedConfig
       // A folder-rules change (yapa_scope, yapa scope) moves it too.
       const version = scopeFileVersion();
       if (state.detection && (state.scopeVersion !== version || await isDetectionStale(state.detection))) state.detection = undefined;
-      state.scopeVersion = version;
+      if (!state.detection && !state.scopeEnsured) {
+        state.scopeEnsured = true;
+        const folder = agent.session.header.cwd;
+        if (folder) {
+          await ensureSessionScope(folder).catch(e => {
+            process.stderr.write(`[yapa] could not create an automatic workspace scope for ${folder}: ${e}\n`);
+          });
+        }
+      }
+      state.scopeVersion = scopeFileVersion();
       const detection = state.detection
         ?? (state.detection = await detectCollection(agent.session.header.cwd));
       const collection = detection.collection;
@@ -141,8 +157,11 @@ export function registerInjector(ctx: Context, getResolved: () => ResolvedConfig
       const doTasks = resolved.injectTasks && !state.tasksSurfaced.has(collection);
       const captureNotice = takeCaptureNotice(agent.id);
       const claimNotices = takeClaimNotices();
+      const activeTaskId = supervisor?.activeTaskId(agent.id);
+      const activeTask = activeTaskId ? await getTask(activeTaskId).catch(() => null) : null;
+      const active = activeTask && activeTask.collection === collection && activeTask.metadata.status !== 'complete' ? activeTask : null;
 
-      if (!doRecall && !doTasks && !captureNotice && !claimNotices.length) return decision;
+      if (!doRecall && !doTasks && !captureNotice && !claimNotices.length && !active) return decision;
       const lines: string[] = ['# YAPA Context', ''];
       if (detection.ambiguous) {
         lines.push(
@@ -186,13 +205,13 @@ export function registerInjector(ctx: Context, getResolved: () => ResolvedConfig
         const tasks = await listTasks({ collection, includeComplete: false }).catch(() => []);
         signal.throwIfAborted();
         if (tasks.length) {
-          const claims = await claimsFor(collection);
+          const claims = localClaimsFor(tasks, Math.floor(Date.now() / 1000));
           signal.throwIfAborted();
           lines.push('', '## Open tasks');
           for (const t of tasks.slice(0, 10)) {
             const status = t.metadata.status ?? 'open';
             const prio = t.metadata.priority ? `, ${t.metadata.priority}` : '';
-            const claim = claimNote(t, claims, [claimSession()]);
+            const claim = claimNote(t, claims, [agent.id, claimSession()]);
             lines.push(`- **${t.id}** [${status}${prio}${claim ? `; ${claim}` : ''}] ${t.title}`);
           }
           if (tasks.length > 10) lines.push(`- _…${tasks.length - 10} more (call \`yapa_task_list\`)_`);
@@ -239,6 +258,14 @@ export function registerInjector(ctx: Context, getResolved: () => ResolvedConfig
         if (stale >= getConfig().FINDINGS_CLEANUP_THRESHOLD) {
           lines.push('', '## Findings backlog', `${stale} of your open findings in ${collection} have had no disposition for over two days: give each one a disposition with \`yapa_memory_update\` (\`yapa memory sweep-findings --collection ${collection}\` lists the ones that are only progress notes).`);
         }
+      }
+
+      if (active) {
+        const claims = localClaimsFor([active], Math.floor(Date.now() / 1000));
+        const status = taskStatusText(active.metadata.status, active.metadata.resolution);
+        const prio = active.metadata.priority ? `, ${active.metadata.priority}` : '';
+        const claim = claimNote(active, claims, [agent.id, claimSession()]);
+        lines.push('', '## Active task', `- **${active.id}** [${status}${prio}${claim ? `; ${claim}` : ''}] ${active.title}`);
       }
 
       let text = lines.join('\n');

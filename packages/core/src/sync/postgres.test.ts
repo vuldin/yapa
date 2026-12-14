@@ -6,7 +6,7 @@ vi.mock('pg', () => ({ default: { Pool: class { query = query; end = vi.fn(); } 
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { buildRemoteDocsSinceQuery, upsertRemoteDocument, buildPoolConfig } from './postgres.js';
+import { buildRemoteDocsSinceQuery, upsertRemoteDocument, buildPoolConfig, getRemoteMaxTaskNumber } from './postgres.js';
 
 describe('buildPoolConfig (TLS)', () => {
   const ca = join(mkdtempSync(join(tmpdir(), 'yapa-ca-')), 'server-ca.pem');
@@ -44,6 +44,18 @@ describe('buildPoolConfig (TLS)', () => {
     expect(buildPoolConfig('postgres://u:p@localhost/yapa?sslmode=require', '').tls).toBe('unverified');
     expect(buildPoolConfig(`${remote}?sslmode=verify-ca`, ca).tls).toBe('verify-ca');
     expect(() => buildPoolConfig(`${remote}?sslmode=verify-full`, '')).toThrow(/YAPA_SYNC_CA_CERT/);
+  });
+});
+
+describe('getRemoteMaxTaskNumber', () => {
+  it('matches the exact username rather than a sanitized regex', async () => {
+    query.mockClear();
+    query.mockResolvedValueOnce({ rows: [{ n: '7' }], rowCount: 1 });
+    expect(await getRemoteMaxTaskNumber('bob.x')).toBe(7);
+    const call = query.mock.calls.at(-1) as any[];
+    expect(call[1]).toEqual(['bob.x']);
+    expect(call[0]).toContain("left(id, char_length($1) + 1) = $1 || '-'");
+    expect(call[0]).not.toContain('bobx');
   });
 });
 

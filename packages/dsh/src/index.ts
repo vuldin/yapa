@@ -23,7 +23,7 @@ import type {} from '@deepseek-ai/dsh-tools';
 import type {} from '@deepseek-ai/dsh-llm';
 import type {} from '@deepseek-ai/dsh-skill';
 import type {} from '@deepseek-ai/dsh-user-approval';
-import { setConfig, setStore, chromaStore, createLocalStore, type YapaConfig } from '@yapa/core';
+import { setConfig, setStore, chromaStore, createLocalStore, isSyncConfigured, refreshSyncHealthNames, type YapaConfig } from '@yapa/core';
 import { Config, resolveConfig } from './config.js';
 import { registerTools } from './tools.js';
 import { registerAdvancedTools } from './tools-advanced.js';
@@ -34,9 +34,12 @@ import { installLlmBridge } from './llm-bridge.js';
 import { registerPromotedSection } from './promoted-section.js';
 import { registerSkills } from './skills.js';
 import { registerScheduleBridge } from './schedule-bridge.js';
+import { registerTaskReconcileSchedule } from './reconcile-schedule.js';
 import { registerCompactionCapture } from './compaction-capture.js';
 import { registerResponseCapture } from './response-capture.js';
+import { TaskSupervisor } from './task-supervisor.js';
 import { registerApprovalGate } from './approval-gate.js';
+import { registerStatusRoute } from './status.js';
 import { RULES_SECTION_NAME, RULES_SECTION_ORDER, RULES_TEXT } from './rules.js';
 
 export { Config } from './config.js';
@@ -53,6 +56,9 @@ export function apply(ctx: Context, config: Config): void {
   // form restarts the plugin for ordinary fields, which re-runs apply.
   const resolved = resolveConfig(config);
   setConfig(resolved.core);
+  // Keep the shared health record's remote name/disabled state current before
+  // the Session panel or a status tool reads it (the Claude hooks do the same).
+  refreshSyncHealthNames(isSyncConfigured(resolved.core), resolved.core.SYNC_HEALTH_FILE);
   const getResolved = () => resolved;
   const getConfigValues = () => config;
 
@@ -79,11 +85,15 @@ export function apply(ctx: Context, config: Config): void {
   // --- Harness integrations ---------------------------------------------------
   installLlmBridge(ctx, getConfigValues);
   registerScheduleBridge(ctx, getResolved);
+  registerTaskReconcileSchedule(ctx, getResolved);
   registerCompactionCapture(ctx, getResolved);
-  registerResponseCapture(ctx, getResolved);
+  const supervisor = new TaskSupervisor(ctx, getResolved);
+  supervisor.register();
+  registerResponseCapture(ctx, getResolved, supervisor);
   registerApprovalGate(ctx, getResolved);
+  registerStatusRoute(ctx, getResolved);
 
   // --- Always-on context injection + session lifecycle + timers ---------------
-  registerInjector(ctx, getResolved);
+  registerInjector(ctx, getResolved, supervisor);
   registerLifecycle(ctx, getResolved);
 }

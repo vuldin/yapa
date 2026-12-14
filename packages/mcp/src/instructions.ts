@@ -95,8 +95,14 @@ already captured in git history or in an existing memory.
   session's recall will surface it.
 
 ### Task Management Lifecycle
+- If creating a task returns an existing open task, use that task instead of
+  making another; pass \`allow_duplicate\` only for genuinely separate work
 - On completion: \`task_complete\`, recording what the task produced in the same
   call: \`learned\` (typed memories linked to it) and \`follow_ups\` (new tasks)
+- On redundant or abandoned work: \`task_close\` with resolution \`cancelled\`,
+  \`duplicate\` or \`superseded\` (with a \`reason\`, and \`duplicate_of\` /
+  \`superseded_by\` for the linked resolutions). Closing keeps the task in
+  history and releases its claim; do not use \`task_delete\` for a duplicate
 - On blocker: \`task_update\` with status \`blocked\` and a note explaining the block;
   when the blocker is a person's choice, \`decision_needed\` instead (the task
   waits on the decision and comes back once it is recorded)

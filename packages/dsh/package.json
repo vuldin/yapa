@@ -13,6 +13,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./client": {
+      "types": "./dist/client/index.d.ts",
+      "default": "./dist/client.js"
+    },
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
@@ -21,6 +25,12 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-session-panel"
+      ]
     }
   },
   "files": [
@@ -48,7 +58,7 @@
     "sync"
   ],
   "scripts": {
-    "build": "tsc && node ../../scripts/build-dsh-plugin.mjs",
+    "build": "tsc && node ../../scripts/build-dsh-plugin.mjs && node ../../scripts/build-dsh-client.mjs",
     "dev": "tsc --watch",
     "test": "vitest run",
     "test:watch": "vitest"

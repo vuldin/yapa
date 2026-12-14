@@ -41,7 +41,7 @@ import { resolveConfig, type ResolvedConfig } from './config.js';
 
 type Listener = (...args: any[]) => void;
 
-function makeCtx(resolved: ResolvedConfig) {
+function makeCtx(resolved: ResolvedConfig, supervisor?: any) {
   const listeners = new Map<string, Listener>();
   const ctx = {
     on: (event: string, listener: Listener) => {
@@ -49,7 +49,7 @@ function makeCtx(resolved: ResolvedConfig) {
       return () => listeners.delete(event);
     },
   };
-  registerResponseCapture(ctx as any, () => resolved);
+  registerResponseCapture(ctx as any, () => resolved, supervisor);
   return { listeners };
 }
 
@@ -220,6 +220,16 @@ describe('response capture', () => {
     driveTurn(listeners, { userText: longText, assistantText: longText });
     await whenCapturesIdle();
     expect(extractMemories).not.toHaveBeenCalled();
+  });
+
+  it('passes the supervisor work context into extraction', async () => {
+    const workContext = { todos: [{ content: 'Ship the feed', status: 'completed' }] };
+    const supervisor = { workContext: vi.fn(async () => workContext) };
+    const { listeners } = makeCtx(resolved, supervisor);
+    driveTurn(listeners, { userText: longText, assistantText: longText });
+    await whenCapturesIdle();
+    expect(supervisor.workContext).toHaveBeenCalledWith('s1');
+    expect(extractMemories.mock.calls[0][0].workContext).toEqual(workContext);
   });
 
   it('fails open when extraction throws', async () => {

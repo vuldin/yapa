@@ -26,6 +26,7 @@ Repeat until step 1 finds nothing to do.
    - `follow_ups`: new tasks for the work it uncovered (tag them `auto` or `needs-human`).
    If the reply says nothing was recorded, consider once whether something should have been.
    Set aside instead of completing? `task_update` with status `pending` (or `blocked` and a reason), with the same `learned` and `follow_ups`.
+   If the task turns out to be a duplicate or replaced by another, close it with `task_close` (resolution `duplicate` or `superseded`, with `duplicate_of`/`superseded_by`) or `cancelled` with a reason — never delete it.
 5. `journal_append` one line about what you did, then go to step 1.
 
 ## Cleanup items

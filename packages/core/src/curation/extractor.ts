@@ -15,7 +15,7 @@
 
 import { callCurationLLM } from './provider.js';
 
-export const EXTRACTOR_PROMPT_VERSION = 'v4';
+export const EXTRACTOR_PROMPT_VERSION = 'v5';
 
 export const EXTRACTOR_SYSTEM_PROMPT = `You are a memory extractor for a long-term memory system. Given ONE conversation turn — the user's message and the assistant's response — decide whether anything said is worth storing in long-term memory, and extract it.
 
@@ -61,8 +61,29 @@ Return 0 to 5 concrete follow-up tasks when the turn identifies work that should
 - requested: true when the person asked for it or explicitly committed to it; false when the assistant merely surfaced an observed defect, idea, or risk.
 The caller dedupes against existing open tasks; do not repeat a task already visible in the turn.
 
+WORK (the session ledger, separate from follow-up tasks)
+Also return 0 to 6 significant work items from this turn: deliverables the assistant actually worked on (done or in progress) or planned as the next steps, with enough context to stand as a durable task. This is how completed work is recorded, so include finished deliverables even though TASKS excludes them.
+- title: imperative and specific, like a task title.
+- notes: one or two sentences with enough context to act later, including the evidence.
+- state: "done" | "in_progress" | "planned".
+- certain: true only when state is "done" and the evidence is explicit (a successful tool result, test output, user confirmation, or the assistant explicitly confirming completion) with nothing still pending; otherwise false. When completion is doubtful, use certain:false and keep the item open.
+- task_id: only when the id appears under SESSION TASKS and the work updates that task; omit for new work.
+- evidence: a short fact, result or quote from the turn supporting the state.
+- priority: "critical" | "high" | "medium" | "low" (optional).
+- tags: 1-4 short lowercase tags.
+When the turn clearly finishes an existing SESSION TASK (including a task the supervisor matched to the session), return a work item with that task_id, state "done", certain true, and the evidence.
+Do not repeat work an existing SESSION TASK already describes unless its state changed; reference that task_id instead. Exclude micro-steps, exploration, narration, plans that were only discussed, and anything not actually part of this session's work. WORK and TASKS are disjoint: use TASKS for future work that was not done here.
+
+PRIMARY SESSION TASK (only when one is named in the context)
+The session context may name one PRIMARY SESSION TASK: the umbrella objective this session is working on. Judge separately whether this turn completes that whole objective. Return "primary": {"done": true|false, "certain": true|false, "evidence": "<short fact>"}:
+- done true only when the turn's outcome satisfies the primary task itself, not merely one step of it.
+- certain true only when the evidence is explicit (successful verification, tests passing, user confirmation, the assistant explicitly confirming completion with nothing left pending); otherwise false.
+- If the completion is doubtful, use done true with certain false, or done false — do not claim certainty you do not have.
+- When the primary is complete, also include it in WORK with its task_id, state "done" and certain true, so the umbrella and its evidence are recorded together.
+If no primary task is named, omit "primary".
+
 OUTPUT FORMAT
-Return valid JSON only. No commentary. No markdown fences. An object with two arrays:
+Return valid JSON only. No commentary. No markdown fences. An object with three arrays:
 {
   "memories": [
     {
@@ -83,9 +104,22 @@ Return valid JSON only. No commentary. No markdown fences. An object with two ar
       "tags": ["<tag>"],
       "requested": true | false
     }
-  ]
+  ],
+  "work": [
+    {
+      "title": "<imperative, specific>",
+      "notes": "<context to act later>",
+      "state": "done" | "in_progress" | "planned",
+      "certain": true | false,
+      "priority": "critical" | "high" | "medium" | "low" (optional),
+      "tags": ["<tag>"],
+      "task_id": "<existing session task id>" (optional),
+      "evidence": "<short supporting fact>"
+    }
+  ],
+  "primary": { "done": true | false, "certain": true | false, "evidence": "<short fact>" }
 }
-If nothing qualifies, return exactly: {"memories":[],"tasks":[]}`;
+If nothing qualifies, return exactly: {"memories":[],"tasks":[],"work":[]}`;
 
 export interface ExtractorInput {
   /** The scope/collection the turn belongs to (context for the judge). */
@@ -94,6 +128,15 @@ export interface ExtractorInput {
   userText: string;
   /** The assistant's visible response text for the turn, concatenated across steps. */
   assistantText: string;
+  /** Session context (todo, tool trace, owned tasks, goal) for judging work items. */
+  workContext?: ExtractorWorkContext;
+}
+
+export interface ExtractorWorkContext {
+  goal?: { objective: string; status?: string };
+  todos?: Array<{ content: string; status: string }>;
+  tools?: Array<{ name: string; summary?: string; ok?: boolean }>;
+  tasks?: Array<{ id: string; title: string; status: string; primary?: boolean }>;
 }
 
 export interface ExtractedMemory {
@@ -118,9 +161,33 @@ export interface ExtractedTask {
   requested: boolean;
 }
 
+export type ExtractedWorkState = 'done' | 'in_progress' | 'planned';
+
+/** One significant piece of this session's work, for the task ledger. */
+export interface ExtractedWork {
+  title: string;
+  notes?: string;
+  state: ExtractedWorkState;
+  certain: boolean;
+  priority?: 'critical' | 'high' | 'medium' | 'low';
+  tags: string[];
+  /** An open session task this work belongs to. */
+  task_id?: string;
+  evidence?: string;
+}
+
+/** The turn's judgement on the session's umbrella/primary task, when one was named in the context. */
+export interface ExtractedPrimary {
+  done: boolean;
+  certain: boolean;
+  evidence?: string;
+}
+
 export interface ExtractTurnResult {
   memories: ExtractedMemory[];
   tasks: ExtractedTask[];
+  work: ExtractedWork[];
+  primary?: ExtractedPrimary;
 }
 
 const EXTRACTED_KINDS = ['finding', 'decision', 'limitation', 'question', 'idea'] as const;
@@ -133,6 +200,8 @@ export interface ExtractOptions {
   maxMemories?: number;
   /** Max task candidates to keep (the prompt asks for <=5; this is a hard clamp). */
   maxTasks?: number;
+  /** Max work candidates to keep (the prompt asks for <=6; this is a hard clamp). */
+  maxWork?: number;
 }
 
 /** Build the user message presenting the turn to judge. */
@@ -146,6 +215,29 @@ export function buildExtractorUserPrompt(input: ExtractorInput): string {
     '[ASSISTANT RESPONSE]',
     input.assistantText.trim(),
   ];
+  const ctx = input.workContext;
+  if (ctx) {
+    const clip = (s: string, n = 300) => s.length > n ? `${s.slice(0, n - 1)}…` : s;
+    const block: string[] = [];
+    if (ctx.goal?.objective) block.push(`Goal: ${clip(ctx.goal.objective, 500)}${ctx.goal.status ? ` (${clip(ctx.goal.status, 100)})` : ''}`);
+    if (ctx.todos?.length) {
+      block.push('TODO LIST:');
+      for (const t of ctx.todos.slice(0, 30)) block.push(`- [${clip(t.status, 20)}] ${clip(t.content, 300)}`);
+    }
+    if (ctx.tasks?.length) {
+      block.push('SESSION TASKS (open; relevant to this session, not necessarily created by it):');
+      const primary = ctx.tasks.find(t => t.primary);
+      if (primary) block.push(`PRIMARY SESSION TASK: ${primary.id} [${clip(primary.status, 20)}] ${clip(primary.title, 300)}`);
+      for (const t of ctx.tasks.slice(0, 25)) block.push(`- ${t.id} [${clip(t.status, 20)}]${t.primary ? ' (PRIMARY)' : ''} ${clip(t.title, 300)}`);
+    }
+    if (ctx.tools?.length) {
+      block.push('TOOL ACTIVITY THIS TURN:');
+      for (const t of ctx.tools.slice(-40)) {
+        block.push(`- ${clip(t.name, 60)}${t.summary ? `: ${clip(t.summary, 240)}` : ''}${t.ok === false ? ' [failed]' : t.ok === true ? ' [ok]' : ''}`);
+      }
+    }
+    if (block.length) lines.push('', '[SESSION CONTEXT — for mapping work to tasks, not a source of memories]', ...block);
+  }
   return lines.join('\n');
 }
 
@@ -158,7 +250,7 @@ export async function extractTurn(
   input: ExtractorInput,
   options: ExtractOptions = {},
 ): Promise<ExtractTurnResult> {
-  if (!input.assistantText.trim()) return { memories: [], tasks: [] };
+  if (!input.assistantText.trim()) return { memories: [], tasks: [], work: [] };
 
   const caller = options.call ?? callCurationLLM;
   const raw = await caller({
@@ -167,11 +259,11 @@ export async function extractTurn(
       { role: 'user', content: buildExtractorUserPrompt(input) },
     ],
     temperature: 0,
-    max_tokens: 2048,
+    max_tokens: 3072,
     json_mode: true,
   });
 
-  return parseExtractorTurn(raw, { maxMemories: options.maxMemories, maxTasks: options.maxTasks });
+  return parseExtractorTurn(raw, { maxMemories: options.maxMemories, maxTasks: options.maxTasks, maxWork: options.maxWork });
 }
 
 /** Memory-only view of one turn's extraction (kept for callers that ignore tasks). */
@@ -303,17 +395,26 @@ export async function extractSummaryMemories(
  */
 export function parseExtractorTurn(
   raw: string,
-  options: { maxMemories?: number; maxTasks?: number } = {},
+  options: { maxMemories?: number; maxTasks?: number; maxWork?: number } = {},
 ): ExtractTurnResult {
   const parsed = extractJsonValue(raw);
   let memoryEntries: unknown[];
   let taskEntries: unknown[] = [];
+  let workEntries: unknown[] = [];
+  let primary: ExtractedPrimary | undefined;
   if (Array.isArray(parsed)) {
     memoryEntries = parsed;
   } else if (parsed && typeof parsed === 'object') {
     const obj = parsed as Record<string, unknown>;
     memoryEntries = Array.isArray(obj.memories) ? obj.memories : Array.isArray(obj.candidates) ? obj.candidates : [];
     taskEntries = Array.isArray(obj.tasks) ? obj.tasks : [];
+    workEntries = Array.isArray(obj.work) ? obj.work : [];
+    if (obj.primary && typeof obj.primary === 'object' && !Array.isArray(obj.primary)) {
+      const p = obj.primary as Record<string, unknown>;
+      const done = p.done === true;
+      const evidence = typeof p.evidence === 'string' && p.evidence.trim() ? p.evidence.trim() : undefined;
+      primary = { done, certain: done && p.certain === true, ...(evidence ? { evidence } : {}) };
+    }
   } else {
     throw new ExtractorParseError(`Extractor response was not a JSON array or object: ${raw.slice(0, 200)}`);
   }
@@ -365,9 +466,47 @@ export function parseExtractorTurn(
       ...(notes ? { notes } : {}),
     });
   }
+  const WORK_STATES: readonly ExtractedWorkState[] = ['done', 'in_progress', 'planned'];
+  const work: ExtractedWork[] = [];
+  for (const entry of workEntries) {
+    if (!entry || typeof entry !== 'object') continue;
+    const title = typeof (entry as any).title === 'string' ? (entry as any).title.trim() : '';
+    if (!title) continue;
+    const stateRaw = (entry as any).state;
+    const state: ExtractedWorkState = WORK_STATES.includes(stateRaw) ? stateRaw : 'planned';
+    const tagsRaw = (entry as any).tags;
+    const tags = Array.isArray(tagsRaw)
+      ? tagsRaw.filter((t): t is string => typeof t === 'string' && !!t.trim()).map(t => t.trim().toLowerCase()).slice(0, 4)
+      : [];
+    const priority = (TASK_PRIORITIES as readonly string[]).includes((entry as any).priority)
+      ? (entry as any).priority as ExtractedWork['priority']
+      : undefined;
+    const notes = typeof (entry as any).notes === 'string' && (entry as any).notes.trim()
+      ? (entry as any).notes.trim()
+      : undefined;
+    const evidence = typeof (entry as any).evidence === 'string' && (entry as any).evidence.trim()
+      ? (entry as any).evidence.trim()
+      : undefined;
+    const taskId = typeof (entry as any).task_id === 'string' && (entry as any).task_id.trim()
+      ? (entry as any).task_id.trim()
+      : undefined;
+    work.push({
+      title,
+      state,
+      // Only a done item can be certain.
+      certain: state === 'done' && (entry as any).certain === true,
+      tags,
+      ...(priority ? { priority } : {}),
+      ...(notes ? { notes } : {}),
+      ...(evidence ? { evidence } : {}),
+      ...(taskId ? { task_id: taskId } : {}),
+    });
+  }
   return {
     memories: results.slice(0, Math.max(0, options.maxMemories ?? 3)),
     tasks: tasks.slice(0, Math.max(0, options.maxTasks ?? 5)),
+    work: work.slice(0, Math.max(0, options.maxWork ?? 6)),
+    ...(primary ? { primary } : {}),
   };
 }
 

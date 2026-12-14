@@ -21,6 +21,7 @@ import { knownUsers, usersIn } from '../memory/known-users.js';
 import { getConfig } from '../config.js';
 import { isUpcoming } from './recurrence.js';
 import { metadataList } from '../metadata-adapter.js';
+import { isTaskClosed } from './status.js';
 
 export interface WaitingItem {
   id: string;
@@ -89,7 +90,7 @@ export async function waitingOn(opts: WaitingOptions = {}): Promise<WaitingResul
 
   for (const { collection, decisions, questions, tasks } of read) {
     const now = Math.floor(Date.now() / 1000);
-    const open = tasks.filter(t => t.metadata.status !== 'complete' && t.metadata.archived !== true && !isUpcoming(t.metadata, now));
+    const open = tasks.filter(t => !isTaskClosed(t.metadata) && t.metadata.archived !== true && !isUpcoming(t.metadata, now));
     const waitingOnIt = new Map<string, string[]>();
     for (const t of open) for (const m of metadataList(t.metadata.waits_on)) waitingOnIt.set(m, [...(waitingOnIt.get(m) ?? []), t.id]);
 

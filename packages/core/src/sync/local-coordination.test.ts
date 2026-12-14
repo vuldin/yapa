@@ -86,6 +86,13 @@ describe('leases', () => {
     expect(r.lost).toEqual(['b']);
   });
 
+  it('heartbeats ignore the reserved task-counter file beside the leases', async () => {
+    await me.leaseAcquire({ collection: C, key: 'a', session: 's1' });
+    await me.nextTaskId(0); // writes the reserved `@tasks` counter file
+    const r = await me.leaseHeartbeat(undefined, 's1');
+    expect(r.renewed.map(lease => lease.key)).toEqual(['a']);
+  });
+
   it('heartbeat without a collection renews the session in every collection, and only its own leases', async () => {
     await me.leaseAcquire({ collection: C, key: 'a', session: 's1' });
     await me.leaseAcquire({ collection: 'local-notes', key: 'b', session: 's1' });

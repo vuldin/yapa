@@ -343,6 +343,23 @@ describe('sessionStart', () => {
     expect(ctx).not.toContain('standing rules');
   });
 
+  it('auto-creates a project scope from CLAUDE_PROJECT_DIR', async () => {
+    const workspace = join(dir, 'workspaces', 'yapa');
+    writeFileSync(join(dir, 'scope.json'), JSON.stringify({}));
+    const saved = process.env.CLAUDE_PROJECT_DIR;
+    process.env.CLAUDE_PROJECT_DIR = workspace;
+    try {
+      capture();
+      await sessionStart({ session_id: 's-auto', cwd: join(workspace, 'sub'), source: 'startup' });
+      const ctx = restore().hookSpecificOutput.additionalContext as string;
+      expect(ctx).toContain('**Scope:** `project-yapa`');
+      expect(JSON.parse(readFileSync(join(dir, 'scope.json'), 'utf8')).collection_map).toEqual({ [workspace]: 'project-yapa' });
+    } finally {
+      if (saved === undefined) delete process.env.CLAUDE_PROJECT_DIR;
+      else process.env.CLAUDE_PROJECT_DIR = saved;
+    }
+  });
+
   it('stays under the budget with a crowded collection, shrinking the least useful sections first', async () => {
     const crowded = 'private-crowded';
     const cwd = join(dir, 'crowded');

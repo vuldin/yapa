@@ -91,6 +91,10 @@ export interface YapaConfig {
   COMPACTION_THRESHOLD: number;
   /** Open findings older than two days with no disposition at which task_next offers cleanup:findings even when tasks are ready. */
   FINDINGS_CLEANUP_THRESHOLD: number;
+  /** Open tasks whose last review is older than this (or never reviewed) are candidates for cleanup:reconcile. */
+  TASK_RECONCILE_AGE_DAYS: number;
+  /** Open tasks named in one cleanup:reconcile batch. */
+  TASK_RECONCILE_BATCH: number;
   COMPACTION_MIN_GROUP_SIZE: number;
   COMPACTION_SIMILARITY_DISTANCE: number;
   /** Run the conservative findings sweep in the background (progress notes/superseded only). */
@@ -227,6 +231,7 @@ export interface YapaConfig {
   /** Create tasks from concrete follow-up items the capture extractor sees. */
   CAPTURE_TASKS_ENABLED: boolean;
   CAPTURE_MAX_TASKS: number;
+  /** Below this cosine distance a new task counts as the same work as an existing open task, in every creation path. */
   CAPTURE_TASK_DEDUPE_DISTANCE: number;
   /** Store the harness's context-compaction summary as an episodic memory. */
   CAPTURE_COMPACTION: boolean;
@@ -315,6 +320,11 @@ export function createConfig(env: Record<string, string | undefined> = process.e
 
     COMPACTION_THRESHOLD: parseInt(get(env, 'COMPACTION_THRESHOLD', '50'), 10),
     FINDINGS_CLEANUP_THRESHOLD: parseInt(get(env, 'FINDINGS_CLEANUP_THRESHOLD', '20'), 10),
+    TASK_RECONCILE_AGE_DAYS: (() => {
+      const n = parseInt(get(env, 'TASK_RECONCILE_AGE_DAYS', '14'), 10);
+      return Number.isFinite(n) ? Math.max(0, n) : 14;
+    })(),
+    TASK_RECONCILE_BATCH: Math.max(1, parseInt(get(env, 'TASK_RECONCILE_BATCH', '10'), 10) || 10),
     COMPACTION_MIN_GROUP_SIZE: parseInt(get(env, 'COMPACTION_MIN_GROUP_SIZE', '3'), 10),
     COMPACTION_SIMILARITY_DISTANCE: parseFloat(get(env, 'COMPACTION_SIMILARITY_DISTANCE', '0.30')),
     FINDINGS_SWEEP_ENABLED: get(env, 'FINDINGS_SWEEP_ENABLED', 'true') !== 'false',
@@ -400,7 +410,7 @@ export function createConfig(env: Record<string, string | undefined> = process.e
       const n = parseInt(get(env, 'CAPTURE_MAX_TASKS', '5'), 10);
       return Number.isFinite(n) ? Math.max(0, Math.min(10, n)) : 5;
     })(),
-    CAPTURE_TASK_DEDUPE_DISTANCE: parseFloat(get(env, 'CAPTURE_TASK_DEDUPE_DISTANCE', '0.20')),
+    CAPTURE_TASK_DEDUPE_DISTANCE: parseFloat(get(env, 'CAPTURE_TASK_DEDUPE_DISTANCE', '0.05')),
     CAPTURE_COMPACTION: get(env, 'CAPTURE_COMPACTION', 'true') === 'true',
     SUMMARY_HARVEST_ENABLED: get(env, 'SUMMARY_HARVEST_ENABLED', 'true') !== 'false',
     SUMMARY_HARVEST_MAX_PER_RUN: Math.max(1, parseInt(get(env, 'SUMMARY_HARVEST_MAX_PER_RUN', '5'), 10) || 5),

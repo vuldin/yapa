@@ -26,6 +26,7 @@ import { metadataList } from '../metadata-adapter.js';
 import { formatDuration, formatTaskDate, formatTaskDay } from './dates.js';
 import type { CompleteResult } from './update.js';
 import type { ReleaseResult } from './claim.js';
+import type { TaskResolution } from './status.js';
 
 export interface LearnedItem extends TypedFields {
   content: string;
@@ -258,4 +259,25 @@ export function completedText(id: string, result: CompleteResult, opts: { durati
   }
   lines.push(releaseText(result.release), closeText(result));
   return lines.filter(Boolean).join('\n');
+}
+
+/**
+ * The reply to a non-done closure, shared by the MCP, DSH and CLI tool
+ * surfaces. The duplicate/superseded link is the primary fact; an optional
+ * reason follows it.
+ */
+export function closedTaskText(
+  id: string,
+  result: { resolution: TaskResolution; metadata?: Record<string, any>; release?: ReleaseResult; recorded?: Recorded },
+): string {
+  const r = result.resolution;
+  const m = result.metadata ?? {};
+  const link = r === 'duplicate' ? m.duplicate_of : r === 'superseded' ? m.superseded_by : undefined;
+  let head = r === 'duplicate'
+    ? `Closed task ${id} as a duplicate of ${link}`
+    : r === 'superseded'
+      ? `Closed task ${id} as superseded by ${link}`
+      : `Closed task ${id} as cancelled`;
+  if (m.close_reason) head += `: ${m.close_reason}`;
+  return [head, releaseText(result.release), closeText({ recorded: result.recorded })].filter(Boolean).join('\n');
 }

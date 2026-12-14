@@ -82,6 +82,24 @@ describe('removeDependency', () => {
   });
 });
 
+describe('claiming a task', () => {
+  it('claims its direct downstream dependents, not the rest of the chain', async () => {
+    const parent = await createTask('claim parent', {}, 'project-acme');
+    const child = await createTask('claim child', {}, 'project-acme');
+    const grandchild = await createTask('claim grandchild', {}, 'project-acme');
+    await addDependency(child, parent);
+    await addDependency(grandchild, child);
+
+    await updateTask(parent, { status: 'in_progress' }, { session: 'sess-cascade' });
+
+    expect((await getTask(parent))?.metadata.status).toBe('in_progress');
+    expect((await getTask(child))?.metadata.status).toBe('in_progress');
+    expect((await getTask(grandchild))?.metadata.status).toBe('pending');
+    expect((await getTask(parent))?.metadata.claim?.session).toBe('sess-cascade');
+    expect((await getTask(child))?.metadata.claim?.session).toBe('sess-cascade');
+  });
+});
+
 describe('listTasks', () => {
   it('finds open tasks however many completed tasks the collection holds', async () => {
     const C = 'project-busy';

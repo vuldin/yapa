@@ -37,6 +37,7 @@ import {
 } from '@yapa/core';
 import { detectCollection } from './injector.js';
 import type { ResolvedConfig } from './config.js';
+import type { TaskSupervisor } from './task-supervisor.js';
 
 const log = (msg: string) => process.stderr.write(`[yapa] ${msg}\n`);
 
@@ -78,7 +79,7 @@ function assistantText(message: { content?: readonly { type?: string; text?: str
     .join('\n');
 }
 
-export function registerResponseCapture(ctx: Context, getResolved: () => ResolvedConfig): void {
+export function registerResponseCapture(ctx: Context, getResolved: () => ResolvedConfig, supervisor?: TaskSupervisor): void {
   const buffers = new Map<string, TurnBuffer>();
 
   ctx.on('session/disposed', session => {
@@ -147,6 +148,7 @@ export function registerResponseCapture(ctx: Context, getResolved: () => Resolve
           userText,
           assistantTextJoined,
           resolved,
+          supervisor,
         ).catch(e => { log(`Response capture failed for session ${session.id} (non-fatal): ${e}`); });
         pendingCaptures.add(run);
         void run.finally(() => pendingCaptures.delete(run));
@@ -165,12 +167,14 @@ async function captureTurn(
   userText: string,
   assistantTextJoined: string,
   resolved: ResolvedConfig,
+  supervisor?: TaskSupervisor,
 ): Promise<void> {
   const { collection } = await detectCollection(cwd);
+  const workContext = supervisor ? await supervisor.workContext(sessionId).catch(() => undefined) : undefined;
   // The pipeline lives in core (shared with the Claude Code Stop hook); pass
   // this module's bindings so the plugin's collaborators stay swappable.
   const result = await coreCaptureTurn(
-    { collection, sessionId, turn, userText, assistantText: assistantTextJoined },
+    { collection, sessionId, turn, userText, assistantText: assistantTextJoined, ...(workContext ? { workContext } : {}) },
     {
       maxMemories: resolved.captureMaxMemories,
       maxSalience: resolved.captureMaxSalience,
@@ -178,6 +182,7 @@ async function captureTurn(
       tasksEnabled: resolved.captureTasksEnabled,
       maxTasks: resolved.captureMaxTasks,
       taskDedupeDistance: resolved.core.CAPTURE_TASK_DEDUPE_DISTANCE,
+      ...(resolved.taskSupervisor && supervisor ? { trackWork: true } : {}),
     },
     { extractMemories, extractTurn, queryDocuments, resolveConflict, storeMemory, log },
   );

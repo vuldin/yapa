@@ -51,9 +51,12 @@ export function registerApprovalGate(ctx: Context, getResolved: () => ResolvedCo
       if (args && args.action !== 'purge') return next();
     }
     if (effectivePolicy(ctx, exec as never) !== 'ask') return next();
+    const reason = exec.name === 'yapa_task_delete'
+      ? 'YAPA: "yapa_task_delete" permanently removes the task and its history. Close it as duplicate/cancelled with yapa_task_close instead unless you really need it gone.'
+      : `YAPA: "${exec.name}" is destructive or incurs external cost.`;
     return {
       kind: 'ask',
-      reason: `YAPA: "${exec.name}" is destructive or incurs external cost.`,
+      reason,
     };
   });
 }

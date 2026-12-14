@@ -1,6 +1,6 @@
 # YAPA × DSH — Session Flow
 
-How every default-visible `yapa_*` tool (35) and every automatic plugin hook
+How every default-visible `yapa_*` tool (36) and every automatic plugin hook
 fits into a normal agent–human session inside the DeepSeek Harness. Source of
 truth: `packages/dsh/src/{index,tools,tools-advanced,injector,lifecycle,
 response-capture,compaction-capture,schedule-bridge,approval-gate}.ts`.
@@ -37,6 +37,7 @@ flowchart LR
             C8["yapa_task_create"]
             C9["yapa_task_update<br/><i>status / blocked+reason</i>"]
             C10["yapa_task_complete<br/><i>regenerates if recurring</i>"]
+            C15["yapa_task_close<br/><i>cancelled / duplicate /<br/>superseded, keeps history</i>"]
             C12["yapa_task_add_dependency /<br/>yapa_task_remove_dependency"]
             C13["yapa_journal_append<br/><i>one line per milestone</i>"]
             C7["yapa_memory_forget ⛨"]
@@ -113,23 +114,24 @@ requires `confirm: true`.
 | 11 | `yapa_task_list` | ③ | agent | Suspected drift; `id` param fetches full detail (notes, dependencies) |
 | 12 | `yapa_task_update` | ③ | agent | Status change, `blocked` + reason, scope amendment, due-date change |
 | 13 | `yapa_task_complete` | ③ | agent | Work done; recurring tasks regenerate automatically |
-| 14 | `yapa_task_delete` ⛨ | ③ | agent | Permanent removal |
-| 15 | `yapa_task_search` | ③ | agent | Semantic lookup across tasks |
-| 16 | `yapa_task_add_dependency` | ③ | agent | depends-on / blocks relationship |
-| 17 | `yapa_task_remove_dependency` | ③ | agent | Drop a depends-on / blocks relationship (both sides) |
-| 18 | `yapa_collection_list` | ③ | agent | Before creating a collection; scope sanity check |
-| 19 | `yapa_collection_create` | ③ | agent | New scope needed — after confirming the name with the user |
-| 20 | `yapa_collection_merge` | ③ | agent | Combine or rename collections: moves every doc, then removes the empty source (never use delete for this) |
-| 21 | `yapa_collection_delete` ⛨ | ③ | agent | Deletes collection + all contents for every teammate — confirm with user first; a non-empty shared one needs `confirm: "<name>"` |
-| 22 | `yapa_decay_sweep` | ⑦ | agent (rare) | Manual salience decay; normally the hourly timer handles it |
-| 23 | `yapa_janitor_now` | ⑦ | agent/user | Manual contradiction sweep; daily timer runs it otherwise |
-| 24 | `yapa_sync` | ⑦ | agent/user | `status` / `now` / `collections` / `subscribe` / `unsubscribe` against the remote pgvector DB |
-| 25 | `yapa_storage_import` ⛨ | ⑧ | user-driven | One-off ChromaDB → embedded-local migration (`confirm: true` required) |
-| 26 | `yapa_capture_status` | ⑦ | agent/user | Capture looks wrong, or the injected context warns it is failing; also lists summaries not harvested yet (Claude Code: `yapa capture status`) |
-| 27 | `yapa_memory_expire` | ⑦ | agent/user | Preview or apply age-based archiving of old, low-salience notes (Claude Code: `yapa memory expire`) |
-| 28 | `yapa_memory_harvest_summaries` | ⑧ | agent/user | Review/apply the session-summary harvest; `save` → review → `from` maps the CLI's `--save`/`--apply --from` flow (Claude Code: `yapa memory harvest-summaries`) |
-| 29 | `yapa_janitor_status` | ⑦ | agent/user | Last janitor run, next due, and the enabled/interval/max-pairs settings (Claude Code: `yapa janitor status`) |
-| 30 | `yapa_memory_sweep_findings` | ⑦ | agent/user | The `cleanup:findings` step: judge open findings for progress-note/superseded verdicts; `save` → review → `from` (Claude Code: `yapa memory sweep-findings`) |
+| 14 | `yapa_task_close` | ③ | agent | Redundant or abandoned work: `cancelled` (reason), `duplicate` (`duplicate_of`) or `superseded` (`superseded_by`); keeps history and releases the claim |
+| 15 | `yapa_task_delete` ⛨ | ③ | agent | Permanent removal |
+| 16 | `yapa_task_search` | ③ | agent | Semantic lookup across tasks |
+| 17 | `yapa_task_add_dependency` | ③ | agent | depends-on / blocks relationship |
+| 18 | `yapa_task_remove_dependency` | ③ | agent | Drop a depends-on / blocks relationship (both sides) |
+| 19 | `yapa_collection_list` | ③ | agent | Before creating a collection; scope sanity check |
+| 20 | `yapa_collection_create` | ③ | agent | New scope needed — after confirming the name with the user |
+| 21 | `yapa_collection_merge` | ③ | agent | Combine or rename collections: moves every doc, then removes the empty source (never use delete for this) |
+| 22 | `yapa_collection_delete` ⛨ | ③ | agent | Deletes collection + all contents for every teammate — confirm with user first; a non-empty shared one needs `confirm: "<name>"` |
+| 23 | `yapa_decay_sweep` | ⑦ | agent (rare) | Manual salience decay; normally the hourly timer handles it |
+| 24 | `yapa_janitor_now` | ⑦ | agent/user | Manual contradiction sweep; daily timer runs it otherwise |
+| 25 | `yapa_sync` | ⑦ | agent/user | `status` / `now` / `collections` / `subscribe` / `unsubscribe` against the remote pgvector DB |
+| 26 | `yapa_storage_import` ⛨ | ⑧ | user-driven | One-off ChromaDB → embedded-local migration (`confirm: true` required) |
+| 27 | `yapa_capture_status` | ⑦ | agent/user | Capture looks wrong, or the injected context warns it is failing; also lists summaries not harvested yet (Claude Code: `yapa capture status`) |
+| 28 | `yapa_memory_expire` | ⑦ | agent/user | Preview or apply age-based archiving of old, low-salience notes (Claude Code: `yapa memory expire`) |
+| 29 | `yapa_memory_harvest_summaries` | ⑧ | agent/user | Review/apply the session-summary harvest; `save` → review → `from` maps the CLI's `--save`/`--apply --from` flow (Claude Code: `yapa memory harvest-summaries`) |
+| 30 | `yapa_janitor_status` | ⑦ | agent/user | Last janitor run, next due, and the enabled/interval/max-pairs settings (Claude Code: `yapa janitor status`) |
+| 31 | `yapa_memory_sweep_findings` | ⑦ | agent/user | The `cleanup:findings` step: judge open findings for progress-note/superseded verdicts; `save` → review → `from` (Claude Code: `yapa memory sweep-findings`) |
 
 ## Automatic hooks that never appear as tool calls
 

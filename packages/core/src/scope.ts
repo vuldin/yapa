@@ -167,11 +167,14 @@ export async function runScopeAction(
   if (a.action === 'show') {
     const s = readScopeSettings({ strict: true });
     const d = await detectCollection(folder);
+    const mappedTargets = new Set(Object.values(s.collection_map).filter(c => isSyncableCollection(c)));
     const shared = s.project_roots.some(r => pathWithin(folder, r))
       ? 'may create new shared collections (it is under a project root)'
       : d.mapped && isSyncableCollection(d.collection) && mayCreateSharedFrom(folder, d.collection, s)
         ? `may create only its mapped shared collection, ${d.collection}`
-        : 'may not create new shared collections (not under a project root)';
+        : mappedTargets.size
+          ? 'may not create new shared collections, except ones mapped to a project scope on this machine'
+          : 'may not create new shared collections (not under a project root)';
     return { ok: true, text: `${formatScopeSettings(s)}\n\nThis session's folder, ${folder}: collection ${d.collection}${scopeNotes(d)}; it ${shared}.` };
   }
   const need = (v: string | undefined, what: string) => {

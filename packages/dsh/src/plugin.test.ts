@@ -29,6 +29,11 @@ describe('resolveConfig', () => {
     expect(r).toMatchObject({ SUMMARY_HARVEST_ENABLED: false, SUMMARY_HARVEST_BACKLOG: 'auto', SYNC_SESSION_SUMMARIES: true });
   });
 
+  it('maps remoteName onto the core remote name shown in the Session panel', () => {
+    expect(resolveConfig({ remoteName: '  acme  ' }).core.REMOTE_NAME).toBe('acme');
+    expect(resolveConfig({ remoteName: '   ' }).core.REMOTE_NAME).toBe('');
+  });
+
   it('defaults storage to the embedded local store', () => {
     delete process.env.YAPA_STORAGE;
     expect(resolveConfig({}).core.STORAGE).toBe('local');
@@ -141,7 +146,7 @@ describe('tool registration', () => {
       'yapa_compaction_apply', 'yapa_compaction_suggest', 'yapa_decay_sweep',
       'yapa_journal_append', 'yapa_journal_consolidate',
       'yapa_memory_forget', 'yapa_memory_list', 'yapa_memory_recall', 'yapa_memory_store', 'yapa_memory_update',
-      'yapa_scope', 'yapa_status', 'yapa_waiting', 'yapa_task_add_dependency', 'yapa_task_complete', 'yapa_task_create',
+      'yapa_scope', 'yapa_status', 'yapa_waiting', 'yapa_task_add_dependency', 'yapa_task_close', 'yapa_task_complete', 'yapa_task_create',
       'yapa_task_delete', 'yapa_task_list', 'yapa_task_next', 'yapa_task_remove_dependency', 'yapa_task_search', 'yapa_task_update', 'yapa_trash',
       // maintenance + diagnosis: CLI parity for capture, expiry, harvest and janitor
       'yapa_capture_status', 'yapa_memory_expire', 'yapa_memory_harvest_summaries', 'yapa_janitor_status', 'yapa_memory_sweep_findings',
@@ -149,7 +154,7 @@ describe('tool registration', () => {
       'yapa_janitor_now', 'yapa_sync', 'yapa_storage_import',
     ].sort());
     expect(names.every(n => n.startsWith('yapa_'))).toBe(true);
-    expect(names.length).toBe(35);
+    expect(names.length).toBe(36);
   });
 
   it('adds the 18 ML-ops tools when trainingPipeline is enabled', async () => {

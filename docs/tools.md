@@ -5,16 +5,21 @@
 The table below lists the **MCP** tool names. The DSH bundle has the same
 tools with a `yapa_` prefix (`memory_recall` → `yapa_memory_recall`), plus
 `yapa_status`, `yapa_storage_import` and five maintenance tools (below), and
-minus `lease`, `counter_next`, `setup_instructions` and `uninstall`: 35 by
+minus `lease`, `counter_next`, `setup_instructions` and `uninstall`: 36 by
 default. See [dsh-parity.md](dsh-parity.md) for the full matrix.
 
-**Tool surface, kept lean:** the 32 MCP tools below are visible by default. The
+**Tool surface, kept lean:** the 33 MCP tools below are visible by default. The
 ML-ops subsystem (curation classifier, bucket routing, system-prompt
 companion, training, eval, adapter promotion — 18 more) is operator workflow,
 not daily agent surface: it appears only when `trainingPipeline: true` (the
 DSH `yapa` row's config) or `YAPA_TRAINING_PIPELINE=true` (MCP) is set. See
 [training-pipeline.md](training-pipeline.md) for the full pipeline
 walkthrough and its tools.
+
+A write that omits `collection` uses the session's detected collection (the
+Claude Code project folder or DSH workspace, through the [folder
+rules](collections.md#folder-rules)). Pass `collection` to put a memory or
+task in another scope.
 
 | Tool | Description |
 |------|-------------|
@@ -30,12 +35,13 @@ walkthrough and its tools.
 | `journal_append` | Append a one-line draft entry to the current session's journal |
 | `journal_consolidate` | Roll session drafts into a single `journal`-tagged memory at session end |
 | `janitor_now` | Run the contradiction janitor now: resolve near-duplicate pairs of your memories (archive duplicates, supersede stale memories, keep distinct facts). It also runs daily ([The janitor](memory.md#the-janitor)) |
-| `task_create` | Create task with title, priority, due date, tags, collection; `recurrence_pattern` (`daily`, `weekly`, `monthly`, `quarterly`, `yearly`), `recurrence_interval` and `lead_days` make it [recurring](tasks.md#recurring-tasks) |
-| `task_list` | List tasks with filters; pass `id` for a single task with full detail (notes, dependencies, recurrence). Recurring occurrences that haven't opened yet are left out (and counted) unless `include_upcoming` |
+| `task_create` | Create task with title, priority, due date, tags, collection; `recurrence_pattern` (`daily`, `weekly`, `monthly`, `quarterly`, `yearly`), `recurrence_interval` and `lead_days` make it [recurring](tasks.md#recurring-tasks). Returns an existing open task instead of making a near-copy unless `allow_duplicate: true` ([creation dedupe](tasks.md#task-creation-dedupe)) |
+| `task_list` | List tasks with filters; pass `id` for a single task with full detail (notes, dependencies, recurrence). Closed tasks (cancelled/duplicate/superseded) are hidden unless `include_complete`, and show their resolution; recurring occurrences that haven't opened yet are left out (and counted) unless `include_upcoming` |
 | `task_update` | Update task fields (including renaming via `title`); `status: in_progress` claims a task in a shared collection (see [Task claims](tasks.md#task-claims)); `decision_needed` records a person's choice the task then waits on; `learned` / `follow_ups` record what it produced; `recurrence_pattern` (or `none`), `recurrence_interval`, `lead_days` and `series_notes` set, change or stop [recurrence](tasks.md#recurring-tasks); `status: complete` completes the task as `task_complete` does |
 | `task_next` | The ready queue for a collection: what to start next (skipping tasks that wait on an open decision or need a person, and recurring occurrences that haven't opened yet), why other tasks were skipped, cleanup items when nothing is ready; `claim: true` claims the first; `auto_only` for unattended work |
 | `task_complete` | Mark done; a recurring task's next occurrence is created in its calendar slot, and the reply gives its due date and the day it opens; `learned` (typed memories linked to the task) and `follow_ups` (new tasks) record what it produced in the same call |
-| `task_delete` | Remove a task |
+| `task_close` | Close without completing: `resolution` `cancelled` (needs `reason`), `duplicate` (needs `duplicate_of`) or `superseded` (needs `superseded_by`). Keeps the task in history, records the resolution/actor/reason and link, releases the claim; reopening clears it. See [Closing tasks](tasks.md#closing-tasks-without-deleting-them) |
+| `task_delete` | Remove a task permanently (DSH asks for approval). Use `task_close` for duplicates or abandoned work — deleting erases history |
 | `task_search` | Semantic search across tasks |
 | `task_add_dependency` | Add depends-on/blocks relationship |
 | `task_remove_dependency` | Remove a depends-on/blocks relationship (both sides, dangling edges too) |
@@ -43,7 +49,7 @@ walkthrough and its tools.
 | `counter_next` | Next value of a shared counter (ids that must not collide across people) |
 | `collection_list` | List all collections with doc counts |
 | `scope` | This machine's [folder rules](collections.md#folder-rules): `show` them and what they mean for this session's folder, or change one (`add_root`, `remove_root`, `add_customer`, `remove_customer`, `map`, `unmap`, `add_records_elsewhere`, `remove_records_elsewhere`), only when the user asks |
-| `collection_create` | Create a new collection (a new shared one only from a session under a project root; see [folder rules](collections.md#folder-rules)) |
+| `collection_create` | Create a new collection (a new shared one only from a project scope; see [folder rules](collections.md#folder-rules)) |
 | `collection_merge` | Move every document of one collection into another (ids and metadata kept, synced as a move), then remove the empty source |
 | `collection_delete` | Remove a collection from this machine (`scope: "local"`, the default: a shared one stays with teammates, everything only this machine has is pushed first, and writes to it are refused until `sync subscribe` follows it again), or delete your documents in it for everyone (`scope: "everyone"`, needs `confirm: "<name>"`). A non-empty collection with no other copy (local-only, or sync off) needs `confirm` too. Not a merge |
 | `trash` | Deleted documents: `list` them, `restore` your own on the sync service, `keep` a copy someone else deleted, or `purge` one of yours for good (a leaked secret; a session summary not harvested yet needs `force: true`); see [Deleting, restoring and purging](sync.md#deleting-restoring-and-purging) |
@@ -76,7 +82,7 @@ implements YAPA's Claude Code hooks. The plugin registers them automatically;
 
 | Hook | What it does |
 |------|--------------|
-| `SessionStart` | Detects scope from `cwd` and the [folder rules](collections.md#folder-rules), pulls teammates' latest writes for that collection, injects open tasks + what waits on you (decisions, questions, person-only steps, across collections) + top memories + compaction candidates, kept under Claude Code's 10,000-character limit for hook context (`YAPA_SESSION_START_MAX_CHARS`, default 9,000; crowded sections shrink to fewer items or a pointer, and the top memories and compaction candidates can drop out). The standing rules are the MCP server's instructions, not part of this. Re-injects after context compaction (`source: compact`). Rolls up journal drafts left by crashed sessions. |
+| `SessionStart` | Detects scope from Claude Code's project folder (`CLAUDE_PROJECT_DIR`, else the hook's folder) and the [folder rules](collections.md#folder-rules), adds an automatic workspace scope when none covers it, pulls teammates' latest writes for that collection, injects open tasks + what waits on you (decisions, questions, person-only steps, across collections) + top memories + compaction candidates, kept under Claude Code's 10,000-character limit for hook context (`YAPA_SESSION_START_MAX_CHARS`, default 9,000; crowded sections shrink to fewer items or a pointer, and the top memories and compaction candidates can drop out). The standing rules are the MCP server's instructions, not part of this. Re-injects after context compaction (`source: compact`). Rolls up journal drafts left by crashed sessions. |
 | `UserPromptSubmit` | Pulls the active collection from the shared DB (bounded by `YAPA_HOOK_PULL_TIMEOUT_MS`, fail-open), then injects the top 3 recall matches for the prompt. A match already shown earlier in the session is listed by id with a 60-character preview. An edited one is shown again, ending with the edit; a compaction or `/clear` shows everything in full again, and a resume keeps the list. Teammates' items are marked `by <user>`; hits from other collections `from <collection>`. |
 | `Stop` (async) | Unless `YAPA_RESPONSE_CAPTURE=false`: judges the finished turn (the buffered prompt + Claude Code's `last_assistant_message`) with an aux model: it stores durable findings as `auto-capture` memories (salience ≤ 2.0, deduplicated, typed when they are a finding, a decision made, a limitation, a question or an idea, except in a collection that [keeps its records elsewhere](collections.md#projects-with-their-own-records), and linked to the task the session holds), and it records what the turn settles in the open items it touches (a person's choice on a needed decision, an answer to a question, a finding's disposition), so a task waiting on a decision comes back by itself. Uses `claude -p --model haiku` when no curation API key is configured, so subscription users need no key. The result shows as a one-line notice on the next prompt. |
 | `PostCompact` (async) | Stores Claude Code's compaction summary as an episodic `compaction` memory on this machine, so it outlives the context window, then harvests its durable facts into ordinary memories that sync (within four minutes; the rest is retried hourly). The raw summary never syncs unless `YAPA_SYNC_SESSION_SUMMARIES`. Recall and session start's top memories leave these summaries out unless asked (`memory_recall` with `include_sessions: true`), and they don't count toward memory compaction. See [Session summaries](memory.md#session-summaries). |

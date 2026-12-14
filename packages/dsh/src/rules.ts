@@ -57,7 +57,9 @@ Give a memory a \`kind\` when it is one of these, so it can be listed and waited
 - Journal drafts consolidate automatically when the session ends; you may call \`yapa_journal_consolidate\` earlier if the session's work reaches a natural close.
 
 ### Task lifecycle
+- If creating a task returns an existing open task (created: false), use that task instead of trying to make another; pass allow_duplicate only for genuinely separate work.
 - On completion: \`yapa_task_complete\`, with \`learned\` (typed memories linked to the task) and \`follow_ups\` (new tasks) in the same call. On blocker: \`yapa_task_update\` with status \`blocked\` and a reason, or \`decision_needed\` when the blocker is a person's choice. On scope change: amend the task rather than duplicating it.
+- To set aside or replace work: \`yapa_task_close\` with resolution \`cancelled\`, \`duplicate\` or \`superseded\`; cancelling needs a \`reason\`, duplicate and superseded need \`duplicate_of\` or \`superseded_by\` naming the task that stays. Closing keeps the task in history and releases its claim. Never use \`yapa_task_delete\` to resolve a duplicate: deletion is confirmation-gated and erases history.
 - Triage tags: \`auto\` (an unattended session may do all of it), \`needs-human\` (a step only a person takes), \`needs:<user>\`. \`yapa_task_next\` never offers \`needs-human\` tasks.
 - Claims: setting a task to \`in_progress\` claims it (a lease on its id: on the sync service in a shared collection, on this machine in a local-only one) and leaving \`in_progress\` releases it. If the update is refused, nothing changed: tell the user who holds the task and offer other work. If the claim is NOT shared (offline), tell the user others may start it too. Pass on any "**YAPA claim:**" line in the context.
 
@@ -65,12 +67,12 @@ Give a memory a \`kind\` when it is one of these, so it can be listed and waited
 When injected context flags a "compaction candidate" collection, call \`yapa_compaction_suggest\`, write a rolling summary per group, and submit via \`yapa_compaction_apply\`. This consolidates LONG-TERM memories — unrelated to harness context-window compaction.
 
 ### Collections
-- Folder scopes default to \`project-{name}\` — most folders are projects. Use \`customer-{name}\` only for folders that are customer names (the folder rules' customers list, an existing \`customer-{name}\` collection, or the user saying so). Cross-cutting → \`global\`; private/personal → \`private-{name}\` or \`local-{name}\` (these do NOT sync to the shared remote database).
+- A Claude Code session's project folder and a DSH session's workspace get an automatic \`project-{folder}\` scope when no folder rule covers them; the scope line names it. DSH's default workspace maps to \`global\`. Folder scopes default to \`project-{name}\` — most folders are projects. Use \`customer-{name}\` only for folders that are customer names (the folder rules' customers list, an existing \`customer-{name}\` collection, or the user saying so). Cross-cutting → \`global\`; private/personal → \`private-{name}\` or \`local-{name}\` (these do NOT sync to the shared remote database).
 - If you are ever unsure which collection (or prefix) applies, ask the user rather than guessing.
 - Before creating a new collection, confirm the name with the user. Use \`yapa_collection_list\` to check what exists.
-- A new shared collection can only be created from a session under a project root (or a folder mapped to it); elsewhere the write is refused, and you use a \`private-\` name or ask the user. Change the folder rules (\`yapa_scope\`) only when the user explicitly asks.
+- A new shared collection can only be created when the session's folder is under a project root, is mapped to that collection, or the collection is itself mapped to a project folder on this machine (automatic workspace mappings count); otherwise the write is refused, and you use a \`private-\` name or ask the user. Change the folder rules (\`yapa_scope\`) only when the user explicitly asks.
 - To combine or rename collections use \`yapa_collection_merge\`, not \`yapa_collection_delete\`. A delete removes the collection from this machine only; \`scope: "everyone"\` (with \`confirm\`) deletes your documents in it for every teammate: only when the user explicitly asks.
-- Always pass the inferred collection explicitly on yapa tool calls.
+- Writes that omit \`collection\` use the session's detected collection. Pass \`collection\` explicitly when a memory or task belongs to a different project scope (for example \`project-dsh\` while working in \`project-yapa\`); writes to existing shared collections work from anywhere.
 
 ### Removal
 To remove YAPA from this harness, the user removes the \`@vuldin/yapa\` bundle (\`dsh plugin remove @vuldin/yapa\`, or Plugins → YAPA → Remove) and restarts. The bundle owns its \`yapa\` row, so there is no row to delete by hand. Collections (memories/tasks) are preserved unless the user explicitly deletes them.

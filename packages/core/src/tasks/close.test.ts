@@ -113,7 +113,7 @@ describe('triage and cleanup in the ready queue', () => {
       { id: human, reason: 'needs a person (josh)' },
       { id: untagged, reason: 'not tagged auto' },
     ]));
-    expect(next.cleanup.map(c => c.key)).toEqual(['cleanup:triage']);
+    expect(next.cleanup.map(c => c.key)).toEqual(['cleanup:triage', 'cleanup:reconcile']);
     expect(next.cleanup[0].count).toBe(1);
 
     next = await nextTasks({ collection: T, autoOnly: true, claim: true });
@@ -132,5 +132,28 @@ describe('triage and cleanup in the ready queue', () => {
     expect((await getTask(id))?.metadata.is_synced).toBe(false);
     await updateTask(id, { status: 'pending' });
     expect((await getTask(id))?.metadata.blockedReason).toBe('');
+  });
+
+  it('offers a bounded reconciliation batch and skips recently reviewed tasks', async () => {
+    const R = 'project-reconcile';
+    const now = Math.floor(Date.now() / 1000);
+    const fresh = await createTask('reviewed today', { reviewed_at: now }, R);
+    const stale = await createTask('stale task one', {}, R);
+    const older = await createTask('stale task two', { reviewed_at: now - 30 * 86400 }, R);
+
+    const next = await nextTasks({ collection: R, cleanupKey: 'cleanup:reconcile' });
+    expect(next.ready).toEqual([]);
+    expect(next.cleanup.map(c => c.key)).toEqual(['cleanup:reconcile']);
+    expect(next.cleanup[0].count).toBe(2);
+    expect(next.cleanup[0].task_ids?.sort()).toEqual([stale, older].sort());
+    expect(next.cleanup[0].task_ids).not.toContain(fresh);
+
+    const claimed = await nextTasks({ collection: R, cleanupKey: 'cleanup:reconcile', claim: true });
+    expect(claimed.claimed).toMatchObject({ kind: 'granted', id: 'cleanup:reconcile', collection: R });
+
+    const reviewed = 'project-reconcile-reviewed';
+    const done = await createTask('just reviewed', { reviewed_at: now }, reviewed);
+    expect(await nextTasks({ collection: reviewed, cleanupKey: 'cleanup:reconcile' })).toMatchObject({ cleanup: [] });
+    expect((await nextTasks({ collection: reviewed })).ready.map(t => t.id)).toEqual([done]);
   });
 });

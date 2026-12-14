@@ -14,9 +14,29 @@ import { ToolCallId } from '@deepseek-ai/dsh-llm';
 import { parseRelativeDate } from '@yapa/core';
 import type { ResolvedConfig } from './config.js';
 
+/** schedule_create's title bound; longer task titles are shortened for the reminder. */
+const MAX_SCHEDULE_TITLE = 120;
+
 /** Mint a call id for a plugin-initiated tool dispatch. */
 function mintCallId(): ReturnType<typeof ToolCallId> {
   return ToolCallId(`yapa-bridge-${crypto.randomUUID()}`);
+}
+
+/** The reminder title: the task's title when known, bounded to what schedule_create accepts. */
+function scheduleTitle(taskId: string, title: string | undefined): string {
+  const name = title?.replace(/\s+/g, ' ').trim();
+  const text = name ? `YAPA task due: ${name}` : `YAPA task ${taskId} is due`;
+  if (text.length <= MAX_SCHEDULE_TITLE) return text;
+  // Leave room for the ellipsis and never cut a surrogate pair in half.
+  let cut = text.slice(0, MAX_SCHEDULE_TITLE - 1);
+  if (/[\uD800-\uDBFF]$/.test(cut)) cut = cut.slice(0, -1);
+  return `${cut}…`;
+}
+
+/** A one-shot RRULE at the task's due time, in the format schedule_create requires. */
+function oneShotRrule(dueSeconds: number): string {
+  const stamp = new Date(dueSeconds * 1000).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
+  return `DTSTART:${stamp}\nRRULE:FREQ=DAILY;COUNT=1`;
 }
 
 export function registerScheduleBridge(ctx: Context, getResolved: () => ResolvedConfig): void {
@@ -49,14 +69,17 @@ export function registerScheduleBridge(ctx: Context, getResolved: () => Resolved
         // Schedule tools mount per root-agent scope; absent plugin → skip.
         if (!ctx.tools.get('schedule_create', agent)) return;
 
+        const prompt = `YAPA task ${taskId} is due${title ? `: ${title}` : ''}. Check it with yapa_task_list({ id }) and nudge or act as appropriate.`;
         await ctx.tools.execute({
           calls: [{
             type: 'tool-call',
             id: mintCallId(),
             name: 'schedule_create',
             arguments: JSON.stringify({
-              prompt: `YAPA task ${taskId} is due${title ? `: ${title}` : ''}. Check it with yapa_task_list({ id }) and nudge or act as appropriate.`,
-              at: new Date(dueSeconds * 1000).toISOString(),
+              title: scheduleTitle(taskId, title),
+              prompt,
+              rrule: oneShotRrule(dueSeconds),
+              target: 'this_session',
             }),
           }],
           agent,

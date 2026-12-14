@@ -95,7 +95,7 @@ export async function keepDeletedUpstream(id: string, collection: string): Promi
     const tags = Array.isArray(m.tags) ? m.tags : String(m.tags ?? '').split(',').filter(Boolean);
     let newId: string;
     if (m.type === 'task') {
-      newId = await createTask(d.content, { priority: m.priority, tags, notes: m.notes ? `${m.notes}\n(kept from ${id}, deleted by ${m.deleted_upstream_by})` : `(kept from ${id}, deleted by ${m.deleted_upstream_by})` }, collection);
+      newId = await createTask(d.content, { priority: m.priority, tags, notes: m.notes ? `${m.notes}\n(kept from ${id}, deleted by ${m.deleted_upstream_by})` : `(kept from ${id}, deleted by ${m.deleted_upstream_by})` }, collection, { allowDuplicate: true });
     } else {
       // A memory stored in chunks: all of them, in order.
       const base = m.parent_id ?? d.id;

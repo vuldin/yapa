@@ -23,6 +23,7 @@ import {
   describeClaim,
   nextTasks,
   TaskClaimedError,
+  TaskResolutionError,
   type Lease,
   adapterDemote,
   adapterPromote,
@@ -36,6 +37,8 @@ import {
   listRejectedDocs,
   classifyMemories,
   completeTask,
+  closeTask,
+  closedTaskText,
   createNewCollection,
   createTaskWithMetadata,
   curationCycle,
@@ -67,6 +70,7 @@ import {
   removeSyncSubscriptions,
   getTask,
   recordLastWrite,
+  taskStatusText,
   janitorSweep,
   readJanitorRecord,
   useSubscriptionModelIfNoKey,
@@ -98,6 +102,8 @@ import {
   assertMayCreateCollection,
   checkFollowUpCollections,
   sessionFolder,
+  detectCollection,
+  ensureAutoScope,
   runScopeAction,
   KEPT_AS_NOTE_REASON,
   RecordsElsewhereError,
@@ -140,7 +146,7 @@ import {
 // on the next sync interval tick.
 export const SYNC_ON_WRITE_TOOLS = new Set([
   'memory_store', 'memory_update', 'memory_forget', 'compaction_apply', 'journal_consolidate', 'janitor_now',
-  'task_create', 'task_update', 'task_complete', 'task_delete', 'task_add_dependency', 'task_next',
+  'task_create', 'task_update', 'task_complete', 'task_close', 'task_delete', 'task_add_dependency', 'task_next',
   'task_remove_dependency', 'collection_merge', 'trash',
 ]);
 
@@ -207,8 +213,15 @@ const writeTarget = (name: string) => resolveWriteCollection(name, { folder: ses
 
 const checkFollowUps = (followUps: Array<{ title: string; collection?: string }> | undefined) => checkFollowUpCollections(followUps, sessionFolder());
 
+/** The collection this session works in, for a write that names none. */
+async function sessionCollection(): Promise<string> {
+  const folder = sessionFolder();
+  await ensureAutoScope(folder).catch(() => undefined);
+  return (await detectCollection(folder)).collection;
+}
+
 function typedError(e: unknown) {
-  if (e instanceof TypedMemoryError || e instanceof MemoryNotFoundError || e instanceof RecordsElsewhereError || e instanceof RecurrenceError) {
+  if (e instanceof TypedMemoryError || e instanceof MemoryNotFoundError || e instanceof RecordsElsewhereError || e instanceof RecurrenceError || e instanceof TaskResolutionError) {
     return { content: [{ type: 'text' as const, text: e.message }], isError: true };
   }
   throw e;
@@ -248,13 +261,13 @@ export function registerTools(server: McpServer): void {
       pinned: z.boolean().optional().describe('Pin it: it never decays, and compaction, the janitor and expiry leave it alone'),
       sector: z.enum(['semantic', 'episodic']).optional().describe('Memory type (auto-detected if omitted)'),
       supersedes: z.string().optional().describe('ID of an existing memory this one corrects/replaces — the old memory is archived (filtered from recall, recoverable), never hard-deleted'),
-      collection: z.string().optional().describe('Collection name (default: global)'),
+      collection: z.string().optional().describe('Collection name (default: this session\'s collection)'),
       ...TYPED_PARAMS,
     },
     async ({ content, tags, salience, pinned, sector, collection, supersedes, ...typedArgs }) => {
       const typed = Object.fromEntries(Object.entries(typedArgs).filter(([, v]) => v !== undefined));
       let result;
-      const target = await writeTarget(collection ?? 'global');
+      const target = await writeTarget(collection ?? await sessionCollection());
       try {
         result = await storeMemory(content, { tags, salience, pinned, sector, collection: target.collection, supersedes, ...(Object.keys(typed).length ? { typed } : {}) });
         recordLastWrite(target.collection);
@@ -489,10 +502,10 @@ export function registerTools(server: McpServer): void {
     'Append a one-line draft entry to the current session\'s journal. Call this whenever a meaningful step completes (decision made, finding confirmed, task closed). Drafts are consolidated into a single `journal`-tagged memory at session end via `journal_consolidate`.',
     {
       entry: z.string().describe('One-line summary of what just happened'),
-      collection: z.string().optional().describe('Collection to scope the draft to. Defaults to "global".'),
+      collection: z.string().optional().describe('Collection to scope the draft to. Defaults to this session\'s collection.'),
     },
     async ({ entry, collection }) => {
-      const target = await writeTarget(collection ?? 'global');
+      const target = await writeTarget(collection ?? await sessionCollection());
       const id = await journalAppend(entry, target.collection);
       recordLastWrite(target.collection);
       const moved = target.redirectedFrom ? `\n${redirectNote(target)}` : '';
@@ -504,11 +517,11 @@ export function registerTools(server: McpServer): void {
     'journal_consolidate',
     'Consolidate the current session\'s journal drafts into a single memory tagged `journal` (salience 1.5), then delete the drafts. Call this before the session ends so the next session\'s recall surfaces the summary.',
     {
-      collection: z.string().optional().describe('Collection the drafts live in. Defaults to "global".'),
+      collection: z.string().optional().describe('Collection the drafts live in. Defaults to this session\'s collection.'),
       summary: z.string().optional().describe('Optional final summary text. If omitted, the consolidated content is the concatenation of all drafts in chronological order.'),
     },
     async ({ collection, summary }) => {
-      const target = await writeTarget(collection ?? 'global');
+      const target = await writeTarget(collection ?? await sessionCollection());
       const result = await journalConsolidate({ collection: target.collection, summary });
       recordLastWrite(target.collection);
       if (!result) {
@@ -1079,7 +1092,7 @@ export function registerTools(server: McpServer): void {
   // --- Tasks ---
   server.tool(
     'task_create',
-    'Create a task with title, priority, due date, tags, and collection',
+    'Create a task with title, priority, due date, tags, and collection. If an open task already covers the same work (normalized title or very close wording), returns that task instead of making a duplicate; pass allow_duplicate for genuinely separate work.',
     {
       title: z.string().describe('Task title'),
       priority: z.enum(['critical', 'high', 'medium', 'low']).optional().describe('Priority level (default: medium)'),
@@ -1088,27 +1101,32 @@ export function registerTools(server: McpServer): void {
       notes: z.string().optional().describe('Additional notes'),
       customer: z.string().optional().describe('Customer name'),
       project: z.string().optional().describe('Project name'),
-      collection: z.string().optional().describe('Collection (default: global)'),
+      collection: z.string().optional().describe('Collection (default: this session\'s collection)'),
       is_recurring: z.boolean().optional().describe('Whether task recurs (implied by recurrence_pattern)'),
       recurrence_pattern: z.enum(RECURRENCE_PATTERNS).optional().describe('Repeat on this period: completing an occurrence creates the next one in its calendar slot. Due defaults to today'),
       recurrence_interval: z.number().int().min(1).optional().describe('Every N periods, e.g. 2 with weekly for every two weeks (default 1)'),
       lead_days: z.number().int().min(0).optional().describe('Days before its due day an occurrence opens; until then task lists hide it (default: daily 0, weekly 2, monthly 7, quarterly 14, yearly 30)'),
       claim_scope: z.array(z.string()).optional().describe('Soft scope: what the task touches (e.g. "repo:infra"); task_next ranks tasks near live claims last'),
+      allow_duplicate: z.boolean().optional().describe('Create a separate task even when an open task looks like the same work (the default returns that task instead of creating a near-copy)'),
     },
-    async ({ title, priority, due, tags, notes, customer, project, collection, is_recurring, recurrence_pattern, recurrence_interval, lead_days, claim_scope }) => {
+    async ({ title, priority, due, tags, notes, customer, project, collection, is_recurring, recurrence_pattern, recurrence_interval, lead_days, claim_scope, allow_duplicate }) => {
       const due_date = due ? parseRelativeDate(due) ?? undefined : undefined;
-      const target = await writeTarget(collection ?? 'global');
+      const target = await writeTarget(collection ?? await sessionCollection());
       let made;
       try {
         made = await createTaskWithMetadata(title, {
           priority, due_date, tags, notes, customer, project, is_recurring, recurrence_pattern, recurrence_interval, lead_days, claim_scope,
-        }, target.collection);
+          created_by_actor: 'agent',
+        }, target.collection, { allowDuplicate: allow_duplicate === true });
       } catch (e) {
         return typedError(e);
       }
-      recordLastWrite(made.collection);
-      const { id, metadata: m } = made;
+      if (made.created) recordLastWrite(made.collection);
+      const { id, metadata: m, created, existing } = made;
 
+      if (!created && existing) {
+        return { content: [{ type: 'text' as const, text: `Task ${existing.id} already exists: "${existing.title}" (${existing.match} match). Use it instead of creating a duplicate; pass allow_duplicate: true only if this is genuinely separate work.` }] };
+      }
       let text = `Created task ${id}: "${title}"`;
       if (m.due_date) text += ` (due: ${formatTaskDate(m.due_date)})`;
       if (recurrenceNote(m)) text += `\n${recurrenceLine(m)}`;
@@ -1127,7 +1145,7 @@ export function registerTools(server: McpServer): void {
       customer: z.string().optional(),
       project: z.string().optional(),
       collection: z.string().optional(),
-      include_complete: z.boolean().optional().describe('Include completed tasks (default: false)'),
+      include_complete: z.boolean().optional().describe('Include completed and closed tasks (done, cancelled, duplicate, superseded); default: false'),
       include_upcoming: z.boolean().optional().describe('Include recurring occurrences that have not opened yet (default: false)'),
     },
     async ({ id, status, priority, customer, project, collection, include_complete, include_upcoming }) => {
@@ -1138,10 +1156,14 @@ export function registerTools(server: McpServer): void {
         }
         const lines = [
           `**${task.id}**: ${task.title}`,
-          `Status: ${task.metadata.status} | Priority: ${task.metadata.priority}`,
+          `Status: ${taskStatusText(task.metadata.status, task.metadata.resolution)} | Priority: ${task.metadata.priority}`,
           `Collection: ${task.collection}`,
         ];
         if (task.metadata.due_date) lines.push(`Due: ${formatTaskDate(task.metadata.due_date)}`);
+        if (task.metadata.closed_at) lines.push(`Closed: ${formatTaskDate(task.metadata.closed_at)}`);
+        if (task.metadata.duplicate_of) lines.push(`Duplicate of: ${task.metadata.duplicate_of}`);
+        if (task.metadata.superseded_by) lines.push(`Superseded by: ${task.metadata.superseded_by}`);
+        if (task.metadata.close_reason) lines.push(`Close reason: ${task.metadata.close_reason}`);
         const series = seriesInfo(task.metadata, task.id);
         if (series) {
           const upcoming = upcomingNote(task.metadata);
@@ -1178,7 +1200,7 @@ export function registerTools(server: McpServer): void {
       const shown = tasks.slice(0, SHOWN);
       const claims = await claimsByCollection(shown.filter(t => t.metadata.status !== 'complete').map(t => t.collection));
       const lines = shown.map(t => {
-        let line = `- **${t.id}** [${t.metadata.status}] ${t.metadata.priority} | ${t.title}`;
+        let line = `- **${t.id}** [${taskStatusText(t.metadata.status, t.metadata.resolution)}] ${t.metadata.priority} | ${t.title}`;
         const held = t.metadata.status === 'complete' ? '' : claimNote(t, claims.get(t.collection));
         if (held) line += ` (${held})`;
         const upcoming = upcomingNote(t.metadata);
@@ -1198,7 +1220,7 @@ export function registerTools(server: McpServer): void {
 
   server.tool(
     'task_update',
-    'Update task fields (title, status, priority, notes, due, tags), or set, change or stop recurrence. status complete completes the task as task_complete does (a recurring one gets its next occurrence)',
+    'Update task fields (title, status, priority, notes, due, tags), or set, change or stop recurrence. status complete completes the task as task_complete does (a recurring one gets its next occurrence); setting status pending/in_progress/blocked on a closed task reopens it',
     {
       id: z.string().describe('Task ID'),
       title: z.string().trim().min(1).optional().describe('New task title (rename)'),
@@ -1265,17 +1287,17 @@ export function registerTools(server: McpServer): void {
         let r;
         if (decision_needed) {
           const { status: _s, ...rest } = updates;
-          const d = await requestDecision(id, decision_needed, { reclaim }, rest);
+          const d = await requestDecision(id, decision_needed, { reclaim, actor: 'agent' }, rest);
           decision = d.decision;
           r = d;
         } else if (status === 'complete') {
           // A completion, the other fields written with it: a recurring task's series goes on.
           const { status: _s, duration_minutes: minutes, ...rest } = updates;
-          const c = await completeTask(id, minutes, { reclaim }, { learned, follow_ups }, rest);
+          const c = await completeTask(id, minutes, { reclaim, actor: 'agent' }, { learned, follow_ups }, rest);
           recordLastWrite(c.collection);
           return { content: [{ type: 'text' as const, text: completedText(id, c, { durationMinutes: minutes, seriesChanged: changesSeries }) }] };
         } else {
-          r = await updateTask(id, updates, { reclaim });
+          r = await updateTask(id, updates, { reclaim, actor: 'agent' });
         }
         const taskCollection = r.collection;
         recordLastWrite(taskCollection);
@@ -1319,12 +1341,40 @@ export function registerTools(server: McpServer): void {
       }
       let result;
       try {
-        result = await completeTask(id, durationMinutes, {}, { learned, follow_ups });
+        result = await completeTask(id, durationMinutes, { actor: 'agent' }, { learned, follow_ups });
         recordLastWrite(result.collection);
       } catch (e) {
         return typedError(e);
       }
       return { content: [{ type: 'text' as const, text: completedText(id, result, { durationMinutes }) }] };
+    },
+  );
+
+  server.tool(
+    'task_close',
+    'Close a task without completing it: resolution cancelled, duplicate or superseded. The task stays in history (unlike task_delete) with its reason and, for duplicate/superseded, a link to the canonical task (duplicate_of/superseded_by). Closing releases the claim. Use this for redundant or abandoned work; use task_complete when the work was done.',
+    {
+      id: z.string().describe('Task ID to close'),
+      resolution: z.enum(['cancelled', 'duplicate', 'superseded']).describe('How the task closed; done is task_complete'),
+      duplicate_of: z.string().optional().describe('With resolution duplicate: the task that stays (must exist)'),
+      superseded_by: z.string().optional().describe('With resolution superseded: the task that replaces this one (must exist)'),
+      reason: z.string().optional().describe('Why it closed; required for cancelled, optional with a duplicate/superseded link'),
+      ...CLOSE_PARAMS,
+    },
+    async ({ id, resolution, duplicate_of, superseded_by, reason, learned, follow_ups }) => {
+      await checkFollowUps(follow_ups);
+      try {
+        const result = await closeTask(
+          id,
+          { resolution, reason, duplicate_of, superseded_by },
+          { actor: 'agent' },
+          { learned, follow_ups },
+        );
+        recordLastWrite(result.collection!);
+        return { content: [{ type: 'text' as const, text: closedTaskText(id, result) }] };
+      } catch (e) {
+        return typedError(e);
+      }
     },
   );
 
@@ -1379,7 +1429,7 @@ export function registerTools(server: McpServer): void {
 
   server.tool(
     'task_delete',
-    'Delete a task. One of yours in a shared collection is deleted for teammates too, restorable on the sync service (`trash restore`) for the retention period.',
+    'Delete a task. One of yours in a shared collection is deleted for teammates too, restorable on the sync service (`trash restore`) for the retention period. Prefer task_close for redundant or abandoned work: deletion erases history.',
     {
       id: z.string().describe('Task ID to delete'),
     },
@@ -1407,7 +1457,7 @@ export function registerTools(server: McpServer): void {
         return { content: [{ type: 'text' as const, text: 'No matching tasks found.' }] };
       }
       const text = results.map(r =>
-        `- **${r.id}** [${r.metadata.status}] ${r.title} (similarity: ${r.similarity.toFixed(3)}) [${r.collection}]`
+        `- **${r.id}** [${taskStatusText(r.metadata.status, r.metadata.resolution)}] ${r.title} (similarity: ${r.similarity.toFixed(3)}) [${r.collection}]`
       ).join('\n');
       return { content: [{ type: 'text' as const, text }] };
     },

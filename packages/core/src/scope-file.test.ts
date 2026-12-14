@@ -7,8 +7,8 @@ import { createLocalStore, resetStore, setStore, getOrCreateCollection } from '.
 import { vi } from 'vitest';
 import { existsSync } from 'node:fs';
 import {
-  editScopeSettings, importLegacyScope, mayCreateSharedFrom, readScopeSettings, ScopeFileError, scopeFileVersion,
-  SharedCollectionNotAllowedError, sessionFolder,
+  autoProjectCollection, editScopeSettings, ensureAutoScope, importLegacyScope, mayCreateSharedFrom, readScopeSettings,
+  ScopeFileError, scopeFileVersion, SharedCollectionNotAllowedError, sessionFolder,
 } from './scope-file.js';
 import { captureNudge, checkFollowUpCollections } from './tasks/close.js';
 import { runScopeAction } from './scope.js';
@@ -90,6 +90,68 @@ describe('the scope file', () => {
   });
 });
 
+describe('automatic workspace scopes', () => {
+  it('names a scope from the workspace folder, within the collection-name rules', () => {
+    expect(autoProjectCollection('/home/u/projects/yapa')).toBe('project-yapa');
+    expect(autoProjectCollection('/home/u/projects/My Project')).toBe('project-My-Project');
+    expect(autoProjectCollection('/home/u/projects/.hidden')).toBeUndefined();
+    expect(autoProjectCollection('/home/u/projects/---')).toBeUndefined();
+    expect(autoProjectCollection('/')).toBeUndefined();
+    expect(autoProjectCollection(undefined)).toBeUndefined();
+    const long = `project-${'a'.repeat(100)}`;
+    expect(autoProjectCollection(`/home/u/projects/${'a'.repeat(100)}`)!.length).toBeLessThanOrEqual(63);
+    expect(autoProjectCollection(`/home/u/projects/${'a'.repeat(100)}`)).not.toBe(long);
+  });
+
+  it('adds a mapping when no rule covers the folder, and detectCollection then uses it', async () => {
+    const workspace = join(dir, 'workspaces', 'yapa');
+    const r = await ensureAutoScope(workspace);
+    expect(r).toMatchObject({ changed: true, collection: 'project-yapa' });
+    expect(readScopeSettings().collection_map).toEqual({ [workspace]: 'project-yapa' });
+    expect((await ensureAutoScope(workspace)).changed).toBe(false);
+    const { detectCollection } = await import('./scope.js');
+    expect(await detectCollection(join(workspace, 'src'))).toMatchObject({ collection: 'project-yapa', mapped: true });
+    expect(mayCreateSharedFrom(workspace, 'project-yapa')).toBe(true);
+    expect(JSON.parse(readFileSync(file, 'utf8')).collection_map).toEqual({ [workspace]: 'project-yapa' });
+  });
+
+  it('leaves folders covered by explicit rules, and the home/root folders, alone', async () => {
+    const workspace = join(dir, 'workspaces', 'yapa');
+    await editScopeSettings({ op: 'map', dir: workspace, collection: 'private-yapa' });
+    expect((await ensureAutoScope(workspace)).changed).toBe(false);
+    expect(readScopeSettings().collection_map).toEqual({ [workspace]: 'private-yapa' });
+
+    const rooted = join(dir, 'projects', 'dsh');
+    await editScopeSettings({ op: 'add_root', dir: join(dir, 'projects') });
+    expect((await ensureAutoScope(rooted)).changed).toBe(false);
+    expect(readScopeSettings().collection_map).toEqual({ [workspace]: 'private-yapa' });
+
+    expect((await ensureAutoScope(homedir())).changed).toBe(false);
+    expect((await ensureAutoScope('/')).changed).toBe(false);
+    expect((await ensureAutoScope(join(dir, '.hidden'))).changed).toBe(false);
+    expect(readScopeSettings().collection_map).toEqual({ [workspace]: 'private-yapa' });
+  });
+
+  it('does not rewrite an invalid scope file', async () => {
+    writeFileSync(file, '{"project_roots": "/srv"');
+    const before = readFileSync(file, 'utf8');
+    expect((await ensureAutoScope(join(dir, 'workspaces', 'yapa'))).changed).toBe(false);
+    expect(readFileSync(file, 'utf8')).toBe(before);
+  });
+
+  it('can force a host folder to global even under a project root, while an explicit mapping still wins', async () => {
+    const workspace = join(dir, 'Documents', 'deepseek-harness', 'default-workspace');
+    await editScopeSettings({ op: 'add_root', dir: join(dir, 'Documents') });
+    expect((await ensureAutoScope(workspace)).changed).toBe(false);
+    expect((await ensureAutoScope(workspace, { collection: 'global' })).collection).toBe('global');
+    expect(readScopeSettings().collection_map).toEqual({ [workspace]: 'global' });
+
+    await editScopeSettings({ op: 'map', dir: workspace, collection: 'private-notes' });
+    expect((await ensureAutoScope(workspace, { collection: 'global' })).changed).toBe(false);
+    expect(readScopeSettings().collection_map).toEqual({ [workspace]: 'private-notes' });
+  });
+});
+
 describe('which folders may create a new shared collection', () => {
   beforeEach(async () => {
     await editScopeSettings({ op: 'add_root', dir: '/home/u/projects' });
@@ -103,7 +165,9 @@ describe('which folders may create a new shared collection', () => {
     expect(mayCreateSharedFrom('/home/u/projects-old/api', 'project-api')).toBe(false);
     expect(mayCreateSharedFrom('/home/u/work/acme/src', 'project-acme')).toBe(true);
     expect(mayCreateSharedFrom('/home/u/work/acme/src', 'project-other')).toBe(false);
-    expect(mayCreateSharedFrom('/home/u', 'project-acme')).toBe(false);
+    // project-acme is mapped to a project folder, so another session may create it.
+    expect(mayCreateSharedFrom('/home/u', 'project-acme')).toBe(true);
+    expect(mayCreateSharedFrom('/home/u', 'project-other')).toBe(false);
     expect(mayCreateSharedFrom('/home/u', 'private-anything')).toBe(true);
     expect(mayCreateSharedFrom('/home/u', 'global')).toBe(true);
   });

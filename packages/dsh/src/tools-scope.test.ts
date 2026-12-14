@@ -1,8 +1,8 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createConfig, createLocalStore, listCollections, resetConfig, resetStore, setConfig, setStore } from '@yapa/core';
+import { createConfig, createLocalStore, getDocumentsByFilter, listCollections, resetConfig, resetStore, setConfig, setStore } from '@yapa/core';
 import { registerTools } from './tools.js';
 
 let dir: string;
@@ -45,5 +45,26 @@ describe('DSH tools judge the session\'s folder (its header cwd)', () => {
     const inside = execIn(join(dir, 'projects', 'newco'));
     expect((await tools.get('yapa_memory_store').execute({ content: 'the newco port is 9000', collection: 'customer-newco' }, inside)).ids).toHaveLength(1);
     expect(await tools.get('yapa_collection_create').execute({ name: 'project-newco-two' }, inside)).toEqual({ name: 'project-newco-two' });
+  });
+
+  it('auto-creates the workspace scope and defaults writes to it', async () => {
+    const cwd = join(dir, 'workspaces', 'yapa');
+    const ex = execIn(cwd);
+    const memory = await tools.get('yapa_memory_store').execute({ content: 'the yapa workspace auto-scopes' }, ex);
+    expect(memory.ids).toHaveLength(1);
+    expect(JSON.parse(readFileSync(join(dir, 'scope.json'), 'utf8')).collection_map[cwd]).toBe('project-yapa');
+    expect((await listCollections()).map(c => c.name)).toContain('project-yapa');
+    const task = await tools.get('yapa_task_create').execute({ title: 'auto-scoped task' }, ex);
+    expect(task.id).toMatch(/^tester-/);
+    await tools.get('yapa_journal_append').execute({ entry: 'auto-scoped journal entry' }, ex);
+    expect((await tools.get('yapa_journal_consolidate').execute({}, ex)).consolidated).toBe(true);
+  });
+
+  it('maps the DSH default workspace to global and defaults writes there', async () => {
+    const cwd = join(homedir(), 'Documents', 'deepseek-harness', 'default-workspace');
+    const ex = execIn(cwd);
+    await tools.get('yapa_memory_store').execute({ content: 'default workspace note' }, ex);
+    expect(JSON.parse(readFileSync(join(dir, 'scope.json'), 'utf8')).collection_map[cwd]).toBe('global');
+    expect((await getDocumentsByFilter('global', {}, 1000)).some(d => d.content === 'default workspace note')).toBe(true);
   });
 });

@@ -12,6 +12,7 @@ import { getDocumentsByFilter, listCollections, metadataDelta, patchDocuments, t
 import { isOwnAuthor } from '../sync/backend.js';
 import { archivedMetadata } from './archive.js';
 import { isCuratable } from './curatable.js';
+import { isTaskClosed } from '../tasks/status.js';
 
 const DAY = 86400;
 
@@ -41,7 +42,7 @@ async function linkedFromOpenTasks(collection: string): Promise<Set<string>> {
   const tasks = await getDocumentsByFilter(collection, { type: 'task' }, 100_000).catch(() => []);
   const ids = new Set<string>();
   for (const t of tasks) {
-    if (t.metadata.status === 'complete') continue;
+    if (isTaskClosed(t.metadata)) continue;
     for (const id of [...metadataList(t.metadata.memory_ids), ...metadataList(t.metadata.waits_on)]) ids.add(id);
   }
   return ids;

@@ -160,7 +160,11 @@ export function createLocalCoordination(opts: LocalCoordinationOptions = {}): Co
 
   function collections(): string[] {
     try {
-      return readdirSync(dir()).filter(f => f.endsWith('.json')).map(f => decodeURIComponent(f.slice(0, -5)));
+      return readdirSync(dir())
+        .filter(f => f.endsWith('.json'))
+        .map(f => decodeURIComponent(f.slice(0, -5)))
+        // `@tasks` is the reserved task-id counter file, not a collection with leases.
+        .filter(name => !name.startsWith('@'));
     } catch {
       return [];
     }

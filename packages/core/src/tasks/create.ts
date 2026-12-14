@@ -2,9 +2,11 @@ import { getConfig } from '../config.js';
 import { addDocument, getOrCreateCollection, getDocumentsByFilter, getDocumentsByIds, listCollections } from '../store/index.js';
 import { getSyncBackend, isSyncConfigured, resolveSyncUsername } from '../sync/backend.js';
 import { resolveWriteCollection } from '../sync/sentinel.js';
-import { localCoordination } from '../sync/coordination.js';
+import { coordinatedLocally, localCoordination } from '../sync/coordination.js';
 import { withDocLock } from '../doc-lock.js';
 import { checkInterval, checkLeadDays, DEFAULT_LEAD_DAYS, isRecurrencePattern, localZone, opensAt, RecurrenceError, RECURRENCE_PATTERNS, todayDue, type RecurrencePattern } from './recurrence.js';
+import { TASK_RESOLUTIONS, TaskResolutionError, type TaskResolution } from './status.js';
+import { findDuplicateTask } from './duplicates.js';
 
 
 export type TaskStatus = 'pending' | 'in_progress' | 'blocked' | 'complete';
@@ -14,6 +16,10 @@ export interface TaskOptions {
   status?: TaskStatus;
   priority?: TaskPriority;
   due_date?: number;
+  /** Epoch seconds when a session last verified this task still reflects reality (backlog reconciliation). */
+  reviewed_at?: number;
+  /** Optional commit/tree checked when the task was last reviewed. */
+  verified_commit?: string;
   tags?: string[];
   notes?: string;
   customer?: string;
@@ -42,7 +48,49 @@ export interface TaskOptions {
   completed_at?: number;
   /** Soft scope: what the task touches. The ready queue ranks tasks near live claims last. */
   claim_scope?: string[];
+  /** Who created it, for the audit trail (the DSH agent session, supervisor, capture, ...). */
+  created_by_session?: string;
+  created_by_actor?: string;
+  /** A task created already closed (a ledger entry); requires status `complete`. */
+  resolution?: TaskResolution;
+  closed_at?: number;
+  closed_by_session?: string;
+  closed_by_actor?: string;
+  close_reason?: string;
+  duplicate_of?: string;
+  superseded_by?: string;
 }
+
+/** A similar open task already exists in the collection: creation returned it instead of making a copy. */
+export interface ExistingTaskMatch {
+  id: string;
+  title: string;
+  match: 'title' | 'similar';
+  distance?: number;
+}
+
+export interface CreatedTaskResult {
+  id: string;
+  collection: string;
+  metadata: Record<string, any>;
+  /** False when an open task already covered this work and was returned instead. */
+  created: boolean;
+  existing?: ExistingTaskMatch;
+}
+
+export interface CreateTaskOptions {
+  /** Start at this id (a recurrence successor); also disables dedupe. */
+  id?: string;
+  /** Write to the named collection exactly, without following a merge redirect. */
+  exactCollection?: boolean;
+  /** Create a separate task even when an open one looks like the same work. */
+  allowDuplicate?: boolean;
+  /** Cosine distance override; default CAPTURE_TASK_DEDUPE_DISTANCE. */
+  dedupeDistance?: number;
+}
+
+/** The per-collection lock that makes dedupe + write one step across sessions/processes. */
+const TASK_CREATE_LOCK = '__task_create__';
 
 const PRIORITY_SALIENCE: Record<string, number> = {
   critical: 3.0,
@@ -144,9 +192,9 @@ async function idTaken(id: string): Promise<boolean> {
 const ID_ATTEMPTS = 5;
 
 /** A task id no document uses yet: getNextTaskId, skipping any number found taken. */
-export async function freshTaskId(): Promise<string> {
+export async function freshTaskId(localOnly = false): Promise<string> {
   let floor = 0;
-  let id = await getNextTaskId();
+  let id = await getNextTaskId(0, localOnly);
   for (let i = 1; i < ID_ATTEMPTS && (await idTaken(id)); i++) {
     floor = Math.max(floor, Number(id.slice(id.lastIndexOf('-') + 1)) || 0);
     id = await getNextTaskId(floor, true);
@@ -159,8 +207,9 @@ export async function createTask(
   title: string,
   options: TaskOptions = {},
   requested: string = 'global',
+  opts: CreateTaskOptions = {},
 ): Promise<string> {
-  return (await createTaskWithMetadata(title, options, requested)).id;
+  return (await createTaskWithMetadata(title, options, requested, opts)).id;
 }
 
 /**
@@ -173,8 +222,8 @@ export async function createTaskWithMetadata(
   title: string,
   options: TaskOptions = {},
   requested: string = 'global',
-  opts: { id?: string; exactCollection?: boolean } = {},
-): Promise<{ id: string; collection: string; metadata: Record<string, any> }> {
+  opts: CreateTaskOptions = {},
+): Promise<CreatedTaskResult> {
   if (options.is_recurring === false && options.recurrence_pattern !== undefined) {
     throw new RecurrenceError('is_recurring false contradicts recurrence_pattern: leave one of them out');
   }
@@ -187,19 +236,58 @@ export async function createTaskWithMetadata(
   }
   if (recurring && options.recurrence_interval !== undefined) checkInterval(options.recurrence_interval);
   if (recurring && options.lead_days !== undefined) checkLeadDays(options.lead_days);
+  if (options.resolution !== undefined) {
+    if (options.status !== 'complete') throw new TaskResolutionError('a task resolution requires status complete');
+    if (!TASK_RESOLUTIONS.includes(options.resolution)) throw new TaskResolutionError(`unknown task resolution: ${options.resolution}`);
+    if (options.resolution === 'duplicate' && !options.duplicate_of?.trim()) throw new TaskResolutionError('resolution duplicate needs duplicate_of: the task that stays');
+    if (options.resolution === 'superseded' && !options.superseded_by?.trim()) throw new TaskResolutionError('resolution superseded needs superseded_by: the task that replaces it');
+    if ((options.duplicate_of || options.superseded_by) && !options.resolution) throw new TaskResolutionError('duplicate_of/superseded_by need a resolution');
+    if (options.resolution !== 'duplicate' && options.duplicate_of) throw new TaskResolutionError('duplicate_of goes with resolution duplicate');
+    if (options.resolution !== 'superseded' && options.superseded_by) throw new TaskResolutionError('superseded_by goes with resolution superseded');
+    if (options.resolution === 'cancelled' && !options.close_reason?.trim()) throw new TaskResolutionError('resolution cancelled needs close_reason');
+  }
+  if ((options.duplicate_of || options.superseded_by) && options.status !== 'complete') throw new TaskResolutionError('duplicate_of/superseded_by require a closed task');
+  if ((options.duplicate_of || options.superseded_by) && !options.resolution) throw new TaskResolutionError('duplicate_of/superseded_by need a resolution');
   // A collection merged away here is followed, never recreated (exactCollection: written where asked, as a successor is).
   const { collection } = opts.exactCollection ? { collection: requested } : await resolveWriteCollection(requested);
   await getOrCreateCollection(collection);
-  // The first id may ask the sync service; a retry for a taken one stays local (this may run under a caller's lock).
-  let id = opts.id ?? await freshTaskId();
-  for (let attempt = 1; ; attempt++) {
-    const at = id;
-    const made = await withDocLock(collection, at, async () =>
-      (await getDocumentsByIds(collection, [at])).length ? undefined : writeTask(collection, at, title, options, recurring));
-    if (made) return made;
-    if (attempt >= ID_ATTEMPTS) throw new TaskIdTakenError(at);
-    id = await localFreeTaskId(Number(at.slice(at.lastIndexOf('-') + 1)) || 0);
-  }
+  const dedupe = !opts.id && !opts.exactCollection && opts.allowDuplicate !== true
+    && options.status !== 'complete' && options.resolution === undefined;
+
+  const create = async (): Promise<CreatedTaskResult> => {
+    if (dedupe) {
+      const duplicate = await findDuplicateTask(collection, title, { distance: opts.dedupeDistance });
+      if (duplicate) {
+        return {
+          id: duplicate.id,
+          collection,
+          metadata: duplicate.metadata,
+          created: false,
+          existing: {
+            id: duplicate.id,
+            title: duplicate.title,
+            match: duplicate.match,
+            ...(duplicate.distance !== undefined ? { distance: duplicate.distance } : {}),
+          },
+        };
+      }
+    }
+    // A task in a local-only collection never leaves this machine, so its id
+    // stays local too; a retry for a taken id stays local in every collection.
+    let id = opts.id ?? await freshTaskId(coordinatedLocally(collection));
+    for (let attempt = 1; ; attempt++) {
+      const at = id;
+      const made = await withDocLock(collection, at, async () =>
+        (await getDocumentsByIds(collection, [at])).length ? undefined : writeTask(collection, at, title, options, recurring));
+      if (made) return { ...made, created: true };
+      if (attempt >= ID_ATTEMPTS) throw new TaskIdTakenError(at);
+      id = await localFreeTaskId(Number(at.slice(at.lastIndexOf('-') + 1)) || 0);
+    }
+  };
+
+  // Duplicate check and creation are one step: two sessions creating the same
+  // work cannot both pass the check. (Forced/successor creates skip this lock.)
+  return dedupe ? withDocLock(collection, TASK_CREATE_LOCK, create) : create();
 }
 
 /**
@@ -233,6 +321,8 @@ async function writeTask(collection: string, id: string, title: string, options:
     status: options.status ?? 'pending',
     priority: options.priority ?? 'medium',
     due_date: options.due_date,
+    ...(options.reviewed_at !== undefined ? { reviewed_at: options.reviewed_at } : {}),
+    ...(options.verified_commit ? { verified_commit: options.verified_commit } : {}),
     customer: options.customer,
     project: options.project,
     depends_on: options.depends_on ?? [],
@@ -242,10 +332,20 @@ async function writeTask(collection: string, id: string, title: string, options:
     created_at: now,
     updated_at: now,
     accessed_at: now,
-    completed_at: options.completed_at ?? null,
+    // A non-done closure is not a completion.
+    completed_at: options.resolution && options.resolution !== 'done' ? null : options.completed_at ?? null,
     duration_minutes: options.duration_minutes ?? null,
     salience: options.salience ?? PRIORITY_SALIENCE[options.priority ?? 'medium'],
     sector: 'semantic',
+    ...(options.created_by_session ? { created_by_session: options.created_by_session } : {}),
+    ...(options.created_by_actor ? { created_by_actor: options.created_by_actor } : {}),
+    ...(options.resolution ? { resolution: options.resolution } : {}),
+    ...(options.closed_at !== undefined ? { closed_at: options.closed_at } : {}),
+    ...(options.closed_by_session ? { closed_by_session: options.closed_by_session } : {}),
+    ...(options.closed_by_actor ? { closed_by_actor: options.closed_by_actor } : {}),
+    ...(options.close_reason ? { close_reason: options.close_reason } : {}),
+    ...(options.duplicate_of ? { duplicate_of: options.duplicate_of } : {}),
+    ...(options.superseded_by ? { superseded_by: options.superseded_by } : {}),
   };
   if (recurring) {
     const pattern = options.recurrence_pattern!;

@@ -11,9 +11,9 @@
  */
 import { readFileSync } from 'node:fs';
 import {
-  ClaimBusyError, claimKey, claimNote, claimSession, claimsFor, completeTask, describeClaim, getTask, nextTasks, pushDocsNow, recordForTask,
+  ClaimBusyError, claimKey, claimNote, claimSession, claimsFor, closeTask, closedTaskText, completeTask, describeClaim, getTask, nextTasks, pushDocsNow, recordForTask,
   recordLastWrite, releaseTaskClaim, requestDecision, withDocLock, TaskClaimedError, TypedMemoryError, updateTask, validateLearned, checkFollowUpCollections, sessionFolder, SharedCollectionNotAllowedError, RecordsElsewhereError,
-  closeText, nextOccurrenceText, releaseText, listTasksCounted, metadataList, seriesInfo,
+  closeText, nextOccurrenceText, releaseText, listTasksCounted, metadataList, seriesInfo, taskStatusText,
   type ClaimResult, type DecisionNeeded, type FollowUp, type LearnedItem, type Lease, type TaskStatus,
 } from '@yapa/core';
 import { EXIT } from '../coord.js';
@@ -22,12 +22,15 @@ export const TASK_USAGE =
   'Usage: yapa task list    [--collection C] [--status S] [--tag a,b] [--include-complete] [--include-upcoming]\n' +
   '       yapa task next    --collection C [--tag a,b] [--exclude-tag a,b] [--auto-only] [--include-cleanup] [--claim [claim options]]\n' +
   '       yapa task claim   ID|cleanup:KIND [--collection C] [--session S] [--scope a,b] [--ttl SECONDS] [--title T] [--reclaim]\n' +
+  '       yapa task close   ID --resolution cancelled|duplicate|superseded [--duplicate-of T] [--superseded-by T] [--reason R]\n' +
+  '                         [--learned-file F] [--follow-ups-file F] [--session S]\n' +
   '       yapa task release ID --status pending|blocked|complete [--reason R] [--note N] [--tag a,b] [--duration MIN]\n' +
   '                         [--waits-on MEM,..] [--learned-file F] [--follow-ups-file F] [--decision-needed-file F] [--session S]\n' +
   '       yapa task release cleanup:KIND --collection C [--session S]\n' +
   '       yapa task show    ID\n' +
   'claim moves the task to in_progress and takes a lease on its id (shared collections); release sets the new\n' +
-  'status and releases it. A cleanup:KIND key (from next) is a lease only. --learned-file and --follow-ups-file\n' +
+  'status and releases it. close keeps the task in history with its resolution (duplicate/superseded link to the\n' +
+  'canonical task); completion is still release --status complete. A cleanup:KIND key (from next) is a lease only. --learned-file and --follow-ups-file\n' +
   'hold a JSON array (learned: {content, kind, status, ...}; follow-ups: {title, priority, tags, notes});\n' +
   '--decision-needed-file a JSON object {question, options, recommendation, owner, context} (the task then waits\n' +
   'on it, pending). list leaves out recurring occurrences that have not opened yet unless --include-upcoming.\n' +
@@ -68,6 +71,9 @@ function taskJson(t: { id: string; title: string; collection: string; metadata: 
     claim_scope: metadataList(m.claim_scope), waits_on: metadataList(m.waits_on), memory_ids: metadataList(m.memory_ids),
     blocked_reason: m.blockedReason || m.blocked_reason || null,
     notes: m.notes ?? '', due_date: m.due_date || null, owner: m.origin_user ?? null,
+    resolution: m.resolution ?? (m.status === 'complete' ? 'done' : null),
+    closed_at: m.closed_at ?? null, closed_by_session: m.closed_by_session ?? null, closed_by_actor: m.closed_by_actor ?? null,
+    close_reason: m.close_reason ?? null, duplicate_of: m.duplicate_of ?? null, superseded_by: m.superseded_by ?? null,
     recurrence: seriesInfo(m, t.id),
     created_at: m.created_at ?? null, updated_at: m.updated_at ?? null,
     claim: lease ? { user: lease.holder.user, session: lease.holder.session, since: lease.acquired_at, expires_at: lease.expires_at } : null,
@@ -116,6 +122,7 @@ async function dispatch(sub: string | undefined, args: string[]): Promise<TaskCl
   const session = flag(args, '--session');
   const claimOpts = {
     session,
+    actor: 'script' as const,
     scope: list(flag(args, '--scope')),
     ttlSeconds: int(flag(args, '--ttl'), '--ttl'),
     title: flag(args, '--title'),
@@ -142,7 +149,7 @@ async function dispatch(sub: string | undefined, args: string[]): Promise<TaskCl
       if (!positional) throw new UsageError('task id required');
       const t = await getTask(positional);
       if (!t) return { exit: EXIT.error, json: { ok: false, error: 'not_found' }, text: `${positional} not found` };
-      return { exit: EXIT.ok, json: { ok: true, task: taskJson(t, await claimsFor(t.collection)) }, text: `${t.id} [${t.metadata.status}] ${t.title}` };
+      return { exit: EXIT.ok, json: { ok: true, task: taskJson(t, await claimsFor(t.collection)) }, text: `${t.id} [${taskStatusText(t.metadata.status, t.metadata.resolution)}] ${t.title}` };
     }
     case 'next': {
       const collection = flag(args, '--collection');
@@ -175,6 +182,33 @@ async function dispatch(sub: string | undefined, args: string[]): Promise<TaskCl
         text: (r.claim && describeClaim(r.claim)) || `started ${r.id}`,
       };
     }
+    case 'close': {
+      if (!positional) throw new UsageError('task id required');
+      const resolution = flag(args, '--resolution');
+      if (!resolution || !['cancelled', 'duplicate', 'superseded'].includes(resolution)) {
+        throw new UsageError('--resolution must be cancelled, duplicate or superseded');
+      }
+      const t = await getTask(positional);
+      if (!t) return { exit: EXIT.error, json: { ok: false, error: 'not_found' }, text: `${positional} not found` };
+      const learned = jsonFile<LearnedItem[]>(flag(args, '--learned-file'), 'array');
+      const followUps = jsonFile<FollowUp[]>(flag(args, '--follow-ups-file'), 'array');
+      validateLearned(learned);
+      await checkFollowUpCollections(followUps, sessionFolder());
+      const c = await closeTask(t.id, {
+        resolution: resolution as 'cancelled' | 'duplicate' | 'superseded',
+        reason: flag(args, '--reason'),
+        duplicate_of: flag(args, '--duplicate-of'),
+        superseded_by: flag(args, '--superseded-by'),
+      }, { session, actor: 'script' }, { learned, follow_ups: followUps });
+      recordLastWrite(t.collection);
+      const pushed = await pushDocsNow(t.collection, [t.id]).catch(() => undefined);
+      const exit = c.release?.kind === 'unshared' || (pushed && pushed.errors > 0) ? EXIT.unavailable : EXIT.ok;
+      return {
+        exit,
+        json: { ok: true, id: t.id, resolution, release: c.release ?? null, recorded: c.recorded ?? null },
+        text: closedTaskText(t.id, c),
+      };
+    }
     case 'release': {
       if (!positional) throw new UsageError('task id required');
       if (positional.startsWith('cleanup:')) {
@@ -205,7 +239,7 @@ async function dispatch(sub: string | undefined, args: string[]): Promise<TaskCl
           if (note) extra.notes = now.metadata.notes ? `${now.metadata.notes}\n${note}` : note;
           if (addTags.length) extra.tags = [...new Set([...metadataList(now.metadata.tags), ...addTags])];
           if (waitsOn?.length) extra.waits_on = [...new Set([...metadataList(now.metadata.waits_on), ...waitsOn])];
-          await updateTask(t.id, extra, { session });
+          await updateTask(t.id, extra, { session, actor: 'script' });
         });
       }
       let release;
@@ -217,7 +251,7 @@ async function dispatch(sub: string | undefined, args: string[]): Promise<TaskCl
       let existingNext: string | undefined;
       if (status === 'complete') {
         const durationMinutes = int(flag(args, '--duration'), '--duration');
-        const c = await completeTask(t.id, durationMinutes, { session }, { learned, follow_ups: followUps });
+        const c = await completeTask(t.id, durationMinutes, { session, actor: 'script' }, { learned, follow_ups: followUps });
         release = c.release;
         recorded = c.recorded;
         nudge = c.nudge;
@@ -228,11 +262,11 @@ async function dispatch(sub: string | undefined, args: string[]): Promise<TaskCl
         const reason = flag(args, '--reason');
         const fields = { ...(reason ? { blockedReason: reason } : {}) };
         if (decisionNeeded) {
-          const d = await requestDecision(t.id, decisionNeeded, { session }, fields);
+          const d = await requestDecision(t.id, decisionNeeded, { session, actor: 'script' }, fields);
           release = d.release;
           decision = d.decision;
         } else {
-          release = (await updateTask(t.id, { status: status as TaskStatus, ...fields }, { session })).release;
+          release = (await updateTask(t.id, { status: status as TaskStatus, ...fields }, { session, actor: 'script' })).release;
         }
         if (learned?.length || followUps?.length) recorded = await recordForTask({ id: t.id, collection: t.collection }, { learned, follow_ups: followUps });
       }
