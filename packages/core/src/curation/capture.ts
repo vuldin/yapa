@@ -20,9 +20,10 @@ import { storeMemory } from '../memory/store.js';
 import { followThrough } from './follow-through.js';
 import { recordCapture, type CaptureEvent } from './health.js';
 import { CollectionLeftError, resolveWriteCollection } from '../sync/sentinel.js';
-import { extractMemories, EXTRACTOR_PROMPT_VERSION } from './extractor.js';
+import { extractMemories, extractTurn, EXTRACTOR_PROMPT_VERSION, type ExtractedMemory, type ExtractedTask } from './extractor.js';
 import { resolveConflict } from './resolver.js';
 import { candidateStoreOptions, decideCandidate } from './candidates.js';
+import { createTask } from '../tasks/create.js';
 
 /** Bound the extractor input so a monster turn can't blow up aux cost. */
 export const MAX_EXTRACT_CHARS = 12_000;
@@ -42,6 +43,12 @@ export interface CaptureTurnOptions {
   dedupeDistance: number;
   /** Tasks this session holds a claim on: typed captures are linked to them. */
   taskIds?: string[];
+  /** Create tasks for concrete follow-up work the turn mentions. */
+  tasksEnabled?: boolean;
+  /** Max tasks to create from this turn (overflow is kept as a note). */
+  maxTasks?: number;
+  /** Cosine distance under which an existing open task counts as the same work. */
+  taskDedupeDistance?: number;
 }
 
 /** Collaborators, injectable so hosts can test their plumbing in isolation. */
@@ -49,6 +56,9 @@ export interface CaptureDeps {
   /** Settles open decisions, questions and findings the turn answers (follow-through.ts). */
   followThrough: typeof followThrough;
   extractMemories: typeof extractMemories;
+  /** v4 extraction: memories and tasks in one aux call. Optional for older hosts/tests. */
+  extractTurn?: typeof extractTurn;
+  createTask?: typeof createTask;
   queryDocuments: typeof queryDocuments;
   resolveConflict: typeof resolveConflict;
   storeMemory: typeof storeMemory;
@@ -69,11 +79,15 @@ export interface CaptureTurnResult {
   notice?: string;
   /** Documents this turn wrote (stored chunks, archived ones, settled items), for an immediate push. */
   written?: Array<{ collection: string; id: string }>;
+  /** Tasks created from the turn's actionable items. */
+  tasks?: Array<{ id: string; title: string }>;
 }
 
 const defaultDeps: CaptureDeps = {
   followThrough,
   extractMemories,
+  extractTurn,
+  createTask,
   queryDocuments,
   resolveConflict,
   storeMemory,
@@ -81,6 +95,78 @@ const defaultDeps: CaptureDeps = {
   record: e => recordCapture(e),
   writable: resolveWriteCollection,
 };
+
+const normalizeTitle = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+
+/**
+ * Create tasks from the extractor's concrete follow-ups. Dedupe is the real
+ * guard: an open task within `dedupeDistance` (or the same normalized title)
+ * is skipped. The per-turn cap is only a circuit breaker; overflow becomes one
+ * backlog note so nothing is silently lost.
+ */
+async function createCapturedTasks(
+  collection: string,
+  tasks: ExtractedTask[],
+  opts: { sessionId: string; turn: number; maxTasks: number; dedupeDistance: number; sourceMemoryIds: string[] },
+  d: CaptureDeps,
+): Promise<{ created: Array<{ id: string; title: string }>; overflow: number; written: Array<{ collection: string; id: string }> }> {
+  const created: Array<{ id: string; title: string }> = [];
+  const written: Array<{ collection: string; id: string }> = [];
+  if (!tasks.length || !d.createTask) return { created, overflow: 0, written };
+
+  const max = Math.max(0, opts.maxTasks);
+  const seen = new Set<string>();
+  let overflow = 0;
+  for (const task of tasks) {
+    const norm = normalizeTitle(task.title);
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    const near = await d.queryDocuments(collection, task.title, 6, { type: 'task' }).catch(() => []);
+    const duplicate = near.some(n => (n.metadata.status ?? 'pending') !== 'complete'
+      && (n.distance < opts.dedupeDistance || normalizeTitle(n.content) === norm));
+    if (duplicate) continue;
+    if (created.length >= max) {
+      overflow++;
+      continue;
+    }
+    const tags = [...new Set(['capture', ...(task.requested ? ['auto'] : ['needs-human']), ...(task.tags ?? [])])];
+    const notes = [
+      task.notes?.trim(),
+      `Discovered by capture from session ${opts.sessionId}, turn ${opts.turn}.`,
+      opts.sourceMemoryIds.length ? `Source memory: ${opts.sourceMemoryIds[0]}.` : undefined,
+    ].filter(Boolean).join('\n\n');
+    try {
+      const id = await d.createTask(task.title, {
+        ...(task.priority ? { priority: task.priority } : {}),
+        tags,
+        notes,
+      }, collection);
+      created.push({ id, title: task.title });
+      written.push({ collection, id });
+    } catch (e) {
+      d.log(`Creating a captured task failed in ${collection}: ${e}`);
+    }
+  }
+
+  if (overflow > 0) {
+    try {
+      const r = await d.storeMemory(
+        `Capture backlog: ${overflow} additional task(s) from session ${opts.sessionId}, turn ${opts.turn} were not created because the per-turn task cap (${max}) was reached.`,
+        {
+          collection,
+          tags: ['auto-capture', 'capture-backlog'],
+          salience: 1,
+          sector: 'episodic',
+          metadata: { source: 'auto-capture', session_id: opts.sessionId, turn: opts.turn },
+        },
+      );
+      for (const id of r?.ids ?? []) written.push({ collection, id });
+    } catch (e) {
+      d.log(`Storing the capture task backlog failed in ${collection}: ${e}`);
+    }
+  }
+  return { created, overflow, written };
+}
 
 export async function captureTurn(
   input: CaptureTurnInput,
@@ -136,15 +222,21 @@ async function runCapture(
     ? `Recorded from last turn: ${settled.map(c => `${c.kind} ${c.id} ${c.status}${c.note ? ` (${c.note})` : ''}`).join('; ')}`
     : undefined;
 
-  const candidates = await d.extractMemories(
-    {
-      collection,
-      userText: input.userText.slice(0, MAX_EXTRACT_CHARS),
-      assistantText: input.assistantText.slice(0, MAX_EXTRACT_CHARS),
-    },
-    { maxMemories: options.maxMemories },
-  );
-  if (!candidates.length) {
+  const extractInput = {
+    collection,
+    userText: input.userText.slice(0, MAX_EXTRACT_CHARS),
+    assistantText: input.assistantText.slice(0, MAX_EXTRACT_CHARS),
+  };
+  let candidates: ExtractedMemory[] = [];
+  let taskCandidates: ExtractedTask[] = [];
+  if (options.tasksEnabled && d.extractTurn) {
+    const extracted = await d.extractTurn(extractInput, { maxMemories: options.maxMemories, maxTasks: 10 });
+    candidates = extracted.memories;
+    taskCandidates = extracted.tasks;
+  } else {
+    candidates = await d.extractMemories(extractInput, { maxMemories: options.maxMemories });
+  }
+  if (!candidates.length && !taskCandidates.length) {
     if (settledNotice) d.log(`${settledNotice} [session ${sessionId}, turn ${turn}]`);
     return { stored: 0, skipped: 0, superseded: 0, ...(settled.length ? { settled, notice: settledNotice, written: settledWritten } : {}) };
   }
@@ -152,6 +244,7 @@ async function runCapture(
   let stored = 0;
   let skipped = 0;
   let superseded = 0;
+  const storedMemoryIds: string[] = [];
   const written: Array<{ collection: string; id: string }> = [...settledWritten];
   for (const candidate of candidates) {
     const decision = await decideCandidate(collection, candidate, options.dedupeDistance, d);
@@ -168,6 +261,7 @@ async function runCapture(
     });
     try {
       const r = await d.storeMemory(decision.content, opts);
+      for (const id of r?.ids ?? []) storedMemoryIds.push(id);
       for (const id of [...(r?.ids ?? []), ...(opts.supersedes ? [opts.supersedes] : [])]) written.push({ collection, id });
     } catch (e) {
       state.storeError = e;
@@ -178,14 +272,36 @@ async function runCapture(
     if (opts.supersedes) superseded++;
   }
 
+  const taskResult = taskCandidates.length
+    ? await createCapturedTasks(collection, taskCandidates, {
+      sessionId,
+      turn,
+      maxTasks: options.maxTasks ?? 5,
+      dedupeDistance: options.taskDedupeDistance ?? 0.20,
+      sourceMemoryIds: storedMemoryIds,
+    }, d)
+    : { created: [] as Array<{ id: string; title: string }>, overflow: 0, written: [] as Array<{ collection: string; id: string }> };
+  written.push(...taskResult.written);
+
   let notice: string | undefined;
-  if (stored > 0 || skipped > 0) {
-    notice = `Auto-captured ${stored} ${stored === 1 ? 'memory' : 'memories'} from last turn`
+  const memoryNotice = stored > 0 || skipped > 0
+    ? `Auto-captured ${stored} ${stored === 1 ? 'memory' : 'memories'} from last turn`
       + (superseded ? `, ${superseded} superseding stale ${superseded === 1 ? 'memory' : 'memories'}` : '')
       + (skipped ? ` (${skipped} skipped as already known)` : '')
-      + ` → \`${collection}\``;
-    d.log(`${notice} [session ${sessionId}, turn ${turn}]`);
-  }
+      + ` → \`${collection}\``
+    : undefined;
+  const taskNotice = taskResult.created.length
+    ? `Created ${taskResult.created.length} ${taskResult.created.length === 1 ? 'task' : 'tasks'} from last turn`
+      + (taskResult.overflow ? ` (${taskResult.overflow} more in the capture backlog)` : '')
+    : undefined;
+  notice = [memoryNotice, taskNotice].filter(Boolean).join('. ') || undefined;
+  if (notice) d.log(`${notice} [session ${sessionId}, turn ${turn}]`);
   if (settledNotice) notice = notice ? `${settledNotice}. ${notice}` : settledNotice;
-  return { stored, skipped, superseded, ...(settled.length ? { settled } : {}), notice, ...(written.length ? { written } : {}) };
+  return {
+    stored, skipped, superseded,
+    ...(settled.length ? { settled } : {}),
+    ...(taskResult.created.length ? { tasks: taskResult.created } : {}),
+    notice,
+    ...(written.length ? { written } : {}),
+  };
 }

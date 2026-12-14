@@ -28,7 +28,7 @@ You do not edit the profile's `cordis.patch.yml` by hand.
 dsh plugin add @vuldin/yapa
 ```
 
-Name the version (`@vuldin/yapa@1.22.0`) when installing a release published in the
+Name the version (`@vuldin/yapa@1.23.0`) when installing a release published in the
 last 24 hours: pnpm resolves to releases at least a day old.
 
 ### No build scripts: release tarball
@@ -38,7 +38,7 @@ needs no `allowBuilds`, so it works on a clean profile that does not want to
 run the embedder's postinstall scripts. Download it from the release, then:
 
 ```sh
-dsh plugin add /path/to/vuldin-yapa-1.22.0-dsh.tgz
+dsh plugin add /path/to/vuldin-yapa-1.23.0-dsh.tgz
 ```
 
 The tarball includes `@huggingface/transformers`, `pg`, and their transitive

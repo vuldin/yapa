@@ -89,6 +89,29 @@ They are created and kept current in the normal course of work:
 - **After each turn** (`response_capture`, on by default; always on in DSH). The aux model types what it captures, and it judges the open decisions, questions and findings the turn touches (those the session's task waits on or recorded, and those near the turn). When the person chose, answered or settled one, it is updated with a dated note, and the judge has to quote the words of the turn that settle it. Only an item's owner settles a decision that names one (record a decision for someone outside YAPA with `memory_update`), and a question for another YAPA user is answered only in that user's turn; a move the rules don't allow (a finding resolved without a disposition, reopening an item) is dropped.
 - **By hand.** `memory_update` records a decision (`status: accepted`, the choice as `note`) or an answer.
 
+### Tasks created by capture
+
+The capture after each turn also looks for concrete follow-up work in what the
+person and the assistant said. One turn starts at the human prompt and ends
+when the assistant stops — it includes every tool call and file read in
+between, so one response can surface several tasks. For each distinct action:
+
+- An explicit request or commitment (the person asked for it, or committed to
+  it) becomes a task tagged `auto` and `capture`: the normal ready queue may
+  work it.
+- An observed defect or idea the assistant merely surfaced becomes
+  `needs-human` and `capture`, so it appears in `waiting` but `task_next`
+  does not start it before triage.
+- The title is imperative and specific, the notes carry the source session and
+  turn, and the source memory is named when one was stored.
+
+The caller dedupes against existing open tasks by similarity (and normalized
+title), so the same issue mentioned twice becomes one task. It creates at most
+`YAPA_CAPTURE_MAX_TASKS` (5) tasks per turn as a circuit breaker; any overflow
+is stored as a `capture-backlog` note instead of being silently dropped. Turn
+the behavior off with `YAPA_CAPTURE_TASKS_ENABLED=false` (DSH:
+`captureTasksEnabled`).
+
 `waiting` (and `yapa waiting`) lists everything waiting on people; session start lists what waits on you. An `owner` is matched to a YAPA user case-insensitively (an email address by the part before the `@`); an owner who is no YAPA user (a customer, another team) is someone to ask, so the item waits on whoever recorded it (`for josh, ask Dana`). Triage tags on tasks: `auto` (an unattended session may do all of it), `needs-human` (a step only a person takes), `needs:<user>`; `task_next` never offers `needs-human` tasks, and `auto_only` offers only `auto` ones. When nothing is ready it offers cleanup items (`cleanup:triage`, `cleanup:findings`, `cleanup:compaction`), each claimable like a task; `cleanup:findings` also shows beside ready tasks once a collection holds `FINDINGS_CLEANUP_THRESHOLD` (default 20) of your open findings older than two days with no disposition. `yapa memory sweep-findings --collection C --save FILE` lists the ones that are only progress notes or superseded by a newer finding, decision or limitation, and `--apply --from FILE` resolves exactly that list as no-action once you've checked it. The `/yapa:work` skill runs the loop: take the next task, do it, record what it produced, complete it, repeat.
 
 Projects that keep their records elsewhere can publish the ones that matter to these views with `yapa memory put --ref <key>` (created once, updated in place afterwards); `yapa memory list` reads them back as JSON. Mark such a collection (`yapa scope records-elsewhere add C`) and only the published items are typed there; see [Projects with their own records](collections.md#projects-with-their-own-records).

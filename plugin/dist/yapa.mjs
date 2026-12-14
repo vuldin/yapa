@@ -70,6 +70,16 @@ function createConfig(env = process.env) {
     FINDINGS_CLEANUP_THRESHOLD: parseInt(get(env, "FINDINGS_CLEANUP_THRESHOLD", "20"), 10),
     COMPACTION_MIN_GROUP_SIZE: parseInt(get(env, "COMPACTION_MIN_GROUP_SIZE", "3"), 10),
     COMPACTION_SIMILARITY_DISTANCE: parseFloat(get(env, "COMPACTION_SIMILARITY_DISTANCE", "0.30")),
+    FINDINGS_SWEEP_ENABLED: get(env, "FINDINGS_SWEEP_ENABLED", "true") !== "false",
+    FINDINGS_SWEEP_INTERVAL_MS: Math.max(36e5, parseInt(get(env, "FINDINGS_SWEEP_INTERVAL_MS", "86400000"), 10) || 864e5),
+    FINDINGS_SWEEP_MIN_AGE_DAYS: (() => {
+      const n = parseInt(get(env, "FINDINGS_SWEEP_MIN_AGE_DAYS", "2"), 10);
+      return Number.isFinite(n) ? Math.max(0, n) : 2;
+    })(),
+    FINDINGS_SWEEP_MAX_FINDINGS: Math.max(1, parseInt(get(env, "FINDINGS_SWEEP_MAX_FINDINGS", "20"), 10) || 20),
+    COMPACTION_AUTO_ENABLED: get(env, "COMPACTION_AUTO_ENABLED", "true") !== "false",
+    COMPACTION_AUTO_INTERVAL_MS: Math.max(36e5, parseInt(get(env, "COMPACTION_AUTO_INTERVAL_MS", "86400000"), 10) || 864e5),
+    COMPACTION_AUTO_MAX_GROUPS: Math.max(1, parseInt(get(env, "COMPACTION_AUTO_MAX_GROUPS", "1"), 10) || 1),
     CURATION_ENABLED: get(env, "CURATION_ENABLED", "false") === "true",
     TRAINING_PIPELINE: get(env, "TRAINING_PIPELINE", "false") === "true",
     CURATION_INTERVAL_MS: parseInt(get(env, "CURATION_INTERVAL_MS", "604800000"), 10),
@@ -132,6 +142,12 @@ function createConfig(env = process.env) {
     CAPTURE_MAX_MEMORIES: parseInt(get(env, "CAPTURE_MAX_MEMORIES", "3"), 10),
     CAPTURE_MAX_SALIENCE: parseFloat(get(env, "CAPTURE_MAX_SALIENCE", "2.0")),
     CAPTURE_DEDUPE_DISTANCE: parseFloat(get(env, "CAPTURE_DEDUPE_DISTANCE", "0.25")),
+    CAPTURE_TASKS_ENABLED: get(env, "CAPTURE_TASKS_ENABLED", "true") !== "false",
+    CAPTURE_MAX_TASKS: (() => {
+      const n = parseInt(get(env, "CAPTURE_MAX_TASKS", "5"), 10);
+      return Number.isFinite(n) ? Math.max(0, Math.min(10, n)) : 5;
+    })(),
+    CAPTURE_TASK_DEDUPE_DISTANCE: parseFloat(get(env, "CAPTURE_TASK_DEDUPE_DISTANCE", "0.20")),
     CAPTURE_COMPACTION: get(env, "CAPTURE_COMPACTION", "true") === "true",
     SUMMARY_HARVEST_ENABLED: get(env, "SUMMARY_HARVEST_ENABLED", "true") !== "false",
     SUMMARY_HARVEST_MAX_PER_RUN: Math.max(1, parseInt(get(env, "SUMMARY_HARVEST_MAX_PER_RUN", "5"), 10) || 5),
@@ -8875,8 +8891,8 @@ function buildExtractorUserPrompt(input2) {
   ];
   return lines.join("\n");
 }
-async function extractMemories(input2, options = {}) {
-  if (!input2.assistantText.trim()) return [];
+async function extractTurn(input2, options = {}) {
+  if (!input2.assistantText.trim()) return { memories: [], tasks: [] };
   const caller = options.call ?? callCurationLLM;
   const raw = await caller({
     messages: [
@@ -8884,12 +8900,13 @@ async function extractMemories(input2, options = {}) {
       { role: "user", content: buildExtractorUserPrompt(input2) }
     ],
     temperature: 0,
-    max_tokens: 1536,
+    max_tokens: 2048,
     json_mode: true
   });
-  const parsed = parseExtractorResponse(raw);
-  const max = options.maxMemories ?? 3;
-  return parsed.slice(0, Math.max(0, max));
+  return parseExtractorTurn(raw, { maxMemories: options.maxMemories, maxTasks: options.maxTasks });
+}
+async function extractMemories(input2, options = {}) {
+  return (await extractTurn(input2, options)).memories;
 }
 function buildSummaryExtractorUserPrompt(input2) {
   return [
@@ -8920,13 +8937,21 @@ async function extractSummaryMemories(input2, options = {}) {
   }
   return parseExtractorResponse(raw).slice(0, Math.max(0, options.maxMemories ?? 8));
 }
-function parseExtractorResponse(raw) {
-  const parsed = extractJsonArray2(raw);
-  if (!Array.isArray(parsed)) {
-    throw new ExtractorParseError(`Extractor response was not a JSON array: ${raw.slice(0, 200)}`);
+function parseExtractorTurn(raw, options = {}) {
+  const parsed = extractJsonValue(raw);
+  let memoryEntries;
+  let taskEntries = [];
+  if (Array.isArray(parsed)) {
+    memoryEntries = parsed;
+  } else if (parsed && typeof parsed === "object") {
+    const obj = parsed;
+    memoryEntries = Array.isArray(obj.memories) ? obj.memories : Array.isArray(obj.candidates) ? obj.candidates : [];
+    taskEntries = Array.isArray(obj.tasks) ? obj.tasks : [];
+  } else {
+    throw new ExtractorParseError(`Extractor response was not a JSON array or object: ${raw.slice(0, 200)}`);
   }
   const results = [];
-  for (const entry of parsed) {
+  for (const entry of memoryEntries) {
     if (!entry || typeof entry !== "object") continue;
     const content = entry.content;
     if (typeof content !== "string" || !content.trim()) continue;
@@ -8944,14 +8969,37 @@ function parseExtractorResponse(raw) {
       ...owner ? { owner } : {}
     });
   }
-  return results;
+  const tasks = [];
+  for (const entry of taskEntries) {
+    if (!entry || typeof entry !== "object") continue;
+    const title = typeof entry.title === "string" ? entry.title.trim() : "";
+    if (!title) continue;
+    const tagsRaw = entry.tags;
+    const tags = Array.isArray(tagsRaw) ? tagsRaw.filter((t) => typeof t === "string" && !!t.trim()).map((t) => t.trim().toLowerCase()).slice(0, 4) : [];
+    const priority = TASK_PRIORITIES.includes(entry.priority) ? entry.priority : void 0;
+    const notes = typeof entry.notes === "string" && entry.notes.trim() ? entry.notes.trim() : void 0;
+    tasks.push({
+      title,
+      tags,
+      requested: entry.requested === true,
+      ...priority ? { priority } : {},
+      ...notes ? { notes } : {}
+    });
+  }
+  return {
+    memories: results.slice(0, Math.max(0, options.maxMemories ?? 3)),
+    tasks: tasks.slice(0, Math.max(0, options.maxTasks ?? 5))
+  };
+}
+function parseExtractorResponse(raw) {
+  return parseExtractorTurn(raw, { maxMemories: Number.MAX_SAFE_INTEGER }).memories;
 }
 function clampSalience(v) {
   const n = typeof v === "number" ? v : parseFloat(String(v ?? 1));
   if (!Number.isFinite(n)) return 1;
   return Math.max(1, Math.min(3, n));
 }
-function extractJsonArray2(raw) {
+function extractJsonValue(raw) {
   const trimmed = raw.trim();
   try {
     return JSON.parse(trimmed);
@@ -8964,22 +9012,39 @@ function extractJsonArray2(raw) {
     } catch {
     }
   }
-  const start = trimmed.indexOf("[");
-  const end = trimmed.lastIndexOf("]");
-  if (start !== -1 && end !== -1 && end > start) {
+  const arrayStart = trimmed.indexOf("[");
+  const arrayEnd = trimmed.lastIndexOf("]");
+  const objStart = trimmed.indexOf("{");
+  const objEnd = trimmed.lastIndexOf("}");
+  const tryArray = () => {
+    if (arrayStart === -1 || arrayEnd === -1 || arrayEnd <= arrayStart) return void 0;
     try {
-      return JSON.parse(trimmed.slice(start, end + 1));
+      return JSON.parse(trimmed.slice(arrayStart, arrayEnd + 1));
     } catch {
+      return void 0;
     }
-  }
-  throw new ExtractorParseError(`Could not extract JSON array from extractor response: ${raw.slice(0, 200)}`);
+  };
+  const tryObject = () => {
+    if (objStart === -1 || objEnd === -1 || objEnd <= objStart) return void 0;
+    try {
+      return JSON.parse(trimmed.slice(objStart, objEnd + 1));
+    } catch {
+      return void 0;
+    }
+  };
+  const objectFirst = objStart !== -1 && (arrayStart === -1 || objStart < arrayStart);
+  const first = objectFirst ? tryObject() : tryArray();
+  if (first !== void 0) return first;
+  const second = objectFirst ? tryArray() : tryObject();
+  if (second !== void 0) return second;
+  throw new ExtractorParseError(`Could not extract JSON from extractor response: ${raw.slice(0, 200)}`);
 }
-var EXTRACTOR_PROMPT_VERSION, EXTRACTOR_SYSTEM_PROMPT, EXTRACTED_KINDS, ExtractorParseError, SUMMARY_EXTRACTOR_PROMPT_VERSION, SUMMARY_EXTRACTOR_SYSTEM_PROMPT, SUMMARY_MAX_TOKENS, SUMMARY_FALLBACK_MAX_TOKENS, TOKEN_LIMIT_ERROR;
+var EXTRACTOR_PROMPT_VERSION, EXTRACTOR_SYSTEM_PROMPT, EXTRACTED_KINDS, TASK_PRIORITIES, ExtractorParseError, SUMMARY_EXTRACTOR_PROMPT_VERSION, SUMMARY_EXTRACTOR_SYSTEM_PROMPT, SUMMARY_MAX_TOKENS, SUMMARY_FALLBACK_MAX_TOKENS, TOKEN_LIMIT_ERROR;
 var init_extractor = __esm({
   "packages/core/src/curation/extractor.ts"() {
     "use strict";
     init_provider();
-    EXTRACTOR_PROMPT_VERSION = "v3";
+    EXTRACTOR_PROMPT_VERSION = "v4";
     EXTRACTOR_SYSTEM_PROMPT = `You are a memory extractor for a long-term memory system. Given ONE conversation turn \u2014 the user's message and the assistant's response \u2014 decide whether anything said is worth storing in long-term memory, and extract it.
 
 STORE a candidate when the turn contains:
@@ -9015,21 +9080,42 @@ RULES
   Never mark a choice that is still open as a decision: an open choice is not stored by you.
 - owner (only for a question): the person or team who has to answer, if named.
 
+TASKS (separate from memories)
+Return 0 to 5 concrete follow-up tasks when the turn identifies work that should be done later: a defect to fix, a check to add, a cleanup, or a decision that needs follow-up. Do not create a task for work the assistant already did in this turn, for status updates, for plans that were only discussed without becoming work, or for work already visible as done.
+- title: imperative and specific ("Fix task_list wording when only completed tasks exist").
+- notes: one or two sentences with enough context to act later.
+- priority: "critical" | "high" | "medium" | "low" (default "medium").
+- tags: 1-4 short lowercase tags.
+- requested: true when the person asked for it or explicitly committed to it; false when the assistant merely surfaced an observed defect, idea, or risk.
+The caller dedupes against existing open tasks; do not repeat a task already visible in the turn.
+
 OUTPUT FORMAT
-Return valid JSON only. No commentary. No markdown fences. A JSON array of candidates:
-[
-  {
-    "content": "<the self-contained memory text>",
-    "tags": ["<tag>"],
-    "sector": "semantic" | "episodic",
-    "salience": <number 1.0-3.0>,
-    "kind": "finding" | "decision" | "limitation" | "question" | "idea" (optional),
-    "owner": "<name>" (optional, questions only),
-    "rationale": "<one short sentence: why this is durable>"
-  }
-]
-If nothing qualifies, return exactly: []`;
+Return valid JSON only. No commentary. No markdown fences. An object with two arrays:
+{
+  "memories": [
+    {
+      "content": "<the self-contained memory text>",
+      "tags": ["<tag>"],
+      "sector": "semantic" | "episodic",
+      "salience": <number 1.0-3.0>,
+      "kind": "finding" | "decision" | "limitation" | "question" | "idea" (optional),
+      "owner": "<name>" (optional, questions only),
+      "rationale": "<one short sentence: why this is durable>"
+    }
+  ],
+  "tasks": [
+    {
+      "title": "<imperative, specific>",
+      "notes": "<context to act later>",
+      "priority": "critical" | "high" | "medium" | "low" (optional),
+      "tags": ["<tag>"],
+      "requested": true | false
+    }
+  ]
+}
+If nothing qualifies, return exactly: {"memories":[],"tasks":[]}`;
     EXTRACTED_KINDS = ["finding", "decision", "limitation", "question", "idea"];
+    TASK_PRIORITIES = ["critical", "high", "medium", "low"];
     ExtractorParseError = class extends Error {
       constructor(message2) {
         super(message2);
@@ -9499,6 +9585,173 @@ var init_janitor_schedule = __esm({
   }
 });
 
+// packages/core/src/curation/findings-sweep-schedule.ts
+function readFindingsSweepRecord() {
+  return readJobRecord(FINDINGS_SWEEP_JOB);
+}
+async function runFindingsSweepIfDue(opts = {}) {
+  const config = getConfig();
+  if (!(opts.enabled ?? config.FINDINGS_SWEEP_ENABLED)) return void 0;
+  const now = opts.now ?? Date.now();
+  if (!opts.force) {
+    if (!jobDue(FINDINGS_SWEEP_JOB, config.FINDINGS_SWEEP_INTERVAL_MS, now)) return void 0;
+    if (!jobFiles(FINDINGS_SWEEP_JOB) && lastRunInProcess2 !== void 0 && now - lastRunInProcess2 < config.FINDINGS_SWEEP_INTERVAL_MS) return void 0;
+  }
+  const release = tryAcquireJob(FINDINGS_SWEEP_JOB, STALE_LOCK_MS2, { now, version: opts.version });
+  if (!release) return void 0;
+  try {
+    if (!opts.force && !jobDue(FINDINGS_SWEEP_JOB, config.FINDINGS_SWEEP_INTERVAL_MS, now)) return void 0;
+    const minAgeDays = opts.minAgeDays ?? config.FINDINGS_SWEEP_MIN_AGE_DAYS;
+    const maxFindings = opts.maxFindings ?? config.FINDINGS_SWEEP_MAX_FINDINGS;
+    const result = { collections: 0, considered: 0, closed: 0, kept: 0, errors: [] };
+    if (!opts.call) useSubscriptionModelIfNoKey();
+    const collections = await listCollections2().catch(() => []);
+    for (const c of collections) {
+      refreshJobLock(FINDINGS_SWEEP_JOB);
+      try {
+        const stale2 = await staleFindings(c.name, { minAgeDays, allOwners: false });
+        if (!stale2.length) continue;
+        result.collections++;
+        const r = await sweepFindings(
+          { collection: c.name, apply: true, limit: maxFindings, minAgeDays, allOwners: false },
+          opts.call ? { call: opts.call } : {}
+        );
+        result.considered += r.considered;
+        for (const item of r.items) {
+          if (item.applied) result.closed++;
+          else if (item.verdict === "keep") result.kept++;
+          if (item.error) result.errors.push({ collection: c.name, error: `${item.id}: ${item.error}` });
+        }
+      } catch (e) {
+        result.errors.push({ collection: c.name, error: String(e) });
+      }
+    }
+    recordJob(FINDINGS_SWEEP_JOB, {
+      startedAt: now,
+      ...opts.now !== void 0 ? { finishedAt: opts.now } : {},
+      version: opts.version,
+      result
+    });
+    lastRunInProcess2 = now;
+    if (result.closed > 0) opts.onChange?.(result);
+    return result;
+  } finally {
+    release();
+  }
+}
+var FINDINGS_SWEEP_JOB, STALE_LOCK_MS2, lastRunInProcess2;
+var init_findings_sweep_schedule = __esm({
+  "packages/core/src/curation/findings-sweep-schedule.ts"() {
+    "use strict";
+    init_config();
+    init_jobs();
+    init_store();
+    init_sweep();
+    init_provider();
+    FINDINGS_SWEEP_JOB = "findings-sweep";
+    STALE_LOCK_MS2 = 2 * 36e5;
+  }
+});
+
+// packages/core/src/curation/compaction-schedule.ts
+function readCompactionRecord() {
+  return readJobRecord(COMPACTION_JOB);
+}
+async function summarizeCompactionGroup(group, call = callCurationLLM) {
+  const memberTexts = [group.seed_content, ...group.similar_content].map((t, i) => `[${i + 1}] ${t}`).join("\n\n");
+  const raw = await call({
+    messages: [
+      { role: "system", content: COMPACTION_SUMMARY_PROMPT },
+      {
+        role: "user",
+        content: `Shared tags: ${group.shared_tags.join(", ") || "(none)"}
+
+${memberTexts}`
+      }
+    ],
+    temperature: 0,
+    max_tokens: 800
+  });
+  const summary = raw.replace(/```(?:text|markdown)?/gi, "").replace(/```/g, "").trim();
+  if (summary.length < 20) throw new Error("compaction summary was empty");
+  return summary.length > 4e3 ? `${summary.slice(0, 3997)}\u2026` : summary;
+}
+async function runCompactionIfDue(opts = {}) {
+  const config = getConfig();
+  if (!(opts.enabled ?? config.COMPACTION_AUTO_ENABLED)) return void 0;
+  const now = opts.now ?? Date.now();
+  if (!opts.force) {
+    if (!jobDue(COMPACTION_JOB, config.COMPACTION_AUTO_INTERVAL_MS, now)) return void 0;
+    if (!jobFiles(COMPACTION_JOB) && lastRunInProcess3 !== void 0 && now - lastRunInProcess3 < config.COMPACTION_AUTO_INTERVAL_MS) return void 0;
+  }
+  const release = tryAcquireJob(COMPACTION_JOB, STALE_LOCK_MS3, { now, version: opts.version });
+  if (!release) return void 0;
+  try {
+    if (!opts.force && !jobDue(COMPACTION_JOB, config.COMPACTION_AUTO_INTERVAL_MS, now)) return void 0;
+    const maxGroups = opts.maxGroups ?? config.COMPACTION_AUTO_MAX_GROUPS;
+    const result = { collections: 0, groups: 0, compacted: 0, archived: 0, errors: [] };
+    const written = [];
+    if (!opts.call) useSubscriptionModelIfNoKey();
+    const call = opts.call ?? callCurationLLM;
+    const collections = await listCollections2().catch(() => []);
+    for (const c of collections) {
+      refreshJobLock(COMPACTION_JOB);
+      try {
+        if (await collectionSize(c.name) < config.COMPACTION_THRESHOLD) continue;
+        result.collections++;
+        let groups = await suggestCompaction(c.name);
+        if (!groups.length) continue;
+        result.groups += groups.length;
+        groups = groups.slice(0, maxGroups);
+        for (const group of groups) {
+          refreshJobLock(COMPACTION_JOB);
+          try {
+            const summary = await summarizeCompactionGroup(group, call);
+            const applied = await applyCompaction({
+              collection: c.name,
+              member_ids: group.member_ids,
+              summary,
+              tags: group.shared_tags
+            });
+            result.compacted++;
+            result.archived += applied.archived_ids.length;
+            written.push({ collection: c.name, id: applied.summary_id });
+          } catch (e) {
+            result.errors.push({ collection: c.name, error: String(e) });
+          }
+        }
+      } catch (e) {
+        result.errors.push({ collection: c.name, error: String(e) });
+      }
+    }
+    recordJob(COMPACTION_JOB, {
+      startedAt: now,
+      ...opts.now !== void 0 ? { finishedAt: opts.now } : {},
+      version: opts.version,
+      result
+    });
+    lastRunInProcess3 = now;
+    if (result.compacted > 0) opts.onChange?.(result, written);
+    return result;
+  } finally {
+    release();
+  }
+}
+var COMPACTION_JOB, STALE_LOCK_MS3, COMPACTION_SUMMARY_PROMPT, lastRunInProcess3;
+var init_compaction_schedule = __esm({
+  "packages/core/src/curation/compaction-schedule.ts"() {
+    "use strict";
+    init_config();
+    init_jobs();
+    init_store();
+    init_compact();
+    init_provider();
+    COMPACTION_JOB = "compaction";
+    STALE_LOCK_MS3 = 2 * 36e5;
+    COMPACTION_SUMMARY_PROMPT = `You consolidate a group of similar long-term memories into one rolling summary. Preserve every durable fact, name, value, path, decision and caveat that appears in any member. Merge duplicates and drop only repetition. Do not invent, infer, or add advice. Return only the summary text, with no preamble, headings, or fences. Keep it under 400 words.`;
+  }
+});
+
 // packages/core/src/curation/follow-through.ts
 function toItem(collection, d) {
   const m = d.metadata;
@@ -9914,6 +10167,61 @@ var init_candidates = __esm({
 });
 
 // packages/core/src/curation/capture.ts
+async function createCapturedTasks(collection, tasks, opts, d) {
+  const created = [];
+  const written = [];
+  if (!tasks.length || !d.createTask) return { created, overflow: 0, written };
+  const max = Math.max(0, opts.maxTasks);
+  const seen = /* @__PURE__ */ new Set();
+  let overflow = 0;
+  for (const task of tasks) {
+    const norm = normalizeTitle(task.title);
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    const near = await d.queryDocuments(collection, task.title, 6, { type: "task" }).catch(() => []);
+    const duplicate = near.some((n) => (n.metadata.status ?? "pending") !== "complete" && (n.distance < opts.dedupeDistance || normalizeTitle(n.content) === norm));
+    if (duplicate) continue;
+    if (created.length >= max) {
+      overflow++;
+      continue;
+    }
+    const tags = [.../* @__PURE__ */ new Set(["capture", ...task.requested ? ["auto"] : ["needs-human"], ...task.tags ?? []])];
+    const notes = [
+      task.notes?.trim(),
+      `Discovered by capture from session ${opts.sessionId}, turn ${opts.turn}.`,
+      opts.sourceMemoryIds.length ? `Source memory: ${opts.sourceMemoryIds[0]}.` : void 0
+    ].filter(Boolean).join("\n\n");
+    try {
+      const id = await d.createTask(task.title, {
+        ...task.priority ? { priority: task.priority } : {},
+        tags,
+        notes
+      }, collection);
+      created.push({ id, title: task.title });
+      written.push({ collection, id });
+    } catch (e) {
+      d.log(`Creating a captured task failed in ${collection}: ${e}`);
+    }
+  }
+  if (overflow > 0) {
+    try {
+      const r = await d.storeMemory(
+        `Capture backlog: ${overflow} additional task(s) from session ${opts.sessionId}, turn ${opts.turn} were not created because the per-turn task cap (${max}) was reached.`,
+        {
+          collection,
+          tags: ["auto-capture", "capture-backlog"],
+          salience: 1,
+          sector: "episodic",
+          metadata: { source: "auto-capture", session_id: opts.sessionId, turn: opts.turn }
+        }
+      );
+      for (const id of r?.ids ?? []) written.push({ collection, id });
+    } catch (e) {
+      d.log(`Storing the capture task backlog failed in ${collection}: ${e}`);
+    }
+  }
+  return { created, overflow, written };
+}
 async function captureTurn(input2, options, deps = {}) {
   const d = { ...defaultDeps, ...deps };
   try {
@@ -9955,21 +10263,28 @@ async function runCapture(input2, options, d, state) {
     d.log(`Follow-through failed in ${collection}: ${e}`);
   }
   const settledNotice = settled.length ? `Recorded from last turn: ${settled.map((c) => `${c.kind} ${c.id} ${c.status}${c.note ? ` (${c.note})` : ""}`).join("; ")}` : void 0;
-  const candidates = await d.extractMemories(
-    {
-      collection,
-      userText: input2.userText.slice(0, MAX_EXTRACT_CHARS),
-      assistantText: input2.assistantText.slice(0, MAX_EXTRACT_CHARS)
-    },
-    { maxMemories: options.maxMemories }
-  );
-  if (!candidates.length) {
+  const extractInput = {
+    collection,
+    userText: input2.userText.slice(0, MAX_EXTRACT_CHARS),
+    assistantText: input2.assistantText.slice(0, MAX_EXTRACT_CHARS)
+  };
+  let candidates = [];
+  let taskCandidates = [];
+  if (options.tasksEnabled && d.extractTurn) {
+    const extracted = await d.extractTurn(extractInput, { maxMemories: options.maxMemories, maxTasks: 10 });
+    candidates = extracted.memories;
+    taskCandidates = extracted.tasks;
+  } else {
+    candidates = await d.extractMemories(extractInput, { maxMemories: options.maxMemories });
+  }
+  if (!candidates.length && !taskCandidates.length) {
     if (settledNotice) d.log(`${settledNotice} [session ${sessionId2}, turn ${turn}]`);
     return { stored: 0, skipped: 0, superseded: 0, ...settled.length ? { settled, notice: settledNotice, written: settledWritten } : {} };
   }
   let stored = 0;
   let skipped = 0;
   let superseded = 0;
+  const storedMemoryIds = [];
   const written = [...settledWritten];
   for (const candidate of candidates) {
     const decision = await decideCandidate(collection, candidate, options.dedupeDistance, d);
@@ -9986,6 +10301,7 @@ async function runCapture(input2, options, d, state) {
     });
     try {
       const r = await d.storeMemory(decision.content, opts);
+      for (const id of r?.ids ?? []) storedMemoryIds.push(id);
       for (const id of [...r?.ids ?? [], ...opts.supersedes ? [opts.supersedes] : []]) written.push({ collection, id });
     } catch (e) {
       state.storeError = e;
@@ -9995,15 +10311,31 @@ async function runCapture(input2, options, d, state) {
     stored++;
     if (opts.supersedes) superseded++;
   }
+  const taskResult = taskCandidates.length ? await createCapturedTasks(collection, taskCandidates, {
+    sessionId: sessionId2,
+    turn,
+    maxTasks: options.maxTasks ?? 5,
+    dedupeDistance: options.taskDedupeDistance ?? 0.2,
+    sourceMemoryIds: storedMemoryIds
+  }, d) : { created: [], overflow: 0, written: [] };
+  written.push(...taskResult.written);
   let notice;
-  if (stored > 0 || skipped > 0) {
-    notice = `Auto-captured ${stored} ${stored === 1 ? "memory" : "memories"} from last turn` + (superseded ? `, ${superseded} superseding stale ${superseded === 1 ? "memory" : "memories"}` : "") + (skipped ? ` (${skipped} skipped as already known)` : "") + ` \u2192 \`${collection}\``;
-    d.log(`${notice} [session ${sessionId2}, turn ${turn}]`);
-  }
+  const memoryNotice = stored > 0 || skipped > 0 ? `Auto-captured ${stored} ${stored === 1 ? "memory" : "memories"} from last turn` + (superseded ? `, ${superseded} superseding stale ${superseded === 1 ? "memory" : "memories"}` : "") + (skipped ? ` (${skipped} skipped as already known)` : "") + ` \u2192 \`${collection}\`` : void 0;
+  const taskNotice = taskResult.created.length ? `Created ${taskResult.created.length} ${taskResult.created.length === 1 ? "task" : "tasks"} from last turn` + (taskResult.overflow ? ` (${taskResult.overflow} more in the capture backlog)` : "") : void 0;
+  notice = [memoryNotice, taskNotice].filter(Boolean).join(". ") || void 0;
+  if (notice) d.log(`${notice} [session ${sessionId2}, turn ${turn}]`);
   if (settledNotice) notice = notice ? `${settledNotice}. ${notice}` : settledNotice;
-  return { stored, skipped, superseded, ...settled.length ? { settled } : {}, notice, ...written.length ? { written } : {} };
+  return {
+    stored,
+    skipped,
+    superseded,
+    ...settled.length ? { settled } : {},
+    ...taskResult.created.length ? { tasks: taskResult.created } : {},
+    notice,
+    ...written.length ? { written } : {}
+  };
 }
-var MAX_EXTRACT_CHARS, defaultDeps;
+var MAX_EXTRACT_CHARS, defaultDeps, normalizeTitle;
 var init_capture = __esm({
   "packages/core/src/curation/capture.ts"() {
     "use strict";
@@ -10015,10 +10347,13 @@ var init_capture = __esm({
     init_extractor();
     init_resolver();
     init_candidates();
+    init_create();
     MAX_EXTRACT_CHARS = 12e3;
     defaultDeps = {
       followThrough,
       extractMemories,
+      extractTurn,
+      createTask,
       queryDocuments: queryDocuments2,
       resolveConflict,
       storeMemory,
@@ -10027,6 +10362,7 @@ var init_capture = __esm({
       record: (e) => recordCapture(e),
       writable: resolveWriteCollection
     };
+    normalizeTitle = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
   }
 });
 
@@ -10361,9 +10697,9 @@ async function runSummaryHarvestIfDue(opts = {}) {
   const now = opts.now ?? Date.now();
   if (!opts.force) {
     if (!jobDue(SUMMARY_HARVEST_JOB, SUMMARY_HARVEST_INTERVAL_MS, now)) return void 0;
-    if (!jobFiles(SUMMARY_HARVEST_JOB) && lastRunInProcess2 !== void 0 && now - lastRunInProcess2 < SUMMARY_HARVEST_INTERVAL_MS) return void 0;
+    if (!jobFiles(SUMMARY_HARVEST_JOB) && lastRunInProcess4 !== void 0 && now - lastRunInProcess4 < SUMMARY_HARVEST_INTERVAL_MS) return void 0;
   }
-  const release = tryAcquireJob(SUMMARY_HARVEST_JOB, STALE_LOCK_MS2, { now, version: opts.version });
+  const release = tryAcquireJob(SUMMARY_HARVEST_JOB, STALE_LOCK_MS4, { now, version: opts.version });
   if (!release) return void 0;
   try {
     if (!opts.force && !jobDue(SUMMARY_HARVEST_JOB, SUMMARY_HARVEST_INTERVAL_MS, now)) return void 0;
@@ -10392,14 +10728,14 @@ async function runSummaryHarvestIfDue(opts = {}) {
       }
     }
     recordJob(SUMMARY_HARVEST_JOB, { startedAt: now, ...opts.now !== void 0 ? { finishedAt: now } : {}, version: opts.version, result });
-    lastRunInProcess2 = now;
+    lastRunInProcess4 = now;
     if (written.length) opts.onChange?.(written);
     return result;
   } finally {
     release();
   }
 }
-var SUMMARY_HARVEST_JOB, SUMMARY_HARVEST_INTERVAL_MS, HOOK_GRACE_SECONDS, SUMMARY_HARVEST_BUDGET_MS, STALE_LOCK_MS2, MAX_BACKOFF_SECONDS, lastRunInProcess2;
+var SUMMARY_HARVEST_JOB, SUMMARY_HARVEST_INTERVAL_MS, HOOK_GRACE_SECONDS, SUMMARY_HARVEST_BUDGET_MS, STALE_LOCK_MS4, MAX_BACKOFF_SECONDS, lastRunInProcess4;
 var init_harvest_schedule = __esm({
   "packages/core/src/curation/harvest-schedule.ts"() {
     "use strict";
@@ -10412,7 +10748,7 @@ var init_harvest_schedule = __esm({
     SUMMARY_HARVEST_INTERVAL_MS = 36e5;
     HOOK_GRACE_SECONDS = 15 * 60;
     SUMMARY_HARVEST_BUDGET_MS = 24e4;
-    STALE_LOCK_MS2 = 2 * 36e5;
+    STALE_LOCK_MS4 = 2 * 36e5;
     MAX_BACKOFF_SECONDS = 86400;
   }
 });
@@ -11945,7 +12281,7 @@ ${memory.content}`;
   return { id: memory.id, examples };
 }
 function parseSynthesisResponse(raw) {
-  const parsed = extractJsonArray3(raw);
+  const parsed = extractJsonArray2(raw);
   if (!Array.isArray(parsed)) {
     throw new Error(`Synthesis response not a JSON array: ${raw.slice(0, 200)}`);
   }
@@ -11975,7 +12311,7 @@ function parseSynthesisResponse(raw) {
   }
   return results;
 }
-function extractJsonArray3(raw) {
+function extractJsonArray2(raw) {
   const trimmed = raw.trim();
   try {
     return JSON.parse(trimmed);
@@ -12949,6 +13285,8 @@ __export(src_exports, {
   CHUNK_SIZE: () => CHUNK_SIZE,
   CLASSIFIER_PROMPT_VERSION: () => CLASSIFIER_PROMPT_VERSION,
   CLASSIFIER_SYSTEM_PROMPT: () => CLASSIFIER_SYSTEM_PROMPT,
+  COMPACTION_JOB: () => COMPACTION_JOB,
+  COMPACTION_SUMMARY_PROMPT: () => COMPACTION_SUMMARY_PROMPT,
   ClaimBusyError: () => ClaimBusyError,
   CollectionDeleteRefusedError: () => CollectionDeleteRefusedError,
   CollectionLeftError: () => CollectionLeftError,
@@ -12960,6 +13298,7 @@ __export(src_exports, {
   EXTRACTOR_PROMPT_VERSION: () => EXTRACTOR_PROMPT_VERSION,
   EXTRACTOR_SYSTEM_PROMPT: () => EXTRACTOR_SYSTEM_PROMPT,
   ExtractorParseError: () => ExtractorParseError,
+  FINDINGS_SWEEP_JOB: () => FINDINGS_SWEEP_JOB,
   FOLLOW_THROUGH_MAX_DISTANCE: () => FOLLOW_THROUGH_MAX_DISTANCE,
   FOLLOW_THROUGH_PROMPT_VERSION: () => FOLLOW_THROUGH_PROMPT_VERSION,
   FOLLOW_THROUGH_SYSTEM_PROMPT: () => FOLLOW_THROUGH_SYSTEM_PROMPT,
@@ -13138,6 +13477,7 @@ __export(src_exports, {
   evalRun: () => evalRun,
   extractMemories: () => extractMemories,
   extractSummaryMemories: () => extractSummaryMemories,
+  extractTurn: () => extractTurn,
   fenceWaiting: () => fenceWaiting,
   findAndDeleteDocument: () => findAndDeleteDocument2,
   findConflicts: () => findConflicts,
@@ -13299,6 +13639,7 @@ __export(src_exports, {
   parseDataRules: () => parseDataRules,
   parseDuration: () => parseDuration,
   parseExtractorResponse: () => parseExtractorResponse,
+  parseExtractorTurn: () => parseExtractorTurn,
   parseFollowThrough: () => parseFollowThrough,
   parseRelativeDate: () => parseRelativeDate,
   parseResolverResponse: () => parseResolverResponse,
@@ -13329,7 +13670,9 @@ __export(src_exports, {
   rankScore: () => rankScore,
   readArtifact: () => readArtifact,
   readCaptureHealth: () => readCaptureHealth,
+  readCompactionRecord: () => readCompactionRecord,
   readCycleRecord: () => readCycleRecord,
+  readFindingsSweepRecord: () => readFindingsSweepRecord,
   readHoldoutFile: () => readHoldoutFile,
   readJanitorRecord: () => readJanitorRecord,
   readJobRecord: () => readJobRecord,
@@ -13390,7 +13733,9 @@ __export(src_exports, {
   restoreDeleted: () => restoreDeleted,
   retryUnsharedClaims: () => retryUnsharedClaims,
   routeMemory: () => routeMemory,
+  runCompactionIfDue: () => runCompactionIfDue,
   runDecaySweep: () => runDecaySweep,
+  runFindingsSweepIfDue: () => runFindingsSweepIfDue,
   runJanitorIfDue: () => runJanitorIfDue,
   runScopeAction: () => runScopeAction,
   runSummaryHarvestIfDue: () => runSummaryHarvestIfDue,
@@ -13436,6 +13781,7 @@ __export(src_exports, {
   suggestCompaction: () => suggestCompaction,
   summariesAwaitingHarvest: () => summariesAwaitingHarvest,
   summarizeCapture: () => summarizeCapture,
+  summarizeCompactionGroup: () => summarizeCompactionGroup,
   sweepDeletedUpstream: () => sweepDeletedUpstream,
   sweepExpiredMemories: () => sweepExpiredMemories,
   sweepFindings: () => sweepFindings,
@@ -13536,6 +13882,8 @@ var init_src = __esm({
     init_resolver();
     init_janitor();
     init_janitor_schedule();
+    init_findings_sweep_schedule();
+    init_compaction_schedule();
     init_jobs();
     init_capture();
     init_candidates();
@@ -14003,7 +14351,7 @@ var SCRIPT_VERSION, SEMVER2, DEFAULT_INTERVAL_MS, STALE_INTERVALS, WRAP_TIMEOUT_
 var init_statusline = __esm({
   "packages/mcp/src/cli/statusline.ts"() {
     "use strict";
-    SCRIPT_VERSION = true ? "1.22.1" : void 0;
+    SCRIPT_VERSION = true ? "1.23.0" : void 0;
     SEMVER2 = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
     DEFAULT_INTERVAL_MS = 3e5;
     STALE_INTERVALS = 3;
@@ -14032,7 +14380,7 @@ var YAPA_VERSION;
 var init_version = __esm({
   "packages/mcp/src/version.ts"() {
     "use strict";
-    YAPA_VERSION = true ? "1.22.1" : fromPackage();
+    YAPA_VERSION = true ? "1.23.0" : fromPackage();
   }
 });
 
@@ -14543,6 +14891,9 @@ async function stop(input2) {
         maxMemories: config.CAPTURE_MAX_MEMORIES,
         maxSalience: config.CAPTURE_MAX_SALIENCE,
         dedupeDistance: config.CAPTURE_DEDUPE_DISTANCE,
+        tasksEnabled: config.CAPTURE_TASKS_ENABLED,
+        maxTasks: config.CAPTURE_MAX_TASKS,
+        taskDedupeDistance: config.CAPTURE_TASK_DEDUPE_DISTANCE,
         // Typed captures belong to the task this session is on.
         taskIds: heldKeys(currentSession(input2.session_id) ?? input2.session_id, collection).filter((k) => !k.startsWith("cleanup:"))
       }

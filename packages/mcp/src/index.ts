@@ -21,6 +21,8 @@ import {
   startUpdateChecks,
   stopSync,
   runJanitorIfDue,
+  runFindingsSweepIfDue,
+  runCompactionIfDue,
   runSummaryHarvestIfDue,
   normalizeAllSummaries,
   scheduleSyncSoon,
@@ -143,6 +145,28 @@ async function main(): Promise<void> {
       }).catch(e => process.stderr.write(`[yapa] Janitor skipped: ${e}\n`));
     };
     setTimeout(() => { janitor(); setInterval(janitor, 3600_000).unref(); }, 10 * 60_000).unref();
+  }
+
+  // Findings sweep: daily, conservative (progress notes and superseded only).
+  if (getConfig().FINDINGS_SWEEP_ENABLED && process.env.YAPA_HOOK_CHILD !== '1') {
+    const sweep = () => {
+      runFindingsSweepIfDue({
+        version: YAPA_VERSION,
+        onChange: () => { if (getConfig().SYNC_ENABLED) scheduleSyncSoon(); },
+      }).catch(e => process.stderr.write(`[yapa] Findings sweep skipped: ${e}\n`));
+    };
+    setTimeout(() => { sweep(); setInterval(sweep, 3600_000).unref(); }, 14 * 60_000).unref();
+  }
+
+  // Automatic compaction: daily, one group at a time, only over the threshold.
+  if (getConfig().COMPACTION_AUTO_ENABLED && process.env.YAPA_HOOK_CHILD !== '1') {
+    const compact = () => {
+      runCompactionIfDue({
+        version: YAPA_VERSION,
+        onChange: () => { if (getConfig().SYNC_ENABLED) scheduleSyncSoon(); },
+      }).catch(e => process.stderr.write(`[yapa] Auto-compaction skipped: ${e}\n`));
+    };
+    setTimeout(() => { compact(); setInterval(compact, 3600_000).unref(); }, 16 * 60_000).unref();
   }
 
   // Stamp every legacy session summary soon after start, so dedupe, recall

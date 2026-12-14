@@ -11,6 +11,8 @@ import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/cordis-plugin-timer';
 import {
   runJanitorIfDue,
+  runFindingsSweepIfDue,
+  runCompactionIfDue,
   runSummaryHarvestIfDue,
   normalizeAllSummaries,
   journalConsolidate,
@@ -25,6 +27,8 @@ import type { ResolvedConfig } from './config.js';
 
 const DECAY_CHECK_INTERVAL_MS = 60 * 60 * 1000; // hourly due-check
 const JANITOR_CHECK_INTERVAL_MS = 60 * 60 * 1000; // hourly due-check; one run a day across processes
+const FINDINGS_SWEEP_CHECK_INTERVAL_MS = 60 * 60 * 1000;
+const COMPACTION_CHECK_INTERVAL_MS = 60 * 60 * 1000;
 const SUMMARY_HARVEST_CHECK_INTERVAL_MS = 60 * 60 * 1000;
 
 const log = (msg: string) => process.stderr.write(`[yapa] ${msg}\n`);
@@ -87,6 +91,45 @@ export function registerLifecycle(ctx: Context, getResolved: () => ResolvedConfi
     }
   };
   ctx.interval(() => void runJanitor(), JANITOR_CHECK_INTERVAL_MS);
+
+  // --- Findings sweep -----------------------------------------------------------
+  // Daily, conservative: only progress notes and findings superseded by a newer
+  // memory are closed. The manual tool stays for review.
+  let findingsSweepRunning = false;
+  const runFindingsSweep = async () => {
+    const cfg = getResolved();
+    if (!cfg.findingsSweepEnabled || findingsSweepRunning) return;
+    findingsSweepRunning = true;
+    try {
+      const r = await runFindingsSweepIfDue({ enabled: true });
+      if (r && r.closed > 0) log(`Findings sweep: ${r.closed} closed, ${r.kept} kept (${r.considered} judged)`);
+    } catch (e) {
+      log(`Findings sweep skipped: ${e}`);
+    } finally {
+      findingsSweepRunning = false;
+    }
+  };
+  ctx.interval(() => void runFindingsSweep(), FINDINGS_SWEEP_CHECK_INTERVAL_MS);
+
+  // --- Automatic compaction -----------------------------------------------------
+  // Daily, only above COMPACTION_THRESHOLD and only for groups the existing
+  // rules found; the aux model writes the rolling summary. Typed/pinned/
+  // unharvested memories are excluded; every archived member is restorable.
+  let compactionRunning = false;
+  const runCompaction = async () => {
+    const cfg = getResolved();
+    if (!cfg.autoCompaction || compactionRunning) return;
+    compactionRunning = true;
+    try {
+      const r = await runCompactionIfDue({ enabled: true });
+      if (r && r.compacted > 0) log(`Auto-compaction: ${r.compacted} group(s), ${r.archived} memories archived`);
+    } catch (e) {
+      log(`Auto-compaction skipped: ${e}`);
+    } finally {
+      compactionRunning = false;
+    }
+  };
+  ctx.interval(() => void runCompaction(), COMPACTION_CHECK_INTERVAL_MS);
 
   // --- Session-summary harvest -------------------------------------------------
   // Retries summaries whose facts aren't harvested yet (compaction-capture

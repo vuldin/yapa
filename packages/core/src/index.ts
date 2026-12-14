@@ -56,6 +56,8 @@ export * from './curation/extractor.js';
 export * from './curation/resolver.js';
 export * from './curation/janitor.js';
 export * from './curation/janitor-schedule.js';
+export * from './curation/findings-sweep-schedule.js';
+export * from './curation/compaction-schedule.js';
 export * from './jobs.js';
 export * from './curation/capture.js';
 export * from './curation/candidates.js';

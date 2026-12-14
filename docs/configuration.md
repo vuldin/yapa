@@ -23,6 +23,14 @@ Set at install (`claude plugin install yapa@yapa --config key=value`, repeatable
 | `summary_harvest_backlog` | `review` | Session summaries stored before 1.21: `review` waits for `yapa memory harvest-summaries` (they are kept until then); `auto` lets the hourly job harvest them ([Session summaries](memory.md#session-summaries)) |
 | `sync_session_summaries` | off | Also push the raw compaction summaries to the sync remote (they hold your messages, local paths and tool errors) |
 
+### Automatic curation jobs
+
+These run from the host's background timer, without an agent turn. Under DSH the same switches are the `yapa` row's `findingsSweepEnabled`, `autoCompaction`, `captureTasksEnabled` and `captureMaxTasks`; the intervals and limits come from the `YAPA_*` variables below.
+
+- **Findings sweep** (daily, on): closes only the open findings the curation model calls progress notes or superseded by a newer memory. `keep` findings are left alone. `capture status` reports the last run.
+- **Auto-compaction** (daily, on): when a collection is over `YAPA_COMPACTION_THRESHOLD`, the aux model writes a rolling summary for one suggested group and its members are archived behind it (recoverable with `memory_update` `restore: true`). Typed, pinned, read-only and unharvested memories are never folded.
+- **Tasks from capture** (on): the turn extractor also returns concrete follow-ups. Explicit requests/commitments become `auto` tasks; observed defects and ideas become `needs-human` tasks. Existing open tasks are deduped by similarity, and at most `YAPA_CAPTURE_MAX_TASKS` are created per turn (overflow is kept as a backlog note).
+
 ## Environment variables
 
 All options use the `YAPA_` prefix and are set as environment variables in your MCP host config. Under the DSH bundle, the same values live in the `yapa` row's `config:` (camelCase: `chromaUrl`, `syncEnabled`, …), which the native **Plugins → YAPA → Configuration** form edits; an ordinary field change restarts the plugin, and `YAPA_*` environment variables stay the lowest layer. A `yapa:` section left in `~/.dsh/settings.yaml` by an earlier DSH version is imported into the row once. See `.env.example` for the full list.
@@ -45,6 +53,16 @@ All options use the `YAPA_` prefix and are set as environment variables in your 
 | `YAPA_SUMMARY_HARVEST_ENABLED` | Harvest each session summary's durable facts into ordinary memories, in the post-compact hook and an hourly retry job. See [Session summaries](memory.md#session-summaries) | `true` |
 | `YAPA_SUMMARY_HARVEST_MAX_PER_RUN` | Summaries the hourly harvest job retries per run | `5` |
 | `YAPA_SUMMARY_HARVEST_BACKLOG` | `review`: summaries stored before 1.21 wait for `yapa memory harvest-summaries`; `auto`: the hourly job harvests them too | `review` |
+| `YAPA_FINDINGS_SWEEP_ENABLED` | Run the daily findings sweep (progress notes/superseded only) | `true` |
+| `YAPA_FINDINGS_SWEEP_INTERVAL_MS` | Findings sweep interval | `86400000` (24 h) |
+| `YAPA_FINDINGS_SWEEP_MIN_AGE_DAYS` | Only findings older than this are judged | `2` |
+| `YAPA_FINDINGS_SWEEP_MAX_FINDINGS` | Findings judged per run and collection | `20` |
+| `YAPA_COMPACTION_AUTO_ENABLED` | Run automatic compaction in the background | `true` |
+| `YAPA_COMPACTION_AUTO_INTERVAL_MS` | Auto-compaction interval | `86400000` (24 h) |
+| `YAPA_COMPACTION_AUTO_MAX_GROUPS` | Groups compacted per run | `1` |
+| `YAPA_CAPTURE_TASKS_ENABLED` | Create tasks from concrete follow-ups the turn extractor sees | `true` |
+| `YAPA_CAPTURE_MAX_TASKS` | Tasks created from one turn (overflow becomes a backlog note) | `5` |
+| `YAPA_CAPTURE_TASK_DEDUPE_DISTANCE` | Cosine distance under which an existing open task counts as the same work | `0.20` |
 | `YAPA_SYNC_SESSION_SUMMARIES` | Push raw session summaries to the sync remote. Off: they stay on this machine and only their harvested facts sync | `false` |
 | `YAPA_TRAINING_PIPELINE` | Expose the 18 ML-ops tools (curation/buckets/training/eval/adapter) | `false` |
 | `YAPA_SYNC_ENABLED` | Enable remote sync | `false` |

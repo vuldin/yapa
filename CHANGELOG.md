@@ -1,5 +1,50 @@
 # Changelog
 
+## 1.23.0 (2026-12-13)
+
+Automatic curation: the findings backlog and memory compaction now run as
+background jobs, and the capture after each turn can create tasks from
+concrete follow-ups.
+
+**Upgrading:** update and restart DSH (or every open Claude Code session).
+All three jobs are on by default. There is no schema change; archived
+memories remain restorable with `memory_update` `restore: true`.
+
+### Features
+- **Daily findings sweep.** A background job judges your open findings older
+  than two days and closes only the ones the curation model calls progress
+  notes or superseded by a newer finding, decision or limitation. `keep`
+  findings stay open, and the manual `yapa memory sweep-findings` /
+  `yapa_memory_sweep_findings` review path is unchanged.
+- **Automatic memory compaction.** When a collection is over
+  `YAPA_COMPACTION_THRESHOLD`, the daily job asks the aux model for a rolling
+  summary of one suggested group and archives its members behind it. Typed,
+  pinned, read-only and unharvested memories are never folded; every archived
+  member can be restored.
+- **Tasks from capture.** The turn extractor now returns concrete follow-ups
+  in the same aux call. Explicit requests and commitments become `auto`
+  tasks, observed defects and ideas become `needs-human` tasks, and the
+  caller dedupes against existing open tasks. The per-turn cap is 5 by
+  default; overflow is kept as a `capture-backlog` note instead of being
+  dropped. Works under DSH and the Claude Code Stop hook.
+- **Maintenance status.** `yapa_capture_status` (`yapa capture status`) now
+  reports the last findings sweep and auto-compaction run.
+
+### Fixes
+- **Claude Code capture parity.** The Stop hook now passes the task-capture
+  options, so tasks from capture are created there as well as under DSH.
+
+### Configuration
+- `YAPA_FINDINGS_SWEEP_ENABLED` (on), `YAPA_FINDINGS_SWEEP_INTERVAL_MS`
+  (24 h), `YAPA_FINDINGS_SWEEP_MIN_AGE_DAYS` (2),
+  `YAPA_FINDINGS_SWEEP_MAX_FINDINGS` (20).
+- `YAPA_COMPACTION_AUTO_ENABLED` (on), `YAPA_COMPACTION_AUTO_INTERVAL_MS`
+  (24 h), `YAPA_COMPACTION_AUTO_MAX_GROUPS` (1).
+- `YAPA_CAPTURE_TASKS_ENABLED` (on), `YAPA_CAPTURE_MAX_TASKS` (5),
+  `YAPA_CAPTURE_TASK_DEDUPE_DISTANCE` (0.20). DSH exposes the same switches
+  as `findingsSweepEnabled`, `autoCompaction`, `captureTasksEnabled` and
+  `captureMaxTasks`.
+
 ## 1.22.1 (2026-12-13)
 
 Fixes two DeepSeek Harness defects found in 1.22.0 and closes the DSH/MCP parity gaps from the same audit.
