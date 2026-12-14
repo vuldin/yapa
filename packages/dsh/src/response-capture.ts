@@ -30,6 +30,7 @@ import type {} from '@deepseek-ai/dsh-session';
 import {
   captureTurn as coreCaptureTurn,
   extractMemories,
+  extractTurn,
   queryDocuments,
   resolveConflict,
   storeMemory,
@@ -174,8 +175,11 @@ async function captureTurn(
       maxMemories: resolved.captureMaxMemories,
       maxSalience: resolved.captureMaxSalience,
       dedupeDistance: resolved.captureDedupeDistance,
+      tasksEnabled: resolved.captureTasksEnabled,
+      maxTasks: resolved.captureMaxTasks,
+      taskDedupeDistance: resolved.core.CAPTURE_TASK_DEDUPE_DISTANCE,
     },
-    { extractMemories, queryDocuments, resolveConflict, storeMemory, log },
+    { extractMemories, extractTurn, queryDocuments, resolveConflict, storeMemory, log },
   );
   if (result.notice) captureNotices.set(sessionId, result.notice);
 }

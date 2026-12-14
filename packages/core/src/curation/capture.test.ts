@@ -8,6 +8,8 @@ function deps(overrides: Partial<CaptureDeps> = {}): CaptureDeps {
   return {
     followThrough: vi.fn(async () => ({ judged: 0, changes: [] })) as any,
     extractMemories: vi.fn(async () => [{ content: 'acme API listens on port 9000', tags: ['ports'], salience: 4, sector: 'semantic', rationale: 'config' }]) as any,
+    extractTurn: vi.fn(async () => ({ memories: [], tasks: [] })) as any,
+    createTask: vi.fn(async () => 't1') as any,
     queryDocuments: vi.fn(async () => []) as any,
     resolveConflict: vi.fn() as any,
     storeMemory: vi.fn(async () => ({ ids: ['m1'], potential_conflicts: [] })) as any,
@@ -127,5 +129,58 @@ describe('captureTurn', () => {
     const r = await captureTurn(input, options, typedNeighbor);
     expect(r).toMatchObject({ stored: 0, skipped: 1, superseded: 0 });
     expect(typedNeighbor.storeMemory).not.toHaveBeenCalled();
+  });
+});
+
+describe('captureTurn tasks', () => {
+  const taskOptions = { ...options, tasksEnabled: true, maxTasks: 5, taskDedupeDistance: 0.2 };
+
+  it('creates requested tasks as auto and observed ones as needs-human', async () => {
+    const d = deps({
+      extractTurn: vi.fn(async () => ({
+        memories: [],
+        tasks: [
+          { title: 'Fix task_list wording', tags: ['ui'], requested: false },
+          { title: 'Add a regression test for task_list', tags: [], requested: true },
+        ],
+      })) as any,
+      createTask: vi.fn(async () => 't1') as any,
+    });
+    (d.createTask as any).mockResolvedValueOnce('t1').mockResolvedValueOnce('t2');
+    const r = await captureTurn(input, taskOptions, d);
+    expect(r.tasks).toEqual([
+      { id: 't1', title: 'Fix task_list wording' },
+      { id: 't2', title: 'Add a regression test for task_list' },
+    ]);
+    const calls = vi.mocked(d.createTask!).mock.calls;
+    expect(calls[0][1]).toMatchObject({ tags: ['capture', 'needs-human', 'ui'] });
+    expect(calls[1][1]).toMatchObject({ tags: ['capture', 'auto'] });
+    expect(r.notice).toContain('Created 2 tasks');
+  });
+
+  it('dedupes an existing open task and skips completed matches', async () => {
+    const d = deps({
+      extractTurn: vi.fn(async () => ({ memories: [], tasks: [{ title: 'Fix task_list wording', tags: [], requested: true }] })) as any,
+      queryDocuments: vi.fn(async () => [{ id: 'old', content: 'Fix task_list wording', distance: 0.05, metadata: { status: 'pending' } }]) as any,
+    });
+    const r = await captureTurn(input, taskOptions, d);
+    expect(r.tasks).toBeUndefined();
+    expect(d.createTask).not.toHaveBeenCalled();
+  });
+
+  it('caps tasks and stores overflow as a backlog note', async () => {
+    const d = deps({
+      extractTurn: vi.fn(async () => ({
+        memories: [],
+        tasks: Array.from({ length: 3 }, (_, i) => ({ title: `task ${i}`, tags: [], requested: true })),
+      })) as any,
+    });
+    (d.createTask as any).mockResolvedValueOnce('t1').mockResolvedValueOnce('t2');
+    const r = await captureTurn(input, { ...taskOptions, maxTasks: 2 }, d);
+    expect(r.tasks).toHaveLength(2);
+    expect(vi.mocked(d.storeMemory)).toHaveBeenCalledWith(
+      expect.stringContaining('Capture backlog: 1 additional task(s)'),
+      expect.objectContaining({ tags: ['auto-capture', 'capture-backlog'] }),
+    );
   });
 });

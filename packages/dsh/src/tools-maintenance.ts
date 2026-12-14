@@ -29,6 +29,8 @@ import {
   harvestSummary,
   harvestableHere,
   readCaptureHealth,
+  readCompactionRecord,
+  readFindingsSweepRecord,
   readJanitorRecord,
   readSummaryHarvestRecord,
   refreshJobLock,
@@ -83,6 +85,22 @@ function harvestLine(r: HarvestResult): string {
   return `${r.summary_id}: ${r.state} (${r.windows} window${r.windows === 1 ? '' : 's'})`;
 }
 
+function curationLines(now: number): string[] {
+  const config = getConfig();
+  const sweep = readFindingsSweepRecord();
+  const compaction = readCompactionRecord();
+  return [
+    `Findings sweep: ${config.FINDINGS_SWEEP_ENABLED ? 'on' : 'off'} (every ${Math.round(config.FINDINGS_SWEEP_INTERVAL_MS / 3_600_000)} h), `
+      + (sweep?.result
+        ? `last ${when(sweep.finished_at, now)}: ${sweep.result.closed} closed, ${sweep.result.kept} kept (${sweep.result.considered} judged)`
+        : 'last run: never'),
+    `Auto-compaction: ${config.COMPACTION_AUTO_ENABLED ? 'on' : 'off'} (every ${Math.round(config.COMPACTION_AUTO_INTERVAL_MS / 3_600_000)} h, max ${config.COMPACTION_AUTO_MAX_GROUPS} group/run), `
+      + (compaction?.result
+        ? `last ${when(compaction.finished_at, now)}: ${compaction.result.compacted} compacted, ${compaction.result.archived} memories archived`
+        : 'last run: never'),
+  ];
+}
+
 export function registerMaintenanceTools(ctx: Context, _getResolved: () => ResolvedConfig): void {
   // --- Capture health ---------------------------------------------------------
 
@@ -91,7 +109,8 @@ export function registerMaintenanceTools(ctx: Context, _getResolved: () => Resol
     description:
       'Show how the per-turn capture and compaction capture have fared: turns judged, memories stored, '
       + 'items settled, failures by stage, the last error, and session summaries not harvested yet. '
-      + 'Use this when capture seems to be missing findings, or when the injected context warns that capture is failing.',
+      + 'Also reports the daily findings sweep and auto-compaction. Use this when capture seems to be missing '
+      + 'findings, or when the injected context warns that capture is failing.',
     parameters: {
       days: { type: 'number', description: 'Window in days, 1-14 (default 7)' },
     },
@@ -117,6 +136,7 @@ export function registerMaintenanceTools(ctx: Context, _getResolved: () => Resol
         ...(s.last_error ? [`Last error (${s.last_error.stage}, ${when(s.last_error.at, now)}): ${s.last_error.message}`] : []),
         `Status: ${s.failing ? 'FAILING' : 'OK'}`,
         ...harvestLines(backlog, now),
+        ...curationLines(now),
         ...(file ? [] : ['(no health file: SYNC_HEALTH_FILE or the health path is off)']),
       ];
       return { text: lines.join('\n') };

@@ -69,11 +69,13 @@ flowchart LR
         G1["Hourly decay sweep<br/><i>manual: yapa_decay_sweep</i>"]
         G2["Daily contradiction janitor<br/><i>manual: yapa_janitor_now</i>"]
         G3["Sync loop when enabled<br/><i>manual: yapa_sync</i>"]
+        G4["Daily findings sweep<br/><i>manual: yapa_memory_sweep_findings</i>"]
+        G5["Daily auto-compaction<br/><i>manual: compaction_suggest/apply</i>"]
     end
 
     subgraph MAINT["⑧ Occasional maintenance"]
         direction TB
-        H1["Candidate flagged in ①"] --> H2["yapa_compaction_suggest"] --> H3["yapa_compaction_apply<br/><i>summary + members archived</i>"]
+        H1["Candidate flagged in ① (manual fallback)"] --> H2["yapa_compaction_suggest"] --> H3["yapa_compaction_apply<br/><i>summary + members archived</i>"]
         H4["yapa_storage_import ⛨<br/><i>ChromaDB → local store</i>"]
     end
 
@@ -103,8 +105,8 @@ requires `confirm: true`.
 | 3 | `yapa_memory_recall` | ③ | agent | Only for a *different/more specific* query — the prompt's recall is already auto-injected in ①/② |
 | 4 | `yapa_memory_forget` ⛨ | ③ | agent | Memory should never have existed (prefer `supersedes` for corrections) |
 | 5 | `yapa_memory_list` | ③ | agent | Browse with metadata filters instead of semantic search |
-| 6 | `yapa_compaction_suggest` | ⑧ | agent | A "compaction candidate" collection was flagged in the injected context |
-| 7 | `yapa_compaction_apply` | ⑧ | agent | After drafting a rolling summary for each suggested group |
+| 6 | `yapa_compaction_suggest` | ⑧ | agent (optional) | Manual review of a flagged group; the daily job compacts automatically |
+| 7 | `yapa_compaction_apply` | ⑧ | agent (optional) | After drafting a rolling summary for each suggested group |
 | 8 | `yapa_journal_append` | ③ | agent | A meaningful step completes (decision, finding, task closed) |
 | 9 | `yapa_journal_consolidate` | ⑥ | agent (optional) | Natural close before session end; otherwise runs automatically on `session/disposed` |
 | 10 | `yapa_task_create` | ③ | agent | Before starting multi-step/long-lived work; follow-up identified; can't finish this turn |
@@ -142,6 +144,7 @@ requires `confirm: true`.
 | `session/disposed` (lifecycle) | Consolidates the session's journal drafts into one `journal` memory | Recalled by future sessions |
 | `ctx.interval` hourly (lifecycle) | Salience decay sweep when due | — |
 | `ctx.interval` daily (lifecycle) | Contradiction janitor (bounded, conservative); `yapa_janitor_status` reports it | — |
+| `ctx.interval` daily (lifecycle) | Findings sweep (progress notes/superseded only) and automatic compaction; `yapa_capture_status` reports both | — |
 | core `startSync` interval (lifecycle) | Push/pull against remote PostgreSQL+pgvector when enabled | — |
 | `systemPrompt.section` order 50 (promoted-section) | Promoted memories pinned in the system prompt (cache refreshed on activate / 5 min / after bucket calls) | Always in system prompt |
 | `systemPrompt.section` order 190 (rules) | Standing behavioral rules (replaces the CLAUDE.md install block) | Always in system prompt |

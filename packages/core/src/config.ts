@@ -93,6 +93,15 @@ export interface YapaConfig {
   FINDINGS_CLEANUP_THRESHOLD: number;
   COMPACTION_MIN_GROUP_SIZE: number;
   COMPACTION_SIMILARITY_DISTANCE: number;
+  /** Run the conservative findings sweep in the background (progress notes/superseded only). */
+  FINDINGS_SWEEP_ENABLED: boolean;
+  FINDINGS_SWEEP_INTERVAL_MS: number;
+  FINDINGS_SWEEP_MIN_AGE_DAYS: number;
+  FINDINGS_SWEEP_MAX_FINDINGS: number;
+  /** Run automatic memory compaction in the background. */
+  COMPACTION_AUTO_ENABLED: boolean;
+  COMPACTION_AUTO_INTERVAL_MS: number;
+  COMPACTION_AUTO_MAX_GROUPS: number;
 
   // Curation (Phase 1)
   CURATION_ENABLED: boolean;
@@ -215,6 +224,10 @@ export interface YapaConfig {
   CAPTURE_MAX_MEMORIES: number;
   CAPTURE_MAX_SALIENCE: number;
   CAPTURE_DEDUPE_DISTANCE: number;
+  /** Create tasks from concrete follow-up items the capture extractor sees. */
+  CAPTURE_TASKS_ENABLED: boolean;
+  CAPTURE_MAX_TASKS: number;
+  CAPTURE_TASK_DEDUPE_DISTANCE: number;
   /** Store the harness's context-compaction summary as an episodic memory. */
   CAPTURE_COMPACTION: boolean;
   /** Harvest each session summary's durable facts into ordinary memories (curation/harvest.ts). */
@@ -304,6 +317,16 @@ export function createConfig(env: Record<string, string | undefined> = process.e
     FINDINGS_CLEANUP_THRESHOLD: parseInt(get(env, 'FINDINGS_CLEANUP_THRESHOLD', '20'), 10),
     COMPACTION_MIN_GROUP_SIZE: parseInt(get(env, 'COMPACTION_MIN_GROUP_SIZE', '3'), 10),
     COMPACTION_SIMILARITY_DISTANCE: parseFloat(get(env, 'COMPACTION_SIMILARITY_DISTANCE', '0.30')),
+    FINDINGS_SWEEP_ENABLED: get(env, 'FINDINGS_SWEEP_ENABLED', 'true') !== 'false',
+    FINDINGS_SWEEP_INTERVAL_MS: Math.max(3_600_000, parseInt(get(env, 'FINDINGS_SWEEP_INTERVAL_MS', '86400000'), 10) || 86_400_000),
+    FINDINGS_SWEEP_MIN_AGE_DAYS: (() => {
+      const n = parseInt(get(env, 'FINDINGS_SWEEP_MIN_AGE_DAYS', '2'), 10);
+      return Number.isFinite(n) ? Math.max(0, n) : 2;
+    })(),
+    FINDINGS_SWEEP_MAX_FINDINGS: Math.max(1, parseInt(get(env, 'FINDINGS_SWEEP_MAX_FINDINGS', '20'), 10) || 20),
+    COMPACTION_AUTO_ENABLED: get(env, 'COMPACTION_AUTO_ENABLED', 'true') !== 'false',
+    COMPACTION_AUTO_INTERVAL_MS: Math.max(3_600_000, parseInt(get(env, 'COMPACTION_AUTO_INTERVAL_MS', '86400000'), 10) || 86_400_000),
+    COMPACTION_AUTO_MAX_GROUPS: Math.max(1, parseInt(get(env, 'COMPACTION_AUTO_MAX_GROUPS', '1'), 10) || 1),
 
     CURATION_ENABLED: get(env, 'CURATION_ENABLED', 'false') === 'true',
     TRAINING_PIPELINE: get(env, 'TRAINING_PIPELINE', 'false') === 'true',
@@ -372,6 +395,12 @@ export function createConfig(env: Record<string, string | undefined> = process.e
     CAPTURE_MAX_MEMORIES: parseInt(get(env, 'CAPTURE_MAX_MEMORIES', '3'), 10),
     CAPTURE_MAX_SALIENCE: parseFloat(get(env, 'CAPTURE_MAX_SALIENCE', '2.0')),
     CAPTURE_DEDUPE_DISTANCE: parseFloat(get(env, 'CAPTURE_DEDUPE_DISTANCE', '0.25')),
+    CAPTURE_TASKS_ENABLED: get(env, 'CAPTURE_TASKS_ENABLED', 'true') !== 'false',
+    CAPTURE_MAX_TASKS: (() => {
+      const n = parseInt(get(env, 'CAPTURE_MAX_TASKS', '5'), 10);
+      return Number.isFinite(n) ? Math.max(0, Math.min(10, n)) : 5;
+    })(),
+    CAPTURE_TASK_DEDUPE_DISTANCE: parseFloat(get(env, 'CAPTURE_TASK_DEDUPE_DISTANCE', '0.20')),
     CAPTURE_COMPACTION: get(env, 'CAPTURE_COMPACTION', 'true') === 'true',
     SUMMARY_HARVEST_ENABLED: get(env, 'SUMMARY_HARVEST_ENABLED', 'true') !== 'false',
     SUMMARY_HARVEST_MAX_PER_RUN: Math.max(1, parseInt(get(env, 'SUMMARY_HARVEST_MAX_PER_RUN', '5'), 10) || 5),

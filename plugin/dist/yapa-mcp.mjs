@@ -7319,6 +7319,16 @@ function createConfig(env = process.env) {
     FINDINGS_CLEANUP_THRESHOLD: parseInt(get(env, "FINDINGS_CLEANUP_THRESHOLD", "20"), 10),
     COMPACTION_MIN_GROUP_SIZE: parseInt(get(env, "COMPACTION_MIN_GROUP_SIZE", "3"), 10),
     COMPACTION_SIMILARITY_DISTANCE: parseFloat(get(env, "COMPACTION_SIMILARITY_DISTANCE", "0.30")),
+    FINDINGS_SWEEP_ENABLED: get(env, "FINDINGS_SWEEP_ENABLED", "true") !== "false",
+    FINDINGS_SWEEP_INTERVAL_MS: Math.max(36e5, parseInt(get(env, "FINDINGS_SWEEP_INTERVAL_MS", "86400000"), 10) || 864e5),
+    FINDINGS_SWEEP_MIN_AGE_DAYS: (() => {
+      const n = parseInt(get(env, "FINDINGS_SWEEP_MIN_AGE_DAYS", "2"), 10);
+      return Number.isFinite(n) ? Math.max(0, n) : 2;
+    })(),
+    FINDINGS_SWEEP_MAX_FINDINGS: Math.max(1, parseInt(get(env, "FINDINGS_SWEEP_MAX_FINDINGS", "20"), 10) || 20),
+    COMPACTION_AUTO_ENABLED: get(env, "COMPACTION_AUTO_ENABLED", "true") !== "false",
+    COMPACTION_AUTO_INTERVAL_MS: Math.max(36e5, parseInt(get(env, "COMPACTION_AUTO_INTERVAL_MS", "86400000"), 10) || 864e5),
+    COMPACTION_AUTO_MAX_GROUPS: Math.max(1, parseInt(get(env, "COMPACTION_AUTO_MAX_GROUPS", "1"), 10) || 1),
     CURATION_ENABLED: get(env, "CURATION_ENABLED", "false") === "true",
     TRAINING_PIPELINE: get(env, "TRAINING_PIPELINE", "false") === "true",
     CURATION_INTERVAL_MS: parseInt(get(env, "CURATION_INTERVAL_MS", "604800000"), 10),
@@ -7381,6 +7391,12 @@ function createConfig(env = process.env) {
     CAPTURE_MAX_MEMORIES: parseInt(get(env, "CAPTURE_MAX_MEMORIES", "3"), 10),
     CAPTURE_MAX_SALIENCE: parseFloat(get(env, "CAPTURE_MAX_SALIENCE", "2.0")),
     CAPTURE_DEDUPE_DISTANCE: parseFloat(get(env, "CAPTURE_DEDUPE_DISTANCE", "0.25")),
+    CAPTURE_TASKS_ENABLED: get(env, "CAPTURE_TASKS_ENABLED", "true") !== "false",
+    CAPTURE_MAX_TASKS: (() => {
+      const n = parseInt(get(env, "CAPTURE_MAX_TASKS", "5"), 10);
+      return Number.isFinite(n) ? Math.max(0, Math.min(10, n)) : 5;
+    })(),
+    CAPTURE_TASK_DEDUPE_DISTANCE: parseFloat(get(env, "CAPTURE_TASK_DEDUPE_DISTANCE", "0.20")),
     CAPTURE_COMPACTION: get(env, "CAPTURE_COMPACTION", "true") === "true",
     SUMMARY_HARVEST_ENABLED: get(env, "SUMMARY_HARVEST_ENABLED", "true") !== "false",
     SUMMARY_HARVEST_MAX_PER_RUN: Math.max(1, parseInt(get(env, "SUMMARY_HARVEST_MAX_PER_RUN", "5"), 10) || 5),
@@ -12593,7 +12609,7 @@ var init_claim = __esm({
 });
 
 // packages/mcp/src/version.ts
-var YAPA_VERSION = true ? "1.22.1" : fromPackage();
+var YAPA_VERSION = true ? "1.23.0" : fromPackage();
 
 // node_modules/zod/v3/helpers/util.js
 var util;
@@ -41342,17 +41358,17 @@ var McpServer = class {
     this._completionHandlerInitialized = true;
   }
   async handlePromptCompletion(request, ref) {
-    const prompt = this._registeredPrompts[ref.name];
-    if (!prompt) {
+    const prompt2 = this._registeredPrompts[ref.name];
+    if (!prompt2) {
       throw new McpError(ErrorCode.InvalidParams, `Prompt ${ref.name} not found`);
     }
-    if (!prompt.enabled) {
+    if (!prompt2.enabled) {
       throw new McpError(ErrorCode.InvalidParams, `Prompt ${ref.name} disabled`);
     }
-    if (!prompt.argsSchema) {
+    if (!prompt2.argsSchema) {
       return EMPTY_COMPLETION_RESULT;
     }
-    const promptShape = getObjectShape(prompt.argsSchema);
+    const promptShape = getObjectShape(prompt2.argsSchema);
     const field = promptShape?.[request.params.argument.name];
     if (!isCompletable(field)) {
       return EMPTY_COMPLETION_RESULT;
@@ -41452,25 +41468,25 @@ var McpServer = class {
       }
     });
     this.server.setRequestHandler(ListPromptsRequestSchema, () => ({
-      prompts: Object.entries(this._registeredPrompts).filter(([, prompt]) => prompt.enabled).map(([name, prompt]) => {
+      prompts: Object.entries(this._registeredPrompts).filter(([, prompt2]) => prompt2.enabled).map(([name, prompt2]) => {
         return {
           name,
-          title: prompt.title,
-          description: prompt.description,
-          arguments: prompt.argsSchema ? promptArgumentsFromSchema(prompt.argsSchema) : void 0
+          title: prompt2.title,
+          description: prompt2.description,
+          arguments: prompt2.argsSchema ? promptArgumentsFromSchema(prompt2.argsSchema) : void 0
         };
       })
     }));
     this.server.setRequestHandler(GetPromptRequestSchema, async (request, extra) => {
-      const prompt = this._registeredPrompts[request.params.name];
-      if (!prompt) {
+      const prompt2 = this._registeredPrompts[request.params.name];
+      if (!prompt2) {
         throw new McpError(ErrorCode.InvalidParams, `Prompt ${request.params.name} not found`);
       }
-      if (!prompt.enabled) {
+      if (!prompt2.enabled) {
         throw new McpError(ErrorCode.InvalidParams, `Prompt ${request.params.name} disabled`);
       }
-      if (prompt.argsSchema) {
-        const argsObj = normalizeObjectSchema(prompt.argsSchema);
+      if (prompt2.argsSchema) {
+        const argsObj = normalizeObjectSchema(prompt2.argsSchema);
         const parseResult = await safeParseAsync2(argsObj, request.params.arguments ?? {});
         if (!parseResult.success) {
           const error62 = "error" in parseResult ? parseResult.error : "Unknown error";
@@ -41478,10 +41494,10 @@ var McpServer = class {
           throw new McpError(ErrorCode.InvalidParams, `Invalid arguments for prompt ${request.params.name}: ${errorMessage}`);
         }
         const args = parseResult.data;
-        const cb = prompt.callback;
+        const cb = prompt2.callback;
         return await Promise.resolve(cb(args, extra));
       } else {
-        const cb = prompt.callback;
+        const cb = prompt2.callback;
         return await Promise.resolve(cb(extra));
       }
     });
@@ -43998,7 +44014,7 @@ function buildClaudeCliArgs(model, system) {
 }
 async function callClaudeCli(model, options) {
   const system = options.messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n");
-  const prompt = options.messages.filter((m) => m.role !== "system").map((m) => m.role === "assistant" ? `Assistant: ${m.content}` : m.content).join("\n\n");
+  const prompt2 = options.messages.filter((m) => m.role !== "system").map((m) => m.role === "assistant" ? `Assistant: ${m.content}` : m.content).join("\n\n");
   return new Promise((resolve, reject) => {
     const child = spawn("claude", buildClaudeCliArgs(model, system), {
       env: { ...process.env, [HOOK_CHILD_ENV]: "1" },
@@ -44025,7 +44041,7 @@ async function callClaudeCli(model, options) {
       if (code === 0) resolve(out.trim());
       else reject(new Error(`claude -p exited ${code}: ${err.trim().slice(0, 300)}`));
     });
-    child.stdin.end(prompt);
+    child.stdin.end(prompt2);
   });
 }
 
@@ -44099,11 +44115,223 @@ ${day} ${getConfig().USERNAME}: ${note.trim()}` : text, metadata2);
 
 // packages/core/src/memory/sweep.ts
 var DAY6 = 86400;
+var author = (m) => String(m.origin_user ?? m.username ?? "");
 var isStale = (m) => m.archived !== true && (m.status ?? "open") === "open" && !m.disposition;
 async function staleFindings(collection, opts = {}) {
   const now = opts.now ?? Math.floor(Date.now() / 1e3);
   const docs = await getDocumentsByFilter2(collection, { type: "memory", kind: "finding" }, 5e3).catch(() => []);
   return docs.filter((f) => isStale(f.metadata) && Number(f.metadata.created_at ?? now) <= now - (opts.minAgeDays ?? 2) * DAY6 && Number(f.metadata.chunk_index ?? 0) === 0 && (opts.allOwners || isOwnAuthor(f.metadata)));
+}
+var BATCH_ITEMS = 10;
+var BATCH_CHARS = 12e3;
+var ITEM_CHARS = 4e3;
+var NEIGHBOR_MAX_DISTANCE = 0.5;
+var NEIGHBOR_KINDS = ["finding", "decision", "limitation"];
+var SWEEP_SYSTEM_PROMPT = `You clean up a team's open findings. A finding should be knowledge that stays true after the work moves on: a result, a root cause, a trap, a retraction. Some were recorded wrongly and only report progress. For each finding, answer one verdict:
+- "progress": it only records that work happened or where it stood at a moment (a review round, a commit pushed, a PR opened or merged, a release tagged, tests passing, next steps), and nothing in it stays useful or still needs deciding.
+- "superseded": the NEWER note shown with it carries all of this finding's knowledge (it says the same thing, or corrects it), so closing this finding loses nothing. If the newer note is about something else, covers only part of it, or you would have to add "but" or "though", answer "keep".
+- "keep": anything else, including a result or root cause that stays useful (even inside a progress report), something still unresolved, or when you are not sure.
+reason: one short sentence.
+
+OUTPUT: valid JSON only, no commentary, no fences. One entry per finding:
+[{"id": "<finding id>", "verdict": "progress" | "superseded" | "keep", "reason": "<short sentence>"}]`;
+async function wholeText(collection, f) {
+  if (!f.metadata.parent_id) return f.content;
+  const parts = await getDocumentsByFilter2(collection, { parent_id: f.metadata.parent_id }, 1e3).catch(() => [f]);
+  return joinChunks(parts);
+}
+var lasting = (m) => NEIGHBOR_KINDS.includes(m.kind) && m.archived !== true && m.source !== "compaction" && !metadataList(m.tags).some((t) => t === "journal" || t === "compaction");
+async function newerNeighbor(collection, f, text, q) {
+  const created = Number(f.metadata.created_at ?? 0);
+  const near = await q(collection, text.slice(0, 2e3), 8, { type: "memory" }).catch(() => []);
+  const own2 = f.metadata.parent_id ?? f.id;
+  const n = near.find((d) => (d.metadata.parent_id ?? d.id) !== own2 && d.distance < NEIGHBOR_MAX_DISTANCE && lasting(d.metadata) && Number(d.metadata.created_at ?? 0) > created);
+  return n ? { id: n.metadata.parent_id ?? n.id, content: n.content.slice(0, 600) } : void 0;
+}
+function prompt(batch) {
+  const lines = [];
+  for (const c of batch) {
+    lines.push(
+      `- id: ${c.id}`,
+      `  recorded: ${new Date(c.created * 1e3).toISOString().slice(0, 10)}`,
+      `  text${c.truncated ? " (truncated)" : ""}: ${c.content.replace(/\s+/g, " ")}`
+    );
+    if (c.newer) lines.push(`  newer note (${c.newer.id}): ${c.newer.content.replace(/\s+/g, " ")}`);
+  }
+  return lines.join("\n");
+}
+function batches(candidates) {
+  const out = [];
+  let cur = [];
+  let size = 0;
+  for (const c of candidates) {
+    const n = c.content.length + (c.newer?.content.length ?? 0);
+    if (cur.length && (cur.length >= BATCH_ITEMS || size + n > BATCH_CHARS)) {
+      out.push(cur);
+      cur = [];
+      size = 0;
+    }
+    cur.push(c);
+    size += n;
+  }
+  if (cur.length) out.push(cur);
+  return out;
+}
+function parseSweep(raw, batch) {
+  const out = /* @__PURE__ */ new Map();
+  const s = raw.replace(/```(?:json)?/g, "").trim();
+  const start = s.indexOf("[");
+  const end = s.lastIndexOf("]");
+  let parsed;
+  try {
+    parsed = JSON.parse(start >= 0 && end > start ? s.slice(start, end + 1) : s);
+  } catch {
+    return out;
+  }
+  if (!Array.isArray(parsed)) return out;
+  const byId = new Map(batch.map((c) => [c.id, c]));
+  for (const e of parsed) {
+    const c = e && typeof e === "object" ? byId.get(String(e.id)) : void 0;
+    if (!c || out.has(c.id)) continue;
+    const v = String(e.verdict);
+    const verdict = !c.truncated && (v === "progress" || v === "superseded" && c.newer) ? v : "keep";
+    out.set(c.id, { verdict, reason: String(e.reason ?? "").trim() });
+  }
+  return out;
+}
+async function supersedingIds(collection) {
+  const out = /* @__PURE__ */ new Set();
+  const docs = await getDocumentsByFilter2(collection, { type: "memory", kind: "finding" }, 5e3).catch(() => []);
+  for (const { metadata: m } of docs) {
+    if (m.status !== "resolved") continue;
+    const reason = String(m.disposition_reason ?? "");
+    const named = /^superseded by (\S+?)[:\s]/.exec(`${reason} `)?.[1];
+    if (named) out.add(named);
+    if (named || m.disposition !== "no-action") for (const id of metadataList(m.disposition_ids)) out.add(id);
+  }
+  return out;
+}
+function keepSupersededChains(items) {
+  for (let changed = true; changed; ) {
+    changed = false;
+    const closing = new Set(items.filter((i) => i.verdict !== "keep").map((i) => i.id));
+    for (const i of items) {
+      if (i.verdict === "superseded" && i.superseded_by && closing.has(i.superseded_by)) {
+        i.verdict = "keep";
+        i.reason = `its newer note ${i.superseded_by} is being closed too`;
+        delete i.superseded_by;
+        changed = true;
+      }
+    }
+  }
+}
+async function sweepFindings(opts, deps = {}) {
+  const d = { call: callCurationLLM, updateMemory, queryDocuments: queryDocuments2, ...deps };
+  const stale2 = (await staleFindings(opts.collection, { minAgeDays: opts.minAgeDays, allOwners: opts.allOwners })).filter((f) => !isReadOnlyDoc(f.metadata)).sort((a, b) => Number(a.metadata.created_at ?? 0) - Number(b.metadata.created_at ?? 0)).slice(0, opts.limit ?? Infinity);
+  const candidates = [];
+  for (const f of stale2) {
+    const text = await wholeText(opts.collection, f);
+    candidates.push({
+      id: f.metadata.parent_id ?? f.id,
+      content: text.slice(0, ITEM_CHARS),
+      truncated: text.length > ITEM_CHARS,
+      created: Number(f.metadata.created_at ?? 0),
+      newer: await newerNeighbor(opts.collection, f, text, d.queryDocuments)
+    });
+  }
+  const items = [];
+  for (const batch of batches(candidates)) {
+    let verdicts = /* @__PURE__ */ new Map();
+    let error62;
+    try {
+      const raw = await d.call({
+        messages: [{ role: "system", content: SWEEP_SYSTEM_PROMPT }, { role: "user", content: prompt(batch) }],
+        temperature: 0,
+        max_tokens: 1500,
+        json_mode: true
+      });
+      verdicts = parseSweep(raw, batch);
+    } catch (e) {
+      error62 = String(e);
+    }
+    for (const c of batch) {
+      const v = verdicts.get(c.id) ?? { verdict: "keep", reason: error62 ? "" : "no verdict" };
+      items.push({
+        id: c.id,
+        verdict: v.verdict,
+        reason: v.reason,
+        content: c.content,
+        ...c.truncated ? { truncated: true } : {},
+        ...v.verdict === "superseded" ? { superseded_by: c.newer.id } : {},
+        ...error62 ? { error: error62 } : {}
+      });
+    }
+  }
+  const held2 = await supersedingIds(opts.collection);
+  for (const i of items) {
+    if (i.verdict !== "keep" && held2.has(i.id)) {
+      i.verdict = "keep";
+      i.reason = "a finding closed earlier was superseded by it";
+      delete i.superseded_by;
+    }
+  }
+  keepSupersededChains(items);
+  if (opts.apply) await applySweep(opts.collection, items, { allOwners: opts.allOwners }, d);
+  return { collection: opts.collection, considered: candidates.length, items, applied: !!opts.apply };
+}
+async function findDoc2(collection, id) {
+  const [doc] = await getDocumentsByIds2(collection, [id]).catch(() => []);
+  if (doc) return doc;
+  const [chunk2] = await getDocumentsByIds2(collection, [`${id}-0`]).catch(() => []);
+  return chunk2;
+}
+async function applySweep(collection, items, opts = {}, deps = {}) {
+  const update = deps.updateMemory ?? updateMemory;
+  const closing = new Set(items.filter((i) => i.verdict !== "keep").map((i) => i.id));
+  const held2 = await supersedingIds(collection);
+  for (const it of items) {
+    if (it.verdict === "keep") continue;
+    if (held2.has(it.id)) {
+      it.skipped = "a finding closed earlier was superseded by it";
+      continue;
+    }
+    const doc = await findDoc2(collection, it.id);
+    const m = doc?.metadata;
+    if (!m || m.type !== "memory" || m.kind !== "finding" || !isStale(m)) {
+      it.skipped = "no longer an open finding";
+      continue;
+    }
+    if (isReadOnlyDoc(m)) {
+      it.skipped = "read-only";
+      continue;
+    }
+    if (!opts.allOwners && !isOwnAuthor(m)) {
+      it.skipped = `recorded by ${author(m) || "someone else"}`;
+      continue;
+    }
+    if (it.verdict === "superseded") {
+      const n = it.superseded_by ? (await findDoc2(collection, it.superseded_by))?.metadata : void 0;
+      if (!n || !lasting(n) || closing.has(it.superseded_by)) {
+        it.skipped = "its newer note is gone or being closed";
+        continue;
+      }
+    }
+    const why = it.verdict === "progress" ? `progress note, not a finding${it.reason ? `: ${it.reason}` : ""}` : `superseded by ${it.superseded_by}${it.reason ? `: ${it.reason}` : ""}`;
+    try {
+      await update(it.id, {
+        status: "resolved",
+        disposition: "no-action",
+        disposition_reason: why,
+        note: `Swept: ${why}`,
+        ...it.verdict === "superseded" ? { disposition_ids: [it.superseded_by] } : {}
+      }, collection);
+      it.applied = true;
+      if (it.verdict === "superseded") held2.add(it.superseded_by);
+    } catch (e) {
+      it.error = String(e);
+    }
+  }
+  return items;
 }
 
 // packages/core/src/tasks/next.ts
@@ -45011,6 +45239,7 @@ async function startCuration() {
 
 // packages/core/src/curation/extractor.ts
 var EXTRACTED_KINDS = ["finding", "decision", "limitation", "question", "idea"];
+var TASK_PRIORITIES = ["critical", "high", "medium", "low"];
 var ExtractorParseError = class extends Error {
   constructor(message) {
     super(message);
@@ -45102,13 +45331,21 @@ async function extractSummaryMemories(input2, options = {}) {
   }
   return parseExtractorResponse(raw).slice(0, Math.max(0, options.maxMemories ?? 8));
 }
-function parseExtractorResponse(raw) {
-  const parsed = extractJsonArray2(raw);
-  if (!Array.isArray(parsed)) {
-    throw new ExtractorParseError(`Extractor response was not a JSON array: ${raw.slice(0, 200)}`);
+function parseExtractorTurn(raw, options = {}) {
+  const parsed = extractJsonValue(raw);
+  let memoryEntries;
+  let taskEntries = [];
+  if (Array.isArray(parsed)) {
+    memoryEntries = parsed;
+  } else if (parsed && typeof parsed === "object") {
+    const obj = parsed;
+    memoryEntries = Array.isArray(obj.memories) ? obj.memories : Array.isArray(obj.candidates) ? obj.candidates : [];
+    taskEntries = Array.isArray(obj.tasks) ? obj.tasks : [];
+  } else {
+    throw new ExtractorParseError(`Extractor response was not a JSON array or object: ${raw.slice(0, 200)}`);
   }
   const results = [];
-  for (const entry of parsed) {
+  for (const entry of memoryEntries) {
     if (!entry || typeof entry !== "object") continue;
     const content = entry.content;
     if (typeof content !== "string" || !content.trim()) continue;
@@ -45126,14 +45363,37 @@ function parseExtractorResponse(raw) {
       ...owner ? { owner } : {}
     });
   }
-  return results;
+  const tasks = [];
+  for (const entry of taskEntries) {
+    if (!entry || typeof entry !== "object") continue;
+    const title = typeof entry.title === "string" ? entry.title.trim() : "";
+    if (!title) continue;
+    const tagsRaw = entry.tags;
+    const tags = Array.isArray(tagsRaw) ? tagsRaw.filter((t) => typeof t === "string" && !!t.trim()).map((t) => t.trim().toLowerCase()).slice(0, 4) : [];
+    const priority = TASK_PRIORITIES.includes(entry.priority) ? entry.priority : void 0;
+    const notes = typeof entry.notes === "string" && entry.notes.trim() ? entry.notes.trim() : void 0;
+    tasks.push({
+      title,
+      tags,
+      requested: entry.requested === true,
+      ...priority ? { priority } : {},
+      ...notes ? { notes } : {}
+    });
+  }
+  return {
+    memories: results.slice(0, Math.max(0, options.maxMemories ?? 3)),
+    tasks: tasks.slice(0, Math.max(0, options.maxTasks ?? 5))
+  };
+}
+function parseExtractorResponse(raw) {
+  return parseExtractorTurn(raw, { maxMemories: Number.MAX_SAFE_INTEGER }).memories;
 }
 function clampSalience(v) {
   const n = typeof v === "number" ? v : parseFloat(String(v ?? 1));
   if (!Number.isFinite(n)) return 1;
   return Math.max(1, Math.min(3, n));
 }
-function extractJsonArray2(raw) {
+function extractJsonValue(raw) {
   const trimmed = raw.trim();
   try {
     return JSON.parse(trimmed);
@@ -45146,15 +45406,32 @@ function extractJsonArray2(raw) {
     } catch {
     }
   }
-  const start = trimmed.indexOf("[");
-  const end = trimmed.lastIndexOf("]");
-  if (start !== -1 && end !== -1 && end > start) {
+  const arrayStart = trimmed.indexOf("[");
+  const arrayEnd = trimmed.lastIndexOf("]");
+  const objStart = trimmed.indexOf("{");
+  const objEnd = trimmed.lastIndexOf("}");
+  const tryArray = () => {
+    if (arrayStart === -1 || arrayEnd === -1 || arrayEnd <= arrayStart) return void 0;
     try {
-      return JSON.parse(trimmed.slice(start, end + 1));
+      return JSON.parse(trimmed.slice(arrayStart, arrayEnd + 1));
     } catch {
+      return void 0;
     }
-  }
-  throw new ExtractorParseError(`Could not extract JSON array from extractor response: ${raw.slice(0, 200)}`);
+  };
+  const tryObject = () => {
+    if (objStart === -1 || objEnd === -1 || objEnd <= objStart) return void 0;
+    try {
+      return JSON.parse(trimmed.slice(objStart, objEnd + 1));
+    } catch {
+      return void 0;
+    }
+  };
+  const objectFirst = objStart !== -1 && (arrayStart === -1 || objStart < arrayStart);
+  const first = objectFirst ? tryObject() : tryArray();
+  if (first !== void 0) return first;
+  const second = objectFirst ? tryArray() : tryObject();
+  if (second !== void 0) return second;
+  throw new ExtractorParseError(`Could not extract JSON from extractor response: ${raw.slice(0, 200)}`);
 }
 
 // packages/core/src/curation/resolver.ts
@@ -45533,6 +45810,151 @@ async function runJanitorIfDue(opts = {}) {
   }
 }
 
+// packages/core/src/curation/findings-sweep-schedule.ts
+init_config();
+init_store();
+var FINDINGS_SWEEP_JOB = "findings-sweep";
+var STALE_LOCK_MS2 = 2 * 36e5;
+var lastRunInProcess2;
+async function runFindingsSweepIfDue(opts = {}) {
+  const config2 = getConfig();
+  if (!(opts.enabled ?? config2.FINDINGS_SWEEP_ENABLED)) return void 0;
+  const now = opts.now ?? Date.now();
+  if (!opts.force) {
+    if (!jobDue(FINDINGS_SWEEP_JOB, config2.FINDINGS_SWEEP_INTERVAL_MS, now)) return void 0;
+    if (!jobFiles(FINDINGS_SWEEP_JOB) && lastRunInProcess2 !== void 0 && now - lastRunInProcess2 < config2.FINDINGS_SWEEP_INTERVAL_MS) return void 0;
+  }
+  const release = tryAcquireJob(FINDINGS_SWEEP_JOB, STALE_LOCK_MS2, { now, version: opts.version });
+  if (!release) return void 0;
+  try {
+    if (!opts.force && !jobDue(FINDINGS_SWEEP_JOB, config2.FINDINGS_SWEEP_INTERVAL_MS, now)) return void 0;
+    const minAgeDays = opts.minAgeDays ?? config2.FINDINGS_SWEEP_MIN_AGE_DAYS;
+    const maxFindings = opts.maxFindings ?? config2.FINDINGS_SWEEP_MAX_FINDINGS;
+    const result = { collections: 0, considered: 0, closed: 0, kept: 0, errors: [] };
+    if (!opts.call) useSubscriptionModelIfNoKey();
+    const collections = await listCollections2().catch(() => []);
+    for (const c of collections) {
+      refreshJobLock(FINDINGS_SWEEP_JOB);
+      try {
+        const stale2 = await staleFindings(c.name, { minAgeDays, allOwners: false });
+        if (!stale2.length) continue;
+        result.collections++;
+        const r = await sweepFindings(
+          { collection: c.name, apply: true, limit: maxFindings, minAgeDays, allOwners: false },
+          opts.call ? { call: opts.call } : {}
+        );
+        result.considered += r.considered;
+        for (const item of r.items) {
+          if (item.applied) result.closed++;
+          else if (item.verdict === "keep") result.kept++;
+          if (item.error) result.errors.push({ collection: c.name, error: `${item.id}: ${item.error}` });
+        }
+      } catch (e) {
+        result.errors.push({ collection: c.name, error: String(e) });
+      }
+    }
+    recordJob(FINDINGS_SWEEP_JOB, {
+      startedAt: now,
+      ...opts.now !== void 0 ? { finishedAt: opts.now } : {},
+      version: opts.version,
+      result
+    });
+    lastRunInProcess2 = now;
+    if (result.closed > 0) opts.onChange?.(result);
+    return result;
+  } finally {
+    release();
+  }
+}
+
+// packages/core/src/curation/compaction-schedule.ts
+init_config();
+init_store();
+var COMPACTION_JOB = "compaction";
+var STALE_LOCK_MS3 = 2 * 36e5;
+var COMPACTION_SUMMARY_PROMPT = `You consolidate a group of similar long-term memories into one rolling summary. Preserve every durable fact, name, value, path, decision and caveat that appears in any member. Merge duplicates and drop only repetition. Do not invent, infer, or add advice. Return only the summary text, with no preamble, headings, or fences. Keep it under 400 words.`;
+var lastRunInProcess3;
+async function summarizeCompactionGroup(group, call = callCurationLLM) {
+  const memberTexts = [group.seed_content, ...group.similar_content].map((t, i) => `[${i + 1}] ${t}`).join("\n\n");
+  const raw = await call({
+    messages: [
+      { role: "system", content: COMPACTION_SUMMARY_PROMPT },
+      {
+        role: "user",
+        content: `Shared tags: ${group.shared_tags.join(", ") || "(none)"}
+
+${memberTexts}`
+      }
+    ],
+    temperature: 0,
+    max_tokens: 800
+  });
+  const summary = raw.replace(/```(?:text|markdown)?/gi, "").replace(/```/g, "").trim();
+  if (summary.length < 20) throw new Error("compaction summary was empty");
+  return summary.length > 4e3 ? `${summary.slice(0, 3997)}\u2026` : summary;
+}
+async function runCompactionIfDue(opts = {}) {
+  const config2 = getConfig();
+  if (!(opts.enabled ?? config2.COMPACTION_AUTO_ENABLED)) return void 0;
+  const now = opts.now ?? Date.now();
+  if (!opts.force) {
+    if (!jobDue(COMPACTION_JOB, config2.COMPACTION_AUTO_INTERVAL_MS, now)) return void 0;
+    if (!jobFiles(COMPACTION_JOB) && lastRunInProcess3 !== void 0 && now - lastRunInProcess3 < config2.COMPACTION_AUTO_INTERVAL_MS) return void 0;
+  }
+  const release = tryAcquireJob(COMPACTION_JOB, STALE_LOCK_MS3, { now, version: opts.version });
+  if (!release) return void 0;
+  try {
+    if (!opts.force && !jobDue(COMPACTION_JOB, config2.COMPACTION_AUTO_INTERVAL_MS, now)) return void 0;
+    const maxGroups = opts.maxGroups ?? config2.COMPACTION_AUTO_MAX_GROUPS;
+    const result = { collections: 0, groups: 0, compacted: 0, archived: 0, errors: [] };
+    const written = [];
+    if (!opts.call) useSubscriptionModelIfNoKey();
+    const call = opts.call ?? callCurationLLM;
+    const collections = await listCollections2().catch(() => []);
+    for (const c of collections) {
+      refreshJobLock(COMPACTION_JOB);
+      try {
+        if (await collectionSize(c.name) < config2.COMPACTION_THRESHOLD) continue;
+        result.collections++;
+        let groups = await suggestCompaction(c.name);
+        if (!groups.length) continue;
+        result.groups += groups.length;
+        groups = groups.slice(0, maxGroups);
+        for (const group of groups) {
+          refreshJobLock(COMPACTION_JOB);
+          try {
+            const summary = await summarizeCompactionGroup(group, call);
+            const applied = await applyCompaction({
+              collection: c.name,
+              member_ids: group.member_ids,
+              summary,
+              tags: group.shared_tags
+            });
+            result.compacted++;
+            result.archived += applied.archived_ids.length;
+            written.push({ collection: c.name, id: applied.summary_id });
+          } catch (e) {
+            result.errors.push({ collection: c.name, error: String(e) });
+          }
+        }
+      } catch (e) {
+        result.errors.push({ collection: c.name, error: String(e) });
+      }
+    }
+    recordJob(COMPACTION_JOB, {
+      startedAt: now,
+      ...opts.now !== void 0 ? { finishedAt: opts.now } : {},
+      version: opts.version,
+      result
+    });
+    lastRunInProcess3 = now;
+    if (result.compacted > 0) opts.onChange?.(result, written);
+    return result;
+  } finally {
+    release();
+  }
+}
+
 // packages/core/src/curation/capture.ts
 init_store();
 
@@ -45607,6 +46029,7 @@ function candidateStoreOptions(candidate, decision, o) {
 }
 
 // packages/core/src/curation/capture.ts
+init_create();
 var MAX_EXTRACT_CHARS = 12e3;
 
 // packages/core/src/curation/harvest.ts
@@ -45819,14 +46242,14 @@ init_config();
 var SUMMARY_HARVEST_JOB = "summary-harvest";
 var SUMMARY_HARVEST_INTERVAL_MS = 36e5;
 var HOOK_GRACE_SECONDS = 15 * 60;
-var STALE_LOCK_MS2 = 2 * 36e5;
+var STALE_LOCK_MS4 = 2 * 36e5;
 var MAX_BACKOFF_SECONDS = 86400;
 function harvestRetryDue(g, now) {
   if (!g.attempts && g.attempted_at === void 0) return now - g.created_at >= HOOK_GRACE_SECONDS;
   const wait = Math.min(3600 * 2 ** Math.max(0, g.attempts - 1), MAX_BACKOFF_SECONDS);
   return now - (g.attempted_at ?? 0) >= wait;
 }
-var lastRunInProcess2;
+var lastRunInProcess4;
 async function runSummaryHarvestIfDue(opts = {}) {
   if (process.env[HOOK_CHILD_ENV] === "1") return void 0;
   const config2 = getConfig();
@@ -45834,9 +46257,9 @@ async function runSummaryHarvestIfDue(opts = {}) {
   const now = opts.now ?? Date.now();
   if (!opts.force) {
     if (!jobDue(SUMMARY_HARVEST_JOB, SUMMARY_HARVEST_INTERVAL_MS, now)) return void 0;
-    if (!jobFiles(SUMMARY_HARVEST_JOB) && lastRunInProcess2 !== void 0 && now - lastRunInProcess2 < SUMMARY_HARVEST_INTERVAL_MS) return void 0;
+    if (!jobFiles(SUMMARY_HARVEST_JOB) && lastRunInProcess4 !== void 0 && now - lastRunInProcess4 < SUMMARY_HARVEST_INTERVAL_MS) return void 0;
   }
-  const release = tryAcquireJob(SUMMARY_HARVEST_JOB, STALE_LOCK_MS2, { now, version: opts.version });
+  const release = tryAcquireJob(SUMMARY_HARVEST_JOB, STALE_LOCK_MS4, { now, version: opts.version });
   if (!release) return void 0;
   try {
     if (!opts.force && !jobDue(SUMMARY_HARVEST_JOB, SUMMARY_HARVEST_INTERVAL_MS, now)) return void 0;
@@ -45865,7 +46288,7 @@ async function runSummaryHarvestIfDue(opts = {}) {
       }
     }
     recordJob(SUMMARY_HARVEST_JOB, { startedAt: now, ...opts.now !== void 0 ? { finishedAt: now } : {}, version: opts.version, result });
-    lastRunInProcess2 = now;
+    lastRunInProcess4 = now;
     if (written.length) opts.onChange?.(written);
     return result;
   } finally {
@@ -47257,7 +47680,7 @@ ${memory.content}`;
   return { id: memory.id, examples };
 }
 function parseSynthesisResponse(raw) {
-  const parsed = extractJsonArray3(raw);
+  const parsed = extractJsonArray2(raw);
   if (!Array.isArray(parsed)) {
     throw new Error(`Synthesis response not a JSON array: ${raw.slice(0, 200)}`);
   }
@@ -47287,7 +47710,7 @@ function parseSynthesisResponse(raw) {
   }
   return results;
 }
-function extractJsonArray3(raw) {
+function extractJsonArray2(raw) {
   const trimmed = raw.trim();
   try {
     return JSON.parse(trimmed);
@@ -50136,6 +50559,36 @@ async function main() {
       janitor();
       setInterval(janitor, 36e5).unref();
     }, 10 * 6e4).unref();
+  }
+  if (getConfig().FINDINGS_SWEEP_ENABLED && process.env.YAPA_HOOK_CHILD !== "1") {
+    const sweep = () => {
+      runFindingsSweepIfDue({
+        version: YAPA_VERSION,
+        onChange: () => {
+          if (getConfig().SYNC_ENABLED) scheduleSyncSoon();
+        }
+      }).catch((e) => process.stderr.write(`[yapa] Findings sweep skipped: ${e}
+`));
+    };
+    setTimeout(() => {
+      sweep();
+      setInterval(sweep, 36e5).unref();
+    }, 14 * 6e4).unref();
+  }
+  if (getConfig().COMPACTION_AUTO_ENABLED && process.env.YAPA_HOOK_CHILD !== "1") {
+    const compact = () => {
+      runCompactionIfDue({
+        version: YAPA_VERSION,
+        onChange: () => {
+          if (getConfig().SYNC_ENABLED) scheduleSyncSoon();
+        }
+      }).catch((e) => process.stderr.write(`[yapa] Auto-compaction skipped: ${e}
+`));
+    };
+    setTimeout(() => {
+      compact();
+      setInterval(compact, 36e5).unref();
+    }, 16 * 6e4).unref();
   }
   if (process.env.YAPA_HOOK_CHILD !== "1") {
     setTimeout(() => {

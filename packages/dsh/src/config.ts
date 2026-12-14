@@ -86,6 +86,14 @@ export interface Config {
   trainingPipeline?: boolean;
   /** Max duplicate pairs judged per janitor sweep. */
   janitorMaxPairs?: number;
+  /** Run the conservative findings sweep daily (progress notes/superseded only). */
+  findingsSweepEnabled?: boolean;
+  /** Run automatic memory compaction daily when a collection is over the threshold. */
+  autoCompaction?: boolean;
+  /** Create tasks from concrete follow-up items seen by turn capture. */
+  captureTasksEnabled?: boolean;
+  /** Max tasks created from one captured turn (overflow is kept as a note). */
+  captureMaxTasks?: number;
   /** Harvest each session summary's durable facts into memories (YAPA_SUMMARY_HARVEST_ENABLED). */
   summaryHarvestEnabled?: boolean;
   /** Summaries from before harvesting: 'review' (default) or 'auto' (YAPA_SUMMARY_HARVEST_BACKLOG). */
@@ -143,6 +151,10 @@ export const Config: z<Config> = z.object({
   janitorEnabled: z.boolean(),
   trainingPipeline: z.boolean(),
   janitorMaxPairs: z.number(),
+  findingsSweepEnabled: z.boolean(),
+  autoCompaction: z.boolean(),
+  captureTasksEnabled: z.boolean(),
+  captureMaxTasks: z.number(),
   summaryHarvestEnabled: z.boolean(),
   summaryHarvestBacklog: z.union([z.const('review'), z.const('auto')]),
   syncSessionSummaries: z.boolean(),
@@ -170,6 +182,10 @@ export const PLUGIN_DEFAULTS = {
   janitorEnabled: true,
   trainingPipeline: false,
   janitorMaxPairs: 20,
+  findingsSweepEnabled: true,
+  autoCompaction: true,
+  captureTasksEnabled: true,
+  captureMaxTasks: 5,
   promotedSection: true,
   standupSkill: true,
   approvalGate: true,
@@ -194,6 +210,10 @@ export interface ResolvedConfig {
   auxReasoningEffort: string;
   janitorEnabled: boolean;
   janitorMaxPairs: number;
+  findingsSweepEnabled: boolean;
+  autoCompaction: boolean;
+  captureTasksEnabled: boolean;
+  captureMaxTasks: number;
   trainingPipeline: boolean;
   promotedSection: boolean;
   standupSkill: boolean;
@@ -260,6 +280,10 @@ export function resolveConfig(plugin: Config, settings?: Partial<Config>): Resol
     janitorEnabled: merged.janitorEnabled ?? PLUGIN_DEFAULTS.janitorEnabled,
     trainingPipeline: merged.trainingPipeline ?? PLUGIN_DEFAULTS.trainingPipeline,
     janitorMaxPairs: merged.janitorMaxPairs ?? PLUGIN_DEFAULTS.janitorMaxPairs,
+    findingsSweepEnabled: merged.findingsSweepEnabled ?? envBase.FINDINGS_SWEEP_ENABLED,
+    autoCompaction: merged.autoCompaction ?? envBase.COMPACTION_AUTO_ENABLED,
+    captureTasksEnabled: merged.captureTasksEnabled ?? envBase.CAPTURE_TASKS_ENABLED,
+    captureMaxTasks: merged.captureMaxTasks ?? envBase.CAPTURE_MAX_TASKS,
     promotedSection: merged.promotedSection ?? PLUGIN_DEFAULTS.promotedSection,
     standupSkill: merged.standupSkill ?? PLUGIN_DEFAULTS.standupSkill,
     approvalGate: merged.approvalGate ?? PLUGIN_DEFAULTS.approvalGate,

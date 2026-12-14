@@ -773,6 +773,8 @@ export async function stop(input: StopInput): Promise<void> {
       { collection, sessionId: input.session_id, turn: turn?.turn ?? 0, userText, assistantText },
       {
         maxMemories: config.CAPTURE_MAX_MEMORIES, maxSalience: config.CAPTURE_MAX_SALIENCE, dedupeDistance: config.CAPTURE_DEDUPE_DISTANCE,
+        tasksEnabled: config.CAPTURE_TASKS_ENABLED, maxTasks: config.CAPTURE_MAX_TASKS,
+        taskDedupeDistance: config.CAPTURE_TASK_DEDUPE_DISTANCE,
         // Typed captures belong to the task this session is on.
         taskIds: heldKeys(currentSession(input.session_id) ?? input.session_id, collection).filter(k => !k.startsWith('cleanup:')),
       },

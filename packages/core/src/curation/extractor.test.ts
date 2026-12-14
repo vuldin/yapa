@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest';
 import {
   buildExtractorUserPrompt,
   extractMemories,
+  extractTurn,
   EXTRACTOR_SYSTEM_PROMPT,
   parseExtractorResponse,
+  parseExtractorTurn,
 } from './extractor.js';
 
 describe('parseExtractorResponse', () => {
@@ -130,5 +132,55 @@ describe('extractMemories', () => {
       { content: 'Strange kind', kind: 'banana' },
     ]));
     expect(r.map(x => [x.kind, x.owner])).toEqual([['question', 'alex'], ['finding', undefined], [undefined, undefined]]);
+  });
+});
+
+describe('extractTurn tasks', () => {
+  it('parses the v4 object shape with memories and tasks', () => {
+    const raw = JSON.stringify({
+      memories: [{ content: 'The importer rejects empty headers.', tags: ['importer'], sector: 'semantic', salience: 2, rationale: 'root cause' }],
+      tasks: [
+        { title: 'Fix importer header validation', notes: 'Reject empty headers with a clear error.', priority: 'high', tags: ['Importer'], requested: true },
+        { title: 'Add a regression test', tags: [], requested: false },
+        { title: '', requested: true },
+      ],
+    });
+    const r = parseExtractorTurn(raw);
+    expect(r.memories).toHaveLength(1);
+    expect(r.tasks).toHaveLength(2);
+    expect(r.tasks[0]).toMatchObject({ title: 'Fix importer header validation', priority: 'high', tags: ['importer'], requested: true });
+    expect(r.tasks[1]).toMatchObject({ title: 'Add a regression test', requested: false });
+  });
+
+  it('returns tasks from one LLM call and clamps them', async () => {
+    let calls = 0;
+    const r = await extractTurn(
+      { collection: 'global', userText: 'u', assistantText: 'a' },
+      {
+        maxTasks: 1,
+        call: async () => {
+          calls++;
+          return JSON.stringify({
+            memories: [],
+            tasks: [
+              { title: 'first', requested: true },
+              { title: 'second', requested: false },
+            ],
+          });
+        },
+      },
+    );
+    expect(calls).toBe(1);
+    expect(r.memories).toHaveLength(0);
+    expect(r.tasks.map(t => t.title)).toEqual(['first']);
+  });
+
+  it('still accepts the legacy bare array (no tasks)', async () => {
+    const r = await extractTurn(
+      { collection: 'global', userText: 'u', assistantText: 'a' },
+      { call: async () => '[{"content":"Fact.","tags":[],"sector":"semantic","salience":2,"rationale":""}]' },
+    );
+    expect(r.memories).toHaveLength(1);
+    expect(r.tasks).toEqual([]);
   });
 });

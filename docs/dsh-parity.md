@@ -27,6 +27,9 @@ a documentation preference.
 | `yapa capture status` | CLI | `yapa_capture_status` | Parity (new in this change) |
 | `yapa janitor status` | CLI | `yapa_janitor_status` | Parity (new in this change) |
 | `yapa janitor run` | CLI | `yapa_janitor_now` | Parity |
+| Automatic findings sweep | MCP background timer | `ctx.interval` (lifecycle) | Parity: conservative, daily, one run per machine |
+| Automatic compaction | MCP background timer | `ctx.interval` (lifecycle) | Parity: daily, one group, recoverable |
+| Tasks from capture | extractor + `capture` | extractor + `capture` | Parity: same policy, dedupe and cap |
 | `yapa sync repush` | CLI | `yapa_sync` action `repush` | Parity (new in this change) |
 | `yapa waiting` | CLI + `waiting` tool | `yapa_waiting` | Parity |
 | `yapa coord …` (bare leases/counters) | CLI | none | Deliberate gap: task claims cover the agent-facing need; bare leases are for scripts. Tracked below. |

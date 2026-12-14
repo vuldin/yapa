@@ -85,6 +85,19 @@ most five a run. The `summary_harvest_enabled` option turns harvesting off.
 
 Once a day the janitor judges up to 20 near-duplicate pairs with the same Haiku resolver, one small call a pair: at most about 20 calls, a few cents a day at API prices, or a little of a subscription's usage through `claude -p`. Finding the pairs is local: one similarity search per memory changed since the last complete run, on the CPU.
 
+## Findings sweep, compaction and tasks
+
+The daily findings sweep sends one small batched call per collection that has
+findings older than two days (up to 20 findings a run), and the daily
+compaction sends one summary call per group it folds (at most one group a
+run). Both are bounded and fail-open; a collection with nothing to judge
+costs nothing.
+
+Tasks from capture do **not** add an aux call: the extractor's existing
+per-turn call now also returns task candidates. The only new work is local
+dedupe (one similarity search per candidate) and task writes, so the extra
+cost is negligible compared with the capture call itself.
+
 ## Semantic search and MiniLM
 
 No LLM reads an embedding. YAPA turns each memory and each prompt into a vector and picks the closest memories with arithmetic (cosine distance) on the CPU. Only the few memories it picks enter the session: about 130 tokens a hit, and about 520 a prompt with the recall header.

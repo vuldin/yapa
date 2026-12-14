@@ -15,7 +15,7 @@
 
 import { callCurationLLM } from './provider.js';
 
-export const EXTRACTOR_PROMPT_VERSION = 'v3';
+export const EXTRACTOR_PROMPT_VERSION = 'v4';
 
 export const EXTRACTOR_SYSTEM_PROMPT = `You are a memory extractor for a long-term memory system. Given ONE conversation turn — the user's message and the assistant's response — decide whether anything said is worth storing in long-term memory, and extract it.
 
@@ -52,20 +52,40 @@ RULES
   Never mark a choice that is still open as a decision: an open choice is not stored by you.
 - owner (only for a question): the person or team who has to answer, if named.
 
+TASKS (separate from memories)
+Return 0 to 5 concrete follow-up tasks when the turn identifies work that should be done later: a defect to fix, a check to add, a cleanup, or a decision that needs follow-up. Do not create a task for work the assistant already did in this turn, for status updates, for plans that were only discussed without becoming work, or for work already visible as done.
+- title: imperative and specific ("Fix task_list wording when only completed tasks exist").
+- notes: one or two sentences with enough context to act later.
+- priority: "critical" | "high" | "medium" | "low" (default "medium").
+- tags: 1-4 short lowercase tags.
+- requested: true when the person asked for it or explicitly committed to it; false when the assistant merely surfaced an observed defect, idea, or risk.
+The caller dedupes against existing open tasks; do not repeat a task already visible in the turn.
+
 OUTPUT FORMAT
-Return valid JSON only. No commentary. No markdown fences. A JSON array of candidates:
-[
-  {
-    "content": "<the self-contained memory text>",
-    "tags": ["<tag>"],
-    "sector": "semantic" | "episodic",
-    "salience": <number 1.0-3.0>,
-    "kind": "finding" | "decision" | "limitation" | "question" | "idea" (optional),
-    "owner": "<name>" (optional, questions only),
-    "rationale": "<one short sentence: why this is durable>"
-  }
-]
-If nothing qualifies, return exactly: []`;
+Return valid JSON only. No commentary. No markdown fences. An object with two arrays:
+{
+  "memories": [
+    {
+      "content": "<the self-contained memory text>",
+      "tags": ["<tag>"],
+      "sector": "semantic" | "episodic",
+      "salience": <number 1.0-3.0>,
+      "kind": "finding" | "decision" | "limitation" | "question" | "idea" (optional),
+      "owner": "<name>" (optional, questions only),
+      "rationale": "<one short sentence: why this is durable>"
+    }
+  ],
+  "tasks": [
+    {
+      "title": "<imperative, specific>",
+      "notes": "<context to act later>",
+      "priority": "critical" | "high" | "medium" | "low" (optional),
+      "tags": ["<tag>"],
+      "requested": true | false
+    }
+  ]
+}
+If nothing qualifies, return exactly: {"memories":[],"tasks":[]}`;
 
 export interface ExtractorInput {
   /** The scope/collection the turn belongs to (context for the judge). */
@@ -88,13 +108,31 @@ export interface ExtractedMemory {
   owner?: string;
 }
 
+/** One concrete follow-up task the extractor saw in the turn. */
+export interface ExtractedTask {
+  title: string;
+  notes?: string;
+  priority?: 'critical' | 'high' | 'medium' | 'low';
+  tags: string[];
+  /** The person asked for/committed to it; false for an observed defect or idea. */
+  requested: boolean;
+}
+
+export interface ExtractTurnResult {
+  memories: ExtractedMemory[];
+  tasks: ExtractedTask[];
+}
+
 const EXTRACTED_KINDS = ['finding', 'decision', 'limitation', 'question', 'idea'] as const;
+const TASK_PRIORITIES = ['critical', 'high', 'medium', 'low'] as const;
 
 export interface ExtractOptions {
   /** Optional injected LLM call for testing. */
   call?: typeof callCurationLLM;
   /** Max candidates to keep (the prompt asks for <=3; this is a hard clamp). */
   maxMemories?: number;
+  /** Max task candidates to keep (the prompt asks for <=5; this is a hard clamp). */
+  maxTasks?: number;
 }
 
 /** Build the user message presenting the turn to judge. */
@@ -112,15 +150,15 @@ export function buildExtractorUserPrompt(input: ExtractorInput): string {
 }
 
 /**
- * Extract memory candidates from one conversation turn. Returns [] when the
- * turn contains nothing durable (the common case). Non-destructive — the
- * caller dedups against the store and persists.
+ * Judge one conversation turn once for both durable memories and concrete
+ * follow-up tasks. Returns empty arrays when the turn has neither (the common
+ * case). Non-destructive — the caller dedups and persists.
  */
-export async function extractMemories(
+export async function extractTurn(
   input: ExtractorInput,
   options: ExtractOptions = {},
-): Promise<ExtractedMemory[]> {
-  if (!input.assistantText.trim()) return [];
+): Promise<ExtractTurnResult> {
+  if (!input.assistantText.trim()) return { memories: [], tasks: [] };
 
   const caller = options.call ?? callCurationLLM;
   const raw = await caller({
@@ -129,13 +167,19 @@ export async function extractMemories(
       { role: 'user', content: buildExtractorUserPrompt(input) },
     ],
     temperature: 0,
-    max_tokens: 1536,
+    max_tokens: 2048,
     json_mode: true,
   });
 
-  const parsed = parseExtractorResponse(raw);
-  const max = options.maxMemories ?? 3;
-  return parsed.slice(0, Math.max(0, max));
+  return parseExtractorTurn(raw, { maxMemories: options.maxMemories, maxTasks: options.maxTasks });
+}
+
+/** Memory-only view of one turn's extraction (kept for callers that ignore tasks). */
+export async function extractMemories(
+  input: ExtractorInput,
+  options: ExtractOptions = {},
+): Promise<ExtractedMemory[]> {
+  return (await extractTurn(input, options)).memories;
 }
 
 /** The model's reply could not be read as a candidate list (cut short, or not JSON). */
@@ -252,18 +296,30 @@ export async function extractSummaryMemories(
 }
 
 /**
- * Parse an extractor LLM response into structured candidates. Robust to
- * minor formatting drift — strips fences, extracts JSON substrings, drops
- * malformed entries, normalizes sector/salience/tags.
+ * Parse an extractor LLM response into memories and tasks. Accepts the v4
+ * object shape and the legacy bare array (tasks absent). Robust to minor
+ * formatting drift — strips fences, extracts JSON substrings, drops malformed
+ * entries, normalizes sector/salience/tags.
  */
-export function parseExtractorResponse(raw: string): ExtractedMemory[] {
-  const parsed = extractJsonArray(raw);
-  if (!Array.isArray(parsed)) {
-    throw new ExtractorParseError(`Extractor response was not a JSON array: ${raw.slice(0, 200)}`);
+export function parseExtractorTurn(
+  raw: string,
+  options: { maxMemories?: number; maxTasks?: number } = {},
+): ExtractTurnResult {
+  const parsed = extractJsonValue(raw);
+  let memoryEntries: unknown[];
+  let taskEntries: unknown[] = [];
+  if (Array.isArray(parsed)) {
+    memoryEntries = parsed;
+  } else if (parsed && typeof parsed === 'object') {
+    const obj = parsed as Record<string, unknown>;
+    memoryEntries = Array.isArray(obj.memories) ? obj.memories : Array.isArray(obj.candidates) ? obj.candidates : [];
+    taskEntries = Array.isArray(obj.tasks) ? obj.tasks : [];
+  } else {
+    throw new ExtractorParseError(`Extractor response was not a JSON array or object: ${raw.slice(0, 200)}`);
   }
 
   const results: ExtractedMemory[] = [];
-  for (const entry of parsed) {
+  for (const entry of memoryEntries) {
     if (!entry || typeof entry !== 'object') continue;
     const content = (entry as any).content;
     if (typeof content !== 'string' || !content.trim()) continue;
@@ -286,7 +342,39 @@ export function parseExtractorResponse(raw: string): ExtractedMemory[] {
       ...(owner ? { owner } : {}),
     });
   }
-  return results;
+  const tasks: ExtractedTask[] = [];
+  for (const entry of taskEntries) {
+    if (!entry || typeof entry !== 'object') continue;
+    const title = typeof (entry as any).title === 'string' ? (entry as any).title.trim() : '';
+    if (!title) continue;
+    const tagsRaw = (entry as any).tags;
+    const tags = Array.isArray(tagsRaw)
+      ? tagsRaw.filter((t): t is string => typeof t === 'string' && !!t.trim()).map(t => t.trim().toLowerCase()).slice(0, 4)
+      : [];
+    const priority = (TASK_PRIORITIES as readonly string[]).includes((entry as any).priority)
+      ? (entry as any).priority as ExtractedTask['priority']
+      : undefined;
+    const notes = typeof (entry as any).notes === 'string' && (entry as any).notes.trim()
+      ? (entry as any).notes.trim()
+      : undefined;
+    tasks.push({
+      title,
+      tags,
+      requested: (entry as any).requested === true,
+      ...(priority ? { priority } : {}),
+      ...(notes ? { notes } : {}),
+    });
+  }
+  return {
+    memories: results.slice(0, Math.max(0, options.maxMemories ?? 3)),
+    tasks: tasks.slice(0, Math.max(0, options.maxTasks ?? 5)),
+  };
+}
+
+/** Memory-only parse (summary extraction, and callers that ignore tasks). */
+export function parseExtractorResponse(raw: string): ExtractedMemory[] {
+  // No cap here: summary extraction slices to its own larger budget.
+  return parseExtractorTurn(raw, { maxMemories: Number.MAX_SAFE_INTEGER }).memories;
 }
 
 function clampSalience(v: unknown): number {
@@ -296,12 +384,12 @@ function clampSalience(v: unknown): number {
 }
 
 /**
- * Extract the first JSON array from a string. Tolerates markdown fences,
- * leading/trailing commentary, or a lone JSON array response.
+ * Extract the first JSON value (array or object) from a string. Tolerates
+ * markdown fences, leading/trailing commentary, or a lone response.
  * (Mirrors the classifier's parser — kept separate so the two prompts can
  * drift independently.)
  */
-function extractJsonArray(raw: string): unknown {
+function extractJsonValue(raw: string): unknown {
   const trimmed = raw.trim();
 
   try {
@@ -319,15 +407,33 @@ function extractJsonArray(raw: string): unknown {
     }
   }
 
-  const start = trimmed.indexOf('[');
-  const end = trimmed.lastIndexOf(']');
-  if (start !== -1 && end !== -1 && end > start) {
+  const arrayStart = trimmed.indexOf('[');
+  const arrayEnd = trimmed.lastIndexOf(']');
+  const objStart = trimmed.indexOf('{');
+  const objEnd = trimmed.lastIndexOf('}');
+  const tryArray = () => {
+    if (arrayStart === -1 || arrayEnd === -1 || arrayEnd <= arrayStart) return undefined;
     try {
-      return JSON.parse(trimmed.slice(start, end + 1));
+      return JSON.parse(trimmed.slice(arrayStart, arrayEnd + 1));
     } catch {
-      // fall through
+      return undefined;
     }
-  }
+  };
+  const tryObject = () => {
+    if (objStart === -1 || objEnd === -1 || objEnd <= objStart) return undefined;
+    try {
+      return JSON.parse(trimmed.slice(objStart, objEnd + 1));
+    } catch {
+      return undefined;
+    }
+  };
+  // Try the container that starts first: the v4 object must not be mistaken
+  // for the bare array inside it.
+  const objectFirst = objStart !== -1 && (arrayStart === -1 || objStart < arrayStart);
+  const first = objectFirst ? tryObject() : tryArray();
+  if (first !== undefined) return first;
+  const second = objectFirst ? tryArray() : tryObject();
+  if (second !== undefined) return second;
 
-  throw new ExtractorParseError(`Could not extract JSON array from extractor response: ${raw.slice(0, 200)}`);
+  throw new ExtractorParseError(`Could not extract JSON from extractor response: ${raw.slice(0, 200)}`);
 }

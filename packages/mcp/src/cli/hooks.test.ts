@@ -438,8 +438,9 @@ describe('stop (response capture)', () => {
     await stop({ session_id: 's2', cwd, last_assistant_message: longAnswer });
     expect(restore()).toEqual({});
 
-    const [input] = captureTurn.mock.calls[0];
+    const [input, options] = captureTurn.mock.calls[0];
     expect(input).toMatchObject({ collection: 'project-acme', sessionId: 's2', turn: 1, userText: 'why do acme consumers time out?', assistantText: longAnswer.trim() });
+    expect(options).toMatchObject({ tasksEnabled: true, maxTasks: 5 });
 
     capture();
     await userPromptSubmit({ session_id: 's2', cwd, prompt: 'and the fix?' });

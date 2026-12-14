@@ -91,6 +91,39 @@ Tunables:
 | `YAPA_JANITOR_MAX_PAIRS` | `20` | Pairs the janitor judges per run |
 | `YAPA_JANITOR_INTERVAL_MS` | `86400000` | Time between janitor runs (at least an hour) |
 
+### Automatic findings sweep
+
+Once a day, in the background, YAPA asks the curation model which of your open
+findings older than `YAPA_FINDINGS_SWEEP_MIN_AGE_DAYS` (2) are only progress
+notes or are superseded by a newer finding, decision or limitation. It closes
+those as `no-action`; findings the model says to keep stay open. It uses the
+same conservative judgment as `yapa memory sweep-findings` / `yapa_memory_sweep_findings`,
+but runs without an agent turn. One run per machine, under a lock and with a
+record beside the sync health file, at most `YAPA_FINDINGS_SWEEP_MAX_FINDINGS`
+(20) a collection.
+
+The manual tool remains for review (`save` a dry run, then `apply` `from` the
+file, optionally `ids`). Turn the daily run off with
+`YAPA_FINDINGS_SWEEP_ENABLED=false` (DSH: `findingsSweepEnabled`). `capture
+status` reports the last run and its counts.
+
+### Automatic compaction
+
+Once a day, when a collection is past `YAPA_COMPACTION_THRESHOLD`, YAPA
+compacts one suggested group without an agent turn: the aux model writes the
+rolling summary, then the members are archived behind it
+(`compacted_into`, recoverable with `memory_update` `restore: true`). Typed
+memories (findings, decisions, questions, limitations, ideas), pinned,
+read-only and unharvested summaries are never folded, and a group must meet
+`YAPA_COMPACTION_MIN_GROUP_SIZE`. If the summary call fails, the group is
+left for the next run.
+
+The manual path still works and is useful when you want to review or edit the
+summary first: `compaction_suggest`, write the summary, then
+`compaction_apply`. Turn the automatic run off with
+`YAPA_COMPACTION_AUTO_ENABLED=false` (DSH: `autoCompaction`). `capture
+status` reports the last run.
+
 ## Session summaries
 
 When Claude Code or DSH compacts a conversation, YAPA stores the compaction
@@ -245,8 +278,10 @@ Consolidation also happens automatically: the MCP server rolls up its session's 
 ## Periodic compaction
 
 When a collection grows past `YAPA_COMPACTION_THRESHOLD` non-archived memories
-(default `50`), the SessionStart hook flags it as a compaction candidate. The
-agent then:
+(default `50`), the daily background job compacts it automatically (see
+[Automatic compaction](#automatic-compaction)). The SessionStart hook still
+flags the collection, and the manual path remains for when you want to review
+the summary first. The agent can:
 
 1. Calls `compaction_suggest({ collection })` — returns groups of ≥`YAPA_COMPACTION_MIN_GROUP_SIZE` similar memories (similarity gated by `YAPA_COMPACTION_SIMILARITY_DISTANCE`, default `0.30`).
 2. For each group, drafts a one-paragraph rolling summary.
@@ -261,6 +296,9 @@ Tunables:
 | `YAPA_COMPACTION_THRESHOLD` | `50` | Collection size at which compaction is suggested |
 | `YAPA_COMPACTION_MIN_GROUP_SIZE` | `3` | Minimum members a compaction group must have |
 | `YAPA_COMPACTION_SIMILARITY_DISTANCE` | `0.30` | Distance under which two memories belong to the same group |
+| `YAPA_COMPACTION_AUTO_ENABLED` | `true` | Run one group of automatic compaction a day |
+| `YAPA_COMPACTION_AUTO_INTERVAL_MS` | `86400000` | Time between automatic compaction runs |
+| `YAPA_COMPACTION_AUTO_MAX_GROUPS` | `1` | Groups compacted per automatic run |
 
 ## Embedding providers
 

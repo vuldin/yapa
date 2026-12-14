@@ -20,6 +20,13 @@ vi.mock('@yapa/core', async importOriginal => {
     getConfig: vi.fn(() => actual.createConfig({})),
     listCollections: vi.fn(async () => []),
     extractMemories,
+    // Production capture uses extractTurn (memories + tasks in one call).
+    // The older tests drive the memory path through extractMemories; delegate
+    // so both the single-call shape and their assertions stay valid.
+    extractTurn: async (input: any, options: any) => ({
+      memories: input?.assistantText?.trim() ? await extractMemories(input, options) : [],
+      tasks: [],
+    }),
     queryDocuments,
     storeMemory,
     resolveConflict,
