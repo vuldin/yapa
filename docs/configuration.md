@@ -25,7 +25,7 @@ Set at install (`claude plugin install yapa@yapa --config key=value`, repeatable
 
 ### Automatic curation jobs
 
-These run from the host's background timer, without an agent turn. Under DSH the same switches are the `yapa` row's `findingsSweepEnabled`, `autoCompaction`, `captureTasksEnabled` and `captureMaxTasks`; the intervals and limits come from the `YAPA_*` variables below.
+These run from the host's background timer, without an agent turn. Under DSH the same switches are the `yapa` row's `findingsSweepEnabled`, `autoCompaction`, `captureTasksEnabled` and `captureMaxTasks`; the intervals and limits come from the `YAPA_*` variables below. The DSH row also has `taskSupervisor` (default on), which tracks each session's tasks automatically; see [Automatic task supervision](tasks.md#automatic-task-supervision-dsh). `taskReconcileSchedule` (default on) additionally ensures a weekly unattended backlog-reconciliation schedule exists for each project workspace; see [Task-backlog reconciliation](tasks.md#task-backlog-reconciliation).
 
 - **Findings sweep** (daily, on): closes only the open findings the curation model calls progress notes or superseded by a newer memory. `keep` findings are left alone. `capture status` reports the last run.
 - **Auto-compaction** (daily, on): when a collection is over `YAPA_COMPACTION_THRESHOLD`, the aux model writes a rolling summary for one suggested group and its members are archived behind it (recoverable with `memory_update` `restore: true`). Typed, pinned, read-only and unharvested memories are never folded.
@@ -33,7 +33,7 @@ These run from the host's background timer, without an agent turn. Under DSH the
 
 ## Environment variables
 
-All options use the `YAPA_` prefix and are set as environment variables in your MCP host config. Under the DSH bundle, the same values live in the `yapa` row's `config:` (camelCase: `chromaUrl`, `syncEnabled`, …), which the native **Plugins → YAPA → Configuration** form edits; an ordinary field change restarts the plugin, and `YAPA_*` environment variables stay the lowest layer. A `yapa:` section left in `~/.dsh/settings.yaml` by an earlier DSH version is imported into the row once. See `.env.example` for the full list.
+All options use the `YAPA_` prefix and are set as environment variables in your MCP host config. Under the DSH bundle, the same values live in the `yapa` row's `config:` (camelCase: `chromaUrl`, `syncEnabled`, …), which the native **Plugins → YAPA → Configuration** form edits; an ordinary field change restarts the plugin, and `YAPA_*` environment variables stay the lowest layer. A `yapa:` section left in `~/.dsh/settings.yaml` by an earlier DSH version is imported into the row once. The DSH row also accepts `remoteName` (the Claude Code `remote_name` equivalent) for the Session panel; the Claude-only `statusline` and `status_label` options do not apply there. See `.env.example` for the full list.
 
 | Variable | Description | Default |
 |----------|-------------|---------|
@@ -62,7 +62,9 @@ All options use the `YAPA_` prefix and are set as environment variables in your 
 | `YAPA_COMPACTION_AUTO_MAX_GROUPS` | Groups compacted per run | `1` |
 | `YAPA_CAPTURE_TASKS_ENABLED` | Create tasks from concrete follow-ups the turn extractor sees | `true` |
 | `YAPA_CAPTURE_MAX_TASKS` | Tasks created from one turn (overflow becomes a backlog note) | `5` |
-| `YAPA_CAPTURE_TASK_DEDUPE_DISTANCE` | Cosine distance under which an existing open task counts as the same work | `0.20` |
+| `YAPA_CAPTURE_TASK_DEDUPE_DISTANCE` | Cosine distance under which an existing open task counts as the same work (creation dedupe in every path; identical normalized titles always match) | `0.05` |
+| `YAPA_TASK_RECONCILE_AGE_DAYS` | Open tasks not reviewed for this many days (or never) join the `cleanup:reconcile` batch | `14` |
+| `YAPA_TASK_RECONCILE_BATCH` | Tasks named in one `cleanup:reconcile` batch | `10` |
 | `YAPA_SYNC_SESSION_SUMMARIES` | Push raw session summaries to the sync remote. Off: they stay on this machine and only their harvested facts sync | `false` |
 | `YAPA_TRAINING_PIPELINE` | Expose the 18 ML-ops tools (curation/buckets/training/eval/adapter) | `false` |
 | `YAPA_SYNC_ENABLED` | Enable remote sync | `false` |

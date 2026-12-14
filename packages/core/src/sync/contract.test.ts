@@ -33,6 +33,8 @@ import { closePool } from './postgres.js';
 import { pushToRemote } from './push.js';
 import { pullCollection } from './pull.js';
 import { queueSyncDelete } from './deletes.js';
+import { createTask } from '../tasks/create.js';
+import { getTask, updateTask } from '../tasks/update.js';
 
 const ADMIN_URL = process.env.YAPA_CONTRACT_DB_URL;
 const NOW = Math.floor(Date.now() / 1000);
@@ -260,6 +262,87 @@ for (const kind of ['postgres', 'service'] as const) {
       } else {
         expect(doc.metadata.is_synced).toBe(true); // no server-side checks on a direct database
       }
+    });
+
+    it('coordinates leases, counters and task ids through the shared database', async () => {
+      const coll = 'project-coord-contract';
+      h.as('alice', 'c1');
+      const alice = (await backendNow()).coordination;
+      expect(alice).toBeDefined();
+      const first = await alice!.leaseAcquire({
+        collection: coll, key: 'work-1', session: 'sess-a', title: 'shared work',
+      });
+      expect(first).toMatchObject({
+        granted: true,
+        lease: { holder: { user: 'alice', session: 'sess-a' } },
+      });
+
+      h.as('bob', 'c2');
+      const bob = (await backendNow()).coordination!;
+      const blocked = await bob.leaseAcquire({ collection: coll, key: 'work-1', session: 'sess-b' });
+      expect(blocked.granted).toBe(false);
+      if (!blocked.granted) {
+        expect(blocked.conflicts[0].lease.holder).toMatchObject({ user: 'alice', session: 'sess-a' });
+      }
+
+      h.as('alice', 'c1');
+      const again = (await backendNow()).coordination!;
+      expect((await again.leaseAcquire({ collection: coll, key: 'work-1', session: 'sess-b' })).granted).toBe(false);
+      const reclaimed = await again.leaseAcquire({
+        collection: coll, key: 'work-1', session: 'sess-b', reclaim: true,
+      });
+      expect(reclaimed).toMatchObject({
+        granted: true,
+        lease: { holder: { user: 'alice', session: 'sess-b' } },
+        took_over_from: { user: 'alice', session: 'sess-a', reclaim: true },
+      });
+      expect((await again.leaseHeartbeat(coll, 'sess-b')).renewed.map(lease => lease.key)).toContain('work-1');
+      expect((await again.leaseList(coll)).leases.map(lease => lease.key)).toContain('work-1');
+      expect(await again.leaseRelease(coll, 'work-1', 'sess-b', 'done')).toMatchObject({ released: true });
+      expect((await again.leaseList(coll)).leases).toHaveLength(0);
+      expect(await again.counterNext(coll, 'counter-x', 5)).toBe(6);
+      expect(await again.counterNext(coll, 'counter-x', 5)).toBe(7);
+
+      h.as('bob', 'c2');
+      const bobScope = (await backendNow()).coordination!;
+      expect(await bobScope.leaseAcquire({
+        collection: coll, key: 'work-2', session: 'sess-c', scope: ['doc:deploy'],
+      })).toMatchObject({ granted: true });
+      h.as('alice', 'c1');
+      const aliceScope = (await backendNow()).coordination!;
+      const overlap = await aliceScope.leaseAcquire({
+        collection: coll, key: 'work-3', session: 'sess-d', scope: ['doc:deploy'],
+      });
+      expect(overlap.granted).toBe(false);
+      if (!overlap.granted) expect(overlap.conflicts[0].overlap).toContain('doc:deploy');
+      h.as('bob', 'c2');
+      const bobRelease = (await backendNow()).coordination!;
+      expect(await bobRelease.leaseRelease(coll, 'work-2', 'sess-c', 'done')).toMatchObject({ released: true });
+
+      h.as('bob', 'c2');
+      const bobAgain = (await backendNow()).coordination!;
+      const before = await bobAgain.nextTaskId(0);
+      const after = await bobAgain.nextTaskId(0);
+      expect(before).toMatch(/^bob-\d+$/);
+      expect(Number(after.split('-')[1])).toBe(Number(before.split('-')[1]) + 1);
+    });
+
+    it('carries a shared claim on the task document so another device has it locally', async () => {
+      const coll = 'project-claim-sync';
+      h.as('alice', 'c1');
+      const id = await createTask('claim sync task', {}, coll);
+      const claimed = await updateTask(id, { status: 'in_progress' }, { session: 'sess-claim' });
+      expect(claimed.claim?.kind).toBe('granted');
+
+      h.as('bob', 'c2');
+      await pullCollection(coll, 0);
+      const task = await getTask(id);
+      expect(task?.metadata.claim).toMatchObject({
+        user: 'alice', session: 'sess-claim', shared: true,
+      });
+
+      h.as('alice', 'c1');
+      await updateTask(id, { status: 'pending' }, { session: 'sess-claim' });
     });
   });
 }

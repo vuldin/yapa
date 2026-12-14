@@ -38,6 +38,14 @@ describe('approval gate', () => {
     expect(decision.reason).toContain('yapa_collection_delete');
   });
 
+  it('steers a permanent task delete toward closing instead', async () => {
+    const { listener, next, execFor } = setup('ask');
+    const decision = await listener(execFor('yapa_task_delete'), next);
+    expect(decision.kind).toBe('ask');
+    expect(decision.reason).toMatch(/yapa_task_close/);
+    expect(decision.reason).toMatch(/permanently removes/);
+  });
+
   it('passes ungated tools through', async () => {
     const { listener, next, execFor } = setup('ask');
     expect((await listener(execFor('yapa_memory_store'), next)).kind).toBe('allow');

@@ -148,8 +148,11 @@ export async function getRemoteCollectionsByIds(ids: string[]): Promise<Map<stri
 export async function getRemoteMaxTaskNumber(user: string): Promise<number> {
   const p = getPool();
   const result = await p.query(
-    `SELECT COALESCE(MAX(substring(id from $2)::bigint), 0) AS n FROM documents WHERE id ~ $1`,
-    [`^${user.replace(/[^A-Za-z0-9_-]/g, '')}-[0-9]+$`, `^${user.replace(/[^A-Za-z0-9_-]/g, '')}-([0-9]+)$`],
+    `SELECT COALESCE(MAX(substring(id from char_length($1) + 2)::bigint), 0) AS n
+       FROM documents
+      WHERE left(id, char_length($1) + 1) = $1 || '-'
+        AND substring(id from char_length($1) + 2) ~ '^[0-9]+$'`,
+    [user],
   );
   return Number(result.rows[0]?.n ?? 0);
 }

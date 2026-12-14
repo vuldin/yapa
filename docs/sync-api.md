@@ -687,8 +687,19 @@ writes (all optional unless noted):
   `recurrence_tz` (IANA
   time zone the series' slots and opening days are counted in; absent:
   the completing machine's local time),
-  `completed_at`, `duration_minutes`, `blockedReason`, `rekeyed_from`,
-  `claim_scope` (array), `memory_ids` (array: typed memories recorded for the
+  `completed_at`, `resolution` (`done` | `cancelled` | `duplicate` |
+  `superseded`; terminal `complete` tasks without one predate closures and
+  mean `done`), `closed_at`, `closed_by_session`, `closed_by_actor`,
+  `close_reason`, `duplicate_of` (with resolution `duplicate`: the task that
+  stays), `superseded_by` (with resolution `superseded`: the replacement),
+  `created_by_session`, `created_by_actor`, `duration_minutes`,
+  `blockedReason`, `rekeyed_from`,
+  `claim_scope` (array), `claim` (object: the current shared claim's `user`,
+  `session`, `device`, `acquired_at`, `heartbeat_at`, `expires_at`,
+  `ttl_seconds`, `shared: true`; a local display copy refreshed by the
+  session heartbeat, with the coordination lease remaining authoritative),
+  `claim_unshared` (session id while an offline claim waits to be shared),
+  `memory_ids` (array: typed memories recorded for the
   task), `waits_on` (array: memory ids the task waits on; it is not ready
   while any of them is open). Triage lives in `tags`: `auto`, `needs-human`,
   `needs:<user>`.

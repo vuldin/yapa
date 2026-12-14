@@ -37,6 +37,8 @@ export interface Config {
   syncMcpTokenCmd?: string;
   syncMcpTool?: string;
   syncIntervalMs?: number;
+  /** Optional name for the team's sync remote (sets REMOTE_NAME); when absent the Session panel shows "configured". */
+  remoteName?: string;
   /** @deprecated Moved into the scope file once, then ignored (yapa_scope). */
   projectRoots?: string[];
   /** @deprecated Moved into the scope file once, then ignored (yapa_scope). */
@@ -94,6 +96,10 @@ export interface Config {
   captureTasksEnabled?: boolean;
   /** Max tasks created from one captured turn (overflow is kept as a note). */
   captureMaxTasks?: number;
+  /** Track the session's work automatically: create/claim tasks, close completed work, record a ledger. */
+  taskSupervisor?: boolean;
+  /** Schedule an unattended weekly task-backlog reconciliation session per project workspace (when the schedule service is available). */
+  taskReconcileSchedule?: boolean;
   /** Harvest each session summary's durable facts into memories (YAPA_SUMMARY_HARVEST_ENABLED). */
   summaryHarvestEnabled?: boolean;
   /** Summaries from before harvesting: 'review' (default) or 'auto' (YAPA_SUMMARY_HARVEST_BACKLOG). */
@@ -102,7 +108,7 @@ export interface Config {
   syncSessionSummaries?: boolean;
   /** Render promoted system-prompt memories as a live prompt section. */
   promotedSection?: boolean;
-  /** Register the `yapa-standup` skill. */
+  /** Register the `yapa-standup`, `yapa-work` and `yapa-reconcile` skills. */
   standupSkill?: boolean;
   /** Gate destructive/costly yapa_* tools behind the harness approval prompt (ask-mode sessions). */
   approvalGate?: boolean;
@@ -129,6 +135,7 @@ export const Config: z<Config> = z.object({
   syncMcpTokenCmd: z.string(),
   syncMcpTool: z.string(),
   syncIntervalMs: z.number(),
+  remoteName: z.string(),
   projectRoots: z.array(z.string()),
   customers: z.array(z.string()),
   collectionMap: z.array(z.string()),
@@ -155,6 +162,8 @@ export const Config: z<Config> = z.object({
   autoCompaction: z.boolean(),
   captureTasksEnabled: z.boolean(),
   captureMaxTasks: z.number(),
+  taskSupervisor: z.boolean(),
+  taskReconcileSchedule: z.boolean(),
   summaryHarvestEnabled: z.boolean(),
   summaryHarvestBacklog: z.union([z.const('review'), z.const('auto')]),
   syncSessionSummaries: z.boolean(),
@@ -186,6 +195,8 @@ export const PLUGIN_DEFAULTS = {
   autoCompaction: true,
   captureTasksEnabled: true,
   captureMaxTasks: 5,
+  taskSupervisor: true,
+  taskReconcileSchedule: true,
   promotedSection: true,
   standupSkill: true,
   approvalGate: true,
@@ -214,6 +225,8 @@ export interface ResolvedConfig {
   autoCompaction: boolean;
   captureTasksEnabled: boolean;
   captureMaxTasks: number;
+  taskSupervisor: boolean;
+  taskReconcileSchedule: boolean;
   trainingPipeline: boolean;
   promotedSection: boolean;
   standupSkill: boolean;
@@ -256,6 +269,7 @@ export function resolveConfig(plugin: Config, settings?: Partial<Config>): Resol
     ...(merged.syncMcpTokenCmd !== undefined && { SYNC_MCP_TOKEN_CMD: merged.syncMcpTokenCmd }),
     ...(merged.syncMcpTool !== undefined && { SYNC_MCP_TOOL: merged.syncMcpTool.trim() }),
     ...(merged.syncIntervalMs !== undefined && { SYNC_INTERVAL_MS: merged.syncIntervalMs }),
+    ...(merged.remoteName !== undefined && { REMOTE_NAME: merged.remoteName.trim() }),
     ...(merged.trainingPipeline !== undefined && { TRAINING_PIPELINE: merged.trainingPipeline }),
     ...(merged.summaryHarvestEnabled !== undefined && { SUMMARY_HARVEST_ENABLED: merged.summaryHarvestEnabled }),
     ...(merged.summaryHarvestBacklog !== undefined && { SUMMARY_HARVEST_BACKLOG: merged.summaryHarvestBacklog === 'auto' ? 'auto' as const : 'review' as const }),
@@ -284,6 +298,8 @@ export function resolveConfig(plugin: Config, settings?: Partial<Config>): Resol
     autoCompaction: merged.autoCompaction ?? envBase.COMPACTION_AUTO_ENABLED,
     captureTasksEnabled: merged.captureTasksEnabled ?? envBase.CAPTURE_TASKS_ENABLED,
     captureMaxTasks: merged.captureMaxTasks ?? envBase.CAPTURE_MAX_TASKS,
+    taskSupervisor: merged.taskSupervisor ?? PLUGIN_DEFAULTS.taskSupervisor,
+    taskReconcileSchedule: merged.taskReconcileSchedule ?? PLUGIN_DEFAULTS.taskReconcileSchedule,
     promotedSection: merged.promotedSection ?? PLUGIN_DEFAULTS.promotedSection,
     standupSkill: merged.standupSkill ?? PLUGIN_DEFAULTS.standupSkill,
     approvalGate: merged.approvalGate ?? PLUGIN_DEFAULTS.approvalGate,

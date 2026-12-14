@@ -10,7 +10,7 @@ layer works, how to run it, and how to verify it. For install steps see
 ┌──────────────────────────── DeepSeek Harness process ───────────────────────────┐
 │                                                                                 │
 │  yapa plugin (cordis, effect-scoped)                                            │
-│  ├── 35 yapa_* tools .............. ctx.tools.register(defineTool(...))         │
+│  ├── 36 yapa_* tools .............. ctx.tools.register(defineTool(...))         │
 │  │   (+18 ML-ops gated off by default — `trainingPipeline`)                     │
 │  ├── rules prompt section ......... ctx.systemPrompt.section (order 190)        │
 │  ├── promoted-memories section .... ctx.systemPrompt.section (order 50, cached) │
@@ -22,6 +22,7 @@ layer works, how to run it, and how to verify it. For install steps see
 │  ├── schedule bridge .............. due tasks → schedule_create reminders       │
 │  ├── compaction capture ........... compaction/summary → memory                 │
 │  ├── response capture ............. turn buffer → aux extractor → memory        │
+│  ├── task supervisor .............. session events/tools → claim/close tasks    │
 │  ├── approval gate ................ tools/pre-execute → ask (ask-policy only)   │
 │  └── timers ....................... cordis interval: decay sweep, sync cycle    │
 │                          │                                                      │
@@ -39,7 +40,7 @@ layer works, how to run it, and how to verify it. For install steps see
 
 | YAPA need | DSH seam | Notes |
 |---|---|---|
-| Tools | `ctx.tools.register(defineTool)` | Structured outputs validated against `output.schema`; `render()` projects to model-facing markdown (parity with the MCP server's text); `presentCall`/`presentResult` give GUI cards; `timeoutMs`, `isConcurrencySafe` opt into scheduling. 35 tools register by default; the 18-tool ML-ops subsystem (curation/buckets/system-prompt/training/eval/adapter) is gated behind `trainingPipeline` (default off) — flipping the gate restarts the plugin, which re-registers the catalog. The five maintenance tools (`yapa_capture_status`, `yapa_memory_expire`, `yapa_memory_harvest_summaries`, `yapa_memory_sweep_findings`, `yapa_janitor_status`) close the gap with the Claude Code CLI. |
+| Tools | `ctx.tools.register(defineTool)` | Structured outputs validated against `output.schema`; `render()` projects to model-facing markdown (parity with the MCP server's text); `presentCall`/`presentResult` give GUI cards; `timeoutMs`, `isConcurrencySafe` opt into scheduling. 36 tools register by default; the 18-tool ML-ops subsystem (curation/buckets/system-prompt/training/eval/adapter) is gated behind `trainingPipeline` (default off) — flipping the gate restarts the plugin, which re-registers the catalog. The five maintenance tools (`yapa_capture_status`, `yapa_memory_expire`, `yapa_memory_harvest_summaries`, `yapa_memory_sweep_findings`, `yapa_janitor_status`) close the gap with the Claude Code CLI. |
 | Standing behavioral rules | `ctx.systemPrompt.section({name: 'yapa:rules', order: 190, text})` | Replaces the CLAUDE.md/AGENTS.md install block. Includes the boundary rules vs `todo_write` / `create_goal` / `schedule_create`. |
 | Promoted memories in the system prompt | second section, `yapa:promoted`, order 50 | Sections render synchronously, so content comes from a cache refreshed on activation, every 5 min, and after bucket tool calls (`tools/result` observer). |
 | Per-prompt recall + task surfacing | `agent/pre-step` waterfall | Runs after the inbox claim with the turn's actual messages. Splice position: immediately after the last claimed message (same pattern as `dsh-agent-instructions`). Injected as a durable `source: {kind: 'yapa', form: 'recall'}` message; DSH 0.3 removed the shared `plugin` kind, so `injector.ts` augments `MessageSourceMap` with `yapa`. Fail-open: store errors degrade to no context. **Not** `system-prompt/assemble` — the loop assembles before appending `user/message`, so the current prompt is invisible there (found in acceptance testing). |
@@ -49,10 +50,38 @@ layer works, how to run it, and how to verify it. For install steps see
 | Auxiliary LLM (curation, synthesis, judge) | `ctx.llm.stream()` | `setHostLLMCaller` in core funnels every aux call through one override; the plugin routes to `auxProvider`/`auxModel` or the harness default model. No separate API keys. |
 | Aux-LLM default route | `ctx.settings.describe()` | DSH 0.3 has no settings namespace lookup; the `agent-default-model` entry's live value supplies the route when `auxProvider`/`auxModel` are unset. Read-only: the plugin never writes profile state. |
 | Durable reminders | `schedule_create` tool dispatch | `tools/result` observer on `yapa_task_create`/`yapa_task_update` bridges due dates. Best-effort: absent schedule plugin or non-root agent → silent skip. |
+| Task-backlog reconciliation | `session/event` (first direct human message) + schedule service | `reconcile-schedule.ts` ensures one weekly schedule per project collection (`YAPA task reconciliation: <collection>`) that opens a new session in that workspace; the prompt sends the session through the `yapa-reconcile` skill. Core `task_next` offers the bounded `cleanup:reconcile` item and task review metadata (`reviewed_at`, `verified_commit`). Skips global scope, workspace-less sessions, and collections with no open tasks; `taskReconcileSchedule` turns it off. |
 | Knowledge surviving context compaction | `session/event` → `compaction/summary` | The harness's own distilled summary is stored as an episodic memory (salience 1.5, tagged `compaction`). |
 | Capturing findings from agent responses | `session/event` → `user/message` / `assistant/message` / `turn/end` | Per-session turn buffer judged once per turn by the aux-LLM **extractor** (`curation/extractor.ts`, versioned prompt). Heuristic prefilter (min chars, skip blocked turns) gates the LLM call. Candidates then go through **retrieve-then-decide**: near neighbors are presented to the conservative **resolver** (`curation/resolver.ts`) which picks skip / add / supersede — a changed fact *replaces* the stale memory (old one archived with `superseded_by`, recoverable) instead of being lost to dedup; a mid-turn agent-side `yapa_memory_store` still dedupes to skip. Auto-captured memories are clamped (salience ≤ `captureMaxSalience`, default 2.0), tagged `auto-capture`, and carry provenance metadata (`session_id`, `turn`, prompt versions). The next injection surfaces a one-line capture notice. Fully async and fail-open — extraction never blocks the agent loop. |
+| Task supervision | `session/event` (todo, tool, prompt) + `tools/result` (task tools, goals) | `task-supervisor.ts` adopts or creates the session's umbrella task, claims it on real work, and feeds todo/tool/owned-task context to the turn extractor. The extractor returns work items; core `tasks/supervise.ts` claims in-progress work, closes certain completions, records completed work as closed ledger tasks, leaves doubtful work open, and mutates only session-owned tasks. Session end releases claims on unfinished work. `taskSupervisor` turns it off. |
 | Contradiction hygiene over time | `ctx.interval` (daily) + `yapa_janitor_now` tool | The **janitor** (`curation/janitor.ts`) scans for near-duplicate pairs already in the store (agent-side stores bypass the capture gate) and runs the same conservative resolver: same-fact duplicates archived (`duplicate_of`), stale memories superseded by merged updates, distinct facts kept. Bounded per run (`janitorMaxPairs`, default 20), fail-open per pair. Same reversible archive contract as memory compaction (`archived: true`, filtered from recall/list by default). |
 | Destructive-op safety | `tools/pre-execute` → `{kind: 'ask'}` | Gated list; only fires when the session's effective approval policy is `ask`. The policy comes from `ctx.approval.overrideOf(session)` (DSH 0.3), falling back to `DSH_PERMISSION_MODE`, which is how the base profile seeds `danger-full-access = never`. Headless without an answerer fails closed. |
+| Session panel status + tasks | Host: `connection.fetch.register` (`GET /api/yapa.status`). Client: a static `conversation.session.panel.section` (id `yapa`, order 150). | The snapshot reads the same health files as the Claude Code status line, plus the session's scope, tasks and their local claim metadata. Only this Session's claimed tasks are listed; claims held by other sessions/teammates are omitted. Open tasks are behind a browser-persisted toggle and capped at 12 rows with full counts. Availability flags render an unavailable collection/task read or unreadable capture record instead of empty/ok. The section is not a `sessionPanelActivities` entry: the Session island is only for ongoing work, never status. The client bundle imports no Harness Client package and uses theme tokens. |
+
+### Session panel section
+
+The Host half registers `GET /api/yapa.status?session=<SessionId>` on
+Connection's authenticated exact Fetch route when the connection service is
+present. It returns a small sanitized snapshot: version and release hint, sync
+health, capture health, the session's detected collection, and the collection's
+claimed/open tasks. Claim details come from the local task store: each task's
+`claim` metadata (synced with the task) carries holder/session/expiry, with
+this Session's local held marker as a fallback for a task that predates it. A
+task is listed as claimed only when that local claim identifies the current
+Session; claims held by another Session are hidden. No remote or MCP read is
+needed for the panel. Claimed tasks are returned in full;
+open tasks are capped at 12 rows with the full count reported. The snapshot
+also marks a collection that could not be resolved, tasks that could not be read, and a
+capture record that could not be read, and the client shows those as
+unavailable/unknown rather than as an empty collection or a healthy capture.
+
+The Client half (`src/client/index.ts`, built to `dist/client.js` in the module
+loader's factory format) registers one static section plus its `yapa` locale
+dictionaries. It polls the route every 30 seconds and on focus/visibility while
+the section is mounted, aborts stale requests, and cleans up listeners and the
+timer. It installs no global DOM, writes no DOM outside its component, imports
+only the baseline `react` module, and styles with `--dsw-alias-*` tokens. The
+open-tasks toggle is stored in `localStorage` under `dsh.yapa.openTasks`.
 
 ## Storage layer
 

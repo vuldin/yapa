@@ -1,0 +1,105 @@
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setConfig, resetConfig, createConfig } from '../config.js';
+import { setStore, resetStore, createLocalStore } from '../store/index.js';
+import { createTask, createTaskWithMetadata } from './create.js';
+import { getTask } from './update.js';
+import { listTasks } from './list.js';
+import { duplicateTaskInNeighbors, matchOpenTask } from './duplicates.js';
+
+let dir: string;
+const C = 'private-dedupe';
+
+beforeAll(async () => {
+  dir = await mkdtemp(join(tmpdir(), 'yapa-dedupe-test-'));
+  setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'false', YAPA_COMPACTION_THRESHOLD: '100000' }));
+  setStore(createLocalStore(dir));
+});
+
+afterAll(async () => {
+  await rm(dir, { recursive: true, force: true });
+  resetStore();
+  resetConfig();
+});
+
+describe('shared task creation dedupe', () => {
+  it('returns the existing open task instead of creating a near-copy', async () => {
+    const first = await createTaskWithMetadata('Repair the podcast feed timeout', {}, C);
+    const second = await createTaskWithMetadata('  repair the podcast feed timeout!  ', {}, C);
+    expect(first.created).toBe(true);
+    expect(second.created).toBe(false);
+    expect(second.id).toBe(first.id);
+    expect(second.existing).toMatchObject({ id: first.id, title: first.metadata.title, match: 'title' });
+    expect(second.metadata.id).toBe(first.id);
+    expect((await listTasks({ collection: C })).filter(t => t.title === first.metadata.title)).toHaveLength(1);
+    expect(await getTask(second.id)).toBeTruthy();
+  });
+
+  it('allows a genuinely separate task only when asked', async () => {
+    const title = 'Review the backup policy';
+    const first = await createTask(title, {}, C);
+    const second = await createTaskWithMetadata(title, {}, C, { allowDuplicate: true });
+    expect(second.created).toBe(true);
+    expect(second.id).not.toBe(first);
+    expect((await listTasks({ collection: C })).filter(t => t.title === title)).toHaveLength(2);
+  });
+
+  it('does not let a closed task block new work, and does not match across collections', async () => {
+    const done = await createTaskWithMetadata('Publish the weekly report', { status: 'complete' }, C);
+    const fresh = await createTaskWithMetadata('Publish the weekly report', {}, C);
+    expect(fresh.created).toBe(true);
+    expect(fresh.id).not.toBe(done.id);
+    const other = await createTaskWithMetadata('Publish the weekly report', {}, 'private-dedupe-other');
+    expect(other.created).toBe(true);
+    expect(other.id).not.toBe(fresh.id);
+    expect(other.id).not.toBe(done.id);
+  });
+
+  it('uses the configured similarity threshold and ignores closed neighbors', () => {
+    const neighbors = [
+      { id: 'closed', content: 'Fix the importer', metadata: { status: 'complete' }, distance: 0.01 },
+      { id: 'near', content: 'Fix the importer now', metadata: { status: 'pending' }, distance: 0.12 },
+      { id: 'far', content: 'Unrelated work', metadata: { status: 'pending' }, distance: 0.9 },
+    ];
+    expect(duplicateTaskInNeighbors(neighbors, 'Fix the importer', { distance: 0.2 })?.id).toBe('near');
+    expect(duplicateTaskInNeighbors(neighbors, 'Fix the importer', { distance: 0.05 })).toBeUndefined();
+    expect(duplicateTaskInNeighbors(neighbors, 'Fix the importer', { distance: 0.9 })?.id).toBe('near');
+    expect(duplicateTaskInNeighbors(neighbors, 'Fix the importer', { distance: 0.1 })).toBeUndefined();
+    expect(duplicateTaskInNeighbors([{ ...neighbors[1], metadata: { status: 'complete' } }], 'Fix the importer', { distance: 0.2 })).toBeUndefined();
+    expect(duplicateTaskInNeighbors([{ ...neighbors[1], metadata: { status: 'pending', archived: true } }], 'Fix the importer', { distance: 0.2 })).toBeUndefined();
+    // Near-identical embeddings do not merge numbered tasks or titles with no shared wording.
+    expect(duplicateTaskInNeighbors([{ id: 'zero', content: 'dep 0', metadata: { status: 'pending' }, distance: 0 }], 'dep 1', { distance: 0.2 })).toBeUndefined();
+    expect(duplicateTaskInNeighbors([{ id: 'unrelated', content: 'weekly report', metadata: { status: 'pending' }, distance: 0 }], 'shared task', { distance: 0.2 })).toBeUndefined();
+    // One shared word is not enough: most of the wording must agree.
+    expect(duplicateTaskInNeighbors([{ id: 'timeout', content: 'timeout the deploy pipeline', metadata: { status: 'pending' }, distance: 0.01 }], 'repair the podcast feed timeout', { distance: 0.2 })).toBeUndefined();
+  });
+
+  it('does not dedupe explicit exactCollection writes', async () => {
+    const first = await createTaskWithMetadata('Exact target task', {}, C);
+    const second = await createTaskWithMetadata('Exact target task', {}, C, { exactCollection: true });
+    expect(second.created).toBe(true);
+    expect(second.id).not.toBe(first.id);
+  });
+
+  it('serializes concurrent creation so two sessions cannot both create the same work', async () => {
+    const results = await Promise.all([
+      createTaskWithMetadata('Investigate the nightly sync failure', {}, C),
+      createTaskWithMetadata('Investigate the nightly sync failure', {}, C),
+    ]);
+    expect(results.filter(r => r.created).length).toBe(1);
+    expect(results[0].id).toBe(results[1].id);
+    expect((await listTasks({ collection: C })).filter(t => t.title === 'Investigate the nightly sync failure')).toHaveLength(1);
+  });
+
+  it('matches a user prompt to the single open task it is continuing', async () => {
+    const P = 'private-prompt-match';
+    const target = await createTask('Restart DSH and verify the task supervisor live', {}, P);
+    await createTask('Plan lunch for Friday with the team', {}, P);
+    const hit = await matchOpenTask(P, 'just restarted dsh');
+    expect(hit?.id).toBe(target);
+    expect(await matchOpenTask(P, 'just restarted dsh', { maxDistance: 0.3 })).toBeUndefined();
+    expect(await matchOpenTask(P, 'completely unrelated question about gardening')).toBeUndefined();
+  });
+});

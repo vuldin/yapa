@@ -45,6 +45,8 @@ yapa@v1.7.0 (v1.8.0 available) <-> acme ● synced 2m ago | project-acme
 - **Recovery:** after `gcloud auth login`, the next request mints a new token; no restart. The segment turns green at the next sync cycle or prompt.
 - While sync is down, the hooks also tell Claude, so it doesn't claim your writes reached teammates.
 
+**In DeepSeek Harness** there is no Claude Code style status line. The bundle's client half shows the same signals in the **YAPA** section of the Session panel: version, sync state and time, remote name, the session's collection, capture health and a release hint. The section also lists the tasks claimed by this session and, behind a toggle, up to 12 unclaimed open tasks; claims held by other sessions are not listed. It reads the same local files; the `yapa statusline` commands and the `statusline` / `status_label` options stay Claude Code surfaces. Under DSH the remote name is the row's `remoteName` option.
+
 ## How it works
 
 When sync is enabled, YAPA runs a background push/pull cycle every 5 minutes (configurable via `YAPA_SYNC_INTERVAL_MS`), and two faster paths keep teammates current within seconds:

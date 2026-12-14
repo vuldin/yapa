@@ -35,7 +35,7 @@ describe('withSyncOnWrite', () => {
   });
 
   it('covers every tool that mutates syncable state', () => {
-    for (const name of ['memory_store', 'memory_update', 'memory_forget', 'task_create', 'task_update', 'task_complete', 'task_delete', 'task_remove_dependency', 'collection_merge', 'journal_consolidate', 'compaction_apply']) {
+    for (const name of ['memory_store', 'memory_update', 'memory_forget', 'task_create', 'task_update', 'task_complete', 'task_close', 'task_delete', 'task_remove_dependency', 'collection_merge', 'journal_consolidate', 'compaction_apply']) {
       expect(SYNC_ON_WRITE_TOOLS.has(name)).toBe(true);
     }
   });
@@ -147,6 +147,20 @@ describe('registered tools over the local store', () => {
     await call('task_update', { id, title: 'new title' });
     expect((await getTask(id))?.title).toBe('new title');
     await expect(call('task_update', { id, title: '  ' })).rejects.toThrow();
+  });
+
+  it('auto-creates a project scope for the session folder when no rule covers it', async () => {
+    const workspace = join(dir, 'workspaces', 'yapa');
+    const saved = process.env.CLAUDE_PROJECT_DIR;
+    process.env.CLAUDE_PROJECT_DIR = workspace;
+    try {
+      const stored = await call('memory_store', { content: 'the yapa workspace auto-scopes' });
+      expect(stored.content[0].text).toMatch(/^Stored memory/);
+      expect((await listCollections()).map(c => c.name)).toContain('project-yapa');
+    } finally {
+      if (saved === undefined) delete process.env.CLAUDE_PROJECT_DIR;
+      else process.env.CLAUDE_PROJECT_DIR = saved;
+    }
   });
 
   it('task_remove_dependency removes an edge added by task_add_dependency', async () => {
@@ -293,7 +307,7 @@ describe('registered tools over the local store', () => {
       await call('memory_recall', { query: 'lw port', collection: 'project-lw-a' }); // reads change nothing
       expect(last()).toBe('project-lw-b');
       await call('task_create', { title: 'lw default' });
-      expect(last()).toBe('global');
+      expect(last()).toBe('project-acme');
       await call('task_delete', { id });
       expect(last()).toBe('project-lw-b');
     } finally {
@@ -309,9 +323,45 @@ describe('registered tools over the local store', () => {
     await expect(call('collection_delete', { name: 'project-acme' })).rejects.toThrow(/could not be pushed/);
     await createNewCollection('customer-into');
     const merged = await call('collection_merge', { from: 'project-acme', into: 'customer-into', dry_run: true });
-    expect(merged.content[0].text).toMatch(/^Dry run: would move 3 document/);
+    expect(merged.content[0].text).toMatch(/^Dry run: would move 4 document/);
     const r = await call('collection_delete', { name: 'project-acme', scope: 'everyone', confirm: 'project-acme' });
-    expect(r.content[0].text).toMatch(/^Deleted "project-acme" \(3 documents\) here and, for everyone, your 3 documents/);
+    expect(r.content[0].text).toMatch(/^Deleted "project-acme" \(4 documents\) here and, for everyone, your 4 documents/);
     expect((await listCollections()).map(c => c.name)).not.toContain('project-acme');
+  });
+
+  it('task_close closes a duplicate without deleting it, and labels closed tasks', async () => {
+    const C = 'private-mcp-closed';
+    const idOf = (r: any) => r.content[0].text.match(/(tester-\d+)/)[1];
+    const canonicalId = idOf(await call('task_create', { title: 'evaluate ad skipping', collection: C }));
+    const dupId = idOf(await call('task_create', { title: 'test ad skipping on one feed', collection: C }));
+    const closed = await call('task_close', { id: dupId, resolution: 'duplicate', duplicate_of: canonicalId, reason: 'same work' });
+    expect(closed.content[0].text).toBe(`Closed task ${dupId} as a duplicate of ${canonicalId}: same work`);
+    expect((await getTask(dupId))?.metadata).toMatchObject({ status: 'complete', resolution: 'duplicate', duplicate_of: canonicalId });
+
+    expect((await call('task_list', { collection: C })).content[0].text).not.toContain(dupId);
+    const all = (await call('task_list', { collection: C, include_complete: true })).content[0].text;
+    expect(all).toContain('[closed (duplicate)]');
+    const detail = (await call('task_list', { id: dupId })).content[0].text;
+    expect(detail).toContain('Status: closed (duplicate)');
+    expect(detail).toContain(`Duplicate of: ${canonicalId}`);
+    expect(detail).toContain('Close reason: same work');
+
+    const missing = await call('task_close', { id: dupId, resolution: 'cancelled' });
+    expect(missing.isError).toBe(true);
+    expect(missing.content[0].text).toMatch(/needs a reason/);
+  });
+
+  it('task_create returns an existing open task and honors allow_duplicate', async () => {
+    const C = 'private-mcp-dedupe';
+    const first = await call('task_create', { title: 'Repair the podcast feed timeout', collection: C });
+    const firstId = first.content[0].text.match(/(tester-\d+)/)[1];
+    const duplicate = await call('task_create', { title: 'repair the podcast feed timeout!', collection: C });
+    expect(duplicate.content[0].text).toMatch(new RegExp(`^Task ${firstId} already exists: "Repair the podcast feed timeout" \\(title match\\)`));
+    expect(duplicate.content[0].text).toContain('allow_duplicate: true');
+    expect((await call('task_list', { collection: C })).content[0].text.match(/tester-\d+/g)).toHaveLength(1);
+
+    const separate = await call('task_create', { title: 'Repair the podcast feed timeout', collection: C, allow_duplicate: true });
+    expect(separate.content[0].text).toMatch(/^Created task tester-\d+/);
+    expect((await call('task_list', { collection: C })).content[0].text.match(/tester-\d+/g)).toHaveLength(2);
   });
 });

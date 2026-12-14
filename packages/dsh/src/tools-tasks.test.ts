@@ -39,8 +39,11 @@ describe('DSH recurring tasks', () => {
     expect(update.series_notes).toBeDefined();
     expect(update.reclaim).toBeDefined();
     expect(update.claim_scope).toBeDefined();
+    expect(update.reviewed).toBeDefined();
+    expect(update.verified_commit).toBeDefined();
     expect(tools.get('yapa_task_list').parameters.properties.include_upcoming).toBeDefined();
     expect(tools.get('yapa_task_next').parameters.properties.include_cleanup).toBeDefined();
+    expect(tools.get('yapa_task_next').parameters.properties.cleanup_key).toBeDefined();
     expect(tools.get('yapa_task_next').parameters.properties.limit).toBeDefined();
   });
 
@@ -140,5 +143,74 @@ describe('DSH task claims and collection output', () => {
     for (const c of list.value.collections) {
       expect(Object.keys(c).sort()).toEqual(['documentCount', 'name']);
     }
+  });
+});
+
+describe('DSH closed outcomes', () => {
+  const C = 'private-closed-dsh';
+
+  it('closes a duplicate through yapa_task_close and shows it as closed in lists and detail', async () => {
+    const canonical = await run('yapa_task_create', { title: 'evaluate ad skipping', collection: C });
+    const dup = await run('yapa_task_create', { title: 'test ad skipping on one feed', collection: C });
+    expect(tools.get('yapa_task_close').parameters.properties.resolution.enum).toEqual(['cancelled', 'duplicate', 'superseded']);
+
+    const closed = await run('yapa_task_close', { id: dup.value.id, resolution: 'duplicate', duplicate_of: canonical.value.id, reason: 'same work' });
+    expect(closed.text).toBe(`Closed task ${dup.value.id} as a duplicate of ${canonical.value.id}: same work`);
+    expect(closed.value.resolution).toBe('duplicate');
+    expect((await getTask(dup.value.id))?.metadata).toMatchObject({ status: 'complete', resolution: 'duplicate', duplicate_of: canonical.value.id, closed_by_actor: 'agent' });
+
+    const open = await run('yapa_task_list', { collection: C });
+    expect(open.value.tasks.map((t: any) => t.id)).not.toContain(dup.value.id);
+    const all = await run('yapa_task_list', { collection: C, include_complete: true });
+    expect(all.text).toContain(`[closed (duplicate)]`);
+    const detail = await run('yapa_task_list', { id: dup.value.id });
+    expect(detail.text).toContain('Status: closed (duplicate)');
+    expect(detail.text).toContain(`Duplicate of: ${canonical.value.id}`);
+    expect(detail.text).toContain('Close reason: same work');
+
+    await expect(run('yapa_task_close', { id: dup.value.id, resolution: 'cancelled' })).rejects.toThrow(/needs a reason/);
+    await run('yapa_task_update', { id: dup.value.id, status: 'pending' });
+    expect((await getTask(dup.value.id))?.metadata).toMatchObject({ status: 'pending' });
+    expect((await getTask(dup.value.id))?.metadata.resolution ?? undefined).toBeUndefined();
+  });
+
+  it('closes as superseded or cancelled with the required link or reason', async () => {
+    const old = await run('yapa_task_create', { title: 'old approach', collection: C });
+    const replacement = await run('yapa_task_create', { title: 'new approach', collection: C });
+    const sup = await run('yapa_task_close', { id: old.value.id, resolution: 'superseded', superseded_by: replacement.value.id });
+    expect(sup.text).toBe(`Closed task ${old.value.id} as superseded by ${replacement.value.id}`);
+    const cancel = await run('yapa_task_create', { title: 'abandoned idea', collection: C });
+    const can = await run('yapa_task_close', { id: cancel.value.id, resolution: 'cancelled', reason: 'no longer needed' });
+    expect(can.text).toBe(`Closed task ${cancel.value.id} as cancelled: no longer needed`);
+    expect((await getTask(cancel.value.id))?.metadata).toMatchObject({ status: 'complete', resolution: 'cancelled', close_reason: 'no longer needed' });
+  });
+});
+
+describe('DSH task reconciliation metadata', () => {
+  it('records a review without changing or claiming the task', async () => {
+    const t = await run('yapa_task_create', { title: 'verify this task against the repo', collection: 'private-review-dsh' });
+    await run('yapa_task_update', { id: t.value.id, reviewed: true, verified_commit: 'abc123' });
+    const task = await getTask(t.value.id);
+    expect(task?.metadata).toMatchObject({ status: 'pending', verified_commit: 'abc123' });
+    expect(task?.metadata.reviewed_at).toEqual(expect.any(Number));
+  });
+});
+
+describe('DSH task creation dedupe', () => {
+  const C = 'private-dedupe-dsh';
+
+  it('returns an existing open task instead of making a near-copy, unless allow_duplicate is set', async () => {
+    const first = await run('yapa_task_create', { title: 'Repair the podcast feed timeout', collection: C });
+    expect(first.value.created).toBe(true);
+    const duplicate = await run('yapa_task_create', { title: 'repair the podcast feed timeout!', collection: C });
+    expect(duplicate.value).toMatchObject({ id: first.value.id, created: false, existing: { id: first.value.id, title: 'Repair the podcast feed timeout', match: 'title' } });
+    expect(duplicate.text).toContain(`Task ${first.value.id} already exists`);
+    expect(duplicate.text).toContain('allow_duplicate: true');
+    expect((await run('yapa_task_list', { collection: C })).value.tasks).toHaveLength(1);
+
+    const separate = await run('yapa_task_create', { title: 'Repair the podcast feed timeout', collection: C, allow_duplicate: true });
+    expect(separate.value.created).toBe(true);
+    expect(separate.value.id).not.toBe(first.value.id);
+    expect((await run('yapa_task_list', { collection: C })).value.tasks).toHaveLength(2);
   });
 });

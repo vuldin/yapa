@@ -22,6 +22,7 @@ import { describeWaits, openWaits } from './close.js';
 import { taskNeedsPeople } from './waiting.js';
 import { isUpcoming } from './recurrence.js';
 import { metadataList } from '../metadata-adapter.js';
+import { isTaskClosed } from './status.js';
 
 const PRIORITY_RANK: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
 
@@ -37,6 +38,8 @@ export interface NextOptions extends ClaimOptions {
   autoOnly?: boolean;
   /** Offer cleanup items even when tasks are ready (default: only when none is, or the findings backlog is over FINDINGS_CLEANUP_THRESHOLD). */
   includeCleanup?: boolean;
+  /** Only offer/claim this cleanup item (for example cleanup:reconcile); ready tasks are not offered. */
+  cleanupKey?: string;
 }
 
 /**
@@ -54,6 +57,8 @@ export interface CleanupItem {
   count: number;
   /** Set when another session holds this item. */
   held_by?: string;
+  /** Candidate task ids for a cleanup item that names a batch (cleanup:reconcile). */
+  task_ids?: string[];
 }
 
 export interface ReadyTask {
@@ -97,7 +102,7 @@ export async function nextTasks(opts: NextOptions): Promise<NextResult> {
   const docs = (await getDocumentsByFilter(opts.collection, { type: 'task' }, 5000).catch(() => [])).filter(d => d.metadata.archived !== true);
   const nowS = Math.floor(Date.now() / 1000);
   // A recurring occurrence that hasn't opened yet isn't offered, and isn't counted as open work.
-  const open = docs.filter(d => d.metadata.status !== 'complete' && !isUpcoming(d.metadata, nowS));
+  const open = docs.filter(d => !isTaskClosed(d.metadata) && !isUpcoming(d.metadata, nowS));
   const byId = new Map(docs.map(d => [d.id, d]));
   const claims = await claimsFor(opts.collection);
   const live: Lease[] = claims ? [...claims.values()] : [];
@@ -205,26 +210,29 @@ export async function nextTasks(opts: NextOptions): Promise<NextResult> {
     || b.unblocks - a.unblocks
     || created(a.id) - created(b.id));
 
-  const result: NextResult = { ready, skipped, claimsKnown: claims !== undefined, cleanup: [] };
-  if (!ready.length || opts.includeCleanup) result.cleanup = await cleanupItems(opts.collection, open, claims, undefined, opts.session);
+  const result: NextResult = { ready: opts.cleanupKey ? [] : ready, skipped, claimsKnown: claims !== undefined, cleanup: [] };
+  if (opts.cleanupKey) result.cleanup = await cleanupItems(opts.collection, open, claims, [opts.cleanupKey], opts.session);
+  else if (!ready.length || opts.includeCleanup) result.cleanup = await cleanupItems(opts.collection, open, claims, undefined, opts.session);
   else result.cleanup = (await cleanupItems(opts.collection, open, claims, ['cleanup:findings'], opts.session))
     .filter(c => c.count >= getConfig().FINDINGS_CLEANUP_THRESHOLD);
   if (!opts.claim) return result;
 
-  const { collection: _c, tags: _t, excludeTags: _x, claim: _k, autoOnly: _a, includeCleanup: _i, ...claimOpts } = opts;
-  for (const r of ready) {
-    try {
-      const u = await updateTask(r.id, { status: 'in_progress' }, claimOpts);
-      result.claimed = u.claim ?? { kind: 'local', id: u.id };
-      return result;
-    } catch (e) {
-      if (e instanceof TaskClaimedError) {
-        // Lost a race for this one: note it and try the next.
-        result.claimed = e.result;
-        skipped.push({ id: r.id, reason: `claim refused: ${e.message}` });
-        continue;
+  const { collection: _c, tags: _t, excludeTags: _x, claim: _k, autoOnly: _a, includeCleanup: _i, cleanupKey: _ck, ...claimOpts } = opts;
+  if (!opts.cleanupKey) {
+    for (const r of ready) {
+      try {
+        const u = await updateTask(r.id, { status: 'in_progress' }, claimOpts);
+        result.claimed = u.claim ?? { kind: 'local', id: u.id };
+        return result;
+      } catch (e) {
+        if (e instanceof TaskClaimedError) {
+          // Lost a race for this one: note it and try the next.
+          result.claimed = e.result;
+          skipped.push({ id: r.id, reason: `claim refused: ${e.message}` });
+          continue;
+        }
+        throw e;
       }
-      throw e;
     }
   }
   // Nothing to start: take the first cleanup item nobody holds.
@@ -258,6 +266,23 @@ async function cleanupItems(
   }
   const size = want('cleanup:compaction') ? await collectionSize(collection).catch(() => 0) : 0;
   if (want('cleanup:compaction') && size >= getConfig().COMPACTION_THRESHOLD) items.push({ key: 'cleanup:compaction', title: `Compact the collection (${size} memories): compaction_suggest, then compaction_apply`, count: size });
+  if (want('cleanup:reconcile')) {
+    const now = Math.floor(Date.now() / 1000);
+    const cutoff = now - getConfig().TASK_RECONCILE_AGE_DAYS * 86400;
+    const stale = open
+      .filter(d => d.metadata.status !== 'in_progress' && !claims?.has(d.id)
+        && (!Number.isFinite(Number(d.metadata.reviewed_at)) || Number(d.metadata.reviewed_at ?? 0) <= 0 || Number(d.metadata.reviewed_at) < cutoff))
+      .sort((a, b) => Number(a.metadata.reviewed_at ?? 0) - Number(b.metadata.reviewed_at ?? 0)
+        || Number(a.metadata.updated_at ?? 0) - Number(b.metadata.updated_at ?? 0));
+    if (stale.length) {
+      items.push({
+        key: 'cleanup:reconcile',
+        count: stale.length,
+        title: `Reconcile ${stale.length} open task(s) with actual state: verify done, duplicate or stale, then mark each reviewed`,
+        task_ids: stale.slice(0, getConfig().TASK_RECONCILE_BATCH).map(d => d.id),
+      });
+    }
+  }
   for (const it of items) {
     const l = claims?.get(it.key);
     if (l) it.held_by = describeHolder(l, undefined, session);

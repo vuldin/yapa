@@ -35,9 +35,13 @@ export * from './sync/repush-hold.js';
 
 // Tasks.
 export * from './tasks/create.js';
+export * from './tasks/status.js';
+export * from './tasks/duplicates.js';
+export * from './tasks/supervise.js';
 export * from './tasks/list.js';
 export * from './tasks/update.js';
 export * from './tasks/claim.js';
+export * from './tasks/claim-meta.js';
 export * from './tasks/next.js';
 export * from './tasks/search.js';
 export * from './tasks/delete.js';
@@ -47,6 +51,7 @@ export * from './tasks/recurrence.js';
 
 // Collections.
 export * from './collections/manage.js';
+export * from './collections/move.js';
 
 // Curation (LLM classifier) + response extractor (turn → memory candidates)
 // + conflict resolver (candidate/pair → skip/add/supersede) + janitor sweep.

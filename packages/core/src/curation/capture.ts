@@ -20,10 +20,15 @@ import { storeMemory } from '../memory/store.js';
 import { followThrough } from './follow-through.js';
 import { recordCapture, type CaptureEvent } from './health.js';
 import { CollectionLeftError, resolveWriteCollection } from '../sync/sentinel.js';
-import { extractMemories, extractTurn, EXTRACTOR_PROMPT_VERSION, type ExtractedMemory, type ExtractedTask } from './extractor.js';
+import {
+  extractMemories, extractTurn, EXTRACTOR_PROMPT_VERSION,
+  type ExtractedMemory, type ExtractedTask, type ExtractedWork, type ExtractedPrimary, type ExtractorWorkContext,
+} from './extractor.js';
 import { resolveConflict } from './resolver.js';
 import { candidateStoreOptions, decideCandidate } from './candidates.js';
 import { createTask } from '../tasks/create.js';
+import { duplicateTaskInNeighbors, normalizeTaskTitle } from '../tasks/duplicates.js';
+import { applyWorkItems, type WorkApplyResult } from '../tasks/supervise.js';
 
 /** Bound the extractor input so a monster turn can't blow up aux cost. */
 export const MAX_EXTRACT_CHARS = 12_000;
@@ -34,6 +39,8 @@ export interface CaptureTurnInput {
   turn: number;
   userText: string;
   assistantText: string;
+  /** Session context the host collected for work-item extraction. */
+  workContext?: ExtractorWorkContext;
 }
 
 export interface CaptureTurnOptions {
@@ -49,6 +56,10 @@ export interface CaptureTurnOptions {
   maxTasks?: number;
   /** Cosine distance under which an existing open task counts as the same work. */
   taskDedupeDistance?: number;
+  /** Apply extracted work items to the task ledger (claim/close/record). Off: results are returned but not applied. */
+  trackWork?: boolean;
+  /** Max work items to keep (default 6). */
+  maxWork?: number;
 }
 
 /** Collaborators, injectable so hosts can test their plumbing in isolation. */
@@ -59,6 +70,8 @@ export interface CaptureDeps {
   /** v4 extraction: memories and tasks in one aux call. Optional for older hosts/tests. */
   extractTurn?: typeof extractTurn;
   createTask?: typeof createTask;
+  /** Applies extracted work items to tasks (tasks/supervise.ts). */
+  applyWork?: typeof applyWorkItems;
   queryDocuments: typeof queryDocuments;
   resolveConflict: typeof resolveConflict;
   storeMemory: typeof storeMemory;
@@ -81,6 +94,8 @@ export interface CaptureTurnResult {
   written?: Array<{ collection: string; id: string }>;
   /** Tasks created from the turn's actionable items. */
   tasks?: Array<{ id: string; title: string }>;
+  /** Task-ledger effects of the turn's work items. */
+  work?: WorkApplyResult;
 }
 
 const defaultDeps: CaptureDeps = {
@@ -88,6 +103,7 @@ const defaultDeps: CaptureDeps = {
   extractMemories,
   extractTurn,
   createTask,
+  applyWork: applyWorkItems,
   queryDocuments,
   resolveConflict,
   storeMemory,
@@ -95,8 +111,6 @@ const defaultDeps: CaptureDeps = {
   record: e => recordCapture(e),
   writable: resolveWriteCollection,
 };
-
-const normalizeTitle = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 
 /**
  * Create tasks from the extractor's concrete follow-ups. Dedupe is the real
@@ -118,13 +132,11 @@ async function createCapturedTasks(
   const seen = new Set<string>();
   let overflow = 0;
   for (const task of tasks) {
-    const norm = normalizeTitle(task.title);
+    const norm = normalizeTaskTitle(task.title);
     if (!norm || seen.has(norm)) continue;
     seen.add(norm);
     const near = await d.queryDocuments(collection, task.title, 6, { type: 'task' }).catch(() => []);
-    const duplicate = near.some(n => (n.metadata.status ?? 'pending') !== 'complete'
-      && (n.distance < opts.dedupeDistance || normalizeTitle(n.content) === norm));
-    if (duplicate) continue;
+    if (duplicateTaskInNeighbors(near, task.title, { distance: opts.dedupeDistance })) continue;
     if (created.length >= max) {
       overflow++;
       continue;
@@ -140,6 +152,8 @@ async function createCapturedTasks(
         ...(task.priority ? { priority: task.priority } : {}),
         tags,
         notes,
+        created_by_session: opts.sessionId,
+        created_by_actor: 'capture',
       }, collection);
       created.push({ id, title: task.title });
       written.push({ collection, id });
@@ -226,17 +240,22 @@ async function runCapture(
     collection,
     userText: input.userText.slice(0, MAX_EXTRACT_CHARS),
     assistantText: input.assistantText.slice(0, MAX_EXTRACT_CHARS),
+    ...(input.workContext ? { workContext: input.workContext } : {}),
   };
   let candidates: ExtractedMemory[] = [];
   let taskCandidates: ExtractedTask[] = [];
-  if (options.tasksEnabled && d.extractTurn) {
-    const extracted = await d.extractTurn(extractInput, { maxMemories: options.maxMemories, maxTasks: 10 });
+  let workCandidates: ExtractedWork[] = [];
+  let primaryVerdict: ExtractedPrimary | undefined;
+  if ((options.tasksEnabled || options.trackWork) && d.extractTurn) {
+    const extracted = await d.extractTurn(extractInput, { maxMemories: options.maxMemories, maxTasks: 10, maxWork: options.maxWork ?? 6 });
     candidates = extracted.memories;
-    taskCandidates = extracted.tasks;
+    taskCandidates = options.tasksEnabled ? extracted.tasks : [];
+    workCandidates = options.trackWork ? extracted.work ?? [] : [];
+    primaryVerdict = options.trackWork ? extracted.primary : undefined;
   } else {
     candidates = await d.extractMemories(extractInput, { maxMemories: options.maxMemories });
   }
-  if (!candidates.length && !taskCandidates.length) {
+  if (!candidates.length && !taskCandidates.length && !workCandidates.length && !(primaryVerdict?.done && primaryVerdict.certain)) {
     if (settledNotice) d.log(`${settledNotice} [session ${sessionId}, turn ${turn}]`);
     return { stored: 0, skipped: 0, superseded: 0, ...(settled.length ? { settled, notice: settledNotice, written: settledWritten } : {}) };
   }
@@ -272,6 +291,16 @@ async function runCapture(
     if (opts.supersedes) superseded++;
   }
 
+  const workResult = (workCandidates.length || (primaryVerdict?.done && primaryVerdict.certain)) && d.applyWork
+    ? await d.applyWork(collection, sessionId, workCandidates, {
+      turn,
+      allowTaskIds: input.workContext?.tasks?.map(t => t.id),
+      primaryTaskId: input.workContext?.tasks?.find(t => t.primary)?.id,
+      primary: primaryVerdict,
+    })
+    : undefined;
+  if (workResult) written.push(...workResult.written);
+
   const taskResult = taskCandidates.length
     ? await createCapturedTasks(collection, taskCandidates, {
       sessionId,
@@ -294,13 +323,22 @@ async function runCapture(
     ? `Created ${taskResult.created.length} ${taskResult.created.length === 1 ? 'task' : 'tasks'} from last turn`
       + (taskResult.overflow ? ` (${taskResult.overflow} more in the capture backlog)` : '')
     : undefined;
-  notice = [memoryNotice, taskNotice].filter(Boolean).join('. ') || undefined;
+  const workBits = workResult
+    ? [
+      workResult.created.length ? `${workResult.created.length} created` : '',
+      workResult.closed.length ? `${workResult.closed.length} closed` : '',
+      workResult.claimed.length ? `${workResult.claimed.length} claimed` : '',
+    ].filter(Boolean)
+    : [];
+  const workNotice = workBits.length ? `Supervisor tracked work: ${workBits.join(', ')} task(s)` : undefined;
+  notice = [memoryNotice, taskNotice, workNotice].filter(Boolean).join('. ') || undefined;
   if (notice) d.log(`${notice} [session ${sessionId}, turn ${turn}]`);
   if (settledNotice) notice = notice ? `${settledNotice}. ${notice}` : settledNotice;
   return {
     stored, skipped, superseded,
     ...(settled.length ? { settled } : {}),
     ...(taskResult.created.length ? { tasks: taskResult.created } : {}),
+    ...(workResult ? { work: workResult } : {}),
     notice,
     ...(written.length ? { written } : {}),
   };

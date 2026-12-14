@@ -11,9 +11,11 @@ import { readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { getConfig } from '../config.js';
 import { lockFileFor, sweepLockDebris, withFileLockSync, writeJsonAtomic } from '../fs-lock.js';
+import { getDocumentsByIds, patchDocument } from '../store/index.js';
 import { getSyncBackend, isCycleFatal, isSyncConfigured, type Coordination, type Lease } from './backend.js';
 import { createLocalCoordination, LEASE_TTL_MIN as LEASE_TTL_FLOOR } from './local-coordination.js';
 import { isSyncableCollection } from './syncable.js';
+import { claimMetadataFromLease, claimMetadataOf } from '../tasks/claim-meta.js';
 
 const SESSION_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
@@ -149,6 +151,35 @@ function noteRenewed(session: string, renewed: Lease[], now: number, answered: (
   }, []);
 }
 
+/** Keep the local task document's claim detail in step with a renewed lease. */
+async function refreshTaskClaim(lease: Lease): Promise<void> {
+  try {
+    const [doc] = await getDocumentsByIds(lease.collection, [lease.key]);
+    if (!doc || doc.metadata?.type !== 'task' || doc.metadata?.status !== 'in_progress') return;
+    const current = claimMetadataOf(doc.metadata);
+    if (current && (current.user !== lease.holder.user || current.session !== lease.holder.session)) return;
+    await patchDocument(lease.collection, lease.key, {
+      claim: claimMetadataFromLease(lease),
+      is_synced: false,
+    });
+  } catch {
+    // Claim detail is display state; the heartbeat itself succeeded.
+  }
+}
+
+/** Drop a claim the session no longer holds from the local task document. */
+async function clearTaskClaim(collection: string, key: string, session: string): Promise<void> {
+  try {
+    const [doc] = await getDocumentsByIds(collection, [key]);
+    if (!doc || doc.metadata?.type !== 'task') return;
+    const current = claimMetadataOf(doc.metadata);
+    if (!current || current.session !== session) return;
+    await patchDocument(collection, key, { claim: null });
+  } catch {
+    // best effort: the next pull can restore the document state
+  }
+}
+
 /** Sessions on this machine that hold leases (for status and tests). */
 export function sessionsHoldingLeases(): string[] {
   try {
@@ -236,9 +267,12 @@ export async function heartbeatIfDue(sessions: Array<string | undefined>, now = 
     }
     if (!localOk && !serviceOk) continue;
     const answered = (c: string) => (coordinatedLocally(c) ? localOk : serviceOk);
-    for (const l of noteRenewed(session, renewed, now, answered, localOk && serviceOk)) {
+    const lost = noteRenewed(session, renewed, now, answered, localOk && serviceOk);
+    for (const l of lost) {
       addClaimNotice(`Your claim on ${l.key} (${l.collection}) is no longer held: another session took it over or released it. Check \`task_list\` (id ${l.key}) or \`lease list\` before continuing that work.`, now);
     }
+    for (const lease of renewed) await refreshTaskClaim(lease);
+    for (const l of lost) await clearTaskClaim(l.collection, l.key, session);
     n += renewed.length;
   }
   return n;
@@ -261,7 +295,7 @@ export async function serviceCoordination(): Promise<Coordination> {
   }
   const backend = await getSyncBackend();
   if (!backend?.coordination) {
-    throw new CoordinationUnavailableError('unsupported', 'leases and counters need the YAPA sync service; a direct Postgres sync target has none');
+    throw new CoordinationUnavailableError('unsupported', 'leases and counters need a sync backend with coordination');
   }
   return wrap(backend.coordination);
 }

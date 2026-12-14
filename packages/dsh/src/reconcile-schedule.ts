@@ -1,0 +1,132 @@
+/**
+ * Schedule an unattended task-backlog reconciliation session for each project
+ * workspace. The weekly prompt asks a fresh session to claim the
+ * `cleanup:reconcile` item and verify a batch of open tasks against the
+ * repository and tests. The schedule service is optional; without it the
+ * cleanup item is still offered by `task_next` and the `yapa-reconcile` skill
+ * can be run manually.
+ *
+ * @module yapa/reconcile-schedule
+ */
+import type { Context } from '@deepseek-ai/cordis';
+import { detectCollection, listTasks } from '@yapa/core';
+import type { ResolvedConfig } from './config.js';
+
+interface ScheduleEntryLike {
+  title?: string;
+  status?: string;
+}
+
+interface SchedulePage {
+  items: ScheduleEntryLike[];
+  total?: number;
+}
+
+interface ScheduleServiceLike {
+  list(request?: { active?: boolean; limit?: number; offset?: number }): Promise<SchedulePage>;
+  create(request: {
+    title: string;
+    prompt: string;
+    timing: { kind: 'weekly'; weekly: { time: string; time_zone: string; weekdays: number[] } };
+    target: { kind: 'new'; create: { cwd: string } };
+  }, actorSessionId?: string): Promise<unknown>;
+}
+
+const log = (msg: string) => process.stderr.write(`[yapa] ${msg}\n`);
+const SCHEDULE_TITLE_PREFIX = 'YAPA task reconciliation: ';
+const PAGE = 100;
+const MAX_PAGES = 20;
+
+function scheduleService(ctx: Context): ScheduleServiceLike | undefined {
+  try {
+    const service = (ctx as any).get?.('schedule') ?? (ctx as any).schedule;
+    return service && typeof service.create === 'function' && typeof service.list === 'function'
+      ? service as ScheduleServiceLike
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function reconcileScheduleTitle(collection: string): string {
+  return `${SCHEDULE_TITLE_PREFIX}${collection}`;
+}
+
+export function reconcileSchedulePrompt(collection: string, cwd: string): string {
+  return `Automated YAPA task-backlog reconciliation for collection "${collection}" in "${cwd}". This is an unattended maintenance run. Load the yapa-reconcile skill and follow it: claim the cleanup:reconcile item with yapa_task_next({ collection: "${collection}", cleanup_key: "cleanup:reconcile", claim: true }), audit the batch of tasks it names against the repository and tests, close only with concrete evidence, and mark every audited task reviewed. Never delete a task. If no cleanup item is available, stop. Do not ask the user to confirm routine reviews; record a decision only when a person genuinely must decide.`;
+}
+
+/** Create the weekly reconciliation schedule once per collection. */
+export async function ensureTaskReconcileSchedule(
+  service: ScheduleServiceLike,
+  options: { collection: string; cwd: string; sessionId: string; timeZone?: string },
+): Promise<'created' | 'exists' | 'skipped'> {
+  if (!options.collection || options.collection === 'global' || !options.cwd) return 'skipped';
+  const title = reconcileScheduleTitle(options.collection);
+  try {
+    for (let page = 0, offset = 0; page < MAX_PAGES; page++, offset += PAGE) {
+      const r = await service.list({ active: true, limit: PAGE, offset });
+      if (r.items.some(s => s.title === title)) return 'exists';
+      if (!r.items.length || offset + r.items.length >= (r.total ?? offset + r.items.length)) break;
+    }
+    await service.create({
+      title,
+      prompt: reconcileSchedulePrompt(options.collection, options.cwd),
+      timing: {
+        kind: 'weekly',
+        weekly: {
+          time: '09:00:00',
+          time_zone: options.timeZone || 'UTC',
+          weekdays: [1],
+        },
+      },
+      target: { kind: 'new', create: { cwd: options.cwd } },
+    }, options.sessionId);
+    return 'created';
+  } catch (e) {
+    log(`task reconciliation schedule not created for ${options.collection}: ${e}`);
+    return 'skipped';
+  }
+}
+
+/**
+ * Register the per-collection schedule. A direct human message in a project
+ * workspace is enough to ensure it; once it exists, later sessions reuse it.
+ */
+export function registerTaskReconcileSchedule(ctx: Context, getResolved: () => ResolvedConfig): void {
+  const attempted = new Set<string>();
+  ctx.on('session/event', (session, event) => {
+    void (async () => {
+      try {
+        if (!getResolved().taskReconcileSchedule) return;
+        const e = event as { type?: string; data?: Record<string, any> };
+        if (e.type !== 'user/message' || e.data?.source?.kind !== 'user') return;
+        const cwd = session.header?.cwd;
+        if (!cwd) return;
+        const { collection } = await detectCollection(cwd);
+        if (!collection || collection === 'global') return;
+        if (attempted.has(collection)) return;
+        attempted.add(collection);
+        try {
+          const service = scheduleService(ctx);
+          if (!service) { attempted.delete(collection); return; }
+          const open = await listTasks({ collection, includeComplete: false, includeUpcoming: true }).catch(() => []);
+          if (!open.length) { attempted.delete(collection); return; }
+          const created = await ensureTaskReconcileSchedule(service, {
+            collection,
+            cwd,
+            sessionId: session.id,
+            timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+          });
+          if (created === 'created') log(`Task reconciliation scheduled weekly for ${collection}`);
+          if (created === 'skipped') attempted.delete(collection);
+        } catch (e) {
+          attempted.delete(collection);
+          log(`task reconciliation schedule setup failed for ${collection}: ${e}`);
+        }
+      } catch (e) {
+        log(`task reconciliation schedule listener failed (non-fatal): ${e}`);
+      }
+    })();
+  });
+}

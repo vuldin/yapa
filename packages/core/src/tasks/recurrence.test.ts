@@ -376,7 +376,7 @@ describe('recurring tasks over the store', () => {
     });
 
     it('refuses recurrence fields on a plain task, bad values, and clearing a recurring task\'s due date', async () => {
-      const plain = await createTask('a one-off', {}, C);
+      const plain = await createTask('a plain one-off', {}, C);
       await expect(updateTask(plain, { lead_days: 3 })).rejects.toThrow(/not recurring/);
       await expect(updateTask(plain, { series_notes: 'x' })).rejects.toThrow(/not recurring/);
       const rec = await createTask('a chore', { recurrence_pattern: 'weekly', due_date: at(2030, 1, 1) }, C);

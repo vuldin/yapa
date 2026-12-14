@@ -22,8 +22,11 @@ import {
   startSync,
   isSyncConfigured,
   stopSync,
+  startUpdateChecks,
+  stopUpdateChecks,
 } from '@yapa/core';
 import type { ResolvedConfig } from './config.js';
+import { VERSION } from './version.js';
 
 const DECAY_CHECK_INTERVAL_MS = 60 * 60 * 1000; // hourly due-check
 const JANITOR_CHECK_INTERVAL_MS = 60 * 60 * 1000; // hourly due-check; one run a day across processes
@@ -175,6 +178,12 @@ export function registerLifecycle(ctx: Context, getResolved: () => ResolvedConfi
       }
     };
   });
+
+  // The daily release check behind the Session panel's "(vX available)" hint.
+  ctx.effect(() => {
+    startUpdateChecks(VERSION);
+    return () => stopUpdateChecks();
+  }, 'yapa: update check timer');
 
   return {
     syncChanged: () => applySyncState(getResolved().core),

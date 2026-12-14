@@ -105,6 +105,7 @@ with any plugin config.
         # syncMcpUrl: https://…            # or a remote serving the Sync API over MCP
         # syncMcpTokenCmd: '…'             # command printing its bearer token
         # syncMcpTool: remote__yapa_sync   # only if the tool name is ambiguous
+        # remoteName: acme                 # the remote's name in the Session panel
 ```
 
 Folder rules (project roots, customers, folder → collection mappings) are not
@@ -128,7 +129,7 @@ contradiction sweep; manual trigger: `yapa_janitor_now`, status:
 curation/buckets/system-prompt/training/eval/adapter — default off; flipping it
 restarts the plugin and re-registers the catalog), `promotedSection`
 (system-prompt-bucket memories render as a live prompt section),
-`standupSkill` (registers the `yapa-standup` and `yapa-work` skills),
+`standupSkill` (registers the `yapa-standup`, `yapa-work` and `yapa-reconcile` skills),
 `auxProvider` / `auxModel` (route for curation/synthesis/judge/extractor LLM
 calls; defaults to the harness's configured default model), and
 `auxReasoningEffort` (default `off`: aux calls produce JSON and should not
@@ -160,6 +161,10 @@ In any session:
   the topic: the recalled memory appears in the injected context.
 - `yapa_task_create` with a due date → it also becomes a `schedule_create`
   reminder (`scheduleBridge`).
+- Open the **Session panel** (its toggle is the first Session header utility).
+  The **YAPA** section shows the version, sync/remote/capture health, the
+  session's collection, this session's claimed tasks, and an **Open tasks**
+  toggle for the collection's unclaimed open tasks.
 - Destructive calls (`yapa_collection_delete`, `yapa_memory_forget`,
   `yapa_task_delete`, training/promotion tools, `yapa_storage_import`) trigger
   the harness approval prompt in ask-policy sessions (`approvalGate`, default

@@ -17,8 +17,9 @@ a documentation preference.
 | Capture after each turn | `Stop` hook → extractor | `session/event` → `turn/end` → extractor | Parity |
 | Compaction capture + harvest | `PostCompact` hook | `session/event` → `compaction/summary` | Parity |
 | Session end | `SessionEnd` hook → journal | `session/disposed` → journal | Parity |
-| Skills | `/yapa:standup`, `/yapa:work`, `/yapa:statusline` | `yapa-standup`, `yapa-work` | Status line N/A on DSH |
-| Status line | `yapa statusline …` | none | Not applicable: DSH has no status-line surface. Version/sync health via `yapa_status`; capture health via `yapa_capture_status`. |
+| Skills | `/yapa:standup`, `/yapa:work`, `/yapa:statusline` | `yapa-standup`, `yapa-work` | No statusline skill: the Session panel section is automatic |
+| Status / health | `yapa statusline …` | YAPA section in the DSH Session panel (Host `/api/yapa.status` + Client section) | Information parity, different surface: version, sync, remote, scope, capture, release hint |
+| Session tasks | not in Claude Code UI | this session's claimed tasks, open tasks behind a toggle, in the same Session panel section | Other sessions' claims are not listed; open tasks are unclaimed open work, up to 12 rows |
 | Sync | background cycle + prompt-hook pull | background cycle; `yapa_sync` | Parity except the per-prompt pull (DSH pulls in its 5-minute cycle) |
 | `yapa scope` | CLI + MCP scope tool | `yapa_scope` | Parity |
 | `yapa task …` | CLI | `yapa_task_*` tools | Parity (CLI's JSON/exit-code contract is for scripts) |
@@ -30,6 +31,8 @@ a documentation preference.
 | Automatic findings sweep | MCP background timer | `ctx.interval` (lifecycle) | Parity: conservative, daily, one run per machine |
 | Automatic compaction | MCP background timer | `ctx.interval` (lifecycle) | Parity: daily, one group, recoverable |
 | Tasks from capture | extractor + `capture` | extractor + `capture` | Parity: same policy, dedupe and cap |
+| Task supervisor (auto create/claim/close) | not yet | DSH plugin (`taskSupervisor`, default on) | DSH-first: the work-item extraction and application live in core; Claude Code hooks do not pass tool/todo context or apply work items yet |
+| Task-backlog reconciliation | `cleanup:reconcile` cleanup item; no scheduled audit | `cleanup:reconcile` + `cleanup_key`, `reviewed`/`verified_commit`, `yapa-reconcile` skill, weekly per-workspace schedule (`taskReconcileSchedule`) | DSH-first: review metadata and cleanup item are core; Claude Code has the item but no scheduled audit/skill yet |
 | `yapa sync repush` | CLI | `yapa_sync` action `repush` | Parity (new in this change) |
 | `yapa waiting` | CLI + `waiting` tool | `yapa_waiting` | Parity |
 | `yapa coord …` (bare leases/counters) | CLI | none | Deliberate gap: task claims cover the agent-facing need; bare leases are for scripts. Tracked below. |
@@ -121,9 +124,13 @@ a documentation preference.
   credentials service would be stronger.
 - **`yapa coord …`** (bare leases/counters for resources that aren't tasks) is
   intentionally not exposed. Revisit if agent workflows need non-task leases.
-- **No status line.** DSH has no equivalent surface; `yapa_status` and
-  `yapa_capture_status` cover the information. If DSH later grows a status-line
-  slot, expose the same `renderSegment` core uses.
+- **No Claude Code status line.** DSH has no terminal-style status line. Instead
+  the bundle's client half registers a YAPA section in the Session panel
+  (`conversation.session.panel.section`, not the live-work
+  `sessionPanelActivities` island). It shows the same version, remote, sync,
+  collection and capture health, plus the session's claimed tasks and a toggled
+  open-task list. `yapa_status` and `yapa_capture_status` remain the detailed
+  tool surfaces.
 - **A linked local bundle does not hot-reload after its `dist` changes.**
   `install_bundle` applied the first time (`application: applied`), but after
   rebuilding the linked checkout, `set_plugin` on `include:yapa` returned
@@ -179,7 +186,8 @@ a documentation preference.
   before each prompt; DSH pulls in its background cycle, so a teammate's
   just-written memory can be up to one cycle late. This is a DSH design point,
   not a regression.
-- **No status line or hook CLI.** Those are Claude Code surfaces.
+- **No Claude Code status line or hook CLI.** Those are Claude Code surfaces.
+  DSH shows sync/capture health in the Session panel's YAPA section instead.
 - **Aux-LLM routing is the harness's.** Claude Code falls back to
   `claude -p --model haiku`; DSH routes through `ctx.llm` (or the configured
   default model). This is the intended platform difference.

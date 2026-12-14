@@ -1,0 +1,150 @@
+/**
+ * Apply the turn extractor's work items to the task ledger.
+ *
+ * The supervisor only acts on tasks this session owns (their
+ * `created_by_session` is the session id): it claims in-progress work, closes
+ * work only when the extractor called it certain, and records completed work
+ * that had no task as a closed ledger entry. Doubtful work stays open. It
+ * never deletes, and an unowned task that already covers the same work is
+ * left alone rather than mutated.
+ */
+import type { ExtractedPrimary, ExtractedWork } from '../curation/extractor.js';
+import { createTaskWithMetadata } from './create.js';
+import { TaskClaimedError } from './claim.js';
+import { closeTask, getTask, updateTask, type TaskResult } from './update.js';
+import { isTaskClosed } from './status.js';
+
+const log = (msg: string) => process.stderr.write(`[yapa] ${msg}\n`);
+
+export interface WorkApplyOptions {
+  /** Turn number for the provenance note. */
+  turn?: number;
+  /** Existing tasks the host presented to the extractor (the matched/primary task included). */
+  allowTaskIds?: string[];
+  /** The session's umbrella task, and the extractor's verdict on whether this turn finished it. */
+  primaryTaskId?: string;
+  primary?: ExtractedPrimary;
+}
+
+export interface WorkApplyResult {
+  created: string[];
+  closed: string[];
+  claimed: string[];
+  skipped: number;
+  /** Documents written, for the caller's immediate sync push. */
+  written: Array<{ collection: string; id: string }>;
+}
+
+const ownedBy = (task: TaskResult, sessionId: string) => task.metadata.created_by_session === sessionId;
+
+function workNotes(item: ExtractedWork, sessionId: string, turn?: number): string {
+  return [
+    item.notes?.trim(),
+    item.evidence?.trim() ? `Evidence: ${item.evidence.trim()}` : undefined,
+    `Tracked by the task supervisor from session ${sessionId}${turn ? `, turn ${turn}` : ''}.`,
+    item.state === 'done' && !item.certain ? 'Completion was not certain; left open for verification.' : undefined,
+  ].filter(Boolean).join('\n\n');
+}
+
+function workTags(item: ExtractedWork): string[] {
+  return [...new Set(['supervisor', 'auto', ...(item.state === 'done' && item.certain ? ['ledger'] : []), ...item.tags])];
+}
+
+/**
+ * Apply `work` for a session. Every mutation is gated by ownership or by
+ * creation from this call; a task that belongs to someone else is counted as
+ * skipped and never modified.
+ */
+export async function applyWorkItems(
+  collection: string,
+  sessionId: string,
+  work: readonly ExtractedWork[],
+  opts: WorkApplyOptions = {},
+): Promise<WorkApplyResult> {
+  const out: WorkApplyResult = { created: [], closed: [], claimed: [], skipped: 0, written: [] };
+  const ctx = { session: sessionId, actor: 'supervisor' as const };
+  const allowed = new Set(opts.allowTaskIds ?? []);
+  const mayMutate = (task: TaskResult) => ownedBy(task, sessionId) || allowed.has(task.id);
+
+  const applyToTask = async (task: TaskResult, item: ExtractedWork): Promise<void> => {
+    if (isTaskClosed(task.metadata)) return;
+    if (item.state === 'done' && item.certain) {
+      const reason = item.evidence?.trim() || item.notes?.trim() || 'Completed work confirmed by the session supervisor.';
+      await closeTask(task.id, { resolution: 'done', reason }, ctx);
+      out.closed.push(task.id);
+      out.written.push({ collection, id: task.id });
+      return;
+    }
+    if (item.state === 'in_progress' && task.metadata.status === 'pending') {
+      try {
+        await updateTask(task.id, { status: 'in_progress' }, ctx);
+        out.claimed.push(task.id);
+        out.written.push({ collection, id: task.id });
+      } catch (e) {
+        if (!(e instanceof TaskClaimedError)) throw e;
+        log(`Task supervisor could not claim ${task.id}: ${e.message}`);
+      }
+    }
+  };
+
+  for (const item of work) {
+    const title = item.title.trim();
+    if (!title) {
+      out.skipped++;
+      continue;
+    }
+    try {
+      if (item.task_id) {
+        const task = await getTask(item.task_id);
+        if (!task || task.collection !== collection || !mayMutate(task)) {
+          out.skipped++;
+          continue;
+        }
+        await applyToTask(task, item);
+        continue;
+      }
+      const made = await createTaskWithMetadata(title, {
+        ...(item.priority ? { priority: item.priority } : {}),
+        tags: workTags(item),
+        notes: workNotes(item, sessionId, opts.turn),
+        created_by_session: sessionId,
+        created_by_actor: 'supervisor',
+      }, collection);
+      if (made.created) {
+        out.created.push(made.id);
+        out.written.push({ collection, id: made.id });
+      }
+      const task = await getTask(made.id);
+      if (!task) {
+        out.skipped++;
+        continue;
+      }
+      // Dedupe can return an existing open task. Never mutate one this
+      // session does not own; the call only created/skipped, it did not
+      // preserve someone else's work.
+      if (!made.created && !mayMutate(task)) {
+        out.skipped++;
+        continue;
+      }
+      await applyToTask(task, item);
+    } catch (e) {
+      out.skipped++;
+      log(`Task supervisor work item "${title}" failed: ${e}`);
+    }
+  }
+  if (opts.primary?.done && opts.primary.certain && opts.primaryTaskId) {
+    try {
+      const task = await getTask(opts.primaryTaskId);
+      if (task && task.collection === collection && mayMutate(task) && !isTaskClosed(task.metadata) && !out.closed.includes(task.id)) {
+        const reason = opts.primary.evidence?.trim() || 'The session supervisor marked the primary task complete.';
+        await closeTask(task.id, { resolution: 'done', reason }, ctx);
+        out.closed.push(task.id);
+        out.written.push({ collection, id: task.id });
+      }
+    } catch (e) {
+      out.skipped++;
+      log(`Task supervisor could not close the primary task ${opts.primaryTaskId}: ${e}`);
+    }
+  }
+  return out;
+}

@@ -11,7 +11,7 @@ YAPA gives your AI agent memory and tasks that last across sessions. It remember
 YAPA has two frontends over the same core:
 
 - **Claude Code plugin** — the MCP server, the always-on hooks, the status line and skills in one install. The same server also runs under other MCP hosts (Cursor, OpenCode, `claude mcp add`).
-- **DeepSeek Harness (DSH) bundle** — a native cordis plugin: the tools with a `yapa_` prefix (including capture status, age expiry, summary-harvest review, findings sweep, janitor status and sync repush; all but bare leases/counters and the CLI-only hook/status-line commands), context injected at the turn seam, capture of every turn, automatic findings sweep and compaction, and task creation from captured follow-ups, plus the daily contradiction janitor (which the Claude Code plugin runs too). No hooks and no MCP subprocess.
+- **DeepSeek Harness (DSH) bundle** — a native cordis plugin: the tools with a `yapa_` prefix (including capture status, age expiry, summary-harvest review, findings sweep, janitor status and sync repush; all but bare leases/counters and the CLI-only hook/status-line commands), context injected at the turn seam, capture of every turn, automatic findings sweep and compaction, and task creation from captured follow-ups, plus the daily contradiction janitor (which the Claude Code plugin runs too). Its client half adds a **YAPA** section to the DSH Session panel with version/sync/remote/collection/capture health and the session's claimed and open tasks. No hooks and no MCP subprocess.
 
 ## Install
 
@@ -55,11 +55,11 @@ node dist/yapa.mjs hooks install      # Claude Code only: the always-on hooks, i
 
 - Set `YAPA_STORAGE=local` as shown: outside the plugin, the default storage is a ChromaDB server at `localhost:8000`.
 - The hooks read the same `-e` settings from the `yapa` entry in `~/.claude.json`, so they always agree with the server. YAPA's standing rules come with the server, as its MCP instructions, so every host that loads them gets them. `hooks install` replaces YAPA hooks from an older install instead of adding a second set, and `hooks uninstall` removes only YAPA's.
-- **Cursor and OpenCode:** register the same command, `node <clone>/plugin/dist/yapa-mcp.mjs`, as a local (stdio) MCP server in their config, with `YAPA_STORAGE=local` and `YAPA_USERNAME` in its environment. These hosts have no hooks, so the per-prompt recall, the capture after each turn and the session-start context don't run there. The agent works from the standing rules (the server's instructions, where the host loads them) and the tools. YAPA takes the session's folder from the server's working directory, so if the host starts the server somewhere else, every folder is `global` and new shared collections are refused.
+- **Cursor and OpenCode:** register the same command, `node <clone>/plugin/dist/yapa-mcp.mjs`, as a local (stdio) MCP server in their config, with `YAPA_STORAGE=local` and `YAPA_USERNAME` in its environment. These hosts have no hooks, so the per-prompt recall, the capture after each turn and the session-start context don't run there. The agent works from the standing rules (the server's instructions, where the host loads them) and the tools. YAPA takes the session's folder from the server's working directory; if the host starts the server somewhere else, scope and new-shared-collection checks use that folder instead of your project.
 
 ## Getting started
 
-1. **Tell YAPA where your projects are.** A project root is a folder whose subfolders are projects. Ask the agent ("make `~/work` a YAPA project root"), or run `yapa scope add-root ~/work`. Until you add one, every folder uses `global`.
+1. **Claude Code and DSH scope themselves.** A Claude Code session uses its project folder (`CLAUDE_PROJECT_DIR`) and a DSH session its workspace, creating `project-{folder}` automatically when no rule covers it. For other hosts, or to group many folders under one root, add a project root: ask the agent ("make `~/work` a YAPA project root"), or run `yapa scope add-root ~/work`.
 2. **Work as usual.** A session in `~/work/api` reads and writes `project-api`. The scope line at the top of the injected context names the collection.
 3. **Keep a folder private** if it needs to be: `yapa scope map ~/work/acme-notes private-acme`.
 4. **Connect a team remote** (optional): see [Sync](#sync).
@@ -68,13 +68,14 @@ node dist/yapa.mjs hooks install      # Claude Code only: the always-on hooks, i
 
 ### Collections and folder rules
 
-A session's folder decides its collection, from three rules in one file on this machine, `~/.local/share/yapa/scope.json`:
+A session's folder decides its collection, from these rules in one file on this machine, `~/.local/share/yapa/scope.json`:
 
 - **Project roots:** `~/work` makes `~/work/api` use `project-api` (or `customer-api`, when that collection exists or `api` is a listed customer). The root itself, and anything outside every root, uses `global`.
 - **Customers:** folder names under a root that are customers.
 - **Folder mappings:** a folder and everything below it uses one named collection, ahead of the roots. This is how a folder gets a `private-*` collection.
+- **Automatic workspace scopes:** Claude Code's project folder and DSH's workspace folder are mapped to `project-{folder name}` on first use when no rule above covers them. DSH's first-use workspace (`<Documents>/deepseek-harness/default-workspace`) maps to `global` instead. Explicit rules win; map a folder to `global` to opt out.
 
-The file is the only place these are set. The Claude Code hooks and tools, the CLI and DSH all read it, and a change applies on the next hook or tool call, with no restart. Edit it with `yapa scope`, or ask the agent, which uses its `scope` tool only when you ask:
+The file is the only place the rules are configured; YAPA also records automatic workspace mappings there. The Claude Code hooks and tools, the CLI and DSH all read it, and a change applies on the next hook or tool call, with no restart. Edit it with `yapa scope`, or ask the agent, which uses its `scope` tool only when you ask:
 
 ```
 yapa scope list                          # the rules, and what they mean for this folder
@@ -87,7 +88,7 @@ yapa scope records-elsewhere add private-acme  # its project keeps its own recor
 
 **Projects with their own records.** A project that keeps its findings, decisions and questions in its own files can mark its collection with `yapa scope records-elsewhere add`. There, only what the project publishes with `yapa memory put --ref` is typed. Capture, `learned` items and other writes are stored as plain notes, so "Waiting on you" shows the project's items, not copies of them. See [Projects with their own records](docs/collections.md#projects-with-their-own-records).
 
-**New shared collections only come from project roots.** An agent can name any collection on a write. One that would create a new shared collection is refused unless the session's folder is under a project root, or is mapped to exactly that collection, and the refusal suggests a `private-` name. Shared collections that already exist here can be written from anywhere. With no project roots and no folder mapped to a shared collection, nothing new is shared.
+**New shared collections only come from project scopes.** An agent can name any collection on a write. One that would create a new shared collection is refused unless the session's folder is under a project root, is mapped to that collection, or the collection is itself mapped to a project folder on this machine (automatic workspace mappings count); the refusal suggests a `private-` name. Shared collections that already exist here can be written from anywhere. A Claude Code or DSH session gets its workspace mapping automatically; with no roots and no mappings, nothing new is shared.
 
 More, including symlinks, mappings inside roots and merging a shared collection into a private one: [Collections and folder rules](docs/collections.md).
 
@@ -108,9 +109,12 @@ Each memory has a salience score that rises when it's used and decays with time,
 
 ### Tasks and what waits on people
 
-- **Claims:** setting a task to `in_progress` claims it. In a shared collection the claim is a lease on the sync service, so a teammate's session is refused with who holds it and since when. In a local-only collection, or with sync off, this machine coordinates, so your own sessions don't collide. A claim lapses two hours after its session goes quiet.
+- **Claims:** setting a task to `in_progress` claims it; claiming a task also claims its direct dependents (`blocks`), so the chain downstream shows as this session's. In a shared collection the claim is a lease on the sync service, or on the direct PostgreSQL backend's coordination tables, so a teammate's session is refused with who holds it and since when. In a local-only collection, or with sync off, this machine coordinates, so your own sessions don't collide. A claim lapses two hours after its session goes quiet.
 - **The ready queue:** `task_next` offers what to start next: tasks that are pending, unblocked and unclaimed, ranked by priority, due date and how much each unblocks. `/yapa:work` runs the loop: take the next task, do it, record what it produced, complete it, repeat.
-- **Closing work records it:** `task_complete` takes `learned` (typed memories linked to the task) and `follow_ups` (new tasks). A choice only a person can make is recorded with `decision_needed`, and the task waits on it.
+- **No silent duplicates:** creating a task returns an existing open task when its normalized title matches or the wording is near-identical; pass `allow_duplicate` for genuinely separate work. Closing (cancelled/duplicate/superseded) keeps history instead of deleting.
+- **Closing work records it:** `task_complete` takes `learned` (typed memories linked to the task) and `follow_ups` (new tasks). A choice only a person can make is recorded with `decision_needed`, and the task waits on it. Work that ends without being done is closed in place with `task_close` — cancelled, duplicate (linked to the task that stays) or superseded — so it stays in history instead of being deleted.
+- **The DSH session supervises its own tasks:** it matches the prompt to an existing open task or adopts/creates the session task, claims it when work starts, turns the turn's work items into claimed/closed/open tasks (completed work becomes ledger history, doubtful work stays open, unknown ownership is left alone), and releases unfinished claims at session end. See [Automatic task supervision](docs/tasks.md#automatic-task-supervision-dsh).
+- **Task-backlog reconciliation:** `task_next` offers a bounded `cleanup:reconcile` batch for open tasks not reviewed recently; the `yapa-reconcile` skill verifies them against the actual code, tests and git history, closes only with evidence, and marks each reviewed. DSH ensures a weekly unattended audit schedule per project workspace. See [Task-backlog reconciliation](docs/tasks.md#task-backlog-reconciliation).
 - **`waiting`** lists everything waiting on a person, and session start shows what waits on you.
 - **Recurring tasks** (daily, weekly, monthly, quarterly, yearly, or every N of those) come back in their calendar slot when completed, start from the series' notes, and stay out of task lists until a few days before they are due.
 
@@ -126,7 +130,7 @@ Shared collections can sync with a remote that implements [YAPA Sync API v1](doc
 
 Teammates' items are labeled `by <user>`. With the sync service, only the owner can delete a shared row, and deletes are restorable for 30 days.
 
-The status line under the prompt shows the version, the remote and sync health, for example `yapa@v1.16.0 <-> acme ● synced 2m ago | project-api`. When your sign-in lapses it says so, with the command to fix it.
+The status line under the prompt shows the version, the remote and sync health, for example `yapa@v1.16.0 <-> acme ● synced 2m ago | project-api`. When your sign-in lapses it says so, with the command to fix it. Under DeepSeek Harness the same health appears in the Session panel's YAPA section, which also lists the tasks this session has claimed and, behind a toggle, the collection's unclaimed open tasks.
 
 Before connecting, read [Connecting to a remote](docs/connecting-to-a-remote.md): the first sync pushes every shared collection on this machine. How sync works: [Sync](docs/sync.md).
 

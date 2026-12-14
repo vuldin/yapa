@@ -8,13 +8,16 @@ import { assertWritable } from '../sync/syncable.js';
 import type { TaskOptions } from './create.js';
 import { createTaskWithMetadata, freshTaskId, localFreeTaskId } from './create.js';
 import { resolveWriteCollection } from '../sync/sentinel.js';
+import { coordinatedLocally } from '../sync/coordination.js';
 import { claimTask, releaseTaskClaim, TaskClaimedError, type ClaimOptions, type ClaimResult, type ReleaseResult } from './claim.js';
+import { claimMetadataFromLease } from './claim-meta.js';
 import { pushDocsNow } from '../sync/push.js';
 import {
   isRecurring, leadDays, nextRecurrenceDue, occurrenceSlot, opensAt, RECURRENCE_KEYS, RecurrenceError, recurrenceChanges, recurrenceInterval,
   isRecurrencePattern, metaTime, opensAtOf, SERIES_PARAMS, seriesChanged, seriesZone, storedZone, todayDue, type RecurrencePattern, type RecurrenceUpdate,
 } from './recurrence.js';
 import { metadataList } from '../metadata-adapter.js';
+import { CLOSE_RESOLUTIONS, TASK_RESOLUTIONS, TaskResolutionError, isTaskClosed, taskResolution, type TaskResolution } from './status.js';
 
 export interface TaskResult {
   id: string;
@@ -58,12 +61,24 @@ export interface TaskUpdateResult {
   metadata?: Record<string, any>;
   /** The collection the task is in. */
   collection?: string;
+  /** Downstream tasks this claim also claimed (direct `blocks` edges). */
+  claimedDependents?: string[];
 }
 
+/** Who is acting, recorded on a closure for the audit trail. */
+export type TaskActor = 'agent' | 'supervisor' | 'user' | 'script';
+
 /** Caller context for an update: who is acting, and claim options for a move to in_progress. */
-export type TaskUpdateContext = ClaimOptions;
+export type TaskUpdateContext = ClaimOptions & {
+  actor?: TaskActor;
+  /** Claim the task's direct dependents too (default true). Internal callers disable it while cascading. */
+  claimDependents?: boolean;
+};
 
 const RELEASE_OUTCOME: Record<string, string> = { complete: 'done', blocked: 'blocked', pending: 'pending' };
+
+/** Closure metadata removed when a closed task is reopened. */
+const CLOSURE_FIELDS = ['resolution', 'closed_at', 'closed_by_session', 'closed_by_actor', 'close_reason', 'duplicate_of', 'superseded_by'];
 
 /**
  * Update task fields. Setting status `in_progress` on a task in a shared
@@ -73,6 +88,8 @@ const RELEASE_OUTCOME: Record<string, string> = { complete: 'done', blocked: 'bl
  */
 export type TaskUpdates = Omit<Partial<TaskOptions>, (typeof RECURRENCE_KEYS)[number]> & {
   title?: string; blockedReason?: string; waits_on?: string[]; memory_ids?: string[];
+  /** Why work closed; recorded by the supervisor or an explicit close. */
+  close_reason?: string;
   /** false stops the series (as recurrence_pattern "none"). */
   is_recurring?: boolean;
   recurrence_interval?: number;
@@ -125,7 +142,7 @@ export async function updateTask(
   }
 
   // Structural fields that should trigger re-sync (not salience/accessed_at)
-  const structuralKeys = ['status', 'priority', 'title', 'notes', 'tags', 'due_date', 'customer', 'project', 'depends_on', 'blocks', ...SERIES_PARAMS, 'completed_at', 'duration_minutes', 'claim_scope', 'blockedReason', 'waits_on', 'memory_ids'];
+  const structuralKeys = ['status', 'priority', 'title', 'notes', 'tags', 'due_date', 'reviewed_at', 'verified_commit', 'customer', 'project', 'depends_on', 'blocks', ...SERIES_PARAMS, 'completed_at', 'duration_minutes', 'claim_scope', 'blockedReason', 'waits_on', 'memory_ids', ...CLOSURE_FIELDS];
   const hasStructuralChange = getConfig().SYNC_ENABLED && Object.keys(updates).some(k => structuralKeys.includes(k));
 
   // The write itself, under the task's lock and over the task as it is now:
@@ -152,10 +169,24 @@ export async function updateTask(
     if (updates.status !== undefined && updates.status !== 'blocked' && updates.blockedReason === undefined && cur.metadata.blockedReason) {
       updatedMetadata.blockedReason = '';
     }
-    // Local-only marker: an offline claim to retry once sync is back.
-    if (result.claim?.kind === 'unshared') updatedMetadata.claim_unshared = result.claim.session;
-    // Cleared with '' rather than deleted: a store update merges metadata keys.
-    else if (updates.status !== undefined && updatedMetadata.claim_unshared) updatedMetadata.claim_unshared = '';
+    // Leaving the terminal status reopens the task: its closure no longer applies.
+    if (updates.status !== undefined && updates.status !== 'complete' && cur.metadata.status === 'complete') {
+      for (const k of CLOSURE_FIELDS) delete updatedMetadata[k];
+    }
+    // The task document carries the claim so the local store has the holder
+    // after a normal pull; `claim_unshared` remains the retry marker.
+    if (result.claim?.kind === 'granted') {
+      updatedMetadata.claim = claimMetadataFromLease(result.claim.lease);
+      updatedMetadata.claim_unshared = '';
+    } else if (result.claim?.kind === 'unshared') {
+      updatedMetadata.claim_unshared = result.claim.session;
+      delete updatedMetadata.claim;
+    } else if (updates.status !== undefined) {
+      // Any status change that did not grant a shared claim ends the carried
+      // claim detail, even when the change came from another session.
+      delete updatedMetadata.claim;
+      if (updatedMetadata.claim_unshared) updatedMetadata.claim_unshared = '';
+    }
 
     if (hooks.beforeWrite) {
       const extra = await hooks.beforeWrite({ current: cur.metadata, content: updates.title ?? cur.content, metadata: updatedMetadata });
@@ -190,7 +221,34 @@ export async function updateTask(
   if (outcome && prevStatus === 'in_progress') {
     result.release = await releaseTaskClaim(task.id, task.collection, outcome, ctx.session).catch(() => undefined);
   }
+  if (updates.status === 'in_progress' && result.claim && ctx.claimDependents !== false) {
+    const claimed = await claimDirectDependents(result.id, metadataList(result.metadata?.blocks), ctx);
+    if (claimed.length) result.claimedDependents = claimed;
+  }
   return result;
+}
+
+/**
+ * Claiming a task also claims the tasks that depend on it directly. The
+ * dependents remain blocked/ordered by the dependency graph, but their claims
+ * now show that this session owns the chain. A dependent that is closed,
+ * already in progress (by anyone), missing, or claimed elsewhere is left for
+ * its current owner; one refused edge does not undo the primary claim.
+ */
+async function claimDirectDependents(taskId: string, blocks: string[], ctx: TaskUpdateContext): Promise<string[]> {
+  const claimed: string[] = [];
+  for (const dependentId of blocks) {
+    if (!dependentId || dependentId === taskId) continue;
+    const dependent = await getTask(dependentId).catch(() => null);
+    if (!dependent || isTaskClosed(dependent.metadata) || dependent.metadata.status === 'in_progress') continue;
+    try {
+      await updateTask(dependent.id, { status: 'in_progress' }, { ...ctx, claimDependents: false });
+      claimed.push(dependent.id);
+    } catch {
+      // Best effort: the primary claim succeeded and remains valid.
+    }
+  }
+  return claimed;
 }
 
 export interface CompleteResult {
@@ -226,6 +284,10 @@ export async function completeTask(
   validateLearned(record.learned);
   const task = await getTask(id);
   if (!task) throw new Error(`Task ${id} not found`);
+  const closed = taskResolution(task.metadata);
+  if (closed && closed !== 'done') {
+    throw new TaskResolutionError(`${id} is closed as ${closed}; reopen it (status pending) before completing it`);
+  }
   // The series lives where the task is. A collection removed from this machine refuses the completion before anything is written.
   const collection = task.collection;
   await resolveWriteCollection(collection);
@@ -234,17 +296,27 @@ export async function completeTask(
 
   // The next occurrence's id, allocated before the lock (allocation may ask the sync service), and only if one may be needed.
   const willRecur = rest.recurrence_pattern !== undefined ? rest.recurrence_pattern !== 'none' : isRecurring(task.metadata);
-  const nextId = task.metadata.status !== 'complete' && willRecur && !(await successorOf(collection, task.id)) ? await freshTaskId() : undefined;
+  const nextId = task.metadata.status !== 'complete' && willRecur && !(await successorOf(collection, task.id))
+    ? await freshTaskId(coordinatedLocally(collection))
+    : undefined;
 
   let closing = false;
   let successor: Successor | undefined;
+  const closedAt = Math.floor(Date.now() / 1000);
   const u = await updateTask(id, { ...given, status: 'complete' }, ctx, {
     beforeWrite: async ({ current, content, metadata }) => {
       // Already complete: only the fields passed (nothing at all without any), and no next occurrence.
       if (current.status === 'complete') return Object.keys(given).length ? {} : null;
       closing = true;
       // completed_at is set once: a reopened task completed again keeps its first close time.
-      const close = { salience: (current.salience ?? 2.0) * 0.5, completed_at: current.completed_at ?? Math.floor(Date.now() / 1000) };
+      const close = {
+        salience: (current.salience ?? 2.0) * 0.5,
+        completed_at: current.completed_at ?? closedAt,
+        resolution: 'done',
+        closed_at: closedAt,
+        ...(ctx.session ? { closed_by_session: ctx.session } : {}),
+        ...(ctx.actor ? { closed_by_actor: ctx.actor } : {}),
+      };
       if (!isRecurring(metadata)) return close;
       successor = await successorOf(collection, task.id)
         ?? await createSuccessor(collection, task.id, content, { ...metadata, ...close }, nextId ?? await localFreeTaskId());
@@ -260,6 +332,87 @@ export async function completeTask(
     ...(u.release ? { release: u.release } : {}), ...(recorded ? { recorded } : {}), ...(nudge ? { nudge } : {}),
     ...(successor?.created ? { regeneratedId: successor.id, next: { due_date: successor.due_date, opens_at: successor.opens_at } } : {}),
     ...(successor && !successor.created && successor.status !== 'complete' ? { existingNext: successor.id } : {}),
+  };
+}
+
+export interface CloseTaskOptions {
+  /** `done` uses completeTask; the other resolutions close without completing. */
+  resolution: TaskResolution;
+  /** Free-form reason on the closure; required when cancelling. */
+  reason?: string;
+  /** The task that stays, when closing as a duplicate. */
+  duplicate_of?: string;
+  /** The task that replaces this one, when closing as superseded. */
+  superseded_by?: string;
+}
+
+export interface CloseResult extends CompleteResult {
+  resolution: TaskResolution;
+}
+
+/**
+ * Close a task without deleting it. `done` is completeTask; cancelled,
+ * duplicate and superseded close the task in place, releasing its claim and
+ * keeping it in history with the resolution, reason and (for duplicate /
+ * superseded) a link to the canonical task. A non-done closure creates no
+ * recurring successor. Reopening with a status update clears the closure.
+ */
+export async function closeTask(
+  id: string,
+  options: CloseTaskOptions,
+  ctx: TaskUpdateContext = {},
+  record: { learned?: LearnedItem[]; follow_ups?: FollowUp[] } = {},
+): Promise<CloseResult> {
+  const resolution = options.resolution;
+  if (!TASK_RESOLUTIONS.includes(resolution)) throw new TaskResolutionError(`unknown task resolution: ${resolution}`);
+  validateLearned(record.learned);
+  if (resolution === 'done') {
+    const reason = options.reason?.trim();
+    const r = await completeTask(id, undefined, ctx, record, reason ? { close_reason: reason } : {});
+    return { ...r, resolution: 'done' };
+  }
+  if (!CLOSE_RESOLUTIONS.includes(resolution)) throw new TaskResolutionError(`unknown task resolution: ${resolution}`);
+  const task = await getTask(id);
+  if (!task) throw new Error(`Task ${id} not found`);
+  await resolveWriteCollection(task.collection);
+
+  const link = resolution === 'duplicate' ? options.duplicate_of?.trim() : resolution === 'superseded' ? options.superseded_by?.trim() : undefined;
+  if (resolution === 'duplicate' && !link) throw new TaskResolutionError('resolution duplicate needs duplicate_of: the task that stays');
+  if (resolution === 'superseded' && !link) throw new TaskResolutionError('resolution superseded needs superseded_by: the task that replaces it');
+  if (link) {
+    if (link === id) throw new TaskResolutionError(`a task cannot be closed as ${resolution} of itself`);
+    if (!(await getTask(link))) throw new TaskResolutionError(`Task ${link} not found: duplicate_of/superseded_by must name an existing task`);
+  }
+  const reason = options.reason?.trim() ?? '';
+  if (resolution === 'cancelled' && !reason) throw new TaskResolutionError('closing a task as cancelled needs a reason');
+
+  const closedAt = Math.floor(Date.now() / 1000);
+  const u = await updateTask(id, { status: 'complete' }, ctx, {
+    beforeWrite: async ({ current }) => {
+      const close: Record<string, any> = {
+        resolution,
+        closed_at: closedAt,
+        completed_at: null,
+        close_reason: reason || null,
+        duplicate_of: resolution === 'duplicate' ? link! : null,
+        superseded_by: resolution === 'superseded' ? link! : null,
+        closed_by_session: ctx.session ?? null,
+        closed_by_actor: ctx.actor ?? null,
+      };
+      // Reclassifying already-terminal work keeps its salience discount.
+      if (current.status !== 'complete') close.salience = (current.salience ?? 2.0) * 0.5;
+      return close;
+    },
+  });
+  const recorded = record.learned?.length || record.follow_ups?.length
+    ? await recordForTask({ id: task.id, collection: task.collection }, record)
+    : undefined;
+  return {
+    metadata: u.metadata,
+    collection: task.collection,
+    resolution,
+    ...(u.release ? { release: u.release } : {}),
+    ...(recorded ? { recorded } : {}),
   };
 }
 

@@ -184,3 +184,86 @@ describe('extractTurn tasks', () => {
     expect(r.tasks).toEqual([]);
   });
 });
+
+describe('extractTurn work items', () => {
+  it('parses the v5 work array, keeping certainty only for done work', () => {
+    const r = parseExtractorTurn(JSON.stringify({
+      memories: [],
+      tasks: [],
+      work: [
+        { title: 'Deploy the unified feed', notes: 'Live at feed.xml', state: 'done', certain: true, evidence: 'curl returned 200', tags: ['podcast'], task_id: 'tester-7' },
+        { title: 'Verify Podcast Addict', state: 'in_progress', certain: true, tags: [] },
+        { title: 'Add DHCP reservation', state: 'done', certain: false, tags: ['network'] },
+        { title: 'Maybe plan', state: 'nonsense', certain: true },
+        { title: '' },
+      ],
+    }));
+    expect(r.work).toHaveLength(4);
+    expect(r.work[0]).toMatchObject({ title: 'Deploy the unified feed', state: 'done', certain: true, task_id: 'tester-7', evidence: 'curl returned 200' });
+    expect(r.work[1]).toMatchObject({ state: 'in_progress', certain: false });
+    expect(r.work[2]).toMatchObject({ state: 'done', certain: false });
+    expect(r.work[3]).toMatchObject({ state: 'planned', certain: false });
+  });
+
+  it('passes todos, tools, owned tasks and goal into the user prompt', () => {
+    const prompt = buildExtractorUserPrompt({
+      collection: 'project-acme',
+      userText: 'deploy it',
+      assistantText: 'Deployed.',
+      workContext: {
+        goal: { objective: 'Ship the new feed', status: 'active' },
+        todos: [{ content: 'Verify the route', status: 'completed' }],
+        tasks: [{ id: 'acme-7', title: 'Deploy the feed', status: 'in_progress', primary: true }],
+        tools: [{ name: 'apply_patch', summary: 'Caddyfile', ok: true }, { name: 'bash', summary: 'verify.sh', ok: false }],
+      },
+    });
+    expect(prompt).toContain('[SESSION CONTEXT');
+    expect(prompt).toContain('Goal: Ship the new feed (active)');
+    expect(prompt).toContain('- [completed] Verify the route');
+    expect(prompt).toContain('PRIMARY SESSION TASK: acme-7');
+    expect(prompt).toContain('- acme-7 [in_progress] (PRIMARY) Deploy the feed');
+    expect(prompt).toContain('- apply_patch: Caddyfile [ok]');
+    expect(prompt).toContain('- bash: verify.sh [failed]');
+  });
+
+  it('returns work items from the same single LLM call and clamps them', async () => {
+    let calls = 0;
+    const r = await extractTurn(
+      { collection: 'global', userText: 'u', assistantText: 'a', workContext: { todos: [{ content: 'x', status: 'pending' }] } },
+      {
+        maxWork: 1,
+        call: async () => {
+          calls++;
+          return JSON.stringify({
+            memories: [],
+            tasks: [],
+            work: [
+              { title: 'first', state: 'done', certain: true },
+              { title: 'second', state: 'planned', certain: false },
+            ],
+          });
+        },
+      },
+    );
+    expect(calls).toBe(1);
+    expect(r.work.map(w => w.title)).toEqual(['first']);
+  });
+
+  it('parses the primary-task verdict and only allows certainty on done', () => {
+    const done = parseExtractorTurn(JSON.stringify({
+      memories: [], tasks: [], work: [],
+      primary: { done: true, certain: true, evidence: 'live checks passed' },
+    }));
+    expect(done.primary).toEqual({ done: true, certain: true, evidence: 'live checks passed' });
+    const doubtful = parseExtractorTurn(JSON.stringify({
+      memories: [], tasks: [], work: [],
+      primary: { done: true, certain: false },
+    }));
+    expect(doubtful.primary).toEqual({ done: true, certain: false });
+    const notDone = parseExtractorTurn(JSON.stringify({
+      memories: [], tasks: [], work: [],
+      primary: { done: false, certain: true },
+    }));
+    expect(notDone.primary).toEqual({ done: false, certain: false });
+  });
+});

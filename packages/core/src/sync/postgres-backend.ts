@@ -11,7 +11,8 @@ import {
   getRemoteOwnersByIds, getSyncTlsMode, upsertRemoteDocument,
 } from './postgres.js';
 import { ensureVectorIndex, migrateSchema } from './schema.js';
-import type { PullPage, PullRequest, RemoteOwner, SimilarMatch, SyncBackend, UpsertDoc, UpsertOutcome } from './backend.js';
+import { createPostgresCoordination, ensureCoordinationSchema } from './postgres-coordination.js';
+import type { Coordination, PullPage, PullRequest, RemoteOwner, SimilarMatch, SyncBackend, UpsertDoc, UpsertOutcome } from './backend.js';
 
 const TLS_LABEL = {
   'verify-ca': 'encrypted, server verified',
@@ -22,6 +23,7 @@ const TLS_LABEL = {
 export class PostgresBackend implements SyncBackend {
   readonly kind = 'postgres' as const;
   readonly capabilities = { deletionsFeed: false };
+  readonly coordination: Coordination = createPostgresCoordination();
 
   get target(): string {
     return getConfig().SYNC_DATABASE_URL.replace(/:[^:@/]*@/, ':***@');
@@ -111,6 +113,11 @@ export class PostgresBackend implements SyncBackend {
   async prepare(): Promise<void> {
     const h = await checkRemoteHealth();
     if (!h.ok) await migrateSchema();
+    // The direct schema carries its own coordination tables; create them on
+    // first use, but do not let a missing privilege stop document sync.
+    await ensureCoordinationSchema().catch(error => {
+      process.stderr.write(`[yapa-sync] coordination tables unavailable: ${error instanceof Error ? error.message : String(error)}\n`);
+    });
   }
 
   maintain(): Promise<void> {

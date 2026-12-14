@@ -90,6 +90,28 @@ describe('yapa task', () => {
     expect((await runTask('release', ['josh-1'])).exit).toBe(2);
     expect((await runTask('next', [])).exit).toBe(2);
     expect((await runTask('bogus', [])).exit).toBe(2);
+    expect((await runTask('close', ['josh-1'])).exit).toBe(2);
+  });
+
+  it('close keeps a duplicate or cancelled task in history and reports its resolution', async () => {
+    const C = 'project-cli-close';
+    const canonical = await createTask('evaluate ad skipping', {}, C);
+    const dup = await createTask('test ad skipping', {}, C);
+    const closed = await runTask('close', [dup, '--resolution', 'duplicate', '--duplicate-of', canonical]);
+    expect(closed).toMatchObject({ exit: 0, json: { ok: true, id: dup, resolution: 'duplicate' } });
+    expect(closed.text).toMatch(new RegExp(`^Closed task ${dup} as a duplicate of ${canonical}$`));
+    expect((await getTask(dup))?.metadata).toMatchObject({ status: 'complete', resolution: 'duplicate', duplicate_of: canonical });
+    const open = (await runTask('list', ['--collection', C])).json.tasks as any[];
+    expect(open.map(t => t.id)).toEqual([canonical]);
+    const all = (await runTask('list', ['--collection', C, '--include-complete'])).json.tasks as any[];
+    expect(all.map(t => t.id)).toContain(dup);
+    expect(all.find(t => t.id === dup).resolution).toBe('duplicate');
+    expect((await runTask('show', [dup])).text).toContain('[closed (duplicate)]');
+
+    const cancel = await createTask('abandoned idea', {}, C);
+    const cancelled = await runTask('close', [cancel, '--resolution', 'cancelled', '--reason', 'no longer needed']);
+    expect(cancelled.exit).toBe(0);
+    expect(cancelled.text).toBe(`Closed task ${cancel} as cancelled: no longer needed`);
   });
 });
 

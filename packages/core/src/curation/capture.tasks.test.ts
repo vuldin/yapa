@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import { createConfig, resetConfig, setConfig } from '../config.js';
 import { createLocalStore, getDocumentsByFilter, resetStore, setStore } from '../store/index.js';
 import { captureTurn, type CaptureDeps } from './capture.js';
+import { createTask } from '../tasks/create.js';
+import { getTask } from '../tasks/update.js';
 
 const C = 'private-capture-tasks';
 let dir: string;
@@ -69,5 +71,69 @@ describe('capture creates tasks from a multi-task turn', () => {
     const r = await captureTurn(input, { ...options, tasksEnabled: false }, d as CaptureDeps);
     expect(r.tasks).toBeUndefined();
     expect(await getDocumentsByFilter(C, { type: 'task' }, 50)).toHaveLength(0);
+  });
+
+  it('applies extracted work items only when the supervisor is enabled for the capture', async () => {
+    const W = 'private-capture-work';
+    const d = deps([]);
+    d.extractTurn = vi.fn(async () => ({
+      memories: [],
+      tasks: [],
+      work: [{ title: 'Ship the unified feed', state: 'done', certain: true, tags: [] }],
+    })) as any;
+
+    const off = await captureTurn({ ...input, collection: W }, { ...options, trackWork: false }, d as CaptureDeps);
+    expect(off.work).toBeUndefined();
+    expect(await getDocumentsByFilter(W, { type: 'task' }, 50)).toHaveLength(0);
+
+    const on = await captureTurn({ ...input, collection: W, workContext: { todos: [{ content: 'Ship the feed', status: 'completed' }] } }, { ...options, trackWork: true }, d as CaptureDeps);
+    expect(on.work?.created).toHaveLength(1);
+    expect(on.work?.closed).toEqual(on.work?.created);
+    expect(on.notice).toContain('Supervisor tracked work');
+    const docs = await getDocumentsByFilter(W, { type: 'task' }, 50);
+    expect(docs).toHaveLength(1);
+    expect(docs[0].metadata).toMatchObject({ status: 'complete', resolution: 'done' });
+    expect(String(docs[0].metadata.tags)).toContain('supervisor');
+    expect(String(docs[0].metadata.tags)).toContain('ledger');
+  });
+
+  it('lets the extractor close a matched existing task presented in the work context', async () => {
+    const W = 'private-capture-matched';
+    const matched = await createTask('Restart DSH and verify the task supervisor live', {}, W);
+    const d = deps([]);
+    d.extractTurn = vi.fn(async () => ({
+      memories: [], tasks: [],
+      work: [{ title: 'Restart DSH and verify the task supervisor live', state: 'done', certain: true, evidence: 'live checks passed', task_id: matched }],
+    })) as any;
+    const r = await captureTurn(
+      {
+        ...input, collection: W,
+        workContext: { tasks: [{ id: matched, title: 'Restart DSH and verify the task supervisor live', status: 'pending' }] },
+      },
+      { ...options, trackWork: true },
+      d as CaptureDeps,
+    );
+    expect(r.work?.closed).toEqual([matched]);
+    expect((await getTask(matched))?.metadata).toMatchObject({ status: 'complete', resolution: 'done', close_reason: 'live checks passed' });
+  });
+
+  it('closes the marked primary task from a certain primary verdict even with no work items', async () => {
+    const W = 'private-capture-primary';
+    const primary = await createTask('Restart DSH and verify the task supervisor live', {}, W);
+    const d = deps([]);
+    d.extractTurn = vi.fn(async () => ({
+      memories: [], tasks: [], work: [],
+      primary: { done: true, certain: true, evidence: 'live verification passed' },
+    })) as any;
+    const r = await captureTurn(
+      {
+        ...input, collection: W,
+        workContext: { tasks: [{ id: primary, title: 'Restart DSH and verify the task supervisor live', status: 'in_progress', primary: true }] },
+      },
+      { ...options, trackWork: true },
+      d as CaptureDeps,
+    );
+    expect(r.work?.closed).toEqual([primary]);
+    expect((await getTask(primary))?.metadata).toMatchObject({ status: 'complete', resolution: 'done', close_reason: 'live verification passed' });
   });
 });

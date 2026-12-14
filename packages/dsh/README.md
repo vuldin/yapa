@@ -33,23 +33,41 @@ need no database: memories and tasks live in `~/.local/share/yapa/store`.
 
 ## What it adds
 
-- 35 always-on `yapa_*` tools (memory, tasks, collections, journal, sync,
+- 36 always-on `yapa_*` tools (memory, tasks, collections, journal, sync,
   maintenance) plus `yapa_capture_status`, `yapa_memory_expire`,
   `yapa_memory_harvest_summaries`, `yapa_memory_sweep_findings`,
   `yapa_janitor_status`, and the manual triggers `yapa_janitor_now` /
   `yapa_decay_sweep`.
 - Recall and open tasks injected at the turn seam, capture after each turn,
   compaction-summary harvest, and a daily contradiction janitor.
+- Automatic task supervision (on by default; `taskSupervisor`): adopts or
+  creates the session task, claims it when work starts, records completed work
+  as closed ledger tasks, closes only certain completions, and releases
+  unfinished claims at session end.
+- Task-backlog reconciliation (`cleanup:reconcile` + the `yapa-reconcile`
+  skill): verifies open tasks against the actual repository/tests and marks
+  each reviewed. `taskReconcileSchedule` (default on) ensures a weekly
+  unattended audit session per project workspace when the schedule service is
+  available.
 - Optional team sync through any remote implementing YAPA Sync API v1.
-- The `yapa-standup` and `yapa-work` skills.
+- The `yapa-standup`, `yapa-work`, and `yapa-reconcile` skills.
+- A **YAPA** section in the DSH Session panel: version, sync/remote/capture
+  health, the session's collection, this session's claimed tasks, and open
+  tasks (up to 12 rows) behind a toggle. Claims held by other sessions are not
+  listed. The open-tasks preference
+  lives in the browser; `remoteName` optionally names the sync remote (an
+  unnamed remote shows as `configured`). Claimed tasks
+  come from the local task store (each task carries its claim metadata), not
+  from a remote/MCP reader.
 
 The 18 ML-ops tools (curation, buckets, training, eval, adapters) register only
 with `trainingPipeline: true`.
 
 ## Limits
 
-- No status line: DSH has no Claude Code style status line. Version and sync
-  health are available from `yapa_status`.
+- No Claude Code style status line: DSH shows the same health in the Session
+  panel's YAPA section. `yapa_status` and `yapa_capture_status` remain the
+  detailed tool output.
 - GUI settings cards are not built; edit the `yapa:` settings section, which
   applies live.
 - Do not load this bundle and the YAPA MCP server into the same profile: memory

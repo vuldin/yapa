@@ -2,6 +2,7 @@ import { getDocumentsByFilter, listCollections, type Collection } from '../store
 import type { TaskStatus, TaskPriority } from './create.js';
 import { isUpcoming } from './recurrence.js';
 import { metadataList } from '../metadata-adapter.js';
+import { isTaskClosed } from './status.js';
 
 const PRIORITY_ORDER: Record<string, number> = { critical: 4, high: 3, medium: 2, low: 1 };
 
@@ -59,7 +60,8 @@ export async function listTasksCounted(filters: TaskListFilters = {}): Promise<{
       // limit of 100 here hid most open tasks in a busy collection.
       const tasks = await getDocumentsByFilter(name, where, READ_LIMIT);
       for (const task of tasks) {
-        if (!filters.includeComplete && task.metadata.status === 'complete') continue;
+        // A closed task (done, cancelled, duplicate, superseded) is terminal.
+        if (!filters.includeComplete && isTaskClosed(task.metadata)) continue;
         // Deleted on the sync service by its owner, kept here archived.
         if (task.metadata.archived === true && !filters.includeArchived) continue;
         if (filters.tags?.length) {

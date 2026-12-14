@@ -11,6 +11,7 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import { defineTool } from '@deepseek-ai/dsh-tools';
+import { detectCollection, ensureSessionScope } from './scope.js';
 import {
   addDependency,
   applyCompaction,
@@ -32,7 +33,10 @@ import {
   metadataList,
   upcomingInfo,
   closeText,
+  closedTaskText,
   completedText,
+  closeTask,
+  taskStatusText,
   hiddenUpcomingLine,
   listTasksCounted,
   type CompleteResult,
@@ -80,6 +84,7 @@ import {
   requestDecision,
   validateLearned,
   type MergeResult,
+  type TaskResolution,
 } from '@yapa/core';
 
 const text = (t: string): ContentBlock[] => [{ type: 'text', text: t }];
@@ -129,6 +134,12 @@ type ExecLike = { agent?: { id?: string; session: { header: { cwd?: string } } }
 /** The session's folder, for the new-shared-collection rule. */
 const folderOf = (exec: ExecLike) => exec?.agent?.session.header.cwd || sessionFolder();
 const writeTarget = (name: string, exec: ExecLike) => resolveWriteCollection(name, { folder: folderOf(exec) });
+/** The collection this session works in, for a write that names none. */
+const sessionCollection = async (exec: ExecLike): Promise<string> => {
+  const folder = exec?.agent?.session.header.cwd;
+  if (folder) await ensureSessionScope(folder).catch(() => undefined);
+  return (await detectCollection(folder)).collection;
+};
 
 const pickTyped = (args: Record<string, any>) =>
   Object.fromEntries(TYPED_KEYS.filter(k => args[k] !== undefined).map(k => [k, args[k]]));
@@ -170,6 +181,13 @@ const taskItem = {
     previous_occurrence: { type: 'string' },
     next_occurrence: { type: 'string' },
     series_notes: { type: 'string' },
+    resolution: { type: 'string' },
+    closed_at: { type: 'number' },
+    closed_by_session: { type: 'string' },
+    closed_by_actor: { type: 'string' },
+    close_reason: { type: 'string' },
+    duplicate_of: { type: 'string' },
+    superseded_by: { type: 'string' },
   },
 } as const;
 
@@ -201,6 +219,13 @@ function toTaskItem(t: { id: string; title: string; collection: string; metadata
     collection: t.collection,
     ...(isRecurring(t.metadata) && { repeats: recurrenceNote(t.metadata) }),
     ...upcomingFields(t.metadata),
+    ...(t.metadata.resolution !== undefined && { resolution: t.metadata.resolution }),
+    ...(typeof t.metadata.closed_at === 'number' && { closed_at: t.metadata.closed_at }),
+    ...(t.metadata.closed_by_session && { closed_by_session: t.metadata.closed_by_session }),
+    ...(t.metadata.closed_by_actor && { closed_by_actor: t.metadata.closed_by_actor }),
+    ...(t.metadata.close_reason && { close_reason: t.metadata.close_reason }),
+    ...(t.metadata.duplicate_of && { duplicate_of: t.metadata.duplicate_of }),
+    ...(t.metadata.superseded_by && { superseded_by: t.metadata.superseded_by }),
   };
 }
 
@@ -320,7 +345,7 @@ export function registerTools(ctx: Context): void {
       pinned: { type: 'boolean', description: 'Pin it: it never decays, and compaction, the janitor and expiry leave it alone' },
       supersedes: { type: 'string', description: 'ID of an existing memory this one corrects/replaces — the old memory is archived (filtered from recall, recoverable), never hard-deleted' },
       sector: { type: 'string', enum: ['semantic', 'episodic'], description: 'Memory type (auto-detected if omitted)' },
-      collection: { type: 'string', description: 'Collection name (default: global)' },
+      collection: { type: 'string', description: 'Collection name (default: this session\'s collection)' },
       ...typedParams,
     },
     output: {
@@ -363,7 +388,7 @@ export function registerTools(ctx: Context): void {
     },
     async execute(args, exec) {
       const typed = pickTyped(args);
-      const target = await writeTarget(args.collection ?? 'global', exec);
+      const target = await writeTarget(args.collection ?? await sessionCollection(exec), exec);
       const result = await storeMemory(args.content, {
         tags: args.tags,
         salience: args.salience,
@@ -753,7 +778,7 @@ export function registerTools(ctx: Context): void {
       + 'a single journal memory when the session ends.',
     parameters: {
       entry: { type: 'string', required: true, description: 'One-line summary of what just happened' },
-      collection: { type: 'string', description: 'Collection to scope the draft to (default: global)' },
+      collection: { type: 'string', description: 'Collection to scope the draft to (default: this session\'s collection)' },
     },
     output: {
       schema: {
@@ -764,7 +789,7 @@ export function registerTools(ctx: Context): void {
       render: (_args, v) => text(`Journal draft saved: ${v.id}${v.redirect ? `\n${v.redirect}` : ''}`),
     },
     async execute(args, exec) {
-      const target = await writeTarget(args.collection ?? 'global', exec);
+      const target = await writeTarget(args.collection ?? await sessionCollection(exec), exec);
       const id = await journalAppend(args.entry, target.collection, exec.agent?.id);
       return { id, ...(target.redirectedFrom ? { redirect: redirectNote(target) } : {}) };
     },
@@ -778,7 +803,7 @@ export function registerTools(ctx: Context): void {
       + '(salience 1.5), deleting the drafts. The DSH plugin also runs this automatically when '
       + 'the session ends.',
     parameters: {
-      collection: { type: 'string', description: 'Collection the drafts live in (default: global)' },
+      collection: { type: 'string', description: 'Collection the drafts live in (default: this session\'s collection)' },
       summary: { type: 'string', description: 'Optional final summary (default: concatenated drafts)' },
     },
     output: {
@@ -796,8 +821,9 @@ export function registerTools(ctx: Context): void {
         : text('No journal drafts found for this session — nothing to consolidate.'),
     },
     async execute(args, exec) {
+      const target = await writeTarget(args.collection ?? await sessionCollection(exec), exec);
       const result = await journalConsolidate({
-        collection: args.collection,
+        collection: target.collection,
         summary: args.summary,
         sessionId: exec.agent?.id,
       });
@@ -817,7 +843,9 @@ export function registerTools(ctx: Context): void {
     description:
       'Create a DURABLE task with title, priority, due date, tags, and collection. Survives '
       + 'sessions and syncs across machines — use for commitments that outlive this '
-      + 'conversation (vs. todo_write, which is this session\'s ephemeral checklist).',
+      + 'conversation (vs. todo_write, which is this session\'s ephemeral checklist). '
+      + 'If an open task already covers the same work (normalized title or very close wording), returns that task with created: false '
+      + 'instead of making a duplicate; pass allow_duplicate for genuinely separate work.',
     parameters: {
       title: { type: 'string', required: true, description: 'Task title' },
       priority: { type: 'string', enum: ['critical', 'high', 'medium', 'low'], description: 'Priority (default: medium)' },
@@ -826,11 +854,12 @@ export function registerTools(ctx: Context): void {
       notes: { type: 'string' },
       customer: { type: 'string' },
       project: { type: 'string' },
-      collection: { type: 'string', description: 'Collection (default: global)' },
+      collection: { type: 'string', description: 'Collection (default: this session\'s collection)' },
       is_recurring: { type: 'boolean', description: 'Whether the task recurs (implied by recurrence_pattern)' },
       recurrence_pattern: { type: 'string', enum: RECURRENCE_PATTERNS, description: 'Repeat on this period: completing an occurrence creates the next one in its calendar slot. Due defaults to today' },
       recurrence_interval: { type: 'integer', description: 'Every N periods (at least 1), e.g. 2 with weekly for every two weeks (default 1)' },
       lead_days: { type: 'integer', description: 'Days (0 or more) before its due day an occurrence opens; until then task lists hide it (default: daily 0, weekly 2, monthly 7, quarterly 14, yearly 30)' },
+      allow_duplicate: { type: 'boolean', description: 'Create a separate task even when an open task looks like the same work (the default returns that task instead of creating a near-copy)' },
     },
     output: {
       schema: {
@@ -842,16 +871,26 @@ export function registerTools(ctx: Context): void {
           due_date: { type: 'number' },
           recurrence: { type: 'string' },
           redirect: { type: 'string' },
+          created: { type: 'boolean' },
+          existing: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              id: { type: 'string', required: true },
+              title: { type: 'string', required: true },
+              match: { type: 'string', required: true },
+            },
+          },
         },
       },
-      render: (_args, v) => text(
-        `Created task ${v.id}: "${v.title}"${v.due_date ? ` (due: ${formatTaskDate(v.due_date)})` : ''}${v.recurrence ? `\n${v.recurrence}` : ''}${v.redirect ? `\n${v.redirect}` : ''}`,
-      ),
+      render: (_args, v) => text(v.created === false && v.existing
+        ? `Task ${v.existing.id} already exists: "${v.existing.title}" (${v.existing.match} match). Use it instead of creating a duplicate; pass allow_duplicate: true only if this is genuinely separate work.`
+        : `Created task ${v.id}: "${v.title}"${v.due_date ? ` (due: ${formatTaskDate(v.due_date)})` : ''}${v.recurrence ? `\n${v.recurrence}` : ''}${v.redirect ? `\n${v.redirect}` : ''}`),
     },
     async execute(args, exec) {
       const due_date = args.due ? parseRelativeDate(args.due) ?? undefined : undefined;
-      const target = await writeTarget(args.collection ?? 'global', exec);
-      const { id, metadata: m } = await createTaskWithMetadata(args.title, {
+      const target = await writeTarget(args.collection ?? await sessionCollection(exec), exec);
+      const { id, metadata: m, created, existing } = await createTaskWithMetadata(args.title, {
         priority: args.priority,
         due_date,
         tags: args.tags,
@@ -862,10 +901,14 @@ export function registerTools(ctx: Context): void {
         recurrence_pattern: args.recurrence_pattern as RecurrencePattern | undefined,
         recurrence_interval: args.recurrence_interval,
         lead_days: args.lead_days,
-      }, target.collection);
+        created_by_session: exec.agent?.id,
+        created_by_actor: 'agent',
+      }, target.collection, { allowDuplicate: args.allow_duplicate === true });
       const due = m.due_date ?? due_date;
       return {
-        id, title: args.title, ...(due !== undefined && { due_date: due }), ...(isRecurring(m) && { recurrence: recurrenceLine(m) }),
+        id, title: existing?.title ?? args.title, created,
+        ...(existing && { existing: { id: existing.id, title: existing.title, match: existing.match } }),
+        ...(due !== undefined && { due_date: due }), ...(isRecurring(m) && { recurrence: recurrenceLine(m) }),
         ...(target.redirectedFrom ? { redirect: redirectNote(target) } : {}),
       };
     },
@@ -882,7 +925,7 @@ export function registerTools(ctx: Context): void {
       customer: { type: 'string' },
       project: { type: 'string' },
       collection: { type: 'string' },
-      include_complete: { type: 'boolean', description: 'Include completed tasks (default: false)' },
+      include_complete: { type: 'boolean', description: 'Include completed and closed tasks (done, cancelled, duplicate, superseded); default: false. Closed tasks show their resolution' },
       include_upcoming: { type: 'boolean', description: 'Include recurring occurrences that have not opened yet (default: false)' },
     },
     output: {
@@ -897,10 +940,14 @@ export function registerTools(ctx: Context): void {
           if (!t) return text('Task not found.');
           const lines = [
             `**${t.id}**: ${t.title}`,
-            `Status: ${t.status} | Priority: ${t.priority ?? 'medium'}`,
+            `Status: ${taskStatusText(t.status, t.resolution)} | Priority: ${t.priority ?? 'medium'}`,
             `Collection: ${t.collection}`,
           ];
           if (t.due_date) lines.push(`Due: ${formatTaskDate(t.due_date)}`);
+          if (t.closed_at) lines.push(`Closed: ${formatTaskDate(t.closed_at)}`);
+          if (t.duplicate_of) lines.push(`Duplicate of: ${t.duplicate_of}`);
+          if (t.superseded_by) lines.push(`Superseded by: ${t.superseded_by}`);
+          if (t.close_reason) lines.push(`Close reason: ${t.close_reason}`);
           if (t.repeats) lines.push(`Recurrence: ${t.repeats}${t.upcoming ? `; ${t.upcoming}` : ''}`);
           if (t.series) lines.push(`Series: ${[`series ${t.series}`, t.previous_occurrence && `previous ${t.previous_occurrence}`, t.next_occurrence && `next ${t.next_occurrence}`].filter(Boolean).join(', ')}`);
           if (t.notes) lines.push(`Notes: ${t.notes}`);
@@ -913,7 +960,7 @@ export function registerTools(ctx: Context): void {
         const hidden = hiddenUpcomingLine(v.upcoming_hidden ?? 0);
         if (v.tasks.length === 0) return text(hidden ? `No open tasks found.\n${hidden}` : 'No tasks found.');
         return text([...v.tasks.map(t => {
-          let line = `- **${t.id}** [${t.status}] ${t.priority ?? 'medium'} | ${t.title}`;
+          let line = `- **${t.id}** [${taskStatusText(t.status, t.resolution)}] ${t.priority ?? 'medium'} | ${t.title}`;
           if (t.upcoming) line += ` (${t.upcoming})`;
           else if (t.due_date) line += ` (due: ${formatTaskDate(t.due_date)})`;
           return `${line} [${t.collection}]`;
@@ -948,7 +995,7 @@ export function registerTools(ctx: Context): void {
   ctx.tools.register(defineTool({
     name: 'yapa_task_update',
     description: 'Update durable task fields (title, status, priority, notes, due, tags, blocked reason), or set, change or stop recurrence. '
-      + 'status complete completes the task as yapa_task_complete does (a recurring one gets its next occurrence).',
+      + 'status complete completes the task as yapa_task_complete does (a recurring one gets its next occurrence); setting status pending/in_progress/blocked on a closed task reopens it and clears its closure.',
     parameters: {
       id: { type: 'string', required: true },
       title: { type: 'string', description: 'New task title (rename)' },
@@ -964,6 +1011,8 @@ export function registerTools(ctx: Context): void {
       series_notes: { type: 'string', description: 'Replace the notes each new occurrence starts with' },
       reclaim: { type: 'boolean', description: 'With status in_progress: take over a claim held by another session of your own user (e.g. after a resume or crash). Confirm with the user first.' },
       claim_scope: { type: 'array', items: { type: 'string' }, description: 'Soft scope: what the task touches (e.g. "repo:infra"); task_next ranks tasks near live claims last' },
+      reviewed: { type: 'boolean', description: 'Mark the task reviewed just now after verifying it against the actual repository/tests (sets reviewed_at; used by cleanup:reconcile)' },
+      verified_commit: { type: 'string', description: 'Commit/tree checked while reviewing; recorded with reviewed_at' },
       decision_needed: {
         type: 'object',
         additionalProperties: false,
@@ -1003,6 +1052,12 @@ export function registerTools(ctx: Context): void {
       if (args.lead_days !== undefined) updates.lead_days = args.lead_days;
       if (args.series_notes !== undefined) updates.series_notes = args.series_notes;
       if (args.claim_scope) updates.claim_scope = args.claim_scope;
+      if (args.reviewed) {
+        updates.reviewed_at = Math.floor(Date.now() / 1000);
+        if (args.verified_commit?.trim()) updates.verified_commit = args.verified_commit.trim();
+      } else if (args.verified_commit !== undefined) {
+        updates.verified_commit = args.verified_commit.trim();
+      }
       if (args.due) {
         const ts = parseRelativeDate(args.due);
         if (ts) updates.due_date = ts;
@@ -1016,7 +1071,7 @@ export function registerTools(ctx: Context): void {
       const changesSeries = seriesChanged(args);
       let decision: string | undefined;
       let r;
-      const claimCtx = { session: exec.agent?.id, reclaim: args.reclaim };
+      const claimCtx = { session: exec.agent?.id, reclaim: args.reclaim, actor: 'agent' as const };
       if (args.decision_needed) {
         const { status: _s, ...rest } = updates;
         const d = await requestDecision(args.id, args.decision_needed, claimCtx, rest);
@@ -1039,7 +1094,10 @@ export function registerTools(ctx: Context): void {
       const recorded = args.learned?.length || args.follow_ups?.length
         ? await recordForTask({ id: r.id, collection: r.collection! }, { learned: args.learned, follow_ups: args.follow_ups })
         : undefined;
-      const claim = r.claim ? describeClaim(r.claim) : '';
+      const baseClaim = r.claim ? describeClaim(r.claim) : '';
+      const claim = r.claimedDependents?.length
+        ? `${baseClaim}${baseClaim ? ' ' : ''}Also claimed direct dependent task(s): ${r.claimedDependents.join(', ')}.`
+        : baseClaim;
       const rec = closeText({ recorded });
       const recurrence = changesSeries && r.metadata ? recurrenceLine(r.metadata) : '';
       return { id: r.id, ...(recurrence && { recurrence }), ...(claim && { claim }), ...(decision && { decision }), ...(rec && { recorded: rec }) };
@@ -1069,12 +1127,56 @@ export function registerTools(ctx: Context): void {
       const result = await completeTask(
         args.id,
         undefined,
-        { session: exec.agent?.id },
+        { session: exec.agent?.id, actor: 'agent' as const },
         { learned: args.learned, follow_ups: args.follow_ups },
       );
       return { id: args.id, ...completion(args.id, result) };
     },
     presentCall: args => ({ card: 'generic', title: `Complete task ${args.id}`, kind: 'edit' }),
+  }));
+
+  ctx.tools.register(defineTool({
+    name: 'yapa_task_close',
+    description:
+      'Close a task without completing it: resolution cancelled, duplicate or superseded. The task stays in history (unlike yapa_task_delete) '
+      + 'with its reason and, for duplicate/superseded, a link to the canonical task (duplicate_of/superseded_by). Closing releases the claim. '
+      + 'Use this for redundant or abandoned work; use yapa_task_complete when the work was done.',
+    parameters: {
+      id: { type: 'string', required: true },
+      resolution: { type: 'string', enum: ['cancelled', 'duplicate', 'superseded'], required: true, description: 'How the task closed; done is yapa_task_complete' },
+      duplicate_of: { type: 'string', description: 'With resolution duplicate: the task that stays (must exist)' },
+      superseded_by: { type: 'string', description: 'With resolution superseded: the task that replaces this one (must exist)' },
+      reason: { type: 'string', description: 'Why it closed; required for cancelled, optional with a duplicate/superseded link' },
+      ...closeParams,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          id: { type: 'string', required: true },
+          resolution: { type: 'string', required: true },
+          summary: { type: 'string', required: true },
+        },
+      },
+      render: (_args, v) => text(v.summary),
+    },
+    async execute(args, exec) {
+      validateLearned(args.learned);
+      const result = await closeTask(
+        args.id,
+        {
+          resolution: args.resolution as TaskResolution,
+          reason: args.reason,
+          duplicate_of: args.duplicate_of,
+          superseded_by: args.superseded_by,
+        },
+        { session: exec.agent?.id, actor: 'agent' },
+        { learned: args.learned, follow_ups: args.follow_ups },
+      );
+      return { id: args.id, resolution: args.resolution, summary: closedTaskText(args.id, result) };
+    },
+    presentCall: args => ({ card: 'generic', title: `Close task ${args.id} as ${args.resolution}`, kind: 'edit' }),
   }));
 
   ctx.tools.register(defineTool({
@@ -1089,6 +1191,7 @@ export function registerTools(ctx: Context): void {
       exclude_tags: { type: 'array', items: { type: 'string' }, description: 'Skip tasks carrying any of these tags' },
       auto_only: { type: 'boolean', description: 'Only tasks tagged auto (for unattended work)' },
       include_cleanup: { type: 'boolean', description: 'List cleanup items even when tasks are ready' },
+      cleanup_key: { type: 'string', description: 'Only offer/claim this cleanup item (for example cleanup:reconcile); ready tasks are not offered' },
       limit: { type: 'integer', description: 'Ready tasks to show (default 5)' },
       claim: { type: 'boolean', description: 'Claim the first ready task' },
     },
@@ -1109,16 +1212,24 @@ export function registerTools(ctx: Context): void {
         claim: args.claim,
         session: exec.agent?.id,
         includeCleanup: args.include_cleanup,
+        cleanupKey: args.cleanup_key,
       });
       const lines: string[] = [];
       if (args.claim) lines.push(r.claimed ? (describeClaim(r.claimed) || `Started ${r.claimed.id}.`) : 'Nothing ready to claim.');
-      if (r.ready.length) {
-        const shown = r.ready.slice(0, args.limit ?? 5);
-        lines.push('', '**Ready:**', ...shown.map(t => `- **${t.id}** [${t.priority}] ${t.title}${t.unblocks ? ` (unblocks ${t.unblocks})` : ''}`));
-        if (r.ready.length > shown.length) lines.push(`- _…${r.ready.length - shown.length} more_`);
-      } else if (!args.claim) lines.push('No ready tasks.');
-      if (r.cleanup.length) lines.push('', '**Cleanup:**', ...r.cleanup.map(c => `- **${c.key}** ${c.title}${c.held_by ? ` (held by ${c.held_by})` : ''}`));
-      if (r.skipped.length) lines.push('', '**Skipped:**', ...r.skipped.slice(0, 15).map(x => `- ${x.id}: ${x.reason}`));
+      if (!args.cleanup_key) {
+        if (r.ready.length) {
+          const shown = r.ready.slice(0, args.limit ?? 5);
+          lines.push('', '**Ready:**', ...shown.map(t => `- **${t.id}** [${t.priority}] ${t.title}${t.unblocks ? ` (unblocks ${t.unblocks})` : ''}`));
+          if (r.ready.length > shown.length) lines.push(`- _…${r.ready.length - shown.length} more_`);
+        } else if (!args.claim) lines.push('No ready tasks.');
+      }
+      if (r.cleanup.length) {
+        lines.push('', '**Cleanup:**', ...r.cleanup.flatMap(c => [
+          `- **${c.key}** ${c.title}${c.held_by ? ` (held by ${c.held_by})` : ''}`,
+          ...(c.task_ids?.length ? [`  - batch: ${c.task_ids.join(', ')}`] : []),
+        ]));
+      }
+      if (!args.cleanup_key && r.skipped.length) lines.push('', '**Skipped:**', ...r.skipped.slice(0, 15).map(x => `- ${x.id}: ${x.reason}`));
       return { summary: lines.join('\n').trim(), ...(r.claimed ? { claimed: r.claimed.id } : {}) };
     },
     presentCall: args => ({ card: 'generic', title: `Next task in ${args.collection}`, kind: 'read' }),
@@ -1126,7 +1237,7 @@ export function registerTools(ctx: Context): void {
 
   ctx.tools.register(defineTool({
     name: 'yapa_task_delete',
-    description: 'Remove a durable task permanently.',
+    description: 'Remove a durable task permanently. Prefer yapa_task_close for redundant or abandoned work: deletion erases history. Confirmation-gated in DSH.',
     parameters: {
       id: { type: 'string', required: true },
     },
@@ -1172,6 +1283,7 @@ export function registerTools(ctx: Context): void {
                 id: { type: 'string', required: true },
                 title: { type: 'string', required: true },
                 status: { type: 'string', required: true },
+                resolution: { type: 'string' },
                 collection: { type: 'string', required: true },
                 similarity: { type: 'number', required: true },
               },
@@ -1182,7 +1294,7 @@ export function registerTools(ctx: Context): void {
       render: (_args, v) => {
         if (v.results.length === 0) return text('No matching tasks found.');
         return text(v.results.map(r =>
-          `- **${r.id}** [${r.status}] ${r.title} (similarity: ${r.similarity.toFixed(3)}) [${r.collection}]`,
+          `- **${r.id}** [${taskStatusText(r.status, r.resolution)}] ${r.title} (similarity: ${r.similarity.toFixed(3)}) [${r.collection}]`,
         ).join('\n'));
       },
     },
@@ -1198,6 +1310,7 @@ export function registerTools(ctx: Context): void {
           id: r.id,
           title: r.title,
           status: r.metadata.status ?? 'pending',
+          ...(r.metadata.resolution !== undefined && { resolution: r.metadata.resolution }),
           collection: r.collection,
           similarity: r.similarity,
         })),

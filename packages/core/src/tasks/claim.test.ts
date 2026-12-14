@@ -123,11 +123,41 @@ describe('task claims', () => {
     // Pushed before the claim (unpushed edits: the id must be final) and after the status write.
     expect(pushNow).toHaveBeenCalledWith('project-acme', [id]);
     expect((await getTask(id))?.metadata.status).toBe('in_progress');
+    expect((await getTask(id))?.metadata.claim).toMatchObject({
+      user: 'tester', session: 'sess-a', shared: true, ttl_seconds: 7200,
+    });
+    expect((await getTask(id))?.metadata.claim_unshared).toBe('');
 
     const done = await completeTask(id);
     expect(done.release?.kind).toBe('released');
     expect(releaseCalls.at(-1)).toMatchObject({ key: id, outcome: 'done' });
     expect(leases.has(`project-acme/${id}`)).toBe(false);
+    expect((await getTask(id))?.metadata.claim).toBeUndefined();
+  });
+
+  it('keeps the claim on the task document and clears it when the claim ends', async () => {
+    const id = await createTask('carry claim metadata', {}, 'project-acme');
+    await updateTask(id, { status: 'in_progress' });
+    expect((await getTask(id))?.metadata.claim).toMatchObject({
+      user: 'tester', session: 'sess-a', shared: true,
+    });
+    await updateTask(id, { title: 'a renewed title' });
+    expect((await getTask(id))?.metadata).toMatchObject({
+      title: 'a renewed title',
+      claim: { user: 'tester', session: 'sess-a' },
+    });
+    await updateTask(id, { status: 'pending' });
+    expect((await getTask(id))?.metadata.claim).toBeUndefined();
+  });
+
+  it('clears the carried claim when another session takes the status off in_progress', async () => {
+    const id = await createTask('status moved by another session', {}, 'project-acme');
+    await updateTask(id, { status: 'in_progress' }, { session: 'sess-a' });
+    expect((await getTask(id))?.metadata.claim).toMatchObject({ session: 'sess-a' });
+
+    await updateTask(id, { status: 'pending' }, { session: 'sess-b' });
+
+    expect((await getTask(id))?.metadata.claim).toBeUndefined();
   });
 
   it('is refused when another holder has it: nothing is written', async () => {
@@ -138,6 +168,18 @@ describe('task claims', () => {
     const t = await getTask(id);
     expect(t?.metadata.status).toBe('pending');
     expect(t?.metadata.notes ?? '').toBe('');
+  });
+
+  it('refuses a different local session from a claim carried on the task while offline', async () => {
+    const id = await createTask('carried local claim guard', {}, 'project-acme');
+    await updateTask(id, { status: 'in_progress' }, { session: 'sess-a' });
+    expect((await getTask(id))?.metadata.claim).toMatchObject({ session: 'sess-a' });
+
+    reachable = false;
+    await expect(updateTask(id, { status: 'in_progress' }, { session: 'sess-b' }))
+      .rejects.toBeInstanceOf(TaskClaimedError);
+    expect(acquireCalls).toHaveLength(1);
+    expect((await getTask(id))?.metadata.claim).toMatchObject({ session: 'sess-a' });
   });
 
   it('refuses your own other session unless reclaim is passed', async () => {
@@ -204,6 +246,9 @@ describe('task claims', () => {
     leases.set(`project-acme/${b}`, lease('project-acme', b, 'alex', 'sess-x'));
     expect(await retryUnsharedClaims()).toEqual({ granted: 1, refused: 1 });
     expect((await getTask(a))?.metadata.claim_unshared).toBe('');
+    expect((await getTask(a))?.metadata.claim).toMatchObject({
+      user: 'tester', session: 'sess-a', shared: true,
+    });
     expect((await getTask(b))?.metadata.claim_unshared).toBe('');
     const notices = takeClaimNotices();
     expect(notices).toHaveLength(1);

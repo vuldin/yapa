@@ -269,6 +269,92 @@ export async function editScopeSettings(edit: ScopeEdit, opts: { file?: string; 
   });
 }
 
+/**
+ * The collection a host workspace/project folder gets automatically:
+ * `project-{folder name}`, with characters that a collection name cannot hold
+ * replaced by `-`. Undefined for a hidden folder or a name that cannot make a
+ * valid collection.
+ */
+export function autoProjectCollection(folder: string | undefined): string | undefined {
+  if (!folder) return undefined;
+  const base = path.basename(path.resolve(folder));
+  if (!base || base.startsWith('.')) return undefined;
+  let segment = base
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/^[^A-Za-z0-9]+/, '')
+    .replace(/[^A-Za-z0-9]+$/, '');
+  const max = 63 - 'project-'.length;
+  if (segment.length > max) segment = segment.slice(0, max).replace(/[^A-Za-z0-9]+$/, '');
+  if (!segment) return undefined;
+  const name = `project-${segment}`;
+  return COLLECTION_NAME_RE.test(name) ? name : undefined;
+}
+
+export interface AutoScopeResult {
+  changed: boolean;
+  settings: ScopeSettings;
+  /** The collection the folder was auto-mapped to, when an entry was added. */
+  collection?: string;
+}
+
+export interface AutoScopeOptions {
+  file?: string;
+  /**
+   * Add `folder -> collection` instead of deriving `project-{folder name}`.
+   * Explicit caller-provided mappings still win. This mode ignores project
+   * roots (so a host can make a known cross-cutting folder global).
+   */
+  collection?: string;
+}
+
+/**
+ * Give a host session's workspace/project folder a scope when no folder rule
+ * already covers it: add `folder -> project-{name}` to the scope file.
+ *
+ * A folder already covered by a collection_map entry (including one mapped to
+ * global), or at/under a project root, is left as the user configured it. With
+ * `collection`, an existing mapping still wins but project roots are ignored,
+ * so a host can map a known cross-cutting folder to global. The home folder,
+ * filesystem roots and names that cannot form a valid collection are skipped.
+ * Collections are still created on first write; this only records the scope.
+ */
+export async function ensureAutoScope(folder: string | undefined, opts: AutoScopeOptions = {}): Promise<AutoScopeResult> {
+  const file = opts.file ?? getConfig().SCOPE_FILE;
+  if (!folder) return { changed: false, settings: readScopeSettings({ file }) };
+  const dir = path.resolve(scopePath(folder));
+  const explicit = opts.collection?.trim();
+  const collection = explicit || autoProjectCollection(dir);
+  if (!collection || dir === path.parse(dir).root || dir === path.resolve(homedir())) {
+    return { changed: false, settings: readScopeSettings({ file }) };
+  }
+  if (!COLLECTION_NAME_RE.test(collection)) throw new ScopeFileError(`"${collection}" is not a valid collection name`);
+  const covered = (s: ScopeSettings) => {
+    const mapped = !!matchCollectionMap(dir, collectionMapEntries(s));
+    return explicit ? mapped : mapped || s.project_roots.some(r => pathWithin(dir, r));
+  };
+  const current = readScopeSettings({ file });
+  if (covered(current)) return { changed: false, settings: current };
+  mkdirSync(path.dirname(file), { recursive: true });
+  return withFileLock(lockFileFor(file), () => {
+    let before: ScopeSettings;
+    try {
+      before = existsSync(file) ? parse(readFileSync(file, 'utf8'), file) : empty();
+    } catch {
+      // An invalid scope file is not ours to rewrite; the normal reader has
+      // already warned and will keep treating it as no rules.
+      return { changed: false, settings: readScopeSettings({ file }) };
+    }
+    if (covered(before)) return { changed: false, settings: before };
+    const s = copy(before);
+    s.collection_map[dir] = collection;
+    const after = normalize(s, file);
+    const changed = JSON.stringify(after) !== JSON.stringify(before);
+    if (changed) writeJsonAtomic(file, after, 0o644);
+    cache = undefined;
+    return { changed, settings: after, collection };
+  });
+}
+
 /** Path handling for `matchCollectionMap`; tests pass `path.win32` and a stub realpath. */
 export interface PathOptions {
   path?: typeof path;
@@ -334,9 +420,9 @@ export class SharedCollectionNotAllowedError extends Error {
     const local = `private-${collection.replace(/^(project|customer)-/, '')}`;
     super(
       `Refused: "${collection}" does not exist here, and creating it would start a new shared collection that syncs to the team remote. `
-      + `New shared collections are only created from a session under a project root, and the folder YAPA checked for this session, ${folder}, is not under one. `
+      + `New shared collections are only created from a session under a project root, or for a collection that is mapped to a project scope on this machine, and the folder YAPA checked for this session, ${folder}, is neither. `
       + `Use a local-only collection such as "${local}" instead. If "${collection}" already exists on the remote, run sync subscribe ${collection} first. `
-      + 'Only if the user explicitly asks, allow this folder with the scope tool (add_root for a folder of projects, or map this folder to the collection), then write again.',
+      + 'Only if the user explicitly asks, allow this folder with the scope tool (add_root for a folder of projects, or map this folder to the collection), or map the collection to a project folder first, then write again.',
     );
     this.name = 'SharedCollectionNotAllowedError';
   }
@@ -351,7 +437,11 @@ export function mayCreateSharedFrom(folder: string, collection: string, s: Scope
   if (!isSyncableCollection(collection)) return true;
   const dir = path.resolve(folder);
   if (s.project_roots.some(r => pathWithin(dir, r))) return true;
-  return matchCollectionMap(dir, collectionMapEntries(s)) === collection;
+  if (matchCollectionMap(dir, collectionMapEntries(s)) === collection) return true;
+  // A collection that is itself the target of a project scope on this machine
+  // is a known collection, not an agent-invented one: another session may
+  // write to it before the project's own first write creates it.
+  return Object.values(s.collection_map).includes(collection);
 }
 
 /** Human-readable listing of the scope file. */
