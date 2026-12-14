@@ -40,8 +40,9 @@ keep the PR draft or closed and state what is missing.
 1. Bump `"version"` in the eight manifests: `package.json`, `packages/{core,dsh,mcp,service,mcp-remote}/package.json`, `plugin/package.json` and `plugin/.claude-plugin/plugin.json`.
 2. Bump the matching seven lines in `package-lock.json` by hand: the root's top-level `version`, its `packages[""]` entry, and the five workspace entries (core, dsh, mcp, mcp-remote, service). Leave every dependency's version alone.
 3. Run `npm run build:all` and `npm test`.
-4. Add the dated CHANGELOG section, with an **Upgrading** note when users must do anything.
-5. Open the release PR with the bumped files and the rebuilt bundles.
-6. After it merges, tag the merge commit (`git tag -a vX.Y.Z`), push the tag, and publish the GitHub release titled `vX.Y.Z` with the CHANGELOG section as its notes. Upload the npm tarball and, when the runtime dependencies need build scripts, the bundled `vX.Y.Z-dsh.tgz` tarball.
+4. Run `npm run release:assets -- X.Y.Z`. It builds both release tarballs, strips onnxruntime's optional GPU provider libraries (CPU-only, ~152 MB), checks the bundle's `bundledDependencies`, and fails if a provider survives or the bundle exceeds 250 MB. Do not assemble either tarball by hand.
+5. Add the dated CHANGELOG section, with an **Upgrading** note when users must do anything.
+6. Open the release PR with the bumped files and the rebuilt bundles.
+7. After it merges, tag the merge commit (`git tag -a vX.Y.Z`), push the tag, and publish the GitHub release titled `vX.Y.Z` with the CHANGELOG section as its notes. Upload the two assets produced by step 4 (`vuldin-yapa-X.Y.Z.tgz` and `vuldin-yapa-X.Y.Z-dsh.tgz`); with npm `bundledDependencies` they install without build scripts.
 
 Users pick it up with `claude plugin marketplace update yapa && claude plugin update yapa@yapa`, then a restart.
