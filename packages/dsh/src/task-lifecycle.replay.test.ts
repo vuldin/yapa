@@ -129,15 +129,16 @@ describe('session-1cc9ea30 task-lifecycle replay (redacted, scripted extractor)'
       ],
     });
     expect(t2.work?.closed).toHaveLength(1);
-    expect(t2.work?.claimed).toHaveLength(0);
+    expect(t2.work?.claimed).toHaveLength(2);
     const cloudflare = t2.work!.closed[0];
     expect((await getTask(cloudflare))?.metadata).toMatchObject({ status: 'complete', resolution: 'done' });
     const bootstrap = await listTasks({ collection: COLLECTION }).then(ts => ts.find(t => t.title === 'Bootstrap the local runtime'));
-    expect(bootstrap?.metadata.status).toBe('proposed');
-    expect((await claimsFor(COLLECTION))?.get(bootstrap!.id)).toBeUndefined();
+    expect(bootstrap?.metadata.status).toBe('in_progress');
+    expect((await claimsFor(COLLECTION))?.get(bootstrap!.id)?.holder.session).toBe(SID);
     const uncertain = await listTasks({ collection: COLLECTION }).then(ts => ts.find(t => t.title === 'Remove the temporary test episode'));
-    expect(uncertain?.metadata.status).toBe('proposed');
+    expect(uncertain?.metadata.status).toBe('in_progress');
     expect(String(uncertain?.metadata.notes)).toContain('Completion was not certain');
+    expect((await claimsFor(COLLECTION))?.get(uncertain!.id)?.holder.session).toBe(SID);
 
     // Turn 3: the agent adds a SponsorBlock task; capture later proposes a near-related follow-up.
     turnStart(3);
@@ -172,9 +173,11 @@ describe('session-1cc9ea30 task-lifecycle replay (redacted, scripted extractor)'
     const afterUmbrella = await getTask(umbrella.id);
     expect(afterUmbrella?.metadata.status).toBe('pending');
     expect(String(afterUmbrella?.metadata.notes)).toContain('returned this task to pending');
-    expect((await getTask(bootstrap!.id))?.metadata.status).toBe('proposed');
+    expect((await getTask(bootstrap!.id))?.metadata.status).toBe('pending');
+    expect((await getTask(uncertain!.id))?.metadata.status).toBe('pending');
     expect((await claimsFor(COLLECTION))?.get(umbrella.id)).toBeUndefined();
     expect((await claimsFor(COLLECTION))?.get(bootstrap!.id)).toBeUndefined();
+    expect((await claimsFor(COLLECTION))?.get(uncertain!.id)).toBeUndefined();
     // Open views never show closed work; history still keeps everything.
     expect((await listTasks({ collection: COLLECTION })).map(t => t.id)).not.toContain(duplicate);
     expect((await listTasks({ collection: COLLECTION, includeComplete: true })).map(t => t.id)).toContain(duplicate);

@@ -50,8 +50,10 @@ close age), task-backlog reconciliation, and the `yapa-standup`, `yapa-work`
 and `yapa-reconcile` skills. Since Phase 1 it also records task start, block,
 unblock and close flow events and provides `yapa flow` (see
 [Flow measurement](flow.md)). Since Phase 2, `proposed` is an intake status
-outside the ready queue: capture, supervisor work items and follow-ups start
-there, and acceptance into `pending` requires the definition-of-ready fields.
+outside the ready queue: capture, planned supervisor work items and follow-ups
+start there, while supervisor-recorded work already underway or done is claimed
+or closed directly. Acceptance into `pending` requires the definition-of-ready
+fields.
 Closure resolution is `done`, `cancelled`, `duplicate` or `superseded`; a
 refusal is a cancellation with a reason. Since Phase 3, `verifying` is a
 claimed WIP stage and completion carries acceptance evidence through the
@@ -123,11 +125,12 @@ distinct from abandonment (see decisions). Leaning on the factory's definition:
 
 - Add a `proposed` state (or equivalent stage), outside `task_next`.
 - Capture, supervisor-planned work items, agent follow-ups and
-  `task_create`/`yapa_task_create` start proposed. Explicit work the user
-  asked for may start ready only when it supplies the definition-of-ready
-  fields; the rule is explicit, not inferred from who created it. The DSH
-  session umbrella remains a tracking task for the user's explicit session
-  work and starts ready.
+  `task_create`/`yapa_task_create` start proposed. Work already underway or
+  done when the session supervisor records it is claimed or closed instead.
+  Explicit work the user asked for may start ready only when it supplies the
+  definition-of-ready fields; the rule is explicit, not inferred from who
+  created it. The DSH session umbrella remains a tracking task for the user's
+  explicit session work and starts ready.
 - Triage is a visible queue: accept into ready (requires the DoR fields) or
   refuse/cancel with a reason. Avoid a separate "decision" shadow task system;
   the intake task carries its state.
@@ -147,11 +150,14 @@ distinct from abandonment (see decisions). Leaning on the factory's definition:
   scope is part of the specification.
 
 The definition of ready is enforced when a task is explicitly created ready
-and at the proposed → ready transition. A proposed task cannot be claimed nor
-completed as done; refusal remains a close as cancelled with a reason. Keep it
-small: these fields are the refusal and verification contract, not a second
-PRD system. Project-level conventions (tests, review, docs, release) remain in
-the repo rules and are referenced by the definition of done rather than
+and at the proposed → ready transition. Ordinary task tools cannot claim or
+complete a proposed task as done; the session supervisor may claim or close
+one when recording session work already underway or done, without inventing
+missing definition-of-ready fields. Refusal remains a close as cancelled with
+a reason. Keep it small: these fields are the refusal and verification
+contract, not a second PRD system. Project-level conventions (tests, review,
+docs, release) remain in the repo rules and are referenced by the definition
+of done rather than
 duplicated per task.
 
 ### 3. Verification lane and evidence
@@ -240,7 +246,9 @@ text). Phase 1 (`vuldin-264`) implemented:
 
 Phase 2 (`vuldin-270`) added:
 
-- `task.accepted`: a proposed task accepted into ready, with its intake age.
+- `task.accepted`: a proposed task accepted into ready (or accepted directly
+  by the session supervisor when recording work already underway or done),
+  with its intake age.
 - `task.refused`: a proposed task refused by closing it as cancelled, with its
   intake age.
 

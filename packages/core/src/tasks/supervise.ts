@@ -87,7 +87,12 @@ export async function applyWorkItems(
       out.written.push({ collection, id: task.id });
       return;
     }
-    if (item.state === 'in_progress' && task.metadata.status === 'pending') {
+    // In-progress and doubtful-done work is already part of this session:
+    // claim it (including an owned proposed task) instead of leaving it in
+    // intake. Certain completion was closed above; planned work stays in
+    // intake until it actually starts.
+    const unfinishedWork = item.state === 'in_progress' || (item.state === 'done' && !item.certain);
+    if (unfinishedWork && (task.metadata.status === 'pending' || task.metadata.status === 'proposed')) {
       try {
         await updateTask(task.id, { status: 'in_progress' }, ctx);
         out.claimed.push(task.id);

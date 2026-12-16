@@ -3,10 +3,10 @@
 ## Intake and definition of ready
 
 Proposed work starts in intake and is not offered by `task_next`. Capture,
-supervisor work items, follow-ups and `task_create`/`yapa_task_create` create
-`proposed` tasks by default; the DSH session umbrella tracks the user's
-explicit session work and starts ready. A proposed task cannot be claimed or
-completed as done.
+planned supervisor work items, follow-ups and `task_create`/`yapa_task_create`
+create `proposed` tasks by default; the DSH session umbrella tracks the user's
+explicit session work and starts ready. Ordinary task tools cannot claim or
+complete a proposed task as done.
 
 To accept a proposed task, update it to `status: pending` with the definition
 of ready:
@@ -22,6 +22,14 @@ Creating a task explicitly as ready (status `pending` in the task API or
 `cancelled` with a reason; that is how the refusal is recorded instead of
 accepting or abandoning it. `yapa flow` reports accepted and refused intake
 outcomes.
+
+The session supervisor is the intake gate's exception when the current session
+is already working on or has already worked on a proposed task: it may claim
+the task when the work is underway, or close it as done when the turn's
+evidence confirms it finished, and it records the intake outcome. Planned work
+still starts and stays in intake. The supervisor does not invent missing
+definition-of-ready fields; these are session work records, not normal
+accepted specifications.
 
 The `yapa-ready-done` skill (`/yapa:ready-done` in Claude Code) walks through
 these readiness and done checks. The weekly review is the [Weekly flow-review
@@ -271,11 +279,11 @@ The DSH plugin runs a task supervisor for each session (when tasks are enabled: 
 - **A session task exists.** The supervisor adopts the first task the agent creates in the session and claims it when real work starts (a mutating file tool, shell tool, todo or goal). After a process restart it first resumes the session's existing live claim: if exactly one in-progress task is still claimed by this session, that task becomes the session task again — no prompt wording needs to match it. Otherwise it adopts an existing open task from a direct human prompt only when either (a) the prompt names a task id together with a continuation cue such as continue/resume/work on, or (b) without an id, one task is a very strong semantic match — embedding distance under 0.35 and at least 0.20 ahead of the runner-up. A bare mention of a task id (for example, a question about it) is not adoption, and a prompt that names task ids is never matched semantically to some other task. If an active workstream flow parent exists (the flow router's active flow, a goal naming it, or the primary task's parent) it is adopted and claimed instead of creating a session umbrella (see [Workstream flows](#workstream-flows)). Otherwise, if there is no adopted or agent-created task, a todo list with at least one active (`in_progress`/`pending`) item or a created goal creates an umbrella/session task — titled from the goal or the first human prompt — and claims it. A fully completed todo list never starts a new umbrella after the agent's own task has closed. It never creates an umbrella merely from a mutating tool; a session with no plan still gets work-item tasks from turn capture.
 - **Real work is claimed.** The session's primary task is claimed for the session when work begins; a mutating tool, todo list, goal or agent task update is the signal, and a prompt-matched task is claimed as soon as the match is made. When the primary task is explicitly moved to a non-active status (pending/proposed/blocked/complete) or completed/closed/deleted through the task tools, the supervisor drops its in-memory primary, so a later work signal does not re-claim it. The current active task and its claim are injected into the next prompt's YAPA context.
 - **The ledger is filled from the turn.** The same per-turn auxiliary call that extracts memories and follow-ups now also returns work items: done, in progress or planned, with a certainty flag and a short evidence note. It receives the session's goal, latest todo list, this turn's tool activity, open tasks relevant to the session (ones it created plus the adopted primary), and recently closed session tasks. Closed tasks are marked `(CLOSED)` so the extractor treats them as already-recorded history and does not create a duplicate ledger task for the same work. The supervisor applies these in core:
-  - in-progress work on an existing owned pending task is claimed by the
-    session; new planned or in-progress work items start proposed in intake
-    and are not claimed;
-  - work marked done **and certain** is closed as done, with the evidence recorded as the close reason; completed work with no task becomes a closed ledger task (tagged `supervisor` and `ledger`);
-  - work marked done without certainty stays open (in intake if new) with a verification note;
+  - in-progress work on an owned pending or proposed task is claimed by the
+    session; new in-progress work is created and claimed immediately, while
+    planned work stays proposed in intake;
+  - work marked done **and certain** is closed as done, with the evidence recorded as the close reason; an owned proposed task can be closed this way when the session confirms it already happened, and completed work with no task becomes a closed ledger task (tagged `supervisor` and `ledger`);
+  - work marked done without certainty stays open and claimed for verification, with a verification note;
   - planned work becomes a proposed intake task and is not claimed.
   It mutates tasks this session owns (`created_by_session`) and an existing task it explicitly adopted from the prompt (the matched primary), which is presented to the extractor as a session task; a matching task that was not adopted is left alone. It never deletes.
   The primary task is marked in that context, and the extractor returns a separate verdict for it (`done`, `certain`, `evidence`). A certain `done` closes the primary task itself, even when the turn's deliverable work items are sealed into separate ledger tasks; a doubtful verdict leaves it open.
@@ -404,6 +412,8 @@ its own proposed task:
   notes say “Tracked as vuldin-318” — or whose title is a near-copy of the
   referenced task is skipped instead of creating a duplicate. A distinct
   follow-up that merely mentions another task as context is still created.
+- A captured task candidate with the same title as work the supervisor recorded
+  in the current turn is not created as a second proposal.
 
 The shared creation dedupe (see [Task creation dedupe](#task-creation-dedupe))
 catches the same issue mentioned twice, so it becomes one task. Capture creates at most
