@@ -68,6 +68,35 @@ describe('capture creates tasks from a multi-task turn', () => {
     expect(await getDocumentsByFilter(C, { type: 'task' }, 50)).toHaveLength(2);
   });
 
+  it('shows tasks owned by another session and avoids creating a duplicate', async () => {
+    const W = 'private-capture-foreign-task';
+    const existingTitle = 'Fix FlowRouter.activateFlow treating a thrown getTask as a missing task';
+    const existing = await createTask(existingTitle, {
+      status: 'proposed', created_by_session: 'other-session', created_by_actor: 'agent',
+    }, W);
+    let seen: Array<{ id: string; title: string; status: string }> = [];
+    const d = deps([]);
+    d.extractTurn = vi.fn(async (input: any) => {
+      seen = input.workContext?.openTasks ?? [];
+      const covered = seen.some(t => t.id === existing && /FlowRouter\.activateFlow/.test(t.title));
+      return {
+        memories: [],
+        tasks: covered ? [] : [{
+          title: 'Fix FlowRouter.activateFlow to treat thrown getTask as unknown',
+          requested: false,
+          tags: ['dsh', 'flow-router', 'bug'],
+        }],
+        work: [],
+      };
+    }) as any;
+    const r = await captureTurn({ ...input, collection: W }, options, d as CaptureDeps);
+    expect(seen).toContainEqual({ id: existing, title: existingTitle, status: 'proposed' });
+    expect(r.tasks).toBeUndefined();
+    const docs = await getDocumentsByFilter(W, { type: 'task' }, 50);
+    expect(docs).toHaveLength(1);
+    expect(docs[0].id).toBe(existing);
+  });
+
   it('attaches only captured tasks marked flow_required to the active workstream flow', async () => {
     const flow = await ensureWorkstreamFlow({ brief: FLOW_BRIEF, collection: C, title: 'Capture flow', key: 'cap-flow' });
     const d = deps([
