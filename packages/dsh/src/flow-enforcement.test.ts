@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,6 +6,18 @@ import {
   attachImplementationChild, createConfig, createLocalStore, createTask, ensureWorkstreamFlow,
   getTask, resetConfig, resetStore, setConfig, setStore, updateTask,
 } from '@yapa/core';
+
+const getTaskMocks = vi.hoisted(() => ({
+  get: vi.fn(),
+  real: undefined as undefined | ((id: string) => Promise<any>),
+}));
+vi.mock('@yapa/core', async importOriginal => {
+  const actual = await importOriginal<any>();
+  getTaskMocks.real = actual.getTask;
+  getTaskMocks.get.mockImplementation(actual.getTask);
+  return { ...actual, getTask: getTaskMocks.get };
+});
+
 import { FlowEnforcer } from './flow-enforcement.js';
 import { resolveConfig } from './config.js';
 
@@ -36,6 +48,11 @@ afterAll(() => {
   resetStore();
   resetConfig();
   rmSync(dir, { recursive: true, force: true });
+});
+
+beforeEach(() => {
+  getTaskMocks.get.mockReset();
+  getTaskMocks.get.mockImplementation(getTaskMocks.real!);
 });
 
 const DOR = { status: 'pending' as const, value: 'v', acceptance: 'a', size_hint: '<= 1 day' };
@@ -98,6 +115,27 @@ describe('DSH flow enforcement', () => {
 
     const steer = vi.fn();
     await turnStopping({ agent: { id: 'sess-complete', steer }, turn: 1, signal: new AbortController().signal });
+    expect(steer).not.toHaveBeenCalled();
+  });
+
+  it('keeps steering when the parent read throws a transient store error', async () => {
+    const C = 'private-enforce-parent-throw';
+    const flow = await ensureWorkstreamFlow({ brief: BRIEF, collection: C, title: 'Throw flow', key: 'enforce-throw' });
+    flows.set('sess-throw', { kind: 'workstream', id: flow.parentId, title: flow.title });
+    const steer = vi.fn();
+    getTaskMocks.get.mockRejectedValueOnce(new Error('store down'));
+    await turnStopping({ agent: { id: 'sess-throw', steer }, turn: 1, signal: new AbortController().signal });
+    expect(steer).toHaveBeenCalledTimes(1);
+    expect(steer.mock.calls[0][0].content[0].text).toMatch(/still in plan/);
+  });
+
+  it('does not steer when the parent is missing', async () => {
+    const C = 'private-enforce-parent-missing';
+    const flow = await ensureWorkstreamFlow({ brief: BRIEF, collection: C, title: 'Missing flow', key: 'enforce-missing' });
+    flows.set('sess-missing', { kind: 'workstream', id: flow.parentId, title: flow.title });
+    const steer = vi.fn();
+    getTaskMocks.get.mockResolvedValueOnce(undefined);
+    await turnStopping({ agent: { id: 'sess-missing', steer }, turn: 1, signal: new AbortController().signal });
     expect(steer).not.toHaveBeenCalled();
   });
 

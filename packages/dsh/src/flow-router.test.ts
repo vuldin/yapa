@@ -7,15 +7,19 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm';
 const classify = vi.hoisted(() => vi.fn());
 const extractBrief = vi.hoisted(() => vi.fn());
 const flowMocks = vi.hoisted(() => ({ get: vi.fn(), real: undefined as undefined | ((id: string) => Promise<any>) }));
+const getTaskMocks = vi.hoisted(() => ({ get: vi.fn(), real: undefined as undefined | ((id: string) => Promise<any>) }));
 vi.mock('@yapa/core', async importOriginal => {
   const actual = await importOriginal<any>();
   flowMocks.real = actual.getWorkstreamFlow;
   flowMocks.get.mockImplementation(actual.getWorkstreamFlow);
+  getTaskMocks.real = actual.getTask;
+  getTaskMocks.get.mockImplementation(actual.getTask);
   return {
     ...actual,
     classifyFlowRequest: classify,
     extractFlowBriefAnswers: extractBrief,
     getWorkstreamFlow: flowMocks.get,
+    getTask: getTaskMocks.get,
   };
 });
 
@@ -154,6 +158,8 @@ beforeEach(() => {
   extractBrief.mockReset();
   flowMocks.get.mockReset();
   flowMocks.get.mockImplementation(flowMocks.real!);
+  getTaskMocks.get.mockReset();
+  getTaskMocks.get.mockImplementation(getTaskMocks.real!);
   tasksEnabled = true;
   goalState.current = undefined;
   goalState.created.length = 0;
@@ -1022,5 +1028,23 @@ describe('DSH flow router', () => {
     const metadata = (await getTask(flow!.id))!.metadata;
     expect(metadata.flow_phase).toBe('plan');
     expect(metadata.flow_brief).toMatchObject({ constraints: 'No new deps', access: 'Local repo', human_actions: 'No deploys' });
+  });
+
+  it('keeps an active flow when the parent read throws, and clears it when the parent is missing', async () => {
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'Clear flow', value: 'v', acceptance: 'a', size_hint: 'program tracker',
+      non_goals: 'none', constraints: 'follow project rules', access: 'local repo', human_actions: 'none',
+    });
+    await routePrompt('agent-clear', 'please rework this project');
+    const active = router.flowForSession('agent-clear');
+    expect(active).toBeDefined();
+
+    getTaskMocks.get.mockRejectedValueOnce(new Error('store down'));
+    await (router as any).clearClosedActiveFlow(agent('agent-clear', TEST_CWD()));
+    expect(router.flowForSession('agent-clear')).toEqual(active);
+
+    getTaskMocks.get.mockResolvedValueOnce(undefined);
+    await (router as any).clearClosedActiveFlow(agent('agent-clear', TEST_CWD()));
+    expect(router.flowForSession('agent-clear')).toBeUndefined();
   });
 });
