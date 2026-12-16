@@ -59,6 +59,7 @@ describe('capture creates tasks from a multi-task turn', () => {
     const requested = docs.find(t => String(t.metadata.title).includes('regression test'))!;
     expect(String(observed.metadata.tags)).toContain('needs-human');
     expect(String(observed.metadata.tags)).toContain('capture');
+    expect(String(observed.metadata.tags)).not.toContain('review-batch');
     expect(String(requested.metadata.tags)).toContain('auto');
     expect(String(requested.metadata.notes)).toContain('session s1, turn 4');
     expect(String(requested.metadata.priority)).toBe('high');
@@ -66,6 +67,96 @@ describe('capture creates tasks from a multi-task turn', () => {
     const again = await captureTurn(input, options, d as CaptureDeps);
     expect(again.tasks).toBeUndefined();
     expect(await getDocumentsByFilter(C, { type: 'task' }, 50)).toHaveLength(2);
+  });
+
+  it('batches multiple unrequested findings into one review task while keeping requested tasks separate', async () => {
+    const d = {
+      ...deps([
+        { title: 'Fix task_list wording', notes: 'A: first finding.', tags: ['ui', 'tests'], requested: false },
+        { title: 'Ship the fix', notes: 'Requested follow-up.', tags: ['release'], requested: true },
+        { title: 'Add a regression test', notes: 'B: second finding.', tags: ['tests'], requested: false, priority: 'high' as const },
+        { title: 'Add a deployment runbook', notes: 'C: third finding.', tags: ['docs'], requested: false },
+      ]),
+      queryDocuments: vi.fn(async () => []) as any,
+      createTask: vi.fn(async () => 't1') as any,
+      storeMemory: vi.fn(async () => ({ ids: [] })) as any,
+    };
+    (d.createTask as any).mockResolvedValueOnce('t1').mockResolvedValueOnce('t2');
+
+    const r = await captureTurn(input, options, d);
+
+    expect(r.tasks).toEqual([
+      { id: 't1', title: 'Fix task_list wording' },
+      { id: 't2', title: 'Ship the fix' },
+    ]);
+    expect(r.notice).toContain('Created 2 tasks');
+    const calls = vi.mocked(d.createTask!).mock.calls;
+    expect(calls).toHaveLength(2);
+    const batchOptions = calls[0][1] as Record<string, any>;
+    expect(batchOptions).toMatchObject({
+      status: 'proposed',
+      priority: 'high',
+      tags: expect.arrayContaining(['capture', 'needs-human', 'review-batch', 'ui', 'tests', 'docs']),
+    });
+    expect(batchOptions.tags).not.toContain('auto');
+    expect(batchOptions.notes).toContain('Captured review findings (3):');
+    expect(batchOptions.notes).toContain('1. Fix task_list wording');
+    expect(batchOptions.notes).toContain('2. Add a regression test');
+    expect(batchOptions.notes).toContain('3. Add a deployment runbook');
+    expect(batchOptions.notes).toContain('A: first finding.');
+    expect(batchOptions.notes).toContain('B: second finding.');
+    expect(batchOptions.notes).toContain('C: third finding.');
+    expect(calls[1][1]).toMatchObject({
+      status: 'proposed',
+      tags: expect.arrayContaining(['capture', 'auto', 'release']),
+    });
+  });
+
+  it('keeps a flow-required unrequested finding individual while batching the rest', async () => {
+    const flow = await ensureWorkstreamFlow({ brief: FLOW_BRIEF, collection: C, title: 'Capture flow', key: 'batch-flow' });
+    const d = {
+      ...deps([
+        { title: 'Add queue backpressure tests', notes: 'Required by the flow.', requested: false, flow_required: true },
+        { title: 'Write a deployment runbook', notes: 'Optional observation.', requested: false },
+        { title: 'Update the operator guide', notes: 'Another optional observation.', requested: false },
+      ]),
+      queryDocuments: vi.fn(async () => []) as any,
+    };
+
+    const r = await captureTurn(
+      { ...input, workContext: { flow: { id: flow.parentId, title: flow.title } } },
+      options,
+      d,
+    );
+
+    expect(r.tasks?.map(t => t.title)).toEqual([
+      'Add queue backpressure tests',
+      'Write a deployment runbook',
+    ]);
+    expect(r.tasks![1].title).toBe('Write a deployment runbook');
+    const view = await getWorkstreamFlow(flow.parentId);
+    expect(view.implementation).toEqual([r.tasks![0].id]);
+    const batch = await getTask(r.tasks![1].id);
+    expect(String(batch?.metadata.tags)).toContain('review-batch');
+    expect(String(batch?.metadata.tags)).not.toContain('auto');
+  });
+
+  it('counts a batched review item as one task against the per-turn cap', async () => {
+    const d = {
+      ...deps([
+        { title: 'Finding one', requested: false },
+        { title: 'Finding two', requested: false },
+        { title: 'Finding three', requested: false },
+      ]),
+      queryDocuments: vi.fn(async () => []) as any,
+      createTask: vi.fn(async () => 't1') as any,
+      storeMemory: vi.fn(async () => ({ ids: [] })) as any,
+    };
+
+    const r = await captureTurn(input, { ...options, maxTasks: 1 }, d);
+    expect(r.tasks).toHaveLength(1);
+    expect(vi.mocked(d.createTask!)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(d.storeMemory)).not.toHaveBeenCalled();
   });
 
   it('attaches only captured tasks marked flow_required to the active workstream flow', async () => {

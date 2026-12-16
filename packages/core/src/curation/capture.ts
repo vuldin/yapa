@@ -116,11 +116,28 @@ const defaultDeps: CaptureDeps = {
   writable: resolveWriteCollection,
 };
 
+const PRIORITY_RANK: Record<NonNullable<ExtractedTask['priority']>, number> = {
+  critical: 4, high: 3, medium: 2, low: 1,
+};
+
+function highestPriority(tasks: ExtractedTask[]): ExtractedTask['priority'] | undefined {
+  let best: ExtractedTask['priority'];
+  for (const task of tasks) {
+    if (task.priority && (!best || PRIORITY_RANK[task.priority] > PRIORITY_RANK[best])) best = task.priority;
+  }
+  return best;
+}
+
 /**
  * Create tasks from the extractor's concrete follow-ups. Dedupe is the real
  * guard: an open task within `dedupeDistance` (or the same normalized title)
- * is skipped. The per-turn cap is only a circuit breaker; overflow becomes one
- * backlog note so nothing is silently lost.
+ * is skipped. Explicitly requested follow-ups stay individual tasks, and so do
+ * flow-required findings (the active workstream flow keeps each required
+ * child). All other unrequested findings from the turn become ONE proposed
+ * review task tagged `review-batch`, so a review cannot refill intake with one
+ * task per finding.
+ * The per-turn cap is only a circuit breaker; overflow becomes one backlog
+ * note so nothing is silently lost.
  */
 async function createCapturedTasks(
   collection: string,
@@ -135,6 +152,7 @@ async function createCapturedTasks(
   const max = Math.max(0, opts.maxTasks);
   const seen = new Set<string>();
   let overflow = 0;
+  const eligible: ExtractedTask[] = [];
   for (const task of tasks) {
     const norm = normalizeTaskTitle(task.title);
     if (!norm || seen.has(norm)) continue;
@@ -143,29 +161,61 @@ async function createCapturedTasks(
     if (reference) continue;
     const near = await d.queryDocuments(collection, task.title, 6, { type: 'task' }).catch(() => []);
     if (duplicateTaskInNeighbors(near, task.title, { distance: opts.dedupeDistance })) continue;
+    eligible.push(task);
+  }
+
+  type Group = { requested: boolean; tasks: ExtractedTask[] };
+  const groups: Group[] = [];
+  let observed: Group | undefined;
+  for (const task of eligible) {
+    if (task.requested || task.flow_required) {
+      groups.push({ requested: task.requested, tasks: [task] });
+    } else {
+      if (!observed) {
+        observed = { requested: false, tasks: [] };
+        groups.push(observed);
+      }
+      observed.tasks.push(task);
+    }
+  }
+
+  const provenance = [
+    `Discovered by capture from session ${opts.sessionId}, turn ${opts.turn}.`,
+    opts.sourceMemoryIds.length ? `Source memory: ${opts.sourceMemoryIds[0]}.` : undefined,
+  ].filter(Boolean).join('\n\n');
+
+  for (const group of groups) {
     if (created.length >= max) {
-      overflow++;
+      overflow += group.tasks.length;
       continue;
     }
-    const tags = [...new Set(['capture', ...(task.requested ? ['auto'] : ['needs-human']), ...(task.tags ?? [])])];
-    const notes = [
-      task.notes?.trim(),
-      `Discovered by capture from session ${opts.sessionId}, turn ${opts.turn}.`,
-      opts.sourceMemoryIds.length ? `Source memory: ${opts.sourceMemoryIds[0]}.` : undefined,
-    ].filter(Boolean).join('\n\n');
+    const batch = group.tasks.length > 1;
+    const first = group.tasks[0];
+    const tags = batch
+      ? [...new Set(['capture', 'needs-human', 'review-batch', ...group.tasks.flatMap(t => t.tags ?? [])])]
+      : [...new Set(['capture', group.requested ? 'auto' : 'needs-human', ...(first.tags ?? [])])];
+    const notes = batch
+      ? [
+        `Captured review findings (${group.tasks.length}):`,
+        group.tasks.map((task, i) => `${i + 1}. ${task.title}${task.notes?.trim() ? `\n   ${task.notes.trim().replace(/\n/g, '\n   ')}` : ''}`).join('\n\n'),
+        provenance,
+      ].filter(Boolean).join('\n\n')
+      : [first.notes?.trim(), provenance].filter(Boolean).join('\n\n');
+    const priority = batch ? highestPriority(group.tasks) : first.priority;
+    const flowRequired = group.tasks.some(t => t.flow_required);
     try {
-      const id = await d.createTask(task.title, {
+      const id = await d.createTask(first.title, {
         status: 'proposed',
-        ...(task.priority ? { priority: task.priority } : {}),
+        ...(priority ? { priority } : {}),
         tags,
         notes,
         ...(opts.sourceMemoryIds.length ? { memory_ids: opts.sourceMemoryIds } : {}),
         created_by_session: opts.sessionId,
         created_by_actor: 'capture',
       }, collection);
-      created.push({ id, title: task.title });
+      created.push({ id, title: first.title });
       written.push({ collection, id });
-      if (task.flow_required && opts.flowParentId) {
+      if (flowRequired && opts.flowParentId) {
         try {
           await attachImplementationChild(opts.flowParentId, id);
         } catch (e) {
