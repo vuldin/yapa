@@ -389,13 +389,14 @@ They are created and kept current in the normal course of work:
 The capture after each turn also looks for concrete follow-up work in what the
 person and the assistant said. One turn starts at the human prompt and ends
 when the assistant stops — it includes every tool call and file read in
-between, so one response can surface several tasks. For each distinct action:
+between, so one response can surface several follow-ups. Each follow-up becomes
+its own proposed task:
 
 - An explicit request or commitment (the person asked for it, or committed to
   it) becomes a proposed task tagged `auto` and `capture`: after acceptance,
   the normal ready queue may work it.
-- An observed defect or idea the assistant merely surfaced becomes
-  proposed with `needs-human` and `capture`, so it appears in `waiting` but
+- An observed defect or idea the assistant merely surfaced becomes a proposed
+  task with `needs-human` and `capture`, so it appears in `waiting` but
   `task_next` does not start it before triage and acceptance.
 - The title is imperative and specific, the notes carry the source session and
   turn, and the source memory is named when one was stored.
