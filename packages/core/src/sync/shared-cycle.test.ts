@@ -13,7 +13,7 @@ let n = 0;
 const INTERVAL = 300_000;
 const env = (extra: Record<string, string> = {}) => ({
   YAPA_SYNC_HEALTH_FILE: join(dir, 'sync-health.json'),
-  YAPA_SYNC_SERVICE_URL: 'https://sync.example.com',
+  YAPA_SYNC_DATABASE_URL: 'postgres://u:p@127.0.0.1:9/db',
   YAPA_USERNAME: 'ada',
   YAPA_SYNC_INTERVAL_MS: String(INTERVAL),
   ...extra,
@@ -94,9 +94,10 @@ describe('syncTargetKey', () => {
   it('differs by remote, store and username, and never includes a password', () => {
     const base = syncTargetKey(createConfig(env()));
     expect(syncTargetKey(createConfig(env({ YAPA_USERNAME: 'bob' })))).not.toBe(base);
-    expect(syncTargetKey(createConfig(env({ YAPA_SYNC_SERVICE_URL: 'https://other.example.com' })))).not.toBe(base);
+    expect(syncTargetKey(createConfig(env({ YAPA_SYNC_DATABASE_URL: 'postgres://other@db:5432/other' })))).not.toBe(base);
     expect(syncTargetKey(createConfig(env({ YAPA_CHROMA_URL: 'http://localhost:9000' })))).not.toBe(base);
-    const pg = (pw: string) => syncTargetKey(createConfig(env({ YAPA_SYNC_SERVICE_URL: '', YAPA_SYNC_DATABASE_URL: `postgres://u:${pw}@db:5432/yapa` })));
+    expect(syncTargetKey(createConfig(env({ YAPA_STORAGE: 'local', YAPA_LOCAL_STORE_PATH: '/other/store' })))).not.toBe(base);
+    const pg = (pw: string) => syncTargetKey(createConfig(env({ YAPA_SYNC_DATABASE_URL: `postgres://u:${pw}@db:5432/yapa` })));
     expect(pg('one')).toBe(pg('two'));
     expect(pg('one')).toMatch(/^[0-9a-f]{12}$/);
   });

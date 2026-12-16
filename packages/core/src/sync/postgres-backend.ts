@@ -46,7 +46,7 @@ export class PostgresBackend implements SyncBackend {
   }
 
   /**
-   * Same checks the service makes, done client-side: a task id that already
+   * Same checks the remote database makes, done client-side: a task id that already
    * belongs to a different task (creation time more than 1 s away) is not
    * overwritten but reported as `id_taken`; similar rows come back for linking.
    */

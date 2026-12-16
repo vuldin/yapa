@@ -1,12 +1,12 @@
 /**
  * Leases and counters for the direct PostgreSQL backend.
  *
- * This is the same coordination contract as the YAPA sync service
- * (packages/service/src/coord.ts and schema v3, infra/cloudsql/sql/06_coordination.sql),
+ * This is the same coordination contract as the remote PostgreSQL database
+ * (shared leases, lease_log and counters tables),
  * implemented against the database the direct backend already connects to.
  * The direct PostgreSQL schema is its own v1 schema, so these tables are
  * created lazily with IF NOT EXISTS and are not stamped into schema_version;
- * the service's migration files remain the authority for a service-managed
+ * the remote database's migration files remain the authority for a service-managed
  * database.
  */
 import { randomUUID } from 'node:crypto';
@@ -364,7 +364,7 @@ export function createPostgresCoordination(): Coordination {
       if (collection !== undefined) assertCollection(collection);
       const keyList = keys === undefined ? undefined : assertScope(keys);
       const me = getConfig().USERNAME;
-      // Like the service and local coordination, an expired-but-untaken lease
+      // Like the remote database and local coordination, an expired-but-untaken lease
       // of this session is renewed: any other session could take it, but until
       // it does the holder retains the lease.
       return run(() => transaction(async client => {

@@ -9,7 +9,7 @@ let dir: string;
 
 beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), 'yapa-task-cli-'));
-  // No sync service: claims are coordinated on this machine.
+  // No remote database: claims are coordinated on this machine.
   setConfig(createConfig({ YAPA_USERNAME: 'josh', YAPA_SYNC_ENABLED: 'false', YAPA_LOCAL_COORD_DIR: join(dir, 'coord'), YAPA_LEASE_STATE_DIR: join(dir, 'leases') }));
   setStore(createLocalStore(join(dir, 'store')));
 });

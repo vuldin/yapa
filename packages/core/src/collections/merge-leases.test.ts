@@ -66,7 +66,7 @@ describe('merging moves your claims with the tasks', () => {
     const { moveOwnLeases } = await import('../sync/coordination.js');
     setConfig(createConfig({
       YAPA_USERNAME: 'tester', YAPA_LOCAL_COORD_DIR: join(dir, 'coord'), YAPA_LEASE_STATE_DIR: join(dir, 'leases'),
-      YAPA_SYNC_ENABLED: 'true', YAPA_SYNC_SERVICE_URL: 'http://127.0.0.1:9', YAPA_SYNC_ID_TOKEN_CMD: 'echo x.y.z',
+      YAPA_SYNC_ENABLED: 'true', YAPA_SYNC_DATABASE_URL: 'postgres://u:p@127.0.0.1:9/db',
     }));
     try {
       const r = await moveOwnLeases('project-shared-old', 'private-ops', ['tester-99']);

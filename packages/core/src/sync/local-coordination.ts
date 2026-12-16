@@ -6,8 +6,8 @@ import type { Coordination, Lease, LeaseAcquireRequest, LeaseAcquireResult, Leas
 import { getDeviceId } from './device.js';
 
 /**
- * Leases and counters served on this machine: what the sync service does for
- * shared collections (packages/service/src/coord.ts), for collections the
+ * Leases and counters served on this machine: what the remote database does for
+ * shared collections (the remote PostgreSQL coordination tables), for collections the
  * service never sees (`private-*`, `local-*`, `global`) and for every
  * collection when sync is off. Same rules and answers, so callers (claims,
  * the `lease` tool, `yapa coord`, project scripts) need no second path.
@@ -16,7 +16,7 @@ import { getDeviceId } from './device.js';
  * counters; every operation reads, changes and rewrites it under that file's
  * lock (fs-lock.ts), so two sessions can never both be granted overlapping
  * work or the same counter value. Holders are this user's sessions, so the
- * "other user" cases of the service only arise for a shared home directory.
+ * "other user" cases of the remote database only arise for a shared home directory.
  */
 
 export const LEASE_TTL_MIN = 30;
@@ -24,7 +24,7 @@ export const LEASE_TTL_MAX = 24 * 3600;
 export const LEASE_TTL_DEFAULT = 2 * 3600;
 export const MAX_SCOPE = 64;
 export const EXPIRED_KEEP_SECONDS = 7 * 24 * 3600;
-/** Counters collection for task ids (name = username), as on the service. */
+/** Counters collection for task ids (name = username), as on the remote database. */
 export const TASK_COUNTER_COLLECTION = '@tasks';
 
 const KEY_RE = /^[A-Za-z0-9._:@/-]{1,200}$/;
@@ -35,7 +35,7 @@ const COLLECTION_RE = /^[A-Za-z0-9._-]{1,200}$/;
 /** Reserved counter collections (`@tasks`): reachable only through nextTaskId. */
 const RESERVED_RE = /^@[a-z]+$/;
 
-/** A bad request, reported like the service's 400 (exit 2 from `yapa coord`). */
+/** A bad request, reported like the remote database's 400 (exit 2 from `yapa coord`). */
 export class LocalCoordinationError extends Error {
   readonly status = 400;
   constructor(readonly code: string, message: string) {
@@ -228,7 +228,7 @@ export function createLocalCoordination(opts: LocalCoordinationOptions = {}): Co
           : undefined;
         const lease: StoredLease = {
           key, user: me, session, device: safeDeviceId(),
-          // As the service's COALESCE: a takeover without a title keeps the old one.
+          // As the remote database's COALESCE: a takeover without a title keeps the old one.
           title: req.title ?? prev?.title ?? null,
           scope, ttl_seconds: ttl,
           acquired_at: renewed ? prev.acquired_at : now,

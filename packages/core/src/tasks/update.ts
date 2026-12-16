@@ -294,7 +294,7 @@ export async function completeTask(
   const { status: _s, ...rest } = fields;
   const given = { ...rest, ...(durationMinutes != null ? { duration_minutes: durationMinutes } : {}) };
 
-  // The next occurrence's id, allocated before the lock (allocation may ask the sync service), and only if one may be needed.
+  // The next occurrence's id, allocated before the lock (allocation may ask the remote database), and only if one may be needed.
   const willRecur = rest.recurrence_pattern !== undefined ? rest.recurrence_pattern !== 'none' : isRecurring(task.metadata);
   const nextId = task.metadata.status !== 'complete' && willRecur && !(await successorOf(collection, task.id))
     ? await freshTaskId(coordinatedLocally(collection))

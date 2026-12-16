@@ -106,7 +106,7 @@ const PRIORITY_SALIENCE: Record<string, number> = {
  * only costs another timeout).
  */
 export async function getNextTaskId(floor = 0, localOnly = false): Promise<string> {
-  // With the sync service, ids must carry the server-assigned username
+  // With the remote database, ids must carry the username
   // (from the Google account); learn it first, bounded like the remote max.
   if (isSyncConfigured() && !localOnly) {
     await Promise.race([
@@ -292,7 +292,7 @@ export async function createTaskWithMetadata(
 
 /**
  * The next task id above `floor` that no local collection uses, without
- * asking the sync service (for use under a lock). The id is checked under
+ * asking the remote database (for use under a lock). The id is checked under
  * its own lock again when written.
  */
 export async function localFreeTaskId(floor = 0): Promise<string> {

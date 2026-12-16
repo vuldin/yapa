@@ -12,7 +12,7 @@ const USAGE =
   '       yapa statusline install [--settings <path>]  show sync health in the Claude Code status line\n' +
   '       yapa statusline uninstall [--settings <path>]  remove it (restores a status line it wrapped)\n' +
   '       yapa statusline show                      print the status line segment now\n' +
-  '       yapa coord <command> [options]            leases and counters on the sync service (yapa coord help)\n' +
+  '       yapa coord <command> [options]            leases and counters on the remote database (yapa coord help)\n' +
   '       yapa task <command> [options]             list, pick, claim and release tasks (yapa task help)\n' +
   '       yapa memory <command> [options]           list, put and update typed memories (yapa memory help)\n' +
   '       yapa waiting [--for U | --everyone]       decisions, questions and steps waiting on a person\n' +
@@ -31,8 +31,8 @@ const COORD_USAGE =
   '       yapa coord counter-next --collection C --name N [--floor N]\n' +
   '       yapa coord task-id   [--floor N]\n' +
   '--session defaults to $YAPA_SESSION, then the Claude Code session ($CLAUDE_CODE_SESSION_ID). Prints one JSON object on stdout (--text: a short summary).\n' +
-  'Shared collections are coordinated by the sync service; private-*, local-* and global (and every collection with sync off) by this machine.\n' +
-  'Exit: 0 done, 3 refused (held or overlapping), 4 unavailable (the service for a shared collection; nothing shared: fall back locally),\n' +
+  'Shared collections are coordinated by the remote database; private-*, local-* and global (and every collection with sync off) by this machine.\n' +
+  'Exit: 0 done, 3 refused (held or overlapping), 4 unavailable (the remote database for a shared collection; nothing shared: fall back locally),\n' +
   '      2 bad arguments, 1 other error.\n';
 
 function usage(): never {

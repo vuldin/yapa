@@ -1,9 +1,9 @@
 /**
- * What is left of documents deleted on the sync service, on this machine:
+ * What is left of documents deleted on the remote database, on this machine:
  * copies archived as deleted upstream (sync/pull.ts) when their owner deleted
  * them. They are hidden from recall and task lists and never pushed; they can
  * be kept (as a new document of your own), and they go after
- * DELETED_RETENTION_DAYS. Your own deleted documents live on the service
+ * DELETED_RETENTION_DAYS. Your own deleted documents live on the remote database
  * (soft delete) and are listed and restored through it (sync backend
  * listDeleted / restore).
  *
@@ -119,7 +119,7 @@ export async function keepDeletedUpstream(id: string, collection: string): Promi
 export interface TrashListing {
   /** Copies kept here after their owners deleted them upstream. */
   upstream: TrashedCopy[];
-  /** Your own deleted documents on the sync service, restorable within its retention. */
+  /** Your own deleted documents on the remote database, restorable within its retention. */
   remote: DeletedDocument[];
   /** Why `remote` is empty when it is not known: sync off, offline, or an older service. */
   remoteUnavailable?: string;
@@ -139,18 +139,18 @@ export async function listTrash(collection?: string): Promise<TrashListing> {
     else out.remote = await backend.listDeleted(collection);
     out.rules = await remoteDataRules();
   } catch (e) {
-    out.remoteUnavailable = e instanceof UnsupportedByRemoteError ? e.message : `the sync service could not be asked: ${(e as Error).message}`;
+    out.remoteUnavailable = e instanceof UnsupportedByRemoteError ? e.message : `the remote database could not be asked: ${(e as Error).message}`;
   }
   return out;
 }
 
 /**
- * Restore your own deleted documents on the sync service; the next pull
+ * Restore your own deleted documents on the remote database; the next pull
  * brings each back here (over an archived copy, on every teammate's machine
  * too). Throws UnsupportedByRemoteError on an older service.
  */
 export async function restoreDeleted(ids: string[]): Promise<RestoreResult[]> {
-  if (!isSyncConfigured()) throw new Error('restore needs the sync service (sync is off)');
+  if (!isSyncConfigured()) throw new Error('restore needs a sync target with soft-delete support (sync is off)');
   const backend = await getSyncBackend();
   if (!backend?.restore) throw new UnsupportedByRemoteError('restore');
   return backend.restore([...new Set(ids)]);
@@ -168,9 +168,9 @@ export interface PurgeQueued {
 }
 
 /**
- * Your deleted rows on the service that make up `id` (itself, or every chunk
+ * Your deleted rows on the remote database that make up `id` (itself, or every chunk
  * when it is a chunk or a base id), for an id this machine no longer has.
- * Empty when the service can't say.
+ * Empty when the remote database can't say.
  */
 async function remoteGroup(id: string, deleted: DeletedDocument[] | undefined): Promise<string[]> {
   if (!deleted) return [];
@@ -184,7 +184,7 @@ async function remoteGroup(id: string, deleted: DeletedDocument[] | undefined): 
  * is removed here at once (a chunked memory with all its chunks, by its base
  * id or any chunk's id) and, in a shared collection, queued for a purge on
  * the next push. Ids not found here are queued too, expanded to their chunks
- * when the service lists them as your deleted rows. A session summary not yet
+ * when the remote database lists them as your deleted rows. A session summary not yet
  * harvested is left alone unless `force`.
  */
 export async function purgeDocuments(ids: string[], opts: { force?: boolean } = {}): Promise<PurgeQueued> {
@@ -200,9 +200,9 @@ export async function purgeDocuments(ids: string[], opts: { force?: boolean } = 
         deleted = undefined;
         try {
           const backend = isSyncConfigured() ? await getSyncBackend() : undefined;
-          // The service's maximum page (docs/sync-api.md): older chunks past it are not found.
+          // Cap the page of deleted rows fetched for chunk expansion.
           if (backend?.listDeleted) deleted = await backend.listDeleted(undefined, 500);
-        } catch { /* the service can't say: queue the id as given */ }
+        } catch { /* the remote database can't say: queue the id as given */ }
       }
       const rows = await remoteGroup(id, deleted);
       queue(rows.length ? rows : [id]);

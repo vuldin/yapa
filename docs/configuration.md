@@ -8,12 +8,10 @@ Set at install (`claude plugin install yapa@yapa --config key=value`, repeatable
 
 | Option | Default | Meaning |
 |---|---|---|
-| `username` | OS login name | Name on task IDs and on everything you sync (with the sync service it comes from your Google account; this is then informational) |
+| `username` | OS login name | Name on task IDs and on everything you sync |
 | `storage` | `local` | `local` embedded store (no server) or `chroma` |
 | `chroma_url` | `http://localhost:8000` | ChromaDB server when `storage` is `chroma` |
-| `sync_enabled`, `sync_service_url` | off | Team sync with a remote that serves the Sync API over HTTP, such as the YAPA sync service, signed in with a Google ID token (`gcloud auth login`) |
-| `sync_mcp_url`, `sync_mcp_token_cmd`, `sync_mcp_tool` | empty | Team sync with a remote that serves the Sync API as an MCP tool, signed in with the token the command prints ([Connecting to a remote](connecting-to-a-remote.md#a-remote-served-over-mcp)) |
-| `sync_database_url`, `sync_ca_cert` | _(empty)_ | Advanced/self-host: direct PostgreSQL+pgvector URL (ignored when a service or MCP URL is set; stored in the system credential store) |
+| `sync_enabled`, `sync_database_url`, `sync_ca_cert` | off / _(empty)_ | Team sync through a shared PostgreSQL+pgvector database (URL stored in the system credential store; optional server CA certificate) |
 | `remote_name` | _(empty)_ | Your team's sync remote's name on the status line: `yapa@v<version> <-> <name>` (see [The status line](sync.md#the-status-line)) |
 | `statusline` | on | Add YAPA's status line to `~/.claude/settings.json` at session start (an existing one is kept; removing YAPA's keeps it removed) |
 | `status_label` | _(empty)_ | Deprecated: use `remote_name` (still read when that is empty) |
@@ -47,7 +45,7 @@ All options use the `YAPA_` prefix and are set as environment variables in your 
 | `YAPA_SALIENCE_RANKING_WEIGHT` | How much salience influences retrieval ranking (0.0 = pure distance, higher = salience-dominant) | `0.15` |
 | `YAPA_SALIENCE_BOOST_MAX_DISTANCE` | Recall hits closer than this cosine distance count as a use and boost salience | `0.5` |
 | `YAPA_SALIENCE_MAX_BOOSTS_PER_DAY` | Max boosts per memory per UTC day | `3` |
-| `YAPA_SESSION_SUMMARY_RETENTION_DAYS` | Days your own compaction summaries are kept; the daily decay sweep archives older ones (still reachable with `memory_list` `include_archived`, or `memory_recall` with `include_archived` and `include_sessions`). `0` keeps them forever. A summary not harvested yet is kept until it is. "Your own" means written under your username: set `YAPA_USERNAME` to the name the sync service gives you | `90` |
+| `YAPA_SESSION_SUMMARY_RETENTION_DAYS` | Days your own compaction summaries are kept; the daily decay sweep archives older ones (still reachable with `memory_list` `include_archived`, or `memory_recall` with `include_archived` and `include_sessions`). `0` keeps them forever. A summary not harvested yet is kept until it is. "Your own" means written under your username: set `YAPA_USERNAME` to the name you use for sync | `90` |
 | `YAPA_MEMORY_EXPIRY_DAYS` | Days without a recall or change after which the daily decay sweep archives your own ordinary notes, once their salience is below `YAPA_MEMORY_EXPIRY_MAX_SALIENCE`. Typed, pinned and read-only memories, session summaries, teammates' memories and notes an open task links to are kept. `0` turns it off. See [Expiry](memory.md#expiry) | `180` |
 | `YAPA_MEMORY_EXPIRY_MAX_SALIENCE` | Expiry only takes notes whose salience has decayed below this | `0.2` |
 | `YAPA_SUMMARY_HARVEST_ENABLED` | Harvest each session summary's durable facts into ordinary memories, in the post-compact hook and an hourly retry job. See [Session summaries](memory.md#session-summaries) | `true` |
@@ -68,13 +66,7 @@ All options use the `YAPA_` prefix and are set as environment variables in your 
 | `YAPA_SYNC_SESSION_SUMMARIES` | Push raw session summaries to the sync remote. Off: they stay on this machine and only their harvested facts sync | `false` |
 | `YAPA_TRAINING_PIPELINE` | Expose the 18 ML-ops tools (curation/buckets/training/eval/adapter) | `false` |
 | `YAPA_SYNC_ENABLED` | Enable remote sync | `false` |
-| `YAPA_SYNC_SERVICE_URL` | YAPA sync service URL (wins over the database URL) | _(none)_ |
-| `YAPA_SYNC_ID_TOKEN_CMD` | Command printing a Google ID token for the service | `gcloud auth print-identity-token` |
-| `YAPA_SYNC_MCP_URL` | MCP server that serves the Sync API as its `yapa_sync` tool, usually through an MCP gateway (wins over the service URL) | _(none)_ |
-| `YAPA_SYNC_MCP_TOKEN_CMD` | Command printing the bearer token for `YAPA_SYNC_MCP_URL` (required with it) | _(none)_ |
-| `YAPA_SYNC_MCP_TOOL` | The sync tool's exact name, when it is neither `yapa_sync` nor one prefixed name like `remote__yapa_sync` | _(found with tools/list)_ |
-| `YAPA_SYNC_HTTP_TIMEOUT_MS` | Per-request timeout for the sync service | `15000` |
-| `YAPA_SYNC_DATABASE_URL` | Advanced/self-host: direct PostgreSQL connection string (ignored when a service or MCP URL is set) | _(none)_ |
+| `YAPA_SYNC_DATABASE_URL` | Direct PostgreSQL+pgvector connection string for team sync | _(none)_ |
 | `YAPA_SYNC_INTERVAL_MS` | Background sync interval in ms (one cycle per interval per machine, shared by every session) | `300000` (5 min) |
 | `YAPA_SYNC_COORDINATE` | Share the interval cycle among every YAPA server on this machine; `false`: each server syncs on its own timer | `true` |
 | `YAPA_SYNC_SIMILARITY_THRESHOLD` | Cosine similarity threshold for dedup | `0.95` |

@@ -640,8 +640,8 @@ describe('sync health (status line)', () => {
     record({ status: 'ok' });
     expect(syncDownLine()).toBeUndefined();
     record({ status: 'signed_out', since: Date.UTC(2026, 10, 1, 9, 12) });
-    expect(syncDownLine()).toBe('_YAPA sync is signed out since 2026-11-01 09:12 UTC: writes stay on this machine until the user runs `gcloud auth login` (sync resumes by itself, no restart)._');
-    expect(syncDownLine({ ...JSON.parse(readFileSync(health, 'utf-8')), sign_in: 'sign in to the MCP gateway' })).toContain('until the user signs in again (sign in to the MCP gateway)');
+    expect(syncDownLine()).toBe('_YAPA sync is failing since 2026-11-01 09:12 UTC: writes stay on this machine for now._');
+    expect(syncDownLine({ ...JSON.parse(readFileSync(health, 'utf-8')) })).toContain('writes stay on this machine for now');
     record({ status: 'unreachable' });
     expect(syncDownLine()).toContain('unreachable');
     configure({ YAPA_SYNC_HEALTH_FILE: health, YAPA_SYNC_ENABLED: 'false' });
@@ -650,14 +650,14 @@ describe('sync health (status line)', () => {
 
   it('the down line reaches the prompt context even with no recall hits', async () => {
     record({ status: 'signed_out', since: 1 });
-    // Still signed out: the hook's own pull fails too.
+    // Still unavailable: the hook's own pull fails too.
     pullCollection.mockResolvedValue({ pulled: 0, updated: 0, linked: 0, skipped: 0, errors: 1 });
     capture();
     await userPromptSubmit({ session_id: 'h1', cwd: join(dir, 'proj', 'empty-project'), prompt: 'zzqx unrelated words' });
-    expect(restore().hookSpecificOutput.additionalContext).toContain('YAPA sync is signed out');
+    expect(restore().hookSpecificOutput.additionalContext).toContain('YAPA sync is failing');
     capture();
     await sessionStart({ session_id: 'h1', cwd: join(dir, 'proj', 'acme'), source: 'startup' });
-    expect(restore().hookSpecificOutput.additionalContext).toContain('YAPA sync is signed out');
+    expect(restore().hookSpecificOutput.additionalContext).toContain('YAPA sync is failing');
   });
 
   it('keeps the stable script copy current and hints at the install once', () => {
@@ -852,7 +852,7 @@ describe('collection_map: a folder with a private collection', () => {
     expect(all.some(m => m.content.includes('acme private notes stay local'))).toBe(true);
     expect(pullCollection).not.toHaveBeenCalled();
     // Presence is skipped for a private scope, and the heartbeat ran (for
-    // real) without reaching the service: this session holds no leases.
+    // real) without reaching the remote database: this session holds no leases.
     expect(heartbeatIfDue).toHaveBeenCalled();
     expect(remoteCalls).toEqual([]);
     // The recorder does see calls: a shared folder's session start asks for presence.

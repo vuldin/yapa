@@ -49,11 +49,12 @@ describe('sync state', () => {
     }, now, 'en', t)).toEqual({ tone: 'success', text: 'Synced 2m ago · 3 to push' });
   });
 
-  it('shows the sign-in hint when signed out', () => {
+  it('shows the signed-out state', () => {
     const view = syncView({
-      state: 'signed_out', configured: true, at: now, signIn: 'run: gcloud auth login',
+      state: 'signed_out', configured: true, at: now,
     }, now, 'en', t);
-    expect(view).toMatchObject({ tone: 'error', detail: 'run: gcloud auth login' });
+    expect(view).toMatchObject({ tone: 'error' });
+    expect(view.detail).toBeUndefined();
     expect(view.text.startsWith('Signed out')).toBe(true);
   });
 

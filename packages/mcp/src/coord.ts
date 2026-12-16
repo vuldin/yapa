@@ -9,7 +9,7 @@
  *   3  refused (a live lease overlaps, or the key is held by someone else)
  *   4  coordination unavailable: nothing was shared, fall back to local
  *      coordination and say the work is not shared
- *   2  bad arguments or input the service rejected
+ *   2  bad arguments or input the remote database rejected
  *   1  any other error
  */
 import { coordinatedLocally, currentSession, getDeviceId, isCoordinationUnavailable, noteLeaseHeld, recordLastWrite, requireCoordination, type Lease } from '@yapa/core';
@@ -106,7 +106,7 @@ export function leaseHeartbeat(collection: string | undefined, session?: string,
       return {
         exit: EXIT.unavailable,
         json: { ok: false, unavailable: true, reason: 'unreachable', message: r.unreachable, renewed: r.renewed, lost: r.lost },
-        text: `renewed ${r.renewed.length} lease(s) on this machine for session ${s}${lost}; NOT renewed on the sync service: ${r.unreachable}`,
+        text: `renewed ${r.renewed.length} lease(s) on this machine for session ${s}${lost}; NOT renewed on the remote database: ${r.unreachable}`,
       };
     }
     return { exit: EXIT.ok, json: { ok: true, ...r }, text: `renewed ${r.renewed.length} lease(s) for session ${s}${lost}` };

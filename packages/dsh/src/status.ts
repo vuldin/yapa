@@ -219,9 +219,6 @@ export async function buildStatusSnapshot(
   const remote = state === 'disabled'
     ? undefined
     : cleanText(visibleHealth?.remote, 32) ?? cleanText(core.REMOTE_NAME, 32);
-  const signIn = state === 'signed_out'
-    ? cleanText(visibleHealth?.sign_in, 80) ?? 'run: gcloud auth login'
-    : undefined;
   const message = state === 'error' ? cleanText(visibleHealth?.message, 120) : undefined;
   const captureEnabled = resolved.captureResponses !== false;
   // Both records live beside SYNC_HEALTH_FILE; core derives the paths from
@@ -320,7 +317,6 @@ export async function buildStatusSnapshot(
       ...(visibleHealth?.interval_ms !== undefined ? { intervalMs: visibleHealth.interval_ms } : {}),
       ...(visibleHealth?.unpushed !== undefined ? { unpushed: visibleHealth.unpushed } : {}),
       ...(remote ? { remote } : {}),
-      ...(signIn ? { signIn } : {}),
       ...(message ? { message } : {}),
     },
     capture: { enabled: captureEnabled, failing, known: captureKnown },

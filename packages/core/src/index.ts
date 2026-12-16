@@ -78,14 +78,13 @@ export * from './buckets/router.js';
 export * from './buckets/system-prompt.js';
 export * from './buckets/training-manifest.js';
 
-// Remote sync (the YAPA sync service, or a direct Postgres+pgvector database).
+// Remote sync (a direct Postgres+pgvector database).
 export * from './sync/index.js';
 export * from './sync/backend.js';
 export * from './sync/coordination.js';
 export { createLocalCoordination, LocalCoordinationError, TASK_COUNTER_COLLECTION } from './sync/local-coordination.js';
 export { LockTimeoutError, lockFileFor, sweepLockDebris, withFileLock, withFileLockSync, writeJsonAtomic, type LockHolder, type LockOptions } from './fs-lock.js';
 export * from './sync/shared-cycle.js';
-export { HttpBackend, IdTokenProvider, ServiceError } from './sync/http-backend.js';
 export { PostgresBackend } from './sync/postgres-backend.js';
 export * from './sync/pull.js';
 export { isSyncableCollection, isReadOnlyDoc, assertWritable, looksPrivateButShared } from './sync/syncable.js';

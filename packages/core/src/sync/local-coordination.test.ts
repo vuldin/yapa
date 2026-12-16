@@ -1,6 +1,6 @@
 /**
- * Local coordination answers like the sync service: these mirror
- * packages/service/test/coord.integration.test.ts case for case, so a
+ * Local coordination answers like the remote database: these mirror
+ * PostgreSQL coordination case for case, so a
  * project script can't tell a private collection from a shared one.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
@@ -115,7 +115,7 @@ describe('leases', () => {
     expect(rs.filter(r => r.granted)).toHaveLength(1);
   });
 
-  it('validates input like the service (a 400)', async () => {
+  it('validates input like the remote database (a 400)', async () => {
     const bad = (p: Promise<unknown>) => expect(p).rejects.toMatchObject({ status: 400, code: 'invalid_request' });
     await bad(me.leaseAcquire({ collection: C, key: 'has space', session: 's' }));
     await bad(me.leaseAcquire({ collection: C, key: 'k', session: 'bad session' }));
@@ -166,7 +166,7 @@ describe('leases', () => {
     await expect(me.leaseAcquire({ collection: C, key: 'k', session: 's' })).rejects.toThrow(/unreadable .*move it aside \(mv /);
   });
 
-  it('matches the service on the edges: a takeover keeps the title, reclaim must be a boolean, @ collections are reserved', async () => {
+  it('matches the remote database on the edges: a takeover keeps the title, reclaim must be a boolean, @ collections are reserved', async () => {
     await me.leaseAcquire({ collection: C, key: 'k', session: 's1', ttlSeconds: 60, title: 'the first title' });
     now += 61;
     expect(await other.leaseAcquire({ collection: C, key: 'k', session: 'x' })).toMatchObject({ granted: true, lease: { title: 'the first title' } });
@@ -225,14 +225,13 @@ describe('routing and heartbeats', () => {
   });
 });
 
-describe('sync on, the service unreachable', () => {
+describe('sync on, the remote database unreachable', () => {
   const setup = async () => {
     const { createConfig, setConfig } = await import('../config.js');
     const { setSyncBackend } = await import('./backend.js');
     setSyncBackend(undefined);
     setConfig(createConfig({
-      YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'true', YAPA_SYNC_SERVICE_URL: 'http://127.0.0.1:9',
-      YAPA_SYNC_ID_TOKEN_CMD: 'echo test-token', YAPA_SYNC_ID_TOKEN_CACHE: 'off',
+      YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'true', YAPA_SYNC_DATABASE_URL: 'postgres://u:p@127.0.0.1:9/db',
       YAPA_LOCAL_COORD_DIR: join(dir, 'coord'), YAPA_LEASE_STATE_DIR: join(dir, 'leases'),
     }));
     return import('./coordination.js');
@@ -242,14 +241,14 @@ describe('sync on, the service unreachable', () => {
     (await import('./backend.js')).setSyncBackend(undefined);
   });
 
-  it('renews local leases, keeps the shared one watched, and retries the service on the next prompt', async () => {
+  it('renews local leases, keeps the shared one watched, and retries the remote database on the next prompt', async () => {
     const { heartbeatIfDue, localCoordination, noteLeaseHeld, takeClaimNotices } = await setup();
     const { readFileSync } = await import('node:fs');
     const marker = () => JSON.parse(readFileSync(join(dir, 'leases', 'mix.json'), 'utf-8'));
     const t0 = Math.floor(Date.now() / 1000);
     await localCoordination().leaseAcquire({ collection: C, key: 'local-1', session: 'mix', ttlSeconds: 7200 });
     noteLeaseHeld('mix', 7200, t0, { collection: C, key: 'local-1' });
-    noteLeaseHeld('mix', 120, t0, { collection: 'project-acme', key: 'shared-1' }); // granted by the service earlier
+    noteLeaseHeld('mix', 120, t0, { collection: 'project-acme', key: 'shared-1' }); // granted by the remote database earlier
     expect(await heartbeatIfDue(['mix'], t0 + 41)).toBe(1); // the local one
     // The failed service beat leaves the 120 s cadence and the last full beat alone...
     expect(marker()).toMatchObject({ min_ttl: 120, last_beat: t0 });

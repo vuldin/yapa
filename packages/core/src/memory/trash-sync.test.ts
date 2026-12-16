@@ -17,7 +17,7 @@ let failing = new Map<string, { code: string; permanent: boolean }>();
 let remoteDeleted: Array<{ id: string; metadata: Record<string, unknown> }> = [];
 
 const stub = (): SyncBackend => ({
-  kind: 'service', target: 'stub',
+  kind: 'postgres', target: 'stub',
   pull: async () => ({ documents: [], deletions: [], hasMore: false }) as any,
   upsertMany: async () => [],
   delete: async ids => { calls.delete.push(ids); return ids.length; },
@@ -43,7 +43,7 @@ const stub = (): SyncBackend => ({
 
 beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), 'yapa-trash-sync-'));
-  setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'true', YAPA_SYNC_SERVICE_URL: 'https://sync.example.test', YAPA_LOCAL_COORD_DIR: join(dir, 'coord') }));
+  setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'true', YAPA_SYNC_DATABASE_URL: 'postgres://u:p@127.0.0.1:9/db', YAPA_LOCAL_COORD_DIR: join(dir, 'coord') }));
   setStore(createLocalStore(join(dir, 'store')));
   setSyncBackend(stub());
 });
@@ -74,7 +74,7 @@ describe('purge', () => {
     expect(await getPendingPurges()).toEqual([]);
   });
 
-  it('an id another user reused counts as purged when the service removed only our deleted copies', async () => {
+  it('an id another user reused counts as purged when the remote database removed only our deleted copies', async () => {
     reused = new Set(['mem-reused']);
     await purgeDocuments(['mem-reused']);
     const stats = await pushToRemote();
@@ -100,7 +100,7 @@ describe('purge', () => {
     await pushToRemote();
   });
 
-  it('an id no longer here is expanded to its chunks from your deleted rows on the service', async () => {
+  it('an id no longer here is expanded to its chunks from your deleted rows on the remote database', async () => {
     remoteDeleted = [0, 1, 2].map(i => ({ id: `mem-gone-${i}`, metadata: { parent_id: 'mem-gone', chunk_index: i } }));
     expect((await purgeDocuments(['mem-gone-1'])).queued).toEqual(['mem-gone-0', 'mem-gone-1', 'mem-gone-2']);
     expect(calls.listLimit).toBe(500);
@@ -131,7 +131,7 @@ describe('purge', () => {
 });
 
 describe('restore and listing', () => {
-  it('restores on the service and lists both kinds of deleted documents', async () => {
+  it('restores on the remote database and lists both kinds of deleted documents', async () => {
     expect(await restoreDeleted(['tester-9', 'tester-9'])).toEqual([{ id: 'tester-9', status: 'restored', synced_at: 1 }]);
     expect(calls.restore).toEqual([['tester-9']]);
     const t = await listTrash();

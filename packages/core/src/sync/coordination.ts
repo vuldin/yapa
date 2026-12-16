@@ -3,7 +3,7 @@
  * service; local-only collections (`private-*`, `local-*`, `global`), and
  * every collection when sync is off, by this machine (local-coordination.ts).
  * Callers get one Coordination that routes each call by its collection.
- * From the service, a CoordinationUnavailableError means "nothing was
+ * From the remote database, a CoordinationUnavailableError means "nothing was
  * shared, fall back to local coordination and say so". Other errors (bad
  * input) are real errors and are thrown as they are.
  */
@@ -262,7 +262,7 @@ export async function heartbeatIfDue(sessions: Array<string | undefined>, now = 
         renewed.push(...(await (await serviceCoordination()).leaseHeartbeat(undefined, session)).renewed);
         serviceOk = true;
       } catch {
-        // offline or signed out: retry on the next prompt
+        // offline or unavailable: retry on the next prompt
       }
     }
     if (!localOk && !serviceOk) continue;
@@ -288,10 +288,10 @@ export class CoordinationUnavailableError extends Error {
   }
 }
 
-/** The service's coordination API, or a CoordinationUnavailableError. */
+/** The remote database's coordination API, or a CoordinationUnavailableError. */
 export async function serviceCoordination(): Promise<Coordination> {
   if (!isSyncConfigured()) {
-    throw new CoordinationUnavailableError('not_configured', 'leases and counters need the YAPA sync service (sync_enabled + sync_service_url or sync_mcp_url)');
+    throw new CoordinationUnavailableError('not_configured', 'leases and counters need a shared PostgreSQL database (sync_enabled + YAPA_SYNC_DATABASE_URL)');
   }
   const backend = await getSyncBackend();
   if (!backend?.coordination) {
@@ -302,7 +302,7 @@ export async function serviceCoordination(): Promise<Coordination> {
 
 let local: Coordination | undefined;
 
-/** This machine's coordination (local-coordination.ts), for collections the service does not coordinate. */
+/** This machine's coordination (local-coordination.ts), for collections the remote database does not coordinate. */
 export function localCoordination(): Coordination {
   if (!local) {
     // Once per process: leftovers of crashed lock holders and failed writes.
@@ -322,8 +322,8 @@ export function resetLocalCoordination(): void {
 
 /**
  * Is `collection` coordinated on this machine? Local-only collections always
- * are (the service never sees them), and every collection is when sync is
- * off. A shared collection with sync on but the service unreachable is not:
+ * are (the remote database never sees them), and every collection is when sync is
+ * off. A shared collection with sync on but the remote database unreachable is not:
  * a teammate may hold its work, so that stays "not shared".
  */
 export function coordinatedLocally(collection: string): boolean {
@@ -333,7 +333,7 @@ export function coordinatedLocally(collection: string): boolean {
 /**
  * Coordination for any collection: each call goes to this machine or to the
  * service by its collection (coordinatedLocally). A heartbeat for every
- * collection renews both; task ids come from the service when sync is on.
+ * collection renews both; task ids come from the remote database when sync is on.
  */
 export async function requireCoordination(): Promise<Coordination> {
   const pick = async (collection: string) => (coordinatedLocally(collection) ? localCoordination() : serviceCoordination());
@@ -347,7 +347,7 @@ export async function requireCoordination(): Promise<Coordination> {
         const theirs = await (await serviceCoordination()).leaseHeartbeat(undefined, session);
         return { renewed: [...mine.renewed, ...theirs.renewed], lost: [] };
       } catch (e) {
-        // This machine's leases were renewed; say the service's were not.
+        // This machine's leases were renewed; say the remote database's were not.
         if (mine.renewed.length && isCoordinationUnavailable(e)) return { ...mine, unreachable: (e as Error).message };
         throw e;
       }
@@ -359,11 +359,11 @@ export async function requireCoordination(): Promise<Coordination> {
   };
 }
 
-/** True when `e` means the service could not answer (offline, signed out, throttled, an older service). */
+/** True when `e` means the remote database could not answer (offline, unavailable, throttled, an older service). */
 export function isCoordinationUnavailable(e: unknown): boolean {
   if (e instanceof CoordinationUnavailableError) return true;
   const err = e as { code?: unknown; status?: unknown };
-  // 404 not_found on a coordination route: the service predates schema v3.
+  // 404 not_found on a coordination route: the remote database predates schema v3.
   return isCycleFatal(e) || (err?.status === 404 && err?.code === 'not_found');
 }
 
@@ -395,7 +395,7 @@ function wrap(c: Coordination): Coordination {
       return await fn(...a);
     } catch (e) {
       if (isCoordinationUnavailable(e)) {
-        throw new CoordinationUnavailableError('unreachable', `YAPA sync service could not coordinate: ${(e as Error).message}`);
+        throw new CoordinationUnavailableError('unreachable', `remote PostgreSQL database could not coordinate: ${(e as Error).message}`);
       }
       throw e;
     }
@@ -414,7 +414,7 @@ export interface LeaseMoveResult {
   moved: number;
   /** Keys left in the source: the target refused them, or the move failed. */
   kept: string[];
-  /** The source's leases could not be read (the sync service did not answer). */
+  /** The source's leases could not be read (the remote database did not answer). */
   unchecked?: boolean;
 }
 

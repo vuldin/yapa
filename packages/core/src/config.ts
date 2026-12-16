@@ -51,7 +51,7 @@ export interface YapaConfig {
   // Lifecycle
   /** Per-day salience multiplier for episodic memories (semantic decay at its square root). */
   SALIENCE_DECAY_RATE: number;
-  /** Days a copy archived after its owner deleted it on the sync service is kept here (memory/trash.ts). */
+  /** Days a copy archived after its owner deleted it on the remote database is kept here (memory/trash.ts). */
   DELETED_RETENTION_DAYS: number;
   /** Days your own compaction summaries are kept before the decay sweep archives them; 0 keeps them forever. */
   SESSION_SUMMARY_RETENTION_DAYS: number;
@@ -141,28 +141,6 @@ export interface YapaConfig {
 
   // Remote sync
   SYNC_ENABLED: boolean;
-  /**
-   * Base URL of the YAPA sync service (packages/service). When set, sync goes
-   * through the service with a Google ID token and SYNC_DATABASE_URL is ignored.
-   */
-  SYNC_SERVICE_URL: string;
-  /**
-   * URL of an MCP server (usually reached through an MCP gateway) that serves
-   * the Sync API as the `yapa_sync` tool. Wins over SYNC_SERVICE_URL and
-   * SYNC_DATABASE_URL.
-   */
-  SYNC_MCP_URL: string;
-  /** Command that prints the bearer token for SYNC_MCP_URL. Required with it. */
-  SYNC_MCP_TOKEN_CMD: string;
-  /** The sync tool's exact name on SYNC_MCP_URL; empty = `yapa_sync` or one prefixed `..__yapa_sync`. */
-  SYNC_MCP_TOOL: string;
-  /**
-   * Command that prints a Google ID token for the service. Empty =
-   * `gcloud auth print-identity-token` (user accounts, after `gcloud auth login`).
-   */
-  SYNC_ID_TOKEN_CMD: string;
-  /** File caching the current ID token (0600) across short-lived hook processes; '' = memory only. */
-  SYNC_ID_TOKEN_CACHE: string;
   /** File recording sync health for status lines and hooks (0600); '' = not recorded. */
   SYNC_HEALTH_FILE: string;
   /** Name the status line shows for the sync (e.g. the remote's name); default `yapa`. */
@@ -176,9 +154,7 @@ export interface YapaConfig {
   UPDATE_CHECK: boolean;
   /** Where the newest release's manifest is read from. */
   UPDATE_SOURCE: string;
-  /** Per-request timeout for the sync service. */
-  SYNC_HTTP_TIMEOUT_MS: number;
-  /** Advanced/self-host: direct PostgreSQL URL (ignored when SYNC_MCP_URL or SYNC_SERVICE_URL is set). */
+  /** Direct PostgreSQL+pgvector URL for remote sync. */
   SYNC_DATABASE_URL: string;
   SYNC_INTERVAL_MS: number;
   SYNC_SIMILARITY_THRESHOLD: number;
@@ -366,12 +342,6 @@ export function createConfig(env: Record<string, string | undefined> = process.e
     INFERENCE_BASE_URL: get(env, 'INFERENCE_BASE_URL', 'https://api.fireworks.ai/inference/v1'),
 
     SYNC_ENABLED: get(env, 'SYNC_ENABLED', 'false') === 'true',
-    SYNC_SERVICE_URL: get(env, 'SYNC_SERVICE_URL', '').replace(/\/+$/, ''),
-    SYNC_ID_TOKEN_CMD: get(env, 'SYNC_ID_TOKEN_CMD', ''),
-    SYNC_MCP_URL: get(env, 'SYNC_MCP_URL', '').trim(),
-    SYNC_MCP_TOKEN_CMD: get(env, 'SYNC_MCP_TOKEN_CMD', ''),
-    SYNC_MCP_TOOL: get(env, 'SYNC_MCP_TOOL', '').trim(),
-    SYNC_ID_TOKEN_CACHE: ((v: string) => (v === 'off' ? '' : v))(get(env, 'SYNC_ID_TOKEN_CACHE', pathJoin(homedir(), '.local', 'share', 'yapa', 'id-token'))),
     // Not recorded under vitest unless a test names a file: suites that fail
     // sync on purpose must not paint the developer's own status line red.
     SYNC_HEALTH_FILE: ((v: string) => (v === 'off' ? '' : v))(get(env, 'SYNC_HEALTH_FILE', process.env.VITEST ? '' : pathJoin(homedir(), '.local', 'share', 'yapa', 'sync-health.json'))),
@@ -382,7 +352,6 @@ export function createConfig(env: Record<string, string | undefined> = process.e
     STATUSLINE: get(env, 'STATUSLINE', process.env.VITEST ? 'false' : 'true') !== 'false',
     UPDATE_CHECK: get(env, 'UPDATE_CHECK', process.env.VITEST ? 'false' : 'true') !== 'false',
     UPDATE_SOURCE: get(env, 'UPDATE_SOURCE', 'https://raw.githubusercontent.com/vuldin/yapa/main/plugin/.claude-plugin/plugin.json'),
-    SYNC_HTTP_TIMEOUT_MS: parseInt(get(env, 'SYNC_HTTP_TIMEOUT_MS', '15000'), 10),
     SYNC_DATABASE_URL: get(env, 'SYNC_DATABASE_URL', ''),
     SYNC_INTERVAL_MS: parseInt(get(env, 'SYNC_INTERVAL_MS', '300000'), 10), // 5 minutes
     SYNC_SIMILARITY_THRESHOLD: parseFloat(get(env, 'SYNC_SIMILARITY_THRESHOLD', '0.95')),

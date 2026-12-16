@@ -33,9 +33,9 @@ describe('remoteDataRules', () => {
   let cached: DataRules | undefined;
 
   beforeAll(() => {
-    setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'true', YAPA_SYNC_SERVICE_URL: 'https://sync.example.test' }));
+    setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'true', YAPA_SYNC_DATABASE_URL: 'postgres://u:p@127.0.0.1:9/db' }));
     setSyncBackend({
-      kind: 'service', target: 'stub',
+      kind: 'postgres', target: 'stub',
       dataRules: async () => { asked++; cached = rules; return rules; },
       cachedDataRules: () => cached,
     } as unknown as SyncBackend);

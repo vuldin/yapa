@@ -1,7 +1,7 @@
 /**
  * Config-free local embedder: Xenova/all-MiniLM-L6-v2, q8 ONNX, mean pooling,
  * L2-normalized, 384 dimensions. embeddings.ts uses it for the default
- * `chromadb` provider; server hosts (packages/mcp-remote) use it directly so
+ * in-process MiniLM path; server hosts use it directly so
  * their vectors match what clients store. Exported as `@yapa/core/local-embedder`,
  * which pulls in nothing else from core.
  *

@@ -54,7 +54,6 @@ export interface YapaStatusSnapshot {
     intervalMs?: number;
     unpushed?: number;
     remote?: string;
-    signIn?: string;
     message?: string;
   };
   capture: {

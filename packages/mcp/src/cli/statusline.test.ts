@@ -45,9 +45,9 @@ describe('renderSegment', () => {
     expect(renderSegment(rec({ last_ok_at: NOW - 120_000 }), NOW, v)).toBe('yapa@v1.6.0 ● synced 2m ago');
     expect(renderSegment(rec({ last_ok_at: NOW - 120_000, unpushed: 3 }), NOW, v)).toBe('yapa@v1.6.0 ● synced 2m ago · 3 to push');
     expect(renderSegment(rec({ status: 'signed_out', since: at(9, 12), unpushed: 4 }), NOW, v))
-      .toBe('yapa@v1.6.0 ● signed out since 09:12 · 4 to push · run: gcloud auth login');
-    expect(renderSegment(rec({ status: 'signed_out', since: at(9, 12), sign_in: 'sign in to the MCP gateway' }), NOW, v))
-      .toBe('yapa@v1.6.0 ● signed out since 09:12 · sign in to the MCP gateway');
+      .toBe('yapa@v1.6.0 ● sync error since 09:12 · 4 to push');
+    expect(renderSegment(rec({ status: 'signed_out', since: at(9, 12) }), NOW, v))
+      .toBe('yapa@v1.6.0 ● sync error since 09:12');
     expect(renderSegment(rec({ status: 'unreachable', since: at(9, 12), unpushed: 4 }), NOW, v)).toBe('yapa@v1.6.0 ● offline since 09:12 · 4 to push');
     expect(renderSegment(rec({ status: 'error', since: at(9, 12), message: 'rate limit\nexceeded' }), NOW, v))
       .toBe('yapa@v1.6.0 ● sync error since 09:12: rate limit exceeded');
@@ -79,7 +79,7 @@ describe('renderSegment', () => {
     expect(renderSegment(rec({ remote: 'acme', last_ok_at: NOW - 60_000 }), NOW, { ...v, collection }))
       .toBe('yapa@v1.6.0 <-> acme ● synced 1m ago | project-acme');
     expect(renderSegment(rec({ status: 'signed_out', since: at(9, 12) }), NOW, { ...v, collection }))
-      .toBe('yapa@v1.6.0 ● signed out since 09:12 · run: gcloud auth login | project-acme');
+      .toBe('yapa@v1.6.0 ● sync error since 09:12 | project-acme');
     expect(renderSegment(rec({ status: 'disabled' }), NOW, { ...v, collection })).toBe('yapa@v1.6.0 ○ local only | project-acme');
     expect(renderSegment(undefined, NOW, { ...v, collection })).toBe('yapa@v1.6.0 ○ sync status unknown | project-acme');
     // Uncolored, after the colored state; control characters dropped; nothing written yet: no separator.
@@ -106,7 +106,7 @@ describe('renderSegment', () => {
 
   it('an ok record that stopped updating is unknown; a failure stays shown', () => {
     expect(renderSegment(rec({ at: NOW - 3 * 3600_000 }), NOW, v)).toBe('yapa@v1.6.0 ○ sync status unknown (last checked 3h ago)');
-    expect(renderSegment(rec({ status: 'signed_out', at: NOW - 3 * 3600_000, since: at(9, 12) }), NOW, v)).toContain('signed out since 09:12');
+    expect(renderSegment(rec({ status: 'signed_out', at: NOW - 3 * 3600_000, since: at(9, 12) }), NOW, v)).toContain('sync error since 09:12');
   });
 
   it('a failure from an earlier day shows the date', () => {
@@ -114,7 +114,7 @@ describe('renderSegment', () => {
   });
 
   it('colors the state', () => {
-    expect(renderSegment(rec({ status: 'signed_out' }), NOW, { ...v, color: true })).toMatch(/^yapa@v1\.6\.0 \x1b\[31m.*\x1b\[0m$/);
+    expect(renderSegment(rec({ status: 'signed_out' }), NOW, { ...v, color: true })).toMatch(/^yapa@v1\.6\.0 \x1b\[33m.*\x1b\[0m$/);
     expect(renderSegment(rec({}), NOW, { ...v, color: true })).toMatch(/^yapa@v1\.6\.0 \x1b\[32m/);
   });
 
@@ -252,7 +252,7 @@ describe('the script as Claude Code runs it', () => {
     writeFileSync(join(d, 'sync-health.json'), JSON.stringify({ status: 'signed_out', at: Date.now(), since: Date.now(), label: 'acme-sync' }));
     const r = run();
     expect(r.status).toBe(0);
-    expect(r.stdout).toMatch(/^yapa@v1\.6\.0 <-> acme-sync ● signed out since \d\d:\d\d · run: gcloud auth login\n$/);
+    expect(r.stdout).toMatch(/^yapa@v1\.6\.0 <-> acme-sync ● sync error since \d\d:\d\d\n$/);
   });
 
   it('shows a newer release from update-check.json beside the health file', () => {

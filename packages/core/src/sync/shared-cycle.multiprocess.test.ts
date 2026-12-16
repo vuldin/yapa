@@ -49,7 +49,7 @@ function start(log: string, stateDir: string, hangMs = 0): ChildProcess {
       ...process.env,
       VITEST: '',
       YAPA_SYNC_HEALTH_FILE: join(stateDir, 'sync-health.json'),
-      YAPA_SYNC_SERVICE_URL: 'https://sync.example.com',
+      YAPA_SYNC_DATABASE_URL: 'postgres://u:p@127.0.0.1:9/db',
       YAPA_SYNC_INTERVAL_MS: String(INTERVAL),
     },
   });

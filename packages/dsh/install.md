@@ -101,10 +101,7 @@ with any plugin config.
         # storage: local                   # default; or chroma
         # chromaUrl: http://localhost:8000
         # syncEnabled: false
-        # syncServiceUrl: https://…        # optional remote sync
-        # syncMcpUrl: https://…            # or a remote serving the Sync API over MCP
-        # syncMcpTokenCmd: '…'             # command printing its bearer token
-        # syncMcpTool: remote__yapa_sync   # only if the tool name is ambiguous
+        # syncDatabaseUrl: postgres://…    # optional remote sync
         # remoteName: acme                 # the remote's name in the Session panel
 ```
 

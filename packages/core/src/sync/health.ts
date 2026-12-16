@@ -9,8 +9,7 @@ import { getConfig } from '../config.js';
  * observation wins, and `since` carries across processes so "down since"
  * means the first failure of the current streak.
  *
- * The file never holds tokens: messages come from errors that are already
- * redacted (http-backend's redactTokens).
+ * The file never holds tokens.
  */
 
 export type SyncHealthStatus = 'ok' | 'signed_out' | 'unreachable' | 'error' | 'disabled';
@@ -33,13 +32,11 @@ export interface SyncHealth {
   label: string;
   /** What the team's remote is called (REMOTE_NAME): `yapa@vX <-> NAME`. Absent: unnamed. */
   remote?: string;
-  /** How to sign in again when it is not `gcloud auth login` (sync over MCP). */
-  sign_in?: string;
 }
 
 const SIGNED_OUT = new Set(['token_command', 'unauthenticated', 'cloud_run_unauthenticated']);
 
-/** How a failure's error code reads to the person: signed out, offline, or some other error. */
+/** How a failure's error code reads to the person: unavailable, offline, or some other error. */
 export function healthStatusFor(code: unknown): Exclude<SyncHealthStatus, 'ok' | 'disabled'> {
   if (typeof code === 'string' && SIGNED_OUT.has(code)) return 'signed_out';
   if (code === 'unreachable') return 'unreachable';
@@ -67,7 +64,6 @@ export function recordSyncHealth(update: SyncHealthUpdate, now: number = Date.no
   const config = getConfig();
   const next: SyncHealth = { status: update.status, at: now, interval_ms: config.SYNC_INTERVAL_MS, label: config.STATUS_LABEL };
   if (config.REMOTE_NAME) next.remote = config.REMOTE_NAME;
-  if (config.SYNC_MCP_URL) next.sign_in = 'sign in to the MCP gateway';
   if (prev?.last_ok_at) next.last_ok_at = prev.last_ok_at;
   const unpushed = update.unpushed ?? prev?.unpushed;
   if (unpushed !== undefined) next.unpushed = unpushed;
