@@ -7,14 +7,13 @@
  * harness approval service (GUI prompt + audit events) instead of yapa's
  * `confirm: true` params, which remain as a second gate where money is spent.
  *
- * Disable with `approvalGate: false` in the plugin config / settings.
+ * The gate is always on for gated tools in ask-policy sessions.
  *
  * @module yapa/approval-gate
  */
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-tools';
 import type {} from '@deepseek-ai/dsh-user-approval';
-import type { ResolvedConfig } from './config.js';
 
 /** Irreversible or money-spending tools gated behind approval. */
 const GATED = new Set([
@@ -22,13 +21,6 @@ const GATED = new Set([
   'yapa_task_delete',
   'yapa_collection_delete',
   'yapa_trash', // only its purge (see below)
-  'yapa_storage_import',
-  'yapa_training_trigger',
-  'yapa_training_cancel',
-  'yapa_adapter_promote',
-  'yapa_adapter_demote',
-  'yapa_system_prompt_activate',
-  'yapa_system_prompt_deactivate',
 ]);
 
 /** Resolve the effective approval policy for the calling agent's session. */
@@ -41,9 +33,8 @@ function effectivePolicy(ctx: Context, exec: { agent?: { session: unknown } }): 
     ?? (process.env.DSH_PERMISSION_MODE === 'danger-full-access' ? 'never' : 'ask');
 }
 
-export function registerApprovalGate(ctx: Context, getResolved: () => ResolvedConfig): void {
+export function registerApprovalGate(ctx: Context): void {
   ctx.on('tools/pre-execute', async (exec, next) => {
-    if (!getResolved().approvalGate) return next();
     if (!GATED.has(exec.name)) return next();
     // yapa_trash only asks for a purge; when its arguments can't be seen, it asks.
     if (exec.name === 'yapa_trash') {

@@ -58,4 +58,13 @@ describe('Claude Code plugin packaging', () => {
     const entry = market.plugins.find((p: any) => p.name === manifest.name);
     expect(entry.source).toBe('./plugin');
   });
+
+  it('ships the ready-done skill and the weekly flow review in Claude Code skills', () => {
+    const ready = readFileSync(join(plugin, 'skills', 'ready-done', 'SKILL.md'), 'utf-8');
+    expect(ready).toMatch(/^---\nname: ready-done/);
+    expect(ready).toContain('Definition of ready');
+    expect(ready).toContain('Definition of done');
+    const standup = readFileSync(join(plugin, 'skills', 'standup', 'SKILL.md'), 'utf-8');
+    expect(standup).toContain('Weekly flow review');
+  });
 });

@@ -29,7 +29,7 @@ async function settled(): Promise<void> {
   await new Promise(resolve => setTimeout(resolve, 0));
 }
 
-const enabled = { scheduleBridge: true } as ResolvedConfig;
+const enabled = { tasksEnabled: true } as ResolvedConfig;
 
 describe('due-date schedule bridge', () => {
   it('creates a one-time schedule_create reminder with the current argument shape', async () => {
@@ -134,7 +134,7 @@ describe('due-date schedule bridge', () => {
     expect(unparseable.execute).not.toHaveBeenCalled();
 
     const { ctx, listeners, execute } = makeCtx();
-    registerScheduleBridge(ctx as any, () => ({ scheduleBridge: false } as ResolvedConfig));
+    registerScheduleBridge(ctx as any, () => ({ tasksEnabled: false } as ResolvedConfig));
     fire(listeners, { name: 'yapa_task_create', arguments: {}, agent }, {
       value: { id: 'tester-4', title: 'Disabled', due_date: now + 3600 },
     });

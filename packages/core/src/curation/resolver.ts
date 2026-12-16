@@ -10,7 +10,7 @@
  * an LLM misjudgment is the expensive error; a lingering duplicate is cheap
  * (decay + compaction handle it later).
  *
- * Follows the classifier/extractor pattern: versioned prompt, one call,
+ * Follows the extractor pattern: versioned prompt, one call,
  * robust JSON parsing. Non-destructive — callers apply the decision.
  */
 
@@ -96,6 +96,7 @@ export async function resolveConflict(
     temperature: 0,
     max_tokens: 1024,
     json_mode: true,
+    purpose: 'resolver',
   });
 
   return parseResolverResponse(raw, neighbors);

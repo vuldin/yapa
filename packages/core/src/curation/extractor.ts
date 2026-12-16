@@ -8,14 +8,14 @@
  * OUTSIDE the agent loop (host-driven, aux LLM route), so coverage is
  * deterministic: every turn is judged, whether or not the agent remembered.
  *
- * Follows the classifier pattern: versioned prompt constant, single batched
+ * Versioned prompt constant, single batched
  * LLM call, robust JSON parsing. Non-destructive — callers handle storage
  * (and dedup against existing memories).
  */
 
 import { callCurationLLM } from './provider.js';
 
-export const EXTRACTOR_PROMPT_VERSION = 'v5';
+export const EXTRACTOR_PROMPT_VERSION = 'v8';
 
 export const EXTRACTOR_SYSTEM_PROMPT = `You are a memory extractor for a long-term memory system. Given ONE conversation turn — the user's message and the assistant's response — decide whether anything said is worth storing in long-term memory, and extract it.
 
@@ -55,30 +55,36 @@ RULES
 TASKS (separate from memories)
 Return 0 to 5 concrete follow-up tasks when the turn identifies work that should be done later: a defect to fix, a check to add, a cleanup, or a decision that needs follow-up. Do not create a task for work the assistant already did in this turn, for status updates, for plans that were only discussed without becoming work, or for work already visible as done.
 - title: imperative and specific ("Fix task_list wording when only completed tasks exist").
-- notes: one or two sentences with enough context to act later.
+- notes: two or three sentences. Say why the task is needed (the concrete problem or decision that prompted it), the key context or constraints for acting on it, and what completion looks like. Do not merely restate the title.
 - priority: "critical" | "high" | "medium" | "low" (default "medium").
 - tags: 1-4 short lowercase tags.
 - requested: true when the person asked for it or explicitly committed to it; false when the assistant merely surfaced an observed defect, idea, or risk.
+- flow_required: when the context names an ACTIVE WORKSTREAM FLOW, true only if this task is necessary to satisfy that flow parent's outcome/acceptance; false or omit for optional follow-ups. Never invent an active flow when none is shown.
+- If the turn says the work is already tracked by an existing task ID (for example "Tracked as vuldin-318"), do not return a new TASKS item for it; that task already exists. A separate follow-up that merely mentions another task as context is still valid.
 The caller dedupes against existing open tasks; do not repeat a task already visible in the turn.
 
 WORK (the session ledger, separate from follow-up tasks)
 Also return 0 to 6 significant work items from this turn: deliverables the assistant actually worked on (done or in progress) or planned as the next steps, with enough context to stand as a durable task. This is how completed work is recorded, so include finished deliverables even though TASKS excludes them.
 - title: imperative and specific, like a task title.
-- notes: one or two sentences with enough context to act later, including the evidence.
+- notes: two or three sentences: what was done or is planned, why it matters, the key context, and the evidence (paths, test results, decisions). Do not merely restate the title.
 - state: "done" | "in_progress" | "planned".
 - certain: true only when state is "done" and the evidence is explicit (a successful tool result, test output, user confirmation, or the assistant explicitly confirming completion) with nothing still pending; otherwise false. When completion is doubtful, use certain:false and keep the item open.
 - task_id: only when the id appears under SESSION TASKS and the work updates that task; omit for new work.
+- Task bookkeeping is not completion evidence: creating a task, editing its notes, tags or dependencies, or linking tasks does not finish it. Do not mark such a task done or certain for that; a task created this turn is still open until its actual work is done.
 - evidence: a short fact, result or quote from the turn supporting the state.
 - priority: "critical" | "high" | "medium" | "low" (optional).
 - tags: 1-4 short lowercase tags.
-When the turn clearly finishes an existing SESSION TASK (including a task the supervisor matched to the session), return a work item with that task_id, state "done", certain true, and the evidence.
-Do not repeat work an existing SESSION TASK already describes unless its state changed; reference that task_id instead. Exclude micro-steps, exploration, narration, plans that were only discussed, and anything not actually part of this session's work. WORK and TASKS are disjoint: use TASKS for future work that was not done here.
+- flow_required: when the context names an ACTIVE WORKSTREAM FLOW, true only if this work item is required to satisfy that flow parent's outcome/acceptance; false or omit for optional work. Never invent an active flow when none is shown.
+When the turn clearly finishes an existing OPEN SESSION TASK (including a task the supervisor matched to the session), return a work item with that task_id, state "done", certain true, and the evidence.
+The SESSION TASKS list may also include recently CLOSED tasks; they are already recorded history. Do not create a new work item or task for work any SESSION TASK already describes, including a CLOSED one; if this turn revisited that work, omit it from WORK (or reference the closed task_id, which will be skipped as history). Only create a work item for work no listed task already covers. Exclude micro-steps, exploration, narration, plans that were only discussed, and anything not actually part of this session's work. WORK and TASKS are disjoint: use TASKS for future work that was not done here.
+Tasks marked (CREATED THIS TURN) were created during this turn; creating them or linking their dependencies is not completion.
 
 PRIMARY SESSION TASK (only when one is named in the context)
 The session context may name one PRIMARY SESSION TASK: the umbrella objective this session is working on. Judge separately whether this turn completes that whole objective. Return "primary": {"done": true|false, "certain": true|false, "evidence": "<short fact>"}:
 - done true only when the turn's outcome satisfies the primary task itself, not merely one step of it.
 - certain true only when the evidence is explicit (successful verification, tests passing, user confirmation, the assistant explicitly confirming completion with nothing left pending); otherwise false.
 - If the completion is doubtful, use done true with certain false, or done false — do not claim certainty you do not have.
+- A primary task marked (CREATED THIS TURN) is not complete just because this turn created it or edited its fields/dependencies; judge its actual objective.
 - When the primary is complete, also include it in WORK with its task_id, state "done" and certain true, so the umbrella and its evidence are recorded together.
 If no primary task is named, omit "primary".
 
@@ -102,7 +108,8 @@ Return valid JSON only. No commentary. No markdown fences. An object with three 
       "notes": "<context to act later>",
       "priority": "critical" | "high" | "medium" | "low" (optional),
       "tags": ["<tag>"],
-      "requested": true | false
+      "requested": true | false,
+      "flow_required": true | false (optional)
     }
   ],
   "work": [
@@ -114,7 +121,8 @@ Return valid JSON only. No commentary. No markdown fences. An object with three 
       "priority": "critical" | "high" | "medium" | "low" (optional),
       "tags": ["<tag>"],
       "task_id": "<existing session task id>" (optional),
-      "evidence": "<short supporting fact>"
+      "evidence": "<short supporting fact>",
+      "flow_required": true | false (optional)
     }
   ],
   "primary": { "done": true | false, "certain": true | false, "evidence": "<short fact>" }
@@ -136,7 +144,9 @@ export interface ExtractorWorkContext {
   goal?: { objective: string; status?: string };
   todos?: Array<{ content: string; status: string }>;
   tools?: Array<{ name: string; summary?: string; ok?: boolean }>;
-  tasks?: Array<{ id: string; title: string; status: string; primary?: boolean }>;
+  tasks?: Array<{ id: string; title: string; status: string; primary?: boolean; closed?: boolean; createdThisTurn?: boolean }>;
+  /** Active workstream flow, when the session is working one. */
+  flow?: { id: string; title: string; phase?: string; value?: string; acceptance?: string; non_goals?: string };
 }
 
 export interface ExtractedMemory {
@@ -159,6 +169,8 @@ export interface ExtractedTask {
   tags: string[];
   /** The person asked for/committed to it; false for an observed defect or idea. */
   requested: boolean;
+  /** Necessary for the active workstream flow's outcome/acceptance. */
+  flow_required?: boolean;
 }
 
 export type ExtractedWorkState = 'done' | 'in_progress' | 'planned';
@@ -174,6 +186,8 @@ export interface ExtractedWork {
   /** An open session task this work belongs to. */
   task_id?: string;
   evidence?: string;
+  /** Necessary for the active workstream flow's outcome/acceptance. */
+  flow_required?: boolean;
 }
 
 /** The turn's judgement on the session's umbrella/primary task, when one was named in the context. */
@@ -225,16 +239,22 @@ export function buildExtractorUserPrompt(input: ExtractorInput): string {
       for (const t of ctx.todos.slice(0, 30)) block.push(`- [${clip(t.status, 20)}] ${clip(t.content, 300)}`);
     }
     if (ctx.tasks?.length) {
-      block.push('SESSION TASKS (open; relevant to this session, not necessarily created by it):');
+      block.push('SESSION TASKS (open and recently closed; relevant to this session, not necessarily created by it):');
       const primary = ctx.tasks.find(t => t.primary);
-      if (primary) block.push(`PRIMARY SESSION TASK: ${primary.id} [${clip(primary.status, 20)}] ${clip(primary.title, 300)}`);
-      for (const t of ctx.tasks.slice(0, 25)) block.push(`- ${t.id} [${clip(t.status, 20)}]${t.primary ? ' (PRIMARY)' : ''} ${clip(t.title, 300)}`);
+      if (primary) block.push(`PRIMARY SESSION TASK: ${primary.id} [${clip(primary.status, 20)}]${primary.createdThisTurn ? ' (CREATED THIS TURN)' : ''} ${clip(primary.title, 300)}`);
+      for (const t of ctx.tasks.slice(0, 40)) block.push(`- ${t.id} [${clip(t.status, 20)}]${t.primary ? ' (PRIMARY)' : ''}${t.closed ? ' (CLOSED)' : ''}${t.createdThisTurn ? ' (CREATED THIS TURN)' : ''} ${clip(t.title, 300)}`);
     }
     if (ctx.tools?.length) {
       block.push('TOOL ACTIVITY THIS TURN:');
       for (const t of ctx.tools.slice(-40)) {
         block.push(`- ${clip(t.name, 60)}${t.summary ? `: ${clip(t.summary, 240)}` : ''}${t.ok === false ? ' [failed]' : t.ok === true ? ' [ok]' : ''}`);
       }
+    }
+    if (ctx.flow) {
+      block.push(`ACTIVE WORKSTREAM FLOW: ${ctx.flow.id} — ${clip(ctx.flow.title, 500)}${ctx.flow.phase ? ` (phase: ${clip(ctx.flow.phase, 30)})` : ''}`);
+      if (ctx.flow.value) block.push(`Flow outcome: ${clip(ctx.flow.value, 500)}`);
+      if (ctx.flow.acceptance) block.push(`Flow acceptance: ${clip(ctx.flow.acceptance, 500)}`);
+      if (ctx.flow.non_goals) block.push(`Flow non-goals: ${clip(ctx.flow.non_goals, 400)}`);
     }
     if (block.length) lines.push('', '[SESSION CONTEXT — for mapping work to tasks, not a source of memories]', ...block);
   }
@@ -261,6 +281,7 @@ export async function extractTurn(
     temperature: 0,
     max_tokens: 3072,
     json_mode: true,
+    purpose: 'extract_turn',
   });
 
   return parseExtractorTurn(raw, { maxMemories: options.maxMemories, maxTasks: options.maxTasks, maxWork: options.maxWork });
@@ -374,6 +395,7 @@ export async function extractSummaryMemories(
     temperature: 0,
     max_tokens,
     json_mode: true,
+    purpose: 'extract_summary',
   });
   let raw: string;
   try {
@@ -462,6 +484,7 @@ export function parseExtractorTurn(
       title,
       tags,
       requested: (entry as any).requested === true,
+      ...((entry as any).flow_required === true ? { flow_required: true } : {}),
       ...(priority ? { priority } : {}),
       ...(notes ? { notes } : {}),
     });
@@ -496,6 +519,7 @@ export function parseExtractorTurn(
       // Only a done item can be certain.
       certain: state === 'done' && (entry as any).certain === true,
       tags,
+      ...((entry as any).flow_required === true ? { flow_required: true } : {}),
       ...(priority ? { priority } : {}),
       ...(notes ? { notes } : {}),
       ...(evidence ? { evidence } : {}),
@@ -525,7 +549,7 @@ function clampSalience(v: unknown): number {
 /**
  * Extract the first JSON value (array or object) from a string. Tolerates
  * markdown fences, leading/trailing commentary, or a lone response.
- * (Mirrors the classifier's parser — kept separate so the two prompts can
+ * (Mirrors the resolver's parser — kept separate so the prompts can
  * drift independently.)
  */
 function extractJsonValue(raw: string): unknown {

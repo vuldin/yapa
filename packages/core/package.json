@@ -1,7 +1,7 @@
 {
   "name": "@yapa/core",
   "version": "1.24.0",
-  "description": "YAPA core: memory, tasks, sync, curation, buckets, and training logic backed by ChromaDB",
+  "description": "YAPA core: memory, tasks, sync, capture/curation, and maintenance logic backed by the embedded local store",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

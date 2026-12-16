@@ -12,13 +12,16 @@ export interface LLMRequestOptions {
   max_tokens?: number;
   /** Request JSON output where the provider supports it (OpenAI-compatible only). */
   json_mode?: boolean;
+  /** What the call is for (capture, resolver, janitor, ...); recorded in the impact ledger when a host reports usage. */
+  purpose?: string;
 }
 
 /**
  * Host-installed override for the curation/auxiliary LLM. A host harness
  * (e.g. the DSH plugin) routes these calls through its own model registry —
  * provider routes, credentials, and retries included — instead of yapa's
- * per-provider HTTP config. classifier/judge/synthesis all funnel through
+ * per-provider HTTP config. Capture extraction, follow-through, the janitor,
+ * findings sweep, compaction and summary harvest all funnel through
  * `callCurationLLM`, so this one override covers every auxiliary call.
  */
 export type HostLLMCaller = (options: LLMRequestOptions) => Promise<string>;

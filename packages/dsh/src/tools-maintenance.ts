@@ -101,10 +101,19 @@ function curationLines(now: number): string[] {
   ];
 }
 
-export function registerMaintenanceTools(ctx: Context, _getResolved: () => ResolvedConfig): void {
+export function registerMaintenanceTools(
+  ctx: Context,
+  _getResolved: () => ResolvedConfig,
+  onRegister?: (name: string) => void,
+): void {
+  const reg = (def: Parameters<Context['tools']['register']>[0]): void => {
+    onRegister?.(def.name);
+    ctx.tools.register(def);
+  };
+
   // --- Capture health ---------------------------------------------------------
 
-  ctx.tools.register(defineTool({
+  reg(defineTool({
     name: 'yapa_capture_status',
     description:
       'Show how the per-turn capture and compaction capture have fared: turns judged, memories stored, '
@@ -146,7 +155,7 @@ export function registerMaintenanceTools(ctx: Context, _getResolved: () => Resol
 
   // --- Age expiry -------------------------------------------------------------
 
-  ctx.tools.register(defineTool({
+  reg(defineTool({
     name: 'yapa_memory_expire',
     description:
       'Preview or apply age-based expiry: archive your own ordinary notes that nobody recalled or changed for '
@@ -180,7 +189,7 @@ export function registerMaintenanceTools(ctx: Context, _getResolved: () => Resol
 
   // --- Session-summary harvest ------------------------------------------------
 
-  ctx.tools.register(defineTool({
+  reg(defineTool({
     name: 'yapa_memory_harvest_summaries',
     description:
       'Pull durable facts out of session summaries not harvested yet, exactly as the background job does. '
@@ -288,7 +297,7 @@ export function registerMaintenanceTools(ctx: Context, _getResolved: () => Resol
 
   // --- Janitor status ---------------------------------------------------------
 
-  ctx.tools.register(defineTool({
+  reg(defineTool({
     name: 'yapa_janitor_status',
     description:
       'Show the duplicate janitor state: enabled or not, how often it runs, how many pairs it judges, '
@@ -324,7 +333,7 @@ export function registerMaintenanceTools(ctx: Context, _getResolved: () => Resol
 
   // --- Findings sweep ---------------------------------------------------------
 
-  ctx.tools.register(defineTool({
+  reg(defineTool({
     name: 'yapa_memory_sweep_findings',
     description:
       'Ask the curation model which of your open findings in a collection are only progress notes or '

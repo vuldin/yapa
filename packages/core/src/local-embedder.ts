@@ -1,9 +1,9 @@
 /**
  * Config-free local embedder: Xenova/all-MiniLM-L6-v2, q8 ONNX, mean pooling,
- * L2-normalized, 384 dimensions. embeddings.ts uses it for the default
- * in-process MiniLM path; server hosts use it directly so
- * their vectors match what clients store. Exported as `@yapa/core/local-embedder`,
- * which pulls in nothing else from core.
+ * L2-normalized, 384 dimensions. This is the only embedder YAPA uses: core's
+ * embeddings.ts uses it.
+ * directly so their vectors match what clients store. Exported as
+ * `@yapa/core/local-embedder`, which pulls in nothing else from core.
  *
  * Note: @huggingface/transformers keeps its settings in one global `env`, so
  * the options below apply process-wide.
@@ -12,6 +12,8 @@
 export const LOCAL_EMBEDDING_MODEL = 'Xenova/all-MiniLM-L6-v2';
 export const LOCAL_EMBEDDING_DTYPE = 'q8';
 export const LOCAL_EMBEDDING_DIMS = 384;
+/** Label for the vector space, matching what the sync API records remotely. */
+export const LOCAL_EMBEDDING_LABEL = `${LOCAL_EMBEDDING_MODEL}:${LOCAL_EMBEDDING_DTYPE}`;
 
 export interface LocalEmbedderOptions {
   /** Model cache directory (transformers `env.cacheDir`). Unset keeps the library default. */

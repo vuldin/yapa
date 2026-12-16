@@ -6,7 +6,7 @@
  * it. Leaving `in_progress` (complete, blocked, back to pending, deleted)
  * releases the claim.
  *
- * Fail open, loudly: offline or signed out, the status still changes locally
+ * Fail open, loudly: offline or unavailable, the status still changes locally
  * and the caller is told the claim is not shared; the claim is retried when
  * sync is back, and a clash found then is reported on the next prompt. A
  * granted claim's holder and expiry are also written to the task document
@@ -109,16 +109,16 @@ export async function claimTask(id: string, collection: string, metadata: Record
   if (!claimsApply(collection)) return { kind: 'local', id };
   const session = claimSession(opts.session);
   // A shared claim already carried on the local task document is this
-  // machine's best evidence while the service is unreachable. Do not let a
+  // machine's best evidence while the remote database is unreachable. Do not let a
   // different session overwrite it without reclaim, even offline.
   const carried = claimLeaseFromTask({ id, collection, metadata });
-  if (metadata.status === 'in_progress' && carried && !carried.expired
+  if ((metadata.status === 'in_progress' || metadata.status === 'verifying') && carried && !carried.expired
       && carried.holder.session !== session && !opts.reclaim) {
     return { kind: 'refused', id, collection, session, conflicts: [{ lease: carried, overlap: [`key:${id}`] }] };
   }
-  // Another session on this machine claimed it while offline: the service
+  // Another session on this machine claimed it while offline: the remote database
   // has not heard of that claim yet, so this store is the authority for it.
-  const localHolder = metadata.status === 'in_progress' && typeof metadata.claim_unshared === 'string' ? metadata.claim_unshared : '';
+  const localHolder = (metadata.status === 'in_progress' || metadata.status === 'verifying') && typeof metadata.claim_unshared === 'string' ? metadata.claim_unshared : '';
   if (localHolder && localHolder !== session && !opts.reclaim) {
     const at = Number(metadata.updated_at ?? Math.floor(Date.now() / 1000));
     const lease: Lease = {
@@ -231,7 +231,7 @@ export function describeClaim(r: ClaimResult): string {
 // ------------------------------------------------- claims made offline
 
 /**
- * Retry claims recorded while the service was unreachable (tasks marked
+ * Retry claims recorded while the remote database was unreachable (tasks marked
  * `claim_unshared`). Granted: the marker is cleared. Refused: someone else
  * claimed the task meanwhile; a notice goes to the next prompt and the
  * marker is cleared (the user decides what to do). Unreachable: kept.
@@ -272,7 +272,7 @@ export async function retryUnsharedClaims(): Promise<{ granted: number; refused:
 
 /**
  * Live claims in `collection`, by task id. Undefined when they could not be
- * read (offline, signed out, older service): callers then show no holders
+ * read (offline, unavailable, older service): callers then show no holders
  * rather than guessing.
  */
 export async function claimsFor(collection: string, budgetMs = 1500): Promise<Map<string, Lease> | undefined> {

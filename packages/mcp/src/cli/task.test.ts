@@ -21,6 +21,58 @@ afterAll(() => {
 });
 
 describe('yapa task', () => {
+  it('next --queue verification lists and claims unclaimed verifying tasks', async () => {
+    const C = 'project-cli-verify';
+    const id = await createTask('verify the CLI queue', {
+      status: 'verifying',
+      value: 'The verification queue is available from the CLI',
+      acceptance: 'The task is listed and claimed without leaving verifying',
+      size_hint: 'small',
+    }, C);
+    const listed = await runTask('next', ['--collection', C, '--queue', 'verification']);
+    expect(listed.exit).toBe(0);
+    expect(listed.json.queue).toBe('verification');
+    expect((listed.json.ready as any[]).map(t => t.id)).toEqual([id]);
+
+    const claimed = await runTask('next', ['--collection', C, '--queue', 'verification', '--claim', '--session', 's1']);
+    expect(claimed.exit).toBe(0);
+    expect((claimed.json.claimed as any)?.id).toBe(id);
+    expect((await getTask(id))?.metadata.status).toBe('verifying');
+  });
+
+  it('next --queue verification reports an empty queue and rejects an unknown queue', async () => {
+    const C = 'project-cli-empty-verify';
+    const empty = await runTask('next', ['--collection', C, '--queue', 'verification']);
+    expect(empty.exit).toBe(0);
+    expect(empty.text).toBe('nothing to verify');
+
+    const bad = await runTask('next', ['--collection', C, '--queue', 'bogus']);
+    expect(bad.exit).not.toBe(0);
+    expect(bad.text).toContain('--queue must be ready or verification');
+  });
+
+  it('shows experiment fields and records the outcome on completion', async () => {
+    const C = 'project-cli-experiment';
+    const id = await createTask('spike the CLI path', {
+      status: 'pending',
+      task_type: 'experiment',
+      hypothesis: 'The CLI path halves p95',
+      discard_criteria: 'Stop if p95 does not improve',
+      value: 'Test the experiment task type through the CLI',
+      acceptance: 'The task shows its hypothesis and records an outcome',
+      size_hint: 'small',
+    }, C);
+    const shown = await runTask('show', [id]);
+    expect(shown.json.task).toMatchObject({
+      task_type: 'experiment',
+      hypothesis: 'The CLI path halves p95',
+      discard_criteria: 'Stop if p95 does not improve',
+    });
+    const done = await runTask('release', [id, '--status', 'complete', '--outcome', 'reject', '--evidence', 'benchmark ran', '--session', 's-exp']);
+    expect(done.exit).toBe(0);
+    expect((await getTask(id))?.metadata).toMatchObject({ status: 'complete', outcome: 'reject' });
+  });
+
   it('next, claim and release round-trip with JSON and exit codes', async () => {
     const a = await createTask('first', { priority: 'high' }, 'project-cli');
     const b = await createTask('second', { tags: ['needs-human'] }, 'project-cli');
@@ -180,5 +232,34 @@ describe('yapa task release from a folder outside every project root', () => {
       else process.env.CLAUDE_PROJECT_DIR = saved;
       setConfig(createConfig({ YAPA_USERNAME: 'josh', YAPA_SYNC_ENABLED: 'false', YAPA_LOCAL_COORD_DIR: join(dir, 'coord'), YAPA_LEASE_STATE_DIR: join(dir, 'leases') }));
     }
+  });
+});
+
+describe('yapa task intake', () => {
+  it('accepts a proposed task only with the definition-of-ready flags', async () => {
+    const id = await createTask('intake via cli', { status: 'proposed' }, 'project-cli');
+    const refused = await runTask('release', [id, '--status', 'pending']);
+    expect(refused.exit).not.toBe(0);
+    expect(refused.text).toMatch(/definition of ready/);
+    const accepted = await runTask('release', [id, '--status', 'pending', '--value', 'worth doing', '--acceptance', 'the check passes', '--size-hint', 'small']);
+    expect(accepted.exit).toBe(0);
+    expect((await getTask(id))?.metadata).toMatchObject({ status: 'pending', value: 'worth doing', acceptance: 'the check passes', size_hint: 'small' });
+  });
+});
+
+describe('yapa task verification', () => {
+  it('moves a task through verifying and records evidence on completion', async () => {
+    const id = await createTask('verify via cli', {
+      status: 'pending', value: 'worth doing', acceptance: 'the check passes', size_hint: 'small',
+    }, 'project-cli');
+    expect((await runTask('claim', [id, '--session', 's-verify'])).exit).toBe(0);
+    expect((await runTask('release', [id, '--status', 'verifying', '--session', 's-verify'])).exit).toBe(0);
+    expect((await getTask(id))?.metadata.status).toBe('verifying');
+    const done = await runTask('release', [id, '--status', 'complete', '--evidence', 'tests pass', '--session', 's-verify']);
+    expect(done.exit).toBe(0);
+    expect(done.text).not.toContain('Definition of done warning');
+    expect((await getTask(id))?.metadata).toMatchObject({
+      status: 'complete', evidence: 'tests pass', verified_by_actor: 'script',
+    });
   });
 });

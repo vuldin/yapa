@@ -11,6 +11,14 @@ Notes for changing YAPA itself. To install or use it, see [README.md](README.md)
 - Suites against real databases and services are opt-in: see [docs/sync.md](docs/sync.md#testing-sync).
 - Docs are part of a change. A user-visible behavior goes in the README or the page under `docs/` that covers it.
 
+## Lean flow
+
+The lean-flow rollout is tracked in [docs/lean-flow.md](docs/lean-flow.md) and
+the YAPA program task `vuldin-269`. When a lean-flow task (Phase 2–4 or any
+future related work) completes, update the note's Status table and phase notes
+in the same change, and keep the program tracker's task IDs and dependencies
+current.
+
 ## Pull requests
 
 Feature and fix PRs leave `CHANGELOG.md` and `plugin/dist/` alone:

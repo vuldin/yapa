@@ -6,12 +6,10 @@ import { isSyncableCollection } from '../sync/syncable.js';
 import { touchDocument, type LifecycleMetadata } from '../lifecycle.js';
 import {
   isSessionSummary,
-  passesPromotedFilter,
-  passesScoreFilters,
   rankScore,
-  type RecallFilters,
 } from './filters.js';
 import { withoutSessionSummaries } from './summaries.js';
+import { CHARS_PER_TOKEN, recordImpact } from '../impact/ledger.js';
 
 export interface RecallOptions {
   collection?: string;
@@ -20,11 +18,9 @@ export interface RecallOptions {
   /** Typed memories only: kind and/or status (memory/kinds.ts). */
   kind?: string;
   status?: string;
-  include_promoted?: boolean;
   include_archived?: boolean;
   /** Include compaction summaries of past sessions (default false). */
   include_sessions?: boolean;
-  filters?: RecallFilters;
   /**
    * Count relevant hits as a "use" and boost their salience (default true).
    * Only hits closer than SALIENCE_BOOST_MAX_DISTANCE are boosted either way.
@@ -64,15 +60,13 @@ export interface RecallResult {
  * If no collection specified, searches all collections.
  *
  * Ranking combines vector distance with salience (higher salience ranks better)
- * via a configurable weight. `promoted_to` memories are excluded by default.
- * Memories in the intermediate `selected_for` state remain visible.
+ * via a configurable weight. Archived memories are excluded unless requested.
  */
 export async function recallMemory(
   query: string,
   options: RecallOptions = {},
 ): Promise<RecallResult[]> {
   const nResults = options.nResults ?? 5;
-  const includePromoted = options.include_promoted ?? false;
   const filter: Record<string, any> = { type: 'memory' };
   if (options.kind) filter.kind = options.kind;
   if (options.status) filter.status = options.status;
@@ -114,7 +108,7 @@ export async function recallMemory(
   // A legacy summary's later chunks, before the background normalization stamped them.
   if (!sessions) results = await withoutSessionSummaries(results, options.collection);
 
-  // Client-side tag filter (ChromaDB can't match comma-separated tag strings natively)
+  // Client-side tag filter (tags are stored as a comma-separated string)
   if (options.tags?.length) {
     results = results.filter(r => {
       const docTags: string[] = Array.isArray(r.metadata.tags)
@@ -124,13 +118,8 @@ export async function recallMemory(
     });
   }
 
-  // Phase 0: exclude promoted memories by default, apply optional range filters
   const includeArchived = options.include_archived ?? false;
-  results = results.filter(r =>
-    passesPromotedFilter(r.metadata, includePromoted) &&
-    passesScoreFilters(r.metadata, options.filters) &&
-    (includeArchived || r.metadata.archived !== true),
-  );
+  results = results.filter(r => includeArchived || r.metadata.archived !== true);
 
   // Phase 0: re-rank by combined (distance, salience) score
   results.sort((a, b) =>
@@ -161,6 +150,16 @@ export async function recallMemory(
   }
   // Not awaited (recall stays fast); one patch per collection.
   for (const [collection, entries] of boosts) track(patchDocuments(collection, entries).catch(() => {}));
+
+  const chars = results.reduce((n, r) => n + (r.content?.length ?? 0), 0);
+  recordImpact({
+    kind: 'memory.recalled',
+    ...(options.collection ? { collection: options.collection } : {}),
+    hits: results.length,
+    chars,
+    tokens_est: Math.round(chars / CHARS_PER_TOKEN),
+    distances: results.slice(0, 20).map(r => Math.round((Number.isFinite(r.distance) ? r.distance : 0) * 1000) / 1000),
+  });
 
   return results;
 }

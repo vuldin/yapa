@@ -112,7 +112,7 @@ export function refreshFileLock(lockPath: string, now: number = Date.now()): voi
 }
 
 function storeKey(config: YapaConfig): string {
-  const store = config.STORAGE === 'local' ? `local:${config.LOCAL_STORE_PATH}` : `chroma:${config.CHROMA_URL}`;
+  const store = `local:${config.LOCAL_STORE_PATH}`;
   return createHash('sha256').update(JSON.stringify([store, config.USERNAME])).digest('hex').slice(0, 12);
 }
 

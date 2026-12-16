@@ -4,17 +4,9 @@
 
 The table below lists the **MCP** tool names. The DSH bundle has the same
 tools with a `yapa_` prefix (`memory_recall` → `yapa_memory_recall`), plus
-`yapa_status`, `yapa_storage_import` and five maintenance tools (below), and
-minus `lease`, `counter_next`, `setup_instructions` and `uninstall`: 36 by
+`yapa_status` and five maintenance tools (below), and
+minus `lease`, `counter_next`, `setup_instructions` and `uninstall`: 35 by
 default. See [dsh-parity.md](dsh-parity.md) for the full matrix.
-
-**Tool surface, kept lean:** the 33 MCP tools below are visible by default. The
-ML-ops subsystem (curation classifier, bucket routing, system-prompt
-companion, training, eval, adapter promotion — 18 more) is operator workflow,
-not daily agent surface: it appears only when `trainingPipeline: true` (the
-DSH `yapa` row's config) or `YAPA_TRAINING_PIPELINE=true` (MCP) is set. See
-[training-pipeline.md](training-pipeline.md) for the full pipeline
-walkthrough and its tools.
 
 A write that omits `collection` uses the session's detected collection (the
 Claude Code project folder or DSH workspace, through the [folder
@@ -26,33 +18,33 @@ task in another scope.
 | `setup_instructions` | Generate behavioral instructions for CLAUDE.md / AGENTS.md |
 | `memory_store` | Store memory with content, tags, salience, sector, collection, `pinned`; optionally typed (`kind`: finding, decision, limitation, question, idea, with status, owner, options, links; see [Findings, decisions and what waits on people](tasks.md#findings-decisions-and-what-waits-on-people)) |
 | `memory_update` | Change a memory in place: status, owner, links, a dated note (records a decision, answers a question, resolves a finding); `salience`, `pinned`, or `restore` to un-archive |
-| `memory_recall` | Semantic search ranked by distance + salience, with optional collection/tag/score filters |
+| `memory_recall` | Semantic search ranked by distance + salience, with optional collection/tag filters |
 | `memory_forget` | Delete memory by ID. A session summary not harvested yet needs `force: true` (`task_delete` refuses one) ([Session summaries](memory.md#session-summaries)) |
-| `memory_list` | List memories with metadata filters (tag, sector, kind, status, owner, classifier scores); `include_archived` lists archived ones too |
+| `memory_list` | List memories with metadata filters (tag, sector, kind, status, owner); `include_archived` lists archived ones too |
 | `waiting` | Everything waiting on a person: decisions to make, questions to answer, steps only a person can take, blocked tasks (default: what waits on you) |
 | `compaction_suggest` | Group similar non-archived memories for rolling-summary consolidation |
 | `compaction_apply` | Replace a group with a summary memory and archive the originals |
 | `journal_append` | Append a one-line draft entry to the current session's journal |
 | `journal_consolidate` | Roll session drafts into a single `journal`-tagged memory at session end |
 | `janitor_now` | Run the contradiction janitor now: resolve near-duplicate pairs of your memories (archive duplicates, supersede stale memories, keep distinct facts). It also runs daily ([The janitor](memory.md#the-janitor)) |
-| `task_create` | Create task with title, priority, due date, tags, collection; `recurrence_pattern` (`daily`, `weekly`, `monthly`, `quarterly`, `yearly`), `recurrence_interval` and `lead_days` make it [recurring](tasks.md#recurring-tasks). Returns an existing open task instead of making a near-copy unless `allow_duplicate: true` ([creation dedupe](tasks.md#task-creation-dedupe)) |
+| `task_create` | Create task with title, priority, due date, tags, collection. New tasks start `proposed` (intake); pass `status: pending` with `value`, `acceptance` and `size_hint` to start ready ([intake gate](tasks.md#intake-and-definition-of-ready)). `task_type: experiment` adds `hypothesis`, `discard_criteria` and an outcome recorded at completion ([experiments](tasks.md#experiments-and-spikes)). `program: true` marks a workstream parent tracker ([program parents](tasks.md#program-parents)). `recurrence_pattern` (`daily`, `weekly`, `monthly`, `quarterly`, `yearly`), `recurrence_interval` and `lead_days` make it [recurring](tasks.md#recurring-tasks). Returns an existing open task instead of making a near-copy unless `allow_duplicate: true` ([creation dedupe](tasks.md#task-creation-dedupe)) |
 | `task_list` | List tasks with filters; pass `id` for a single task with full detail (notes, dependencies, recurrence). Closed tasks (cancelled/duplicate/superseded) are hidden unless `include_complete`, and show their resolution; recurring occurrences that haven't opened yet are left out (and counted) unless `include_upcoming` |
-| `task_update` | Update task fields (including renaming via `title`); `status: in_progress` claims a task in a shared collection (see [Task claims](tasks.md#task-claims)); `decision_needed` records a person's choice the task then waits on; `learned` / `follow_ups` record what it produced; `recurrence_pattern` (or `none`), `recurrence_interval`, `lead_days` and `series_notes` set, change or stop [recurrence](tasks.md#recurring-tasks); `status: complete` completes the task as `task_complete` does |
-| `task_next` | The ready queue for a collection: what to start next (skipping tasks that wait on an open decision or need a person, and recurring occurrences that haven't opened yet), why other tasks were skipped, cleanup items when nothing is ready; `claim: true` claims the first; `auto_only` for unattended work |
-| `task_complete` | Mark done; a recurring task's next occurrence is created in its calendar slot, and the reply gives its due date and the day it opens; `learned` (typed memories linked to the task) and `follow_ups` (new tasks) record what it produced in the same call |
-| `task_close` | Close without completing: `resolution` `cancelled` (needs `reason`), `duplicate` (needs `duplicate_of`) or `superseded` (needs `superseded_by`). Keeps the task in history, records the resolution/actor/reason and link, releases the claim; reopening clears it. See [Closing tasks](tasks.md#closing-tasks-without-deleting-them) |
+| `task_update` | Update task fields (including renaming via `title`); accept a `proposed` task by setting `status: pending` with `value`, `acceptance` and `size_hint`; `status: in_progress` claims a task in a shared collection (see [Task claims](tasks.md#task-claims)); move finished work to `status: verifying` (claims it and counts as WIP); pass `evidence` for the [definition of done](tasks.md#verification-and-definition-of-done); experiment fields include `task_type`, `hypothesis`, `discard_criteria` and `outcome` ([experiments](tasks.md#experiments-and-spikes)); `decision_needed` records a person's choice the task then waits on; `learned` / `follow_ups` record what it produced; `recurrence_pattern` (or `none`), `recurrence_interval`, `lead_days` and `series_notes` set, change or stop [recurrence](tasks.md#recurring-tasks); `status: complete` completes the task as `task_complete` does |
+| `task_next` | The ready queue for a collection: what to start next (skipping `proposed` intake, `verifying` tasks awaiting evidence, tasks that wait on an open decision or need a person, and recurring occurrences that haven't opened yet), why other tasks were skipped, cleanup items when nothing is ready; `claim: true` claims the first; `auto_only` for unattended work. `queue: "verification"` reads the separate verification queue of unclaimed `verifying` tasks and claims them without leaving `verifying` |
+| `task_complete` | Mark done; a recurring task's next occurrence is created in its calendar slot, and the reply gives its due date and the day it opens; `learned` (typed memories linked to the task), `follow_ups` (new tasks), `evidence` (the acceptance check) and, for experiments, `outcome` (`adopt`/`reject`/`learned`, required) record what it produced in the same call. Warns without `verifying` + evidence by default; strict mode refuses |
+| `task_close` | Close without completing: `resolution` `cancelled` (needs `reason`; this is how a `proposed` intake task is refused), `duplicate` (needs `duplicate_of`) or `superseded` (needs `superseded_by`). Keeps the task in history, records the resolution/actor/reason and link, releases the claim; reopening clears it. See [Closing tasks](tasks.md#closing-tasks-without-deleting-them) |
 | `task_delete` | Remove a task permanently (DSH asks for approval). Use `task_close` for duplicates or abandoned work — deleting erases history |
 | `task_search` | Semantic search across tasks |
-| `task_add_dependency` | Add depends-on/blocks relationship |
+| `task_add_dependency` | Add depends-on/blocks relationship. When `task_id` is a workstream program parent, the target is attached as an implementation child through the flow attachment path (wires the final children and moves plan → execute) |
 | `task_remove_dependency` | Remove a depends-on/blocks relationship (both sides, dangling edges too) |
-| `lease` | Bare leases for non-task resources (in the remote database in a shared collection, on this machine in a local-only one or with sync off): `acquire` / `heartbeat` / `release` / `list` (also `yapa coord`) |
+| `lease` | Bare leases for non-task resources (on the remote database in a shared collection, on this machine in a local-only one or with sync off): `acquire` / `heartbeat` / `release` / `list` (also `yapa coord`) |
 | `counter_next` | Next value of a shared counter (ids that must not collide across people) |
 | `collection_list` | List all collections with doc counts |
 | `scope` | This machine's [folder rules](collections.md#folder-rules): `show` them and what they mean for this session's folder, or change one (`add_root`, `remove_root`, `add_customer`, `remove_customer`, `map`, `unmap`, `add_records_elsewhere`, `remove_records_elsewhere`), only when the user asks |
 | `collection_create` | Create a new collection (a new shared one only from a project scope; see [folder rules](collections.md#folder-rules)) |
 | `collection_merge` | Move every document of one collection into another (ids and metadata kept, synced as a move), then remove the empty source |
 | `collection_delete` | Remove a collection from this machine (`scope: "local"`, the default: a shared one stays with teammates, everything only this machine has is pushed first, and writes to it are refused until `sync subscribe` follows it again), or delete your documents in it for everyone (`scope: "everyone"`, needs `confirm: "<name>"`). A non-empty collection with no other copy (local-only, or sync off) needs `confirm` too. Not a merge |
-| `trash` | Deleted documents: `list` them, `restore` your own in the remote database, `keep` a copy someone else deleted, or `purge` one of yours for good (a leaked secret; a session summary not harvested yet needs `force: true`); see [Deleting, restoring and purging](sync.md#deleting-restoring-and-purging) |
+| `trash` | Deleted documents: `list` them, `restore` your own on the remote database, `keep` a copy someone else deleted, or `purge` one of yours for good (a leaked secret; a session summary not harvested yet needs `force: true`); see [Deleting, restoring and purging](sync.md#deleting-restoring-and-purging) |
 | `decay_sweep` | Manually trigger salience decay |
 | `sync` | Sync control via `action`: `status` (health, last pull, pending), `now` (push+pull cycle), `collections` (remote list + subscriptions), `subscribe` / `unsubscribe` (local data preserved); the DSH tool also takes `repush` (`collection`, `dryRun`, `allowUnharvested`) |
 | `uninstall` | Remove YAPA from your system |

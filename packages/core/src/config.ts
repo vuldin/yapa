@@ -20,9 +20,7 @@ export const CHUNK_OVERLAP = 200;
 // Config-driven values
 // ---------------------------------------------------------------------------
 
-export type EmbeddingProvider = 'chromadb' | 'fireworks' | 'openai' | 'voyage' | 'ollama';
 export type CurationLLMProvider = 'fireworks' | 'openai' | 'anthropic' | 'ollama' | 'claude-cli';
-export type TrainingBackendName = 'fireworks';
 
 /**
  * Every env-driven YAPA setting, resolved once into an immutable snapshot.
@@ -30,22 +28,17 @@ export type TrainingBackendName = 'fireworks';
  * exactly like the env vars they replace.
  */
 export interface YapaConfig {
-  // Storage backend: 'chroma' (HTTP server) or 'local' (embedded JSON store).
-  STORAGE: 'chroma' | 'local';
-  // ChromaDB
-  CHROMA_URL: string;
-  // Local store root directory (when STORAGE = 'local')
+  // Local store root directory (the only storage backend).
   LOCAL_STORE_PATH: string;
 
-  // Embedding settings
-  EMBEDDING_PROVIDER: EmbeddingProvider;
-  EMBEDDING_MODEL: string;
+  // Embedding cache directory (the in-process MiniLM model is fixed).
   /** Where the local embedder caches model weights (empty = library default). */
   MODEL_CACHE_DIR: string;
+  // Auxiliary LLM provider credentials (curation/capture in MCP and Claude Code;
+  // DSH routes auxiliary calls through the harness model instead).
   FIREWORKS_API_KEY: string;
   OPENAI_API_KEY: string;
   ANTHROPIC_API_KEY: string;
-  VOYAGE_API_KEY: string;
   OLLAMA_URL: string;
 
   // Lifecycle
@@ -95,6 +88,10 @@ export interface YapaConfig {
   TASK_RECONCILE_AGE_DAYS: number;
   /** Open tasks named in one cleanup:reconcile batch. */
   TASK_RECONCILE_BATCH: number;
+  /** Require the verifying lane and acceptance evidence to complete a task; false warns instead. */
+  TASK_VERIFICATION_STRICT: boolean;
+  /** Refuse completing an ordinary task while its dependencies are open; false warns instead. Program parents always refuse. */
+  TASK_DEPENDENCY_STRICT: boolean;
   COMPACTION_MIN_GROUP_SIZE: number;
   COMPACTION_SIMILARITY_DISTANCE: number;
   /** Run the conservative findings sweep in the background (progress notes/superseded only). */
@@ -107,37 +104,9 @@ export interface YapaConfig {
   COMPACTION_AUTO_INTERVAL_MS: number;
   COMPACTION_AUTO_MAX_GROUPS: number;
 
-  // Curation (Phase 1)
-  CURATION_ENABLED: boolean;
-  /** Expose the training/buckets/eval tool surface (agent-driven ML ops). Default false — the pipeline runs via core APIs; tools appear when enabled. */
-  TRAINING_PIPELINE: boolean;
-  CURATION_INTERVAL_MS: number;
+  // Auxiliary LLM calls (capture, compaction, janitor, findings sweep, harvest)
   CURATION_LLM_PROVIDER: CurationLLMProvider;
   CURATION_MODEL: string;
-  CURATION_BATCH_SIZE: number;
-
-  // Bucket routing (Phase 2)
-  SYSTEM_PROMPT_TRAINABLE_MIN: number;
-  SYSTEM_PROMPT_DURABILITY_MIN: number;
-  SYSTEM_PROMPT_GENERALIZABILITY_MIN: number;
-  TRAINING_TRAINABLE_MIN: number;
-  TRAINING_DURABILITY_MIN: number;
-  TRAINING_GENERALIZABILITY_MIN: number;
-  ARTIFACTS_DIR: string;
-
-  // Training (Phase 3)
-  TRAINING_BACKEND: TrainingBackendName;
-  TRAINING_BASE_MODEL: string;
-  TRAINING_FIRECTL_PATH: string;
-  TRAINING_SYNTHESIS_MODEL: string;
-
-  // Eval + per-memory verification (Phase 4)
-  VERIFICATION_ENABLED: boolean;
-  EVAL_HOLDOUT_FRACTION: number;
-  EVAL_HOLDOUT_MIN: number;
-  EVAL_MIN_IMPROVEMENT: number;
-  VERIFICATION_ATTEMPTS_MAX: number;
-  INFERENCE_BASE_URL: string;
 
   // Remote sync
   SYNC_ENABLED: boolean;
@@ -219,6 +188,12 @@ export interface YapaConfig {
   SUMMARY_HARVEST_BACKLOG: 'review' | 'auto';
   /** Push raw session summaries to the sync remote (off: they stay on this machine). */
   SYNC_SESSION_SUMMARIES: boolean;
+
+  // Impact measurement (local, content-free metrics)
+  /** Record local impact events (tokens, memory/task usage) under IMPACT_DIR. */
+  IMPACT_ENABLED: boolean;
+  /** Where the local impact ledger lives (monthly JSONL files). */
+  IMPACT_DIR: string;
 }
 
 /** Split a comma/colon separated list, dropping blanks. */
@@ -256,17 +231,12 @@ function osUsername(): string {
  */
 export function createConfig(env: Record<string, string | undefined> = process.env): YapaConfig {
   return {
-    STORAGE: get(env, 'STORAGE', 'chroma') as 'chroma' | 'local',
-    CHROMA_URL: get(env, 'CHROMA_URL', 'http://localhost:8000'),
     LOCAL_STORE_PATH: get(env, 'LOCAL_STORE_PATH', pathJoin(homedir(), '.local', 'share', 'yapa', 'store')),
 
-    EMBEDDING_PROVIDER: get(env, 'EMBEDDING_PROVIDER', 'chromadb') as EmbeddingProvider,
-    EMBEDDING_MODEL: get(env, 'EMBEDDING_MODEL', ''),
     MODEL_CACHE_DIR: get(env, 'MODEL_CACHE_DIR', ''),
     FIREWORKS_API_KEY: get(env, 'FIREWORKS_API_KEY'),
     OPENAI_API_KEY: get(env, 'OPENAI_API_KEY'),
     ANTHROPIC_API_KEY: get(env, 'ANTHROPIC_API_KEY'),
-    VOYAGE_API_KEY: get(env, 'VOYAGE_API_KEY'),
     OLLAMA_URL: get(env, 'OLLAMA_URL', 'http://localhost:11434'),
 
     SALIENCE_DECAY_RATE: parseFloat(get(env, 'SALIENCE_DECAY_RATE', '0.98')),
@@ -301,6 +271,8 @@ export function createConfig(env: Record<string, string | undefined> = process.e
       return Number.isFinite(n) ? Math.max(0, n) : 14;
     })(),
     TASK_RECONCILE_BATCH: Math.max(1, parseInt(get(env, 'TASK_RECONCILE_BATCH', '10'), 10) || 10),
+    TASK_VERIFICATION_STRICT: get(env, 'TASK_VERIFICATION_STRICT', 'false') === 'true',
+    TASK_DEPENDENCY_STRICT: get(env, 'TASK_DEPENDENCY_STRICT', 'false') === 'true',
     COMPACTION_MIN_GROUP_SIZE: parseInt(get(env, 'COMPACTION_MIN_GROUP_SIZE', '3'), 10),
     COMPACTION_SIMILARITY_DISTANCE: parseFloat(get(env, 'COMPACTION_SIMILARITY_DISTANCE', '0.30')),
     FINDINGS_SWEEP_ENABLED: get(env, 'FINDINGS_SWEEP_ENABLED', 'true') !== 'false',
@@ -314,32 +286,8 @@ export function createConfig(env: Record<string, string | undefined> = process.e
     COMPACTION_AUTO_INTERVAL_MS: Math.max(3_600_000, parseInt(get(env, 'COMPACTION_AUTO_INTERVAL_MS', '86400000'), 10) || 86_400_000),
     COMPACTION_AUTO_MAX_GROUPS: Math.max(1, parseInt(get(env, 'COMPACTION_AUTO_MAX_GROUPS', '1'), 10) || 1),
 
-    CURATION_ENABLED: get(env, 'CURATION_ENABLED', 'false') === 'true',
-    TRAINING_PIPELINE: get(env, 'TRAINING_PIPELINE', 'false') === 'true',
-    CURATION_INTERVAL_MS: parseInt(get(env, 'CURATION_INTERVAL_MS', '604800000'), 10), // 7 days
     CURATION_LLM_PROVIDER: get(env, 'CURATION_LLM_PROVIDER', 'anthropic') as CurationLLMProvider,
     CURATION_MODEL: get(env, 'CURATION_MODEL', ''),
-    CURATION_BATCH_SIZE: parseInt(get(env, 'CURATION_BATCH_SIZE', '20'), 10),
-
-    SYSTEM_PROMPT_TRAINABLE_MIN: parseFloat(get(env, 'SYSTEM_PROMPT_TRAINABLE_MIN', '0.5')),
-    SYSTEM_PROMPT_DURABILITY_MIN: parseFloat(get(env, 'SYSTEM_PROMPT_DURABILITY_MIN', '0.7')),
-    SYSTEM_PROMPT_GENERALIZABILITY_MIN: parseFloat(get(env, 'SYSTEM_PROMPT_GENERALIZABILITY_MIN', '0.5')),
-    TRAINING_TRAINABLE_MIN: parseFloat(get(env, 'TRAINING_TRAINABLE_MIN', '0.7')),
-    TRAINING_DURABILITY_MIN: parseFloat(get(env, 'TRAINING_DURABILITY_MIN', '0.8')),
-    TRAINING_GENERALIZABILITY_MIN: parseFloat(get(env, 'TRAINING_GENERALIZABILITY_MIN', '0.7')),
-    ARTIFACTS_DIR: get(env, 'ARTIFACTS_DIR', pathJoin(homedir(), '.yapa', 'artifacts')),
-
-    TRAINING_BACKEND: get(env, 'TRAINING_BACKEND', 'fireworks') as TrainingBackendName,
-    TRAINING_BASE_MODEL: get(env, 'TRAINING_BASE_MODEL', 'accounts/fireworks/models/qwen3-coder-30b-a3b-instruct'),
-    TRAINING_FIRECTL_PATH: get(env, 'TRAINING_FIRECTL_PATH', 'firectl'),
-    TRAINING_SYNTHESIS_MODEL: get(env, 'TRAINING_SYNTHESIS_MODEL', ''),
-
-    VERIFICATION_ENABLED: get(env, 'VERIFICATION_ENABLED', 'false') === 'true',
-    EVAL_HOLDOUT_FRACTION: parseFloat(get(env, 'EVAL_HOLDOUT_FRACTION', '0.15')),
-    EVAL_HOLDOUT_MIN: parseInt(get(env, 'EVAL_HOLDOUT_MIN', '3'), 10),
-    EVAL_MIN_IMPROVEMENT: parseFloat(get(env, 'EVAL_MIN_IMPROVEMENT', '0.0')),
-    VERIFICATION_ATTEMPTS_MAX: parseInt(get(env, 'VERIFICATION_ATTEMPTS_MAX', '3'), 10),
-    INFERENCE_BASE_URL: get(env, 'INFERENCE_BASE_URL', 'https://api.fireworks.ai/inference/v1'),
 
     SYNC_ENABLED: get(env, 'SYNC_ENABLED', 'false') === 'true',
     // Not recorded under vitest unless a test names a file: suites that fail
@@ -385,6 +333,11 @@ export function createConfig(env: Record<string, string | undefined> = process.e
     SUMMARY_HARVEST_MAX_PER_RUN: Math.max(1, parseInt(get(env, 'SUMMARY_HARVEST_MAX_PER_RUN', '5'), 10) || 5),
     SUMMARY_HARVEST_BACKLOG: get(env, 'SUMMARY_HARVEST_BACKLOG', 'review').trim() === 'auto' ? 'auto' : 'review',
     SYNC_SESSION_SUMMARIES: get(env, 'SYNC_SESSION_SUMMARIES', 'false') === 'true',
+
+    IMPACT_ENABLED: get(env, 'IMPACT_ENABLED', process.env.VITEST ? 'false' : 'true') !== 'false',
+    IMPACT_DIR: get(env, 'IMPACT_DIR', process.env.VITEST
+      ? pathJoin(tmpdir(), `yapa-test-impact-${process.pid}`)
+      : pathJoin(homedir(), '.local', 'share', 'yapa', 'impact')),
   };
 }
 
@@ -427,22 +380,4 @@ export function getCurationModel(config: YapaConfig = getConfig()): string {
     case 'claude-cli': return 'haiku';
     default: return '';
   }
-}
-
-export function getEmbeddingModel(config: YapaConfig = getConfig()): string {
-  if (config.EMBEDDING_MODEL) return config.EMBEDDING_MODEL;
-  switch (config.EMBEDDING_PROVIDER) {
-    case 'fireworks': return 'nomic-ai/nomic-embed-text-v1';
-    case 'openai': return 'text-embedding-3-small';
-    case 'voyage': return 'voyage-3-lite';
-    case 'ollama': return 'nomic-embed-text';
-    case 'chromadb': return '';
-    default: return '';
-  }
-}
-
-export function getSynthesisModel(config: YapaConfig = getConfig()): string {
-  // Fall back to the curation model if no explicit synthesis model is set —
-  // same provider, so we can reuse the existing API key.
-  return config.TRAINING_SYNTHESIS_MODEL || getCurationModel(config);
 }

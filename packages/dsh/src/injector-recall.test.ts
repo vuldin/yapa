@@ -16,7 +16,7 @@ beforeAll(async () => {
   setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SCOPE_FILE: join(dir, 'scope.json') }));
   setStore(createLocalStore(join(dir, 'store')));
   await storeMemory('acme staging config lives in deploy/staging.yaml, owned by the platform team', { collection: 'project-acme', salience: 2 });
-  registerInjector({ on: (name: string, fn: any) => { handlers[name] = fn; } } as any, () => resolveConfig({ injectTasks: false }));
+  registerInjector({ on: (name: string, fn: any) => { handlers[name] = fn; } } as any, () => resolveConfig({ tasksEnabled: false }));
 });
 afterAll(() => {
   resetStore();
@@ -53,7 +53,7 @@ describe('DSH recall of hits already shown in the session', () => {
 describe('DSH recall when the injected context is truncated', () => {
   it('counts a hit as shown only if it made it into the message', async () => {
     const own: Record<string, any> = {};
-    registerInjector({ on: (name: string, fn: any) => { own[name] = fn; } } as any, () => resolveConfig({ injectTasks: false, maxContextBytes: 120 }));
+    registerInjector({ on: (name: string, fn: any) => { own[name] = fn; } } as any, () => resolveConfig({ tasksEnabled: false, maxContextBytes: 120 }));
     const ask = async (text: string) => {
       const prompt = createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } as any });
       const a = { id: 'agent-t', session: { id: 'agent-t', header: { cwd: join(dir, 'projects', 'acme') } } };

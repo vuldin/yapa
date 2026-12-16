@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "YAPA memory and tasks",
-    "description": "Durable, project-scoped memory and tasks for the agent: recalled memories and open tasks are injected into each prompt, completed turns are captured as memories, and optional team sync shares shared collections. Memories and tasks stay on this machine (the embedded store by default, or your ChromaDB); with sync on, shared collections go to the remote you configure. Turn it off to stop recall, injection, capture, and background jobs; existing data stays.",
+    "description": "Durable, project-scoped memory and tasks for the agent: recalled memories and open tasks are injected into each prompt, completed turns are captured as memories, and optional team sync shares shared collections. Memories and tasks stay on this machine in the embedded local store; with sync on, shared collections go to the remote you configure. Turn it off to stop recall, injection, capture, and background jobs; existing data stays.",
     "detail": "docs/DETAIL.md"
   }
 }

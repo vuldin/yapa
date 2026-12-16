@@ -9,12 +9,10 @@ no CLAUDE.md/AGENTS.md block, no MCP subprocess.
 
 - DSH 0.3.0-rc.1 or later (`@vuldin/yapa` declares `engines.dsh: ^0.3.0-rc.1`)
 - Node.js 20+
-- **Storage, one of:**
-  - **Embedded (the plugin default)** — nothing to install. Documents + vectors
-    live in `~/.local/share/yapa/store` (override with `localStorePath`).
-  - **ChromaDB v2** (opt-in via `storage: chroma`):
-    - Docker: `docker run -d --name chromadb --restart unless-stopped -p 8000:8000 -v chromadb_data:/data chromadb/chroma`
-    - pip: `pip install chromadb && chroma run --host 0.0.0.0 --port 8000`
+- **Storage** — nothing to install. The embedded local store and in-process
+  MiniLM embeddings are the only storage path; documents and vectors live in
+  `~/.local/share/yapa/store`. An advanced/testing install can point
+  `YAPA_LOCAL_STORE_PATH` at another directory.
 
 ## Install
 
@@ -22,47 +20,78 @@ no CLAUDE.md/AGENTS.md block, no MCP subprocess.
 `dsh.bundle.patch = ./cordis.patch.yml`, and the patch inserts the `yapa` row.
 You do not edit the profile's `cordis.patch.yml` by hand.
 
-### From the published package (once released)
+### From DSH's Plugin Market (recommended)
+
+1. In DSH, open **Plugins → Plugin Market**. On DSH Desktop, choose **dsh-market**
+   under **Plugin market** on the Plugins page first (only one market can be
+   enabled at a time). On other DSH installs, add `dshmarket` from **Plugins →
+   Add plugin** if the Plugin Market tab is missing, then enable it.
+2. Search for **YAPA** (`yapa#dsh`) and choose **Install**. The market takes the
+   entry from the
+   [awesome-dsh-plugin](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin)
+   catalog; the confirmation shows the exact release it will install.
+3. If the install asks to allow build scripts, allow `onnxruntime-node` and
+   `protobufjs`. If it installs the catalog's prebuilt release tarball, no
+   build scripts are needed. Restart if DSH asks; otherwise new sessions pick
+   up the plugin.
+
+The listing pins a release. If it offers an older version than the npm latest,
+use a manual install below. Installing over an existing copy, or switching
+between npm, the tarball and a local link, replaces only the package: the
+`yapa` row config in the profile's `cordis.patch.yml` and the memories and
+tasks under `~/.local/share/yapa/store` stay.
+
+On DSH Desktop, use **Plugins → Add plugin** (or the Plugin Market) rather than
+`dsh plugin --profile web add ...` in a terminal: that command installs into
+the separate `web` profile, not the Desktop profile.
+
+### Manual install from npm
 
 ```sh
 dsh plugin add @vuldin/yapa
 ```
 
-Name the version (`@vuldin/yapa@1.23.0`) when installing a release published in the
-last 24 hours: pnpm resolves to releases at least a day old.
+Name the exact version (`@vuldin/yapa@1.24.0`) when installing a release
+published in the last 24 hours: pnpm resolves to releases at least a day old.
 
-### No build scripts: release tarball
+### Manual install without build scripts: release tarball
 
 The release also carries a tarball with the runtime dependencies bundled. It
 needs no `allowBuilds`, so it works on a clean profile that does not want to
-run the embedder's postinstall scripts. Download it from the release, then:
+run the embedder's postinstall scripts. Download it from the release, or pass
+its URL directly:
 
 ```sh
-dsh plugin add /path/to/vuldin-yapa-1.23.0-dsh.tgz
+dsh plugin add https://github.com/vuldin/yapa/releases/download/v1.24.0/vuldin-yapa-1.24.0-dsh.tgz
+# or a file you downloaded:
+dsh plugin add /path/to/vuldin-yapa-1.24.0-dsh.tgz
 ```
 
 The tarball includes `@huggingface/transformers`, `pg`, and their transitive
 dependencies under the package's own `node_modules`. The Storefront/DETAIL
 `tarball:` field points at the same asset.
 
-### From this checkout
+### Manual install from this checkout
 
 ```sh
 npm install && npm run build:all          # builds packages/dsh/dist
 dsh plugin add link:/absolute/path/to/yapa/packages/dsh
 ```
 
-In the Desktop app, **Plugins → Add plugin** accepts the same local directory.
-After installation the bundle is selected automatically and its `yapa` row is
-enabled; restart or let the profile recompose.
+In the Desktop app, **Plugins → Add plugin** accepts the same local directory
+(or the package or tarball URL). After installation the bundle is selected
+automatically and its `yapa` row is enabled; restart or let the profile
+recompose.
 
-### Clean-profile build approval (required for pnpm)
+### Clean-profile build approval (required for npm and source installs)
 
 The bundle depends on `@huggingface/transformers` (in-process embeddings) and
 `pg`. On a clean profile, pnpm 11/12 installs the embedder's transitive
 `onnxruntime-node` and `protobufjs` packages but refuses their postinstall
-scripts, and `dsh plugin add` exits with `ERR_PNPM_IGNORED_BUILDS`. Before
-installing, add this to the profile's `pnpm-workspace.yaml`:
+scripts, and the install exits with `ERR_PNPM_IGNORED_BUILDS`. Before installing
+from npm or source, add this to the profile's `pnpm-workspace.yaml` (the
+Plugin Market's install prompt offers the same approval when it installs the
+npm package):
 
 ```yaml
 allowBuilds:
@@ -74,18 +103,19 @@ Or run `pnpm approve-builds` in the profile and select those two packages.
 The Desktop **Plugins** UI may offer the same approval when it reports pending
 builds. A linked local checkout resolves both from its own `node_modules`, so
 the local-development install needs no approval. A release tarball with the
-runtime dependencies bundled avoids the build scripts entirely, if one is
-published.
+runtime dependencies bundled avoids the build scripts entirely.
 
 ## Configure
 
 The plugin reads, lowest to highest precedence:
 
 1. **Environment** — the historic `YAPA_*` variables (for example
-   `YAPA_CHROMA_URL`).
-2. **The `yapa` row's `config:`** in the profile. The native **Plugins →
-   YAPA → Configuration** form edits it. An ordinary field change restarts the
-   plugin, which re-runs `apply` with the new values.
+   `YAPA_RECALL_RESULTS`).
+2. **The `yapa` row's `config:`** in the profile. The **Configuration**
+   section directly on **Plugins → YAPA** edits it. An ordinary field change
+   restarts the plugin, which re-runs `apply` with the new values. The section
+   shows every supported option with an explanation of its values; secret
+   fields are write-only.
 
 On DSH 0.3, a `yapa:` section left in `~/.dsh/settings.yaml` by an earlier
 install is imported once into the row by the settings migration; after that the
@@ -98,10 +128,8 @@ with any plugin config.
       name: '@vuldin/yapa'
       config:
         username: YOUR_USERNAME            # used for task ID prefixes
-        # storage: local                   # default; or chroma
-        # chromaUrl: http://localhost:8000
         # syncEnabled: false
-        # syncDatabaseUrl: postgres://…    # optional remote sync
+        # syncDatabaseUrl: postgres://…   # optional direct PostgreSQL sync
         # remoteName: acme                 # the remote's name in the Session panel
 ```
 
@@ -111,27 +139,37 @@ Code plugin and the `yapa` CLI, and are edited with `yapa scope` or the
 `yapa_scope` tool (see [Collections and folder rules](../../docs/collections.md#folder-rules)).
 New shared collections are only created from sessions under a project root.
 
-Plugin-only knobs (row config only): `injectRecall`, `injectTasks`,
-`recallResults`, `maxContextBytes`, `autoJournalConsolidate`, `decayOnStartup`,
-`scheduleBridge` (due-dated tasks become `schedule_create` reminders),
-`captureCompaction` (harness compaction summaries are stored as memories),
-`captureResponses` (every completed turn is judged by the aux-LLM extractor and
-durable findings are auto-stored, tagged `auto-capture`, salience-capped — see
-`captureMinChars`, `captureMaxMemories`, `captureMaxSalience`,
-`captureDedupeDistance`; candidates that collide with existing memories go
-through the conservative resolver, which can supersede — archive — a stale
-memory when a fact has changed), `janitorEnabled` / `janitorMaxPairs` (daily
-contradiction sweep; manual trigger: `yapa_janitor_now`, status:
-`yapa_janitor_status`), `trainingPipeline` (expose the 18 ML-ops tools —
-curation/buckets/system-prompt/training/eval/adapter — default off; flipping it
-restarts the plugin and re-registers the catalog), `promotedSection`
-(system-prompt-bucket memories render as a live prompt section),
-`standupSkill` (registers the `yapa-standup`, `yapa-work` and `yapa-reconcile` skills),
-`auxProvider` / `auxModel` (route for curation/synthesis/judge/extractor LLM
-calls; defaults to the harness's configured default model), and
-`auxReasoningEffort` (default `off`: aux calls produce JSON and should not
-spend the output cap on reasoning; set a route effort such as `low`/`high` if
-the aux model rejects `off`).
+Plugin-only knobs (row config only): `tasksEnabled` (default on; the single
+switch for all durable-task features — task tools, task skills, open-task and
+task-waiting injection, capture task creation and work tracking, the task
+supervisor, due-date reminders, weekly reconciliation schedules, the
+task-start route and task standing rules), `recallResults`, `maxContextBytes`,
+`captureMinChars`, and `captureMaxMemories`.
+
+Capture (every completed turn through the aux-LLM extractor, plus harness
+compaction summaries), semantic recall injection and the approval gate are
+always on; their old toggles are ignored with a warning. Captured candidates
+still go through the conservative resolver (a changed fact supersedes and
+archives the stale memory); the salience ceiling and resolver distance are the
+core `CAPTURE_MAX_SALIENCE` / `CAPTURE_DEDUPE_DISTANCE` settings (defaults
+2.0 / 0.25), not user-facing plugin options.
+
+Maintenance jobs (janitor, findings sweep, automatic compaction, summary
+harvest, journal consolidation and salience decay) are always on with their
+core defaults and environment settings; there is no per-row maintenance
+toggle, and the core `YAPA_*` environment variables are the only kill
+switches. The manual maintenance tools remain for diagnosis. Auxiliary LLM
+calls always use the harness's configured default model route, with reasoning
+off; the removed maintenance and advanced settings are ignored with warnings.
+
+With `tasksEnabled: false`, no task documents or events are created, no task
+tools or skills are registered, and task actions/blocked items are omitted
+from the injected context and `yapa_waiting`; memory capture, recall and
+memory-derived waiting still work, and existing task data is preserved and
+restored when re-enabled. Existing YAPA-created schedules — titles
+`YAPA task reconciliation: …` and `YAPA task due: …` — are not removed
+automatically; pause or delete them in the harness schedule list when
+disabling tasks so they cannot wake a session that lacks task tools.
 
 ### Local dev note (no pnpm)
 
@@ -150,22 +188,22 @@ fallback; `dsh plugin add` is the supported path.
 
 In any session:
 
-- `yapa_status` — storage backend (embedded store path or ChromaDB health),
-  embedding provider, sync state.
+- `yapa_status` — embedded store path, username, sync state.
 - `yapa_capture_status` — turns judged, memories stored, failures by stage,
   session summaries not harvested yet.
 - Store something with `yapa_memory_store`, start a **new** session, ask about
   the topic: the recalled memory appears in the injected context.
-- `yapa_task_create` with a due date → it also becomes a `schedule_create`
-  reminder (`scheduleBridge`).
+- `yapa_task_create` with a due date → when `tasksEnabled` is on, it also
+  becomes a `schedule_create` reminder.
 - Open the **Session panel** (its toggle is the first Session header utility).
-  The **YAPA** section shows the version, sync/remote/capture health, the
-  session's collection, this session's claimed tasks, and an **Open tasks**
-  toggle for the collection's unclaimed open tasks.
+  The **YAPA** section shows the version, sync (when configured),
+  the session's collection, this session's claimed tasks, and an **Open tasks**
+  toggle for the collection's unclaimed open tasks. With `tasksEnabled: false`
+  the task and flow UI and the task card are hidden.
 - Destructive calls (`yapa_collection_delete`, `yapa_memory_forget`,
-  `yapa_task_delete`, training/promotion tools, `yapa_storage_import`) trigger
-  the harness approval prompt in ask-policy sessions (`approvalGate`, default
-  on). Under `never` policy no prompts are shown and calls proceed; the
+  `yapa_task_delete`) trigger
+  the harness approval prompt in ask-policy sessions. Under `never` policy no
+  prompts are shown and calls proceed; the
   `confirm: true` params remain as a second gate where money is spent.
 - `yapa_memory_expire` previews age-based archiving; `yapa_memory_harvest_summaries`
   previews the session-summary harvest; `yapa_memory_sweep_findings` judges
@@ -176,13 +214,15 @@ In any session:
 
 ## Uninstall
 
+In DSH, uninstall it from **Plugins → Plugin Market → Installed** (or the
+Plugins page). From the CLI:
+
 ```sh
 dsh plugin remove @vuldin/yapa
 ```
 
 Removing the bundle removes its `yapa` row and all registrations. Collections
-(memories and tasks) are preserved — in `~/.local/share/yapa/store` (local
-store) or ChromaDB, per your `storage` setting. Delete a collection first with
+(memories and tasks) are preserved in `~/.local/share/yapa/store`. Delete a collection first with
 `yapa_collection_delete` if you want a clean removal (a non-empty shared
 collection needs `confirm` set to its name, and is deleted for every teammate).
 

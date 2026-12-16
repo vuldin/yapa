@@ -3,6 +3,7 @@ import { archivedMetadata } from './archive.js';
 import { detectSector } from '../lifecycle.js';
 import { chunkText } from '../chunking.js';
 import { getConfig, SALIENCE_START } from '../config.js';
+import { recordImpact } from '../impact/ledger.js';
 import { assertWritable } from '../sync/syncable.js';
 import { normalizeTyped, type TypedFields } from './kinds.js';
 import { linkMemoryToTasks } from './links.js';
@@ -54,6 +55,20 @@ export interface StoreMemoryResult {
    * this memory has no external_ref, so it was stored as a note.
    */
   kept_as_note?: boolean;
+}
+
+/** Who is storing the memory, for the impact ledger (never used for behavior). */
+function memorySource(options: StoreOptions): string {
+  const tags = Array.isArray(options.tags) ? options.tags : [];
+  const declared = typeof options.metadata?.source === 'string' ? options.metadata.source : '';
+  if (declared === 'auto-capture') return 'capture';
+  if (declared === 'summary-harvest') return 'harvest';
+  if (declared === 'compaction') return 'compaction';
+  if (declared) return declared;
+  if (tags.includes('janitor-merged')) return 'janitor';
+  if (tags.includes('compacted')) return 'compaction';
+  if (tags.includes('auto-capture')) return 'capture';
+  return 'agent';
 }
 
 interface ConflictCandidate {
@@ -174,6 +189,10 @@ export async function storeMemory(
     await addDocument(collection, id, content, metadata);
     if (options.supersedes) await archiveSuperseded(collection, options.supersedes, id);
     if (typed.task_ids?.length) await linkMemoryToTasks(id, typed.task_ids);
+    recordImpact({
+      kind: 'memory.created', collection, source: memorySource(options),
+      chunks: 1, chars: content.length, salience, sector,
+    });
     return { ids: [id], potential_conflicts, ...note };
   }
 
@@ -207,5 +226,9 @@ export async function storeMemory(
   await addDocumentsBatch(collection, docs);
   if (options.supersedes) await archiveSuperseded(collection, options.supersedes, baseId);
   if (typed.task_ids?.length) await linkMemoryToTasks(baseId, typed.task_ids);
+  recordImpact({
+    kind: 'memory.created', collection, source: memorySource(options),
+    chunks: docs.length, chars: content.length, salience, sector,
+  });
   return { ids: docs.map(d => d.id), potential_conflicts, ...note };
 }

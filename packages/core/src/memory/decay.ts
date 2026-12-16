@@ -40,8 +40,8 @@ export async function runDecaySweep(now: number = Math.floor(Date.now() / 1000))
     try {
       const docs = await getDocumentsByFilter(collection.name, { type: 'memory' }, SWEEP_LIMIT);
 
-      // Batch: one store mutation per collection (single HTTP request on
-      // ChromaDB, single file flush on the local store) instead of N rewrites.
+      // Batch: one store mutation per collection (one file flush on the local
+      // store) instead of N rewrites.
       const updates: Array<{ id: string; patch: Record<string, any> }> = [];
       for (const doc of docs) {
         if (isReadOnlyDoc(doc.metadata) || isPinned(doc.metadata)) continue;

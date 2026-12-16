@@ -6,6 +6,7 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-skill';
 import type { ResolvedConfig } from './config.js';
+import { RECONCILE_BATCHES_PER_RUN } from './reconcile-schedule.js';
 
 const STANDUP_CONTENT = `# YAPA Daily Standup
 
@@ -23,6 +24,29 @@ Produce a standup from YAPA's durable task store. Steps:
 4. Close with one sentence suggesting the single highest-priority next action,
    and offer to create or update tasks with \`yapa_task_create\` /
    \`yapa_task_update\` if the user wants changes.
+
+## Weekly flow review
+
+When the user asks for a weekly review, or once a week, run
+\`yapa flow --since 7d --md\` (the CLI) and read this standup. Review five
+metrics:
+
+1. **WIP and aging** — in-progress and verifying tasks by collection, and how
+   long they have been open.
+2. **Throughput** — done resolutions in the window; cancellations, duplicates
+   and superseded tasks are not done.
+3. **Lead and cycle time** — created → done and first start → done, with p50
+   and p85.
+4. **Blocked and queue wait** — blocked count/age and start wait.
+5. **Rework** — reopened, duplicate and superseded rate.
+
+Check intake acceptance (accepted, refused and acceptance rate) as a secondary
+diagnostic. Compare with the previous review or baseline; use trend and
+direction, not a target score for one metric. Pick exactly **one**
+countermeasure, record it as a follow-up task (or a decision when a person
+must choose it), note the metric and the expected change, and check it at the
+next review. If the flow report is unavailable, say so rather than inventing
+numbers.
 `;
 
 /** The work loop (plugin/skills/work/SKILL.md), with DSH tool names. */
@@ -42,6 +66,7 @@ Repeat until step 1 finds nothing to do.
    - It says nothing is ready and offers no cleanup: report the skipped summary it printed (who holds what, what waits on whom), call \`yapa_waiting\`, and stop.
    - It claimed a **cleanup item** (\`cleanup:triage\`, \`cleanup:findings\`, \`cleanup:compaction\`, \`cleanup:reconcile\`): do it (below), then release it when done (it is a lease on its key; it lapses on its own when the session goes quiet) and go to step 1.
    - A refusal names the holder: it already tried the next task; never retry in a loop.
+   - To verify rather than start, call \`yapa_task_next\` with \`queue: "verification"\` and \`claim: true\`; it offers unclaimed verifying tasks and claims one without leaving \`verifying\`.
 2. **Understand.** Read the task (\`yapa_task_list\` with its \`id\`) and any memories it links (\`memory_ids\`, recall by id). If the records don't settle how to do it and the choice is a person's, don't guess: call \`yapa_task_update\` with \`decision_needed\` (\`question\`, at least two \`options\`, your \`recommendation\`, the \`owner\` if one person decides). The task waits on that decision and comes back by itself once it is recorded. Tell the user if one is present, then go to step 1.
 3. **Do it**, following the project's own rules for code, tests, commits and pushes. A step only a person can take (sending a message to people, deleting, spending money, pushing where the project says only people push): create a task tagged \`needs-human\` (and \`needs:<user>\` when one person must) with the exact command or draft in its notes, and continue with what you can do.
 4. **Close and record**, in one call: \`yapa_task_complete\` with
@@ -70,12 +95,13 @@ Before stopping, finish or set aside what you hold (a claim left behind blocks o
 /** Task-backlog reconciliation (used by the cleanup:reconcile item and its scheduled audit). */
 const RECONCILE_CONTENT = `# YAPA task-backlog reconciliation
 
-Use when a \`cleanup:reconcile\` item is claimed or the user asks to bring the task backlog back in line with reality. Work only on the named batch, and never close a task from its title alone.
+Use when a \`cleanup:reconcile\` item is claimed or the user asks to bring the task backlog back in line with reality. Work the named batch first, and never close a task from its title alone.
 
 1. If the cleanup item is not already claimed, call \`yapa_task_next\` with \`collection\`, \`cleanup_key: "cleanup:reconcile"\`, and \`claim: true\`. The result names the batch of task ids. If no item is available, stop and report that.
 2. For each task in the batch:
    - Read it (\`yapa_task_list\` with the id), including its notes and links, and recall any relevant memories.
    - Check the actual workspace: code, tests, git history and the current branch. Use the project's normal commands; do not modify code just to make a task closeable.
+   - A task named by this cleanup item may be \`in_progress\` with a lapsed claim — the item only names such a task when no live claim existed. Audit it like any other; if it is still real and needs to be worked, try to set it to \`pending\` (releasing the stale claim) unless the update reports someone now holds it. If it is done, duplicate, superseded, or no longer wanted, close it with evidence as below.
    - Decide only from that evidence:
      - already done and verified -> \`yapa_task_complete\`, with what you verified in \`learned\`;
      - duplicate -> \`yapa_task_close\` with resolution \`duplicate\`, \`duplicate_of\`, and a reason;
@@ -84,12 +110,75 @@ Use when a \`cleanup:reconcile\` item is claimed or the user asks to bring the t
      - still real, uncertain, or waiting on a person -> leave it open. If a person must decide or act, record a needed decision or mark it needs-human.
    - Mark every inspected task reviewed, including tasks you leave open: \`yapa_task_update\` with \`reviewed: true\` and \`verified_commit\` when you have one.
 3. Close only with concrete evidence (a passing test or code path, a commit, a duplicate link, or the user's explicit decision). If the evidence is not conclusive, leave the task open and report why. Never delete a task; do not use \`yapa_task_delete\` for cleanup.
-4. Let the cleanup lease lapse, then summarize how many tasks were closed and how many were left open, with reasons.
+4. Summarize how many tasks were closed and how many were left open, with reasons. The cleanup lease is renewed by the next claim (step 5) or lapses when the session goes quiet.
+5. Catch-up: when this is an automated weekly audit (the prompt calls it an automated YAPA task-backlog reconciliation) or the user asked to drain the backlog, after finishing the batch call \`yapa_task_next\` again with \`cleanup_key: "cleanup:reconcile"\` and repeat while an item is available, up to ${RECONCILE_BATCHES_PER_RUN} batches in one run. Stop and report the remaining backlog when the cap is reached.
+`;
+
+/** Definition of ready and done (also shipped as plugin/skills/ready-done). */
+const READY_DONE_CONTENT = `# YAPA definition of ready and done
+
+Check this when a task is accepted, when work starts, and when it is close to
+being marked done.
+
+## Definition of ready
+
+A task is ready when it has:
+
+- \`value\` — the problem or why the work is worth doing;
+- \`acceptance\` — the check that proves it is complete;
+- \`size_hint\` — small enough to deliver in about a day; split it otherwise;
+- \`non_goals\` — recommended, and required when refusing scope is part of the
+  specification.
+
+The task's collection or project gives it an owner. A task created or captured
+starts \`proposed\`; do not claim or complete a proposed task. Accept it with
+\`yapa_task_update\` to \`pending\` with the fields above, or refuse it by closing
+as \`cancelled\` with a reason. If the scope needs a person's choice, record a
+needed decision instead of guessing.
+
+## Definition of done
+
+Work is done when its acceptance check passes, the relevant tests pass, review
+has happened, and the repository's documentation/release rules are met. Record
+the acceptance check as **evidence** — a commit/PR, test output, review note,
+or another concrete check. Move the same task through \`verifying\`, then
+complete it:
+
+1. \`yapa_task_update\` with \`status: "verifying"\` (this claims the task and
+   counts it as WIP).
+2. \`yapa_task_complete\` with the acceptance check in \`evidence\`.
+
+The task itself carries verification; create a separate review task only when
+a different owner must do the verification. Default mode warns when the
+verifying lane or evidence is missing; \`YAPA_TASK_VERIFICATION_STRICT=true\`
+refuses completion in that case. A warning is not evidence of done.
+\`reviewed_at\` and \`verified_commit\` belong to backlog reconciliation, not this
+gate.
+
+## WIP caps
+
+No cap setting is implemented yet; per-collection/per-stage caps arrive with
+the WIP-cap work after the flow baseline. When they exist, they are opt-in per
+collection and per stage (\`in_progress\`, \`verifying\`), default off, and warn
+first. They count only the current user's live claims in that collection,
+never all users' claims; there is no cross-project in-progress cap. Do not
+treat a full cap as permission to skip verification or hide work.
+
+## Experiments and spikes
+
+A timeboxed spike uses \`task_type: "experiment"\` with a \`hypothesis\` and
+\`discard_criteria\`; it cannot be ready without them. Complete it with an
+\`outcome\` of \`adopt\`, \`reject\` or \`learned\`, and record that outcome as a
+decision or finding through \`learned\`. Experiments count as WIP capacity but
+are excluded from throughput, lead/cycle time and rework; they are not
+release commitments.
+
+For the weekly flow review, use the \`yapa-standup\` skill.
 `;
 
 /** Register YAPA's skills. All registrations are effect-scoped. */
 export function registerSkills(ctx: Context, getResolved: () => ResolvedConfig): void {
-  if (!getResolved().standupSkill) return;
+  if (!getResolved().tasksEnabled) return;
   ctx.skills.register({
     name: 'yapa-standup',
     description: 'Standup report from YAPA durable tasks: overdue, due today, in progress, blocked.',
@@ -111,6 +200,14 @@ export function registerSkills(ctx: Context, getResolved: () => ResolvedConfig):
     description: 'Reconcile a batch of open YAPA tasks against the actual repository, tests and git state; close only with evidence and mark each reviewed.',
     whenToUse: 'When a cleanup:reconcile item is claimed, or the user asks to audit the task backlog against reality.',
     content: RECONCILE_CONTENT,
+    source: 'runtime',
+    provider: 'yapa',
+  });
+  ctx.skills.register({
+    name: 'yapa-ready-done',
+    description: 'Check a task against YAPA definition of ready and definition of done, including verification evidence and intake refusal.',
+    whenToUse: 'When accepting a proposed task, starting ready work, deciding whether a task is ready, or completing work through verifying.',
+    content: READY_DONE_CONTENT,
     source: 'runtime',
     provider: 'yapa',
   });

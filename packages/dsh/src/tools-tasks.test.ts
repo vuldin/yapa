@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createConfig, createLocalStore, getTask, resetConfig, resetStore, setConfig, setStore } from '@yapa/core';
+import { addDependency, createConfig, createLocalStore, createTask, ensureWorkstreamFlow, getTask, resetConfig, resetStore, setConfig, setStore, storeMemory } from '@yapa/core';
 import { registerTools } from './tools.js';
 
 let dir: string;
@@ -13,6 +13,8 @@ const run = async (name: string, args: Record<string, any>, ex: any = exec) => {
   const value = await def.execute(args, ex);
   return { value, text: def.output.render(args, value)[0].text as string };
 };
+const ready = { status: 'pending', value: 'test value', acceptance: 'test acceptance', size_hint: 'small' };
+const createReady = (args: Record<string, any>, ex: any = exec) => run('yapa_task_create', { ...ready, ...args }, ex);
 
 beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), 'yapa-dsh-tasks-'));
@@ -45,12 +47,19 @@ describe('DSH recurring tasks', () => {
     expect(tools.get('yapa_task_next').parameters.properties.include_cleanup).toBeDefined();
     expect(tools.get('yapa_task_next').parameters.properties.cleanup_key).toBeDefined();
     expect(tools.get('yapa_task_next').parameters.properties.limit).toBeDefined();
+    expect(tools.get('yapa_task_next').parameters.properties.queue.enum).toEqual(['ready', 'verification']);
+    expect(create.status.enum).toEqual(['proposed', 'pending']);
+    expect(create.value).toBeDefined();
+    expect(create.acceptance).toBeDefined();
+    expect(create.size_hint).toBeDefined();
+    expect(update.status.enum).toContain('proposed');
+    expect(update.acceptance).toBeDefined();
   });
 
   it('creates, lists (upcoming hidden unless asked), updates and completes a series', async () => {
-    const open = await run('yapa_task_create', { title: 'water the plants', collection: C, recurrence_pattern: 'daily' });
+    const open = await createReady({ title: 'water the plants', collection: C, recurrence_pattern: 'daily' });
     expect(open.text).toMatch(/\nRepeats daily, opens on the day it is due; this occurrence is due .*, open now\.$/);
-    const later = await run('yapa_task_create', { title: 'renew the domain', collection: C, recurrence_pattern: 'yearly', due: 'in 90 days', notes: 'two-year term' });
+    const later = await createReady({ title: 'renew the domain', collection: C, recurrence_pattern: 'yearly', due: 'in 90 days', notes: 'two-year term' });
     expect(later.text).toMatch(/opens \w{3}, \w{3} \d+ \(hidden from task lists until then\)\.$/);
 
     const list = await run('yapa_task_list', { collection: C });
@@ -78,7 +87,7 @@ describe('DSH recurring tasks', () => {
   });
 
   it('task_update status complete continues a series, with the other fields written with it', async () => {
-    const id = (await run('yapa_task_create', { title: 'clean the filters', collection: C, recurrence_pattern: 'monthly', notes: 'v1' })).value.id;
+    const id = (await createReady({ title: 'clean the filters', collection: C, recurrence_pattern: 'monthly', notes: 'v1' })).value.id;
     const r = await run('yapa_task_update', { id, status: 'complete', series_notes: 'v2' });
     expect(r.value).toMatchObject({ id, completed: true, regenerated_id: expect.stringMatching(/^tester-\d+$/) });
     expect(r.text.split('\n')[0]).toMatch(new RegExp(`^Completed task ${id} → regenerated as tester-\\d+ \\(recurring\\), due .*, opens `));
@@ -92,6 +101,33 @@ describe('DSH recurring tasks', () => {
   });
 });
 
+describe('DSH flow child attachment', () => {
+  it('routes a dependency from a workstream parent through flow attachment', async () => {
+    const C = 'private-dsh-flow-attach';
+    const flow = await ensureWorkstreamFlow({
+      collection: C, title: 'Tool attachment', key: 'tool-attach',
+      brief: { outcome: 'v', acceptance: 'a', non_goals: 'none', constraints: 'follow project rules', access: 'local repo', human_actions: 'none' },
+    });
+    const impl = await createTask('Implementation via tool', { status: 'pending', value: 'v', acceptance: 'a', size_hint: '<= 1 day' }, C);
+    const r = await run('yapa_task_add_dependency', { task_id: flow.parentId, depends_on_id: impl });
+    expect(r.text).toBe(`${flow.parentId} now depends on ${impl}`);
+    expect((await getTask(flow.parentId))?.metadata.flow_phase).toBe('execute');
+    for (const id of Object.values(flow.final)) {
+      expect((await getTask(id!))?.metadata.depends_on).toContain(impl);
+    }
+  });
+
+  it('rejects attaching a required final child as implementation through the tool', async () => {
+    const C = 'private-dsh-flow-reject';
+    const flow = await ensureWorkstreamFlow({
+      collection: C, title: 'Tool rejection', key: 'tool-reject',
+      brief: { outcome: 'v', acceptance: 'a', non_goals: 'none', constraints: 'follow project rules', access: 'local repo', human_actions: 'none' },
+    });
+    await expect(run('yapa_task_add_dependency', { task_id: flow.parentId, depends_on_id: flow.final.documentation }))
+      .rejects.toThrow(/required documentation/);
+  });
+});
+
 describe('DSH task claims and collection output', () => {
   const ex = (id: string) => ({
     signal: new AbortController().signal,
@@ -102,7 +138,7 @@ describe('DSH task claims and collection output', () => {
     const C = 'private-claim-session';
     const execA = ex('session-a');
     const execB = ex('session-b');
-    const created = await run('yapa_task_create', { title: 'claim smoke test', collection: C }, execA);
+    const created = await createReady({ title: 'claim smoke test', collection: C }, execA);
     await run('yapa_task_update', { id: created.value.id, status: 'in_progress' }, execA);
 
     const mine = await run('yapa_task_next', { collection: C }, execA);
@@ -120,24 +156,70 @@ describe('DSH task claims and collection output', () => {
     const C = 'private-claim-refusal';
     const execA = ex('session-a');
     const execB = ex('session-b');
-    const created = await run('yapa_task_create', { title: 'refusal smoke test', collection: C }, execA);
+    const created = await createReady({ title: 'refusal smoke test', collection: C }, execA);
     await run('yapa_task_update', { id: created.value.id, status: 'in_progress', claim_scope: ['repo:infra'] }, execA);
     expect(String((await getTask(created.value.id))?.metadata.claim_scope)).toContain('repo:infra');
     await expect(run('yapa_task_update', { id: created.value.id, status: 'in_progress' }, execB))
       .rejects.toThrow(/another session, session-a/);
   });
 
+  it('claims direct blocking tasks through task_update and reports them', async () => {
+    const C = 'private-claim-blockers';
+    const execA = ex('session-a');
+    const prerequisite = await createReady({ title: 'prerequisite work', collection: C }, execA);
+    const dependent = await createReady({ title: 'dependent work', collection: C }, execA);
+    await addDependency(dependent.value.id, prerequisite.value.id);
+
+    const r = await run('yapa_task_update', { id: dependent.value.id, status: 'in_progress' }, execA);
+
+    expect(r.text).toContain(`Also claimed direct blocking task(s): ${prerequisite.value.id}`);
+    expect((await getTask(prerequisite.value.id))?.metadata.status).toBe('in_progress');
+  });
+
   it('limits the ready list and says how many were hidden', async () => {
     const C = 'private-next-limit';
     for (const title of ['one', 'two', 'three']) {
-      await run('yapa_task_create', { title, collection: C }, ex('session-a'));
+      await createReady({ title, collection: C }, ex('session-a'));
     }
     const r = await run('yapa_task_next', { collection: C, limit: 1 }, ex('session-a'));
     expect(r.text).toContain('…2 more');
   });
 
+  it('reads and claims the verification queue without leaving verifying', async () => {
+    const C = 'private-next-verifying';
+    const id = await createTask('verify the change', { ...ready, status: 'verifying' }, C);
+    const listed = await run('yapa_task_next', { collection: C, queue: 'verification' }, ex('session-v'));
+    expect(listed.text).toContain('Verification queue');
+    expect(listed.text).toContain(id);
+
+    const claimed = await run('yapa_task_next', { collection: C, queue: 'verification', claim: true }, ex('session-v'));
+    expect(claimed.value.claimed).toBe(id);
+    expect((await getTask(id))?.metadata.status).toBe('verifying');
+  });
+
+  it('creates and completes an experiment only with an outcome', async () => {
+    const C = 'private-experiment-dsh';
+    const ex = (id: string) => ({ signal: new AbortController().signal, agent: { id, session: { header: { cwd: dir } } } });
+    const created = await createReady({
+      title: 'spike the faster path',
+      collection: C,
+      task_type: 'experiment',
+      hypothesis: 'The faster path halves p95 latency',
+      discard_criteria: 'Stop if there is no improvement after a day',
+    }, ex('session-exp'));
+    const id = created.value.id;
+    expect((await run('yapa_task_list', { id }, ex('session-exp'))).text).toContain('Type: experiment');
+
+    await run('yapa_task_update', { id, status: 'in_progress' }, ex('session-exp'));
+    await run('yapa_task_update', { id, status: 'verifying' }, ex('session-exp'));
+    await expect(run('yapa_task_complete', { id, evidence: 'benchmark ran' }, ex('session-exp'))).rejects.toThrow(/outcome/);
+    const done = await run('yapa_task_complete', { id, evidence: 'benchmark ran', outcome: 'reject' }, ex('session-exp'));
+    expect(done.value.summary).toContain('Completed');
+    expect((await getTask(id))?.metadata).toMatchObject({ status: 'complete', outcome: 'reject' });
+  });
+
   it('lists collections without leaking the internal collection id', async () => {
-    await run('yapa_task_create', { title: 'list smoke test', collection: 'private-list-output' });
+    await createReady({ title: 'list smoke test', collection: 'private-list-output' });
     const list = await run('yapa_collection_list', {});
     expect(list.value.collections.some((c: any) => c.name === 'private-list-output')).toBe(true);
     for (const c of list.value.collections) {
@@ -150,8 +232,8 @@ describe('DSH closed outcomes', () => {
   const C = 'private-closed-dsh';
 
   it('closes a duplicate through yapa_task_close and shows it as closed in lists and detail', async () => {
-    const canonical = await run('yapa_task_create', { title: 'evaluate ad skipping', collection: C });
-    const dup = await run('yapa_task_create', { title: 'test ad skipping on one feed', collection: C });
+    const canonical = await createReady({ title: 'evaluate ad skipping', collection: C });
+    const dup = await createReady({ title: 'test ad skipping on one feed', collection: C });
     expect(tools.get('yapa_task_close').parameters.properties.resolution.enum).toEqual(['cancelled', 'duplicate', 'superseded']);
 
     const closed = await run('yapa_task_close', { id: dup.value.id, resolution: 'duplicate', duplicate_of: canonical.value.id, reason: 'same work' });
@@ -175,11 +257,11 @@ describe('DSH closed outcomes', () => {
   });
 
   it('closes as superseded or cancelled with the required link or reason', async () => {
-    const old = await run('yapa_task_create', { title: 'old approach', collection: C });
-    const replacement = await run('yapa_task_create', { title: 'new approach', collection: C });
+    const old = await createReady({ title: 'old approach', collection: C });
+    const replacement = await createReady({ title: 'new approach', collection: C });
     const sup = await run('yapa_task_close', { id: old.value.id, resolution: 'superseded', superseded_by: replacement.value.id });
     expect(sup.text).toBe(`Closed task ${old.value.id} as superseded by ${replacement.value.id}`);
-    const cancel = await run('yapa_task_create', { title: 'abandoned idea', collection: C });
+    const cancel = await createReady({ title: 'abandoned idea', collection: C });
     const can = await run('yapa_task_close', { id: cancel.value.id, resolution: 'cancelled', reason: 'no longer needed' });
     expect(can.text).toBe(`Closed task ${cancel.value.id} as cancelled: no longer needed`);
     expect((await getTask(cancel.value.id))?.metadata).toMatchObject({ status: 'complete', resolution: 'cancelled', close_reason: 'no longer needed' });
@@ -188,7 +270,7 @@ describe('DSH closed outcomes', () => {
 
 describe('DSH task reconciliation metadata', () => {
   it('records a review without changing or claiming the task', async () => {
-    const t = await run('yapa_task_create', { title: 'verify this task against the repo', collection: 'private-review-dsh' });
+    const t = await createReady({ title: 'verify this task against the repo', collection: 'private-review-dsh' });
     await run('yapa_task_update', { id: t.value.id, reviewed: true, verified_commit: 'abc123' });
     const task = await getTask(t.value.id);
     expect(task?.metadata).toMatchObject({ status: 'pending', verified_commit: 'abc123' });
@@ -200,17 +282,96 @@ describe('DSH task creation dedupe', () => {
   const C = 'private-dedupe-dsh';
 
   it('returns an existing open task instead of making a near-copy, unless allow_duplicate is set', async () => {
-    const first = await run('yapa_task_create', { title: 'Repair the podcast feed timeout', collection: C });
+    const first = await createReady({ title: 'Repair the podcast feed timeout', collection: C });
     expect(first.value.created).toBe(true);
-    const duplicate = await run('yapa_task_create', { title: 'repair the podcast feed timeout!', collection: C });
+    const duplicate = await createReady({ title: 'repair the podcast feed timeout!', collection: C });
     expect(duplicate.value).toMatchObject({ id: first.value.id, created: false, existing: { id: first.value.id, title: 'Repair the podcast feed timeout', match: 'title' } });
     expect(duplicate.text).toContain(`Task ${first.value.id} already exists`);
     expect(duplicate.text).toContain('allow_duplicate: true');
     expect((await run('yapa_task_list', { collection: C })).value.tasks).toHaveLength(1);
 
-    const separate = await run('yapa_task_create', { title: 'Repair the podcast feed timeout', collection: C, allow_duplicate: true });
+    const separate = await createReady({ title: 'Repair the podcast feed timeout', collection: C, allow_duplicate: true });
     expect(separate.value.created).toBe(true);
     expect(separate.value.id).not.toBe(first.value.id);
     expect((await run('yapa_task_list', { collection: C })).value.tasks).toHaveLength(2);
+  });
+});
+
+describe('DSH task intake', () => {
+  it('starts tasks proposed and accepts only with the definition of ready', async () => {
+    const C = 'private-intake-dsh';
+    const made = await run('yapa_task_create', { title: 'unready idea', collection: C });
+    expect(made.value.status).toBe('proposed');
+    expect(made.text).toContain('[proposed]');
+    expect(made.text).toContain('Proposed intake');
+    await expect(run('yapa_task_update', { id: made.value.id, status: 'pending' })).rejects.toThrow(/definition of ready/);
+    const accepted = await run('yapa_task_update', {
+      id: made.value.id, status: 'pending', value: 'worth doing', acceptance: 'the check passes', size_hint: 'small',
+    });
+    expect(accepted.text).toContain('Updated task');
+    expect((await getTask(made.value.id))?.metadata).toMatchObject({ status: 'pending', value: 'worth doing', size_hint: 'small' });
+  });
+
+  it('prints the definition-of-ready fields when fetching one task', async () => {
+    const C = 'private-intake-fetch';
+    const made = await createReady({
+      title: 'reviewable task',
+      collection: C,
+      value: 'avoid a weak proposal',
+      acceptance: 'the review flow completes',
+      non_goals: 'no automatic acceptance',
+      size_hint: 'one hour',
+    });
+    const fetched = await run('yapa_task_list', { id: made.value.id });
+    expect(fetched.text).toContain('Value: avoid a weak proposal');
+    expect(fetched.text).toContain('Acceptance: the review flow completes');
+    expect(fetched.text).toContain('Non-goals: no automatic acceptance');
+    expect(fetched.text).toContain('Size hint: one hour');
+  });
+});
+
+describe('DSH task verification', () => {
+  it('moves through verifying and records acceptance evidence on completion', async () => {
+    const C = 'private-verification-dsh';
+    const made = await createReady({ title: 'verify the dsh flow', collection: C });
+    const id = made.value.id;
+    await run('yapa_task_update', { id, status: 'in_progress' });
+    const moved = await run('yapa_task_update', { id, status: 'verifying' });
+    expect(moved.text).toContain(`Updated task ${id}`);
+    expect((await getTask(id))?.metadata.status).toBe('verifying');
+    const done = await run('yapa_task_complete', { id, evidence: 'npm test: 176 passed' });
+    expect(done.text).toContain(`Completed task ${id}`);
+    expect(done.text).not.toContain('Definition of done warning');
+    expect((await getTask(id))?.metadata).toMatchObject({
+      status: 'complete', evidence: 'npm test: 176 passed', verified_by_actor: 'agent',
+    });
+  });
+
+  it('warns when completion skips verifying or evidence in the default mode', async () => {
+    const C = 'private-verification-dsh-warn';
+    const made = await createReady({ title: 'complete without evidence', collection: C });
+    const id = made.value.id;
+    await run('yapa_task_update', { id, status: 'in_progress' });
+    await run('yapa_task_update', { id, status: 'verifying' });
+    const done = await run('yapa_task_complete', { id });
+    expect(done.text).toContain('Definition of done warning');
+    expect((await getTask(id))?.metadata.verified_at).toBeUndefined();
+  });
+});
+
+describe('DSH waiting with tasks disabled', () => {
+  it('keeps memory-derived waiting and omits task-derived waiting', async () => {
+    const C = 'private-waiting-tasks-off';
+    const { ids: [decisionId] } = await storeMemory('Choose the tasks-off waiting path', {
+      collection: C,
+      typed: { kind: 'decision', status: 'needed', owner: 'tester', options: ['keep', 'drop'] },
+    });
+    const taskId = await createTask('A person must approve this', { tags: ['needs-human'] }, C);
+    const disabled = new Map<string, any>();
+    registerTools({ tools: { register: (def: any) => { disabled.set(def.name, def); return () => {}; } } } as any, false);
+    const def = disabled.get('yapa_waiting');
+    const value = await def.execute({ collection: C, user: 'tester' }, exec);
+    expect(value.summary).toContain(decisionId);
+    expect(value.summary).not.toContain(taskId);
   });
 });

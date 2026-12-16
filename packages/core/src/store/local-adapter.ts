@@ -4,13 +4,11 @@
  * brute-force cosine search — sufficient well past yapa's personal-memory
  * scale (thousands of 384-dim vectors scan in single-digit milliseconds).
  *
- * Distances are cosine (1 − cos) in [0, 2], matching the chroma adapter's
- * cosine-pinned collections, so thresholds (ranking weight, contradiction)
- * behave identically on both backends.
+ * Distances are cosine (1 − cos) in [0, 2], matching the historical
+ * cosine-pinned collections.
  *
- * Metadata round-trips through the shared toChroma/fromChroma adapter, so
- * records are shape-compatible with ChromaDB in both directions (import,
- * sync, and a possible future migration).
+ * Metadata round-trips through the shared toChroma/fromChroma adapter, which
+ * keeps the stored shape compatible with synced records.
  *
  * Several processes share one store (each Claude Code session's MCP server,
  * the hooks, the CLI). Every mutation therefore runs under the collection
@@ -24,7 +22,7 @@ import { mkdir, open, readdir, rename, rm, stat, writeFile } from 'node:fs/promi
 import { join } from 'node:path';
 
 import { generateEmbedding } from '../embeddings.js';
-import { getConfig, getEmbeddingModel } from '../config.js';
+import { LOCAL_EMBEDDING_DTYPE, LOCAL_EMBEDDING_MODEL } from '../local-embedder.js';
 import { lockFileFor, withFileLock } from '../fs-lock.js';
 import { toChroma, fromChroma } from '../metadata-adapter.js';
 import type {
@@ -37,7 +35,7 @@ import type {
 
 interface LocalDoc {
   content: string;
-  /** Chroma-adapted metadata (same shape the chroma adapter stores). */
+  /** Metadata in the shared toChroma/fromChroma shape. */
   metadata: Record<string, any>;
   embedding: number[];
   embedding_model: string;
@@ -51,8 +49,17 @@ interface CollectionFile {
 }
 
 /** Identity of the embedder that produced a vector; mismatches never mix. */
-function embedderId(): string {
-  return `${getConfig().EMBEDDING_PROVIDER}:${getEmbeddingModel() || 'default'}`;
+const EMBEDDER_ID = `local:${LOCAL_EMBEDDING_MODEL}:${LOCAL_EMBEDDING_DTYPE}`;
+
+/**
+ * Before the local-only path, the same in-process MiniLM vectors were
+ * recorded under the historical `chromadb` provider name (usually
+ * `chromadb:default`). The `chromadb` provider always embedded in-process with
+ * MiniLM; its label could name another model, but the vectors were still
+ * MiniLM. Vectors from other providers do not share this space.
+ */
+function compatibleEmbeddingSpace(id: string | undefined): boolean {
+  return id === EMBEDDER_ID || (typeof id === 'string' && id.startsWith('chromadb:'));
 }
 
 /** Cosine distance (1 − cos), norm-safe for unnormalized vectors. */
@@ -77,7 +84,7 @@ function matchesFilter(metadata: Record<string, any>, filter: Record<string, any
     if (typeof expected === 'object' && expected !== null && '$eq' in expected) {
       if (value !== expected.$eq) return false;
     } else if (Array.isArray(expected)) {
-      // Chroma-adapted array fields are comma-joined strings.
+      // Stored array fields are comma-joined strings.
       const hay = typeof value === 'string' ? value.split(',') : value;
       if (!Array.isArray(hay) || !expected.every(e => hay.includes(e))) return false;
     } else if (value !== expected) {
@@ -248,7 +255,7 @@ export function createLocalStore(rootDir: string): VectorStore {
     },
 
     async addDocument(collection: string, id: string, content: string, metadata: Record<string, any>): Promise<void> {
-      const doc: LocalDoc = { content, metadata: toChroma(metadata), embedding: await generateEmbedding(content), embedding_model: embedderId() };
+      const doc: LocalDoc = { content, metadata: toChroma(metadata), embedding: await generateEmbedding(content), embedding_model: EMBEDDER_ID };
       await mutate(collection, cur => {
         const cf = cur ?? fresh(collection);
         cf.docs[id] = doc;
@@ -259,7 +266,7 @@ export function createLocalStore(rootDir: string): VectorStore {
     async addDocumentsBatch(collection, documents): Promise<void> {
       const docs: Array<[string, LocalDoc]> = [];
       for (const d of documents) {
-        docs.push([d.id, { content: d.content, metadata: toChroma(d.metadata), embedding: await generateEmbedding(d.content), embedding_model: embedderId() }]);
+        docs.push([d.id, { content: d.content, metadata: toChroma(d.metadata), embedding: await generateEmbedding(d.content), embedding_model: EMBEDDER_ID }]);
       }
       await mutate(collection, cur => {
         const cf = cur ?? fresh(collection);
@@ -272,10 +279,9 @@ export function createLocalStore(rootDir: string): VectorStore {
       const cf = await load(collection);
       if (!cf) return [];
       const qe = await generateEmbedding(queryText);
-      const model = embedderId();
       const out: QueryResult[] = [];
       for (const [id, doc] of Object.entries(cf.docs)) {
-        if (doc.embedding_model !== model) continue; // never mix vector spaces
+        if (!compatibleEmbeddingSpace(doc.embedding_model) || doc.embedding.length !== qe.length) continue; // never mix vector spaces
         if (!matchesFilter(doc.metadata, filter)) continue;
         out.push({ ...toResult(cf, id), distance: cosineDistance(qe, doc.embedding) });
       }
@@ -285,13 +291,12 @@ export function createLocalStore(rootDir: string): VectorStore {
 
     async queryAllCollections(queryText, nResults = 5, filter): Promise<CrossCollectionResult[]> {
       const qe = await generateEmbedding(queryText);
-      const model = embedderId();
       const out: CrossCollectionResult[] = [];
       for (const name of await collectionNames()) {
         const cf = await load(name);
         if (!cf) continue;
         for (const [id, doc] of Object.entries(cf.docs)) {
-          if (doc.embedding_model !== model) continue;
+          if (!compatibleEmbeddingSpace(doc.embedding_model) || doc.embedding.length !== qe.length) continue;
           if (!matchesFilter(doc.metadata, filter)) continue;
           out.push({ ...toResult(cf, id), distance: cosineDistance(qe, doc.embedding), collection: name });
         }

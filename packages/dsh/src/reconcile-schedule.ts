@@ -13,7 +13,9 @@ import { detectCollection, listTasks } from '@yapa/core';
 import type { ResolvedConfig } from './config.js';
 
 interface ScheduleEntryLike {
+  id?: string;
   title?: string;
+  prompt?: string;
   status?: string;
 }
 
@@ -30,10 +32,17 @@ interface ScheduleServiceLike {
     timing: { kind: 'weekly'; weekly: { time: string; time_zone: string; weekdays: number[] } };
     target: { kind: 'new'; create: { cwd: string } };
   }, actorSessionId?: string): Promise<unknown>;
+  edit?(request: {
+    id: string;
+    action: 'update';
+    patch: { prompt?: string };
+  }, actorSessionId?: string): Promise<unknown>;
 }
 
 const log = (msg: string) => process.stderr.write(`[yapa] ${msg}\n`);
 const SCHEDULE_TITLE_PREFIX = 'YAPA task reconciliation: ';
+/** How many cleanup:reconcile batches one scheduled run may drain. */
+export const RECONCILE_BATCHES_PER_RUN = 3;
 const PAGE = 100;
 const MAX_PAGES = 20;
 
@@ -53,7 +62,7 @@ export function reconcileScheduleTitle(collection: string): string {
 }
 
 export function reconcileSchedulePrompt(collection: string, cwd: string): string {
-  return `Automated YAPA task-backlog reconciliation for collection "${collection}" in "${cwd}". This is an unattended maintenance run. Load the yapa-reconcile skill and follow it: claim the cleanup:reconcile item with yapa_task_next({ collection: "${collection}", cleanup_key: "cleanup:reconcile", claim: true }), audit the batch of tasks it names against the repository and tests, close only with concrete evidence, and mark every audited task reviewed. Never delete a task. If no cleanup item is available, stop. Do not ask the user to confirm routine reviews; record a decision only when a person genuinely must decide.`;
+  return `Automated YAPA task-backlog reconciliation for collection "${collection}" in "${cwd}". This is an unattended maintenance run. Load the yapa-reconcile skill and follow it: claim the cleanup:reconcile item with yapa_task_next({ collection: "${collection}", cleanup_key: "cleanup:reconcile", claim: true }), audit the batch of tasks it names against the repository and tests, close only with concrete evidence, and mark every audited task reviewed. After a batch, if another cleanup:reconcile item is available, claim and audit it too; audit up to ${RECONCILE_BATCHES_PER_RUN} batches in this run. Never delete a task. If no cleanup item is available, stop. Do not ask the user to confirm routine reviews; record a decision only when a person genuinely must decide.`;
 }
 
 /** Create the weekly reconciliation schedule once per collection. */
@@ -63,15 +72,27 @@ export async function ensureTaskReconcileSchedule(
 ): Promise<'created' | 'exists' | 'skipped'> {
   if (!options.collection || options.collection === 'global' || !options.cwd) return 'skipped';
   const title = reconcileScheduleTitle(options.collection);
+  const prompt = reconcileSchedulePrompt(options.collection, options.cwd);
   try {
     for (let page = 0, offset = 0; page < MAX_PAGES; page++, offset += PAGE) {
       const r = await service.list({ active: true, limit: PAGE, offset });
-      if (r.items.some(s => s.title === title)) return 'exists';
+      const existing = r.items.find(s => s.title === title);
+      if (existing) {
+        // Keep the stored prompt current after the schedule's wording changes.
+        if (existing.id && existing.prompt !== prompt && typeof service.edit === 'function') {
+          try {
+            await service.edit({ id: existing.id, action: 'update', patch: { prompt } }, options.sessionId);
+          } catch (e) {
+            log(`task reconciliation schedule prompt not updated for ${options.collection}: ${e}`);
+          }
+        }
+        return 'exists';
+      }
       if (!r.items.length || offset + r.items.length >= (r.total ?? offset + r.items.length)) break;
     }
     await service.create({
       title,
-      prompt: reconcileSchedulePrompt(options.collection, options.cwd),
+      prompt,
       timing: {
         kind: 'weekly',
         weekly: {
@@ -98,7 +119,7 @@ export function registerTaskReconcileSchedule(ctx: Context, getResolved: () => R
   ctx.on('session/event', (session, event) => {
     void (async () => {
       try {
-        if (!getResolved().taskReconcileSchedule) return;
+        if (!getResolved().tasksEnabled) return;
         const e = event as { type?: string; data?: Record<string, any> };
         if (e.type !== 'user/message' || e.data?.source?.kind !== 'user') return;
         const cwd = session.header?.cwd;

@@ -208,6 +208,7 @@ export async function sweepFindings(
       const raw = await d.call({
         messages: [{ role: 'system', content: SWEEP_SYSTEM_PROMPT }, { role: 'user', content: prompt(batch) }],
         temperature: 0, max_tokens: 1500, json_mode: true,
+        purpose: 'findings_sweep',
       });
       verdicts = parseSweep(raw, batch);
     } catch (e) {

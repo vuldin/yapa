@@ -1,14 +1,27 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import { userInfo } from 'node:os';
 import { createConfig } from './config.js';
 
 describe('createConfig', () => {
   it('treats empty strings as unset (Claude Code substitutes "" for unconfigured plugin options)', () => {
-    const c = createConfig({ YAPA_STORAGE: '', YAPA_CHROMA_URL: '', YAPA_SYNC_INTERVAL_MS: '', YAPA_USERNAME: '' });
-    expect(c.STORAGE).toBe('chroma');
-    expect(c.CHROMA_URL).toBe('http://localhost:8000');
+    const c = createConfig({ YAPA_SYNC_INTERVAL_MS: '', YAPA_USERNAME: '' });
     expect(c.SYNC_INTERVAL_MS).toBe(300000);
     expect(c.USERNAME).toBe(userInfo().username);
+  });
+
+  it('ignores the removed storage and embedding-provider options', () => {
+    const c = createConfig({
+      YAPA_STORAGE: 'chroma',
+      YAPA_CHROMA_URL: 'http://example:8000',
+      YAPA_EMBEDDING_PROVIDER: 'openai',
+      YAPA_EMBEDDING_MODEL: 'text-embedding-3-small',
+      YAPA_VOYAGE_API_KEY: 'key',
+    });
+    expect(c).not.toHaveProperty('STORAGE');
+    expect(c).not.toHaveProperty('CHROMA_URL');
+    expect(c).not.toHaveProperty('EMBEDDING_PROVIDER');
+    expect(c).not.toHaveProperty('EMBEDDING_MODEL');
+    expect(c).not.toHaveProperty('VOYAGE_API_KEY');
   });
 
   it('defaults the username to the OS login and honors YAPA_USERNAME', () => {
@@ -27,6 +40,34 @@ describe('createConfig', () => {
     expect(c.RESPONSE_CAPTURE).toBe(true);
     expect(c.SYNC_PULL_OVERLAP_SECONDS).toBeGreaterThan(0);
     expect(c.SYNC_PUSH_DEBOUNCE_MS).toBeGreaterThan(0);
+  });
+
+  it('ignores the removed training/ML-ops options', () => {
+    const c = createConfig({
+      YAPA_TRAINING_PIPELINE: 'true',
+      YAPA_CURATION_ENABLED: 'true',
+      YAPA_CURATION_INTERVAL_MS: '60000',
+      YAPA_ARTIFACTS_DIR: '/tmp/artifacts',
+      YAPA_TRAINING_BACKEND: 'fireworks',
+      YAPA_VERIFICATION_ENABLED: 'true',
+      YAPA_EVAL_MIN_IMPROVEMENT: '0.1',
+      YAPA_INFERENCE_BASE_URL: 'http://example',
+    });
+    for (const key of [
+      'TRAINING_PIPELINE', 'CURATION_ENABLED', 'CURATION_INTERVAL_MS', 'ARTIFACTS_DIR',
+      'TRAINING_BACKEND', 'VERIFICATION_ENABLED', 'EVAL_MIN_IMPROVEMENT', 'INFERENCE_BASE_URL',
+    ]) expect(c).not.toHaveProperty(key);
+  });
+
+  it('ignores the removed sync-over-MCP options', () => {
+    const c = createConfig({
+      YAPA_SYNC_MCP_URL: 'https://gateway.example/mcp',
+      YAPA_SYNC_MCP_TOKEN_CMD: 'echo bearer',
+      YAPA_SYNC_MCP_TOOL: 'remote__yapa_sync',
+    });
+    expect(c).not.toHaveProperty('SYNC_MCP_URL');
+    expect(c).not.toHaveProperty('SYNC_MCP_TOKEN_CMD');
+    expect(c).not.toHaveProperty('SYNC_MCP_TOOL');
   });
 });
 

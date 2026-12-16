@@ -7,8 +7,6 @@
       ],
       "env": {
         "YAPA_USERNAME": "${user_config.username}",
-        "YAPA_STORAGE": "${user_config.storage}",
-        "YAPA_CHROMA_URL": "${user_config.chroma_url}",
         "YAPA_SYNC_ENABLED": "${user_config.sync_enabled}",
         "YAPA_SYNC_DATABASE_URL": "${user_config.sync_database_url}",
         "YAPA_SYNC_CA_CERT": "${user_config.sync_ca_cert}",

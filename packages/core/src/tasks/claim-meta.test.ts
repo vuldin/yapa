@@ -42,7 +42,7 @@ describe('task claim metadata', () => {
     });
   });
 
-  it('accepts a JSON string from a Chroma-style metadata round trip', () => {
+  it('accepts a JSON string from a stored-metadata round trip', () => {
     const raw = JSON.stringify(claimMetadataFromLease(lease()));
     expect(claimMetadataOf({ claim: raw })).toMatchObject({
       user: 'alice', session: 'sess-a', acquired_at: now - 100, expires_at: now + 100,

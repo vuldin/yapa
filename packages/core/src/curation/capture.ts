@@ -27,8 +27,9 @@ import {
 import { resolveConflict } from './resolver.js';
 import { candidateStoreOptions, decideCandidate } from './candidates.js';
 import { createTask } from '../tasks/create.js';
-import { duplicateTaskInNeighbors, normalizeTaskTitle } from '../tasks/duplicates.js';
+import { duplicateTaskInNeighbors, findReferencedTask, normalizeTaskTitle } from '../tasks/duplicates.js';
 import { applyWorkItems, type WorkApplyResult } from '../tasks/supervise.js';
+import { attachImplementationChild } from '../flows/workstream.js';
 
 /** Bound the extractor input so a monster turn can't blow up aux cost. */
 export const MAX_EXTRACT_CHARS = 12_000;
@@ -70,6 +71,8 @@ export interface CaptureDeps {
   /** v4 extraction: memories and tasks in one aux call. Optional for older hosts/tests. */
   extractTurn?: typeof extractTurn;
   createTask?: typeof createTask;
+  /** Finds an open task already referenced by the candidate text (e.g. "Tracked as vuldin-318"). */
+  findTaskReference?: (collection: string, task: { title: string; notes?: string }) => Promise<{ id: string; title: string } | undefined>;
   /** Applies extracted work items to tasks (tasks/supervise.ts). */
   applyWork?: typeof applyWorkItems;
   queryDocuments: typeof queryDocuments;
@@ -103,6 +106,7 @@ const defaultDeps: CaptureDeps = {
   extractMemories,
   extractTurn,
   createTask,
+  findTaskReference: findReferencedTask,
   applyWork: applyWorkItems,
   queryDocuments,
   resolveConflict,
@@ -121,7 +125,7 @@ const defaultDeps: CaptureDeps = {
 async function createCapturedTasks(
   collection: string,
   tasks: ExtractedTask[],
-  opts: { sessionId: string; turn: number; maxTasks: number; dedupeDistance: number; sourceMemoryIds: string[] },
+  opts: { sessionId: string; turn: number; maxTasks: number; dedupeDistance: number; sourceMemoryIds: string[]; flowParentId?: string },
   d: CaptureDeps,
 ): Promise<{ created: Array<{ id: string; title: string }>; overflow: number; written: Array<{ collection: string; id: string }> }> {
   const created: Array<{ id: string; title: string }> = [];
@@ -135,6 +139,8 @@ async function createCapturedTasks(
     const norm = normalizeTaskTitle(task.title);
     if (!norm || seen.has(norm)) continue;
     seen.add(norm);
+    const reference = await (d.findTaskReference ?? findReferencedTask)(collection, { title: task.title, notes: task.notes });
+    if (reference) continue;
     const near = await d.queryDocuments(collection, task.title, 6, { type: 'task' }).catch(() => []);
     if (duplicateTaskInNeighbors(near, task.title, { distance: opts.dedupeDistance })) continue;
     if (created.length >= max) {
@@ -149,14 +155,23 @@ async function createCapturedTasks(
     ].filter(Boolean).join('\n\n');
     try {
       const id = await d.createTask(task.title, {
+        status: 'proposed',
         ...(task.priority ? { priority: task.priority } : {}),
         tags,
         notes,
+        ...(opts.sourceMemoryIds.length ? { memory_ids: opts.sourceMemoryIds } : {}),
         created_by_session: opts.sessionId,
         created_by_actor: 'capture',
       }, collection);
       created.push({ id, title: task.title });
       written.push({ collection, id });
+      if (task.flow_required && opts.flowParentId) {
+        try {
+          await attachImplementationChild(opts.flowParentId, id);
+        } catch (e) {
+          d.log(`Could not attach captured task ${id} to flow ${opts.flowParentId}: ${e}`);
+        }
+      }
     } catch (e) {
       d.log(`Creating a captured task failed in ${collection}: ${e}`);
     }
@@ -291,12 +306,15 @@ async function runCapture(
     if (opts.supersedes) superseded++;
   }
 
+  const createdThisTurn = (input.workContext?.tasks ?? []).filter(t => t.createdThisTurn).map(t => t.id);
   const workResult = (workCandidates.length || (primaryVerdict?.done && primaryVerdict.certain)) && d.applyWork
     ? await d.applyWork(collection, sessionId, workCandidates, {
       turn,
       allowTaskIds: input.workContext?.tasks?.map(t => t.id),
       primaryTaskId: input.workContext?.tasks?.find(t => t.primary)?.id,
       primary: primaryVerdict,
+      ...(createdThisTurn.length ? { createdThisTurn } : {}),
+      ...(input.workContext?.flow?.id ? { flowParentId: input.workContext.flow.id } : {}),
     })
     : undefined;
   if (workResult) written.push(...workResult.written);
@@ -308,6 +326,7 @@ async function runCapture(
       maxTasks: options.maxTasks ?? 5,
       dedupeDistance: options.taskDedupeDistance ?? 0.20,
       sourceMemoryIds: storedMemoryIds,
+      ...(input.workContext?.flow?.id ? { flowParentId: input.workContext.flow.id } : {}),
     }, d)
     : { created: [] as Array<{ id: string; title: string }>, overflow: 0, written: [] as Array<{ collection: string; id: string }> };
   written.push(...taskResult.written);

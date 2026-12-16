@@ -13,8 +13,39 @@ export type TaskResolution = 'done' | 'cancelled' | 'duplicate' | 'superseded';
 /** Resolutions that close work without completing it. */
 export type CloseResolution = Exclude<TaskResolution, 'done'>;
 
+/** Flat specification fields the intake gate requires before a task can be ready. */
+export const TASK_DOR_FIELDS = ['value', 'acceptance', 'size_hint'] as const;
+export type TaskDoRField = (typeof TASK_DOR_FIELDS)[number];
+
 export const TASK_RESOLUTIONS: readonly TaskResolution[] = ['done', 'cancelled', 'duplicate', 'superseded'];
 export const CLOSE_RESOLUTIONS: readonly CloseResolution[] = ['cancelled', 'duplicate', 'superseded'];
+
+/** A task's type: ordinary delivery work or a timeboxed experiment/spike. */
+export const TASK_TYPES = ['task', 'experiment'] as const;
+export type TaskType = (typeof TASK_TYPES)[number];
+
+/** A system-enforced workstream flow and the role a task plays in it. */
+export const TASK_FLOW_KINDS = ['workstream', 'change'] as const;
+export type TaskFlowKind = (typeof TASK_FLOW_KINDS)[number];
+export const TASK_FLOW_ROLES = ['implementation', 'documentation', 'tests', 'verification'] as const;
+export type TaskFlowRole = (typeof TASK_FLOW_ROLES)[number];
+/**
+ * The workstream program parent's planning phase: final children wait while it
+ * is `plan`; the first implementation child moves it to `execute`. Later
+ * stages are derived from child status, not stored as extra dead phases.
+ */
+export const TASK_FLOW_PHASES = ['clarify', 'plan', 'execute'] as const;
+export type TaskFlowPhase = (typeof TASK_FLOW_PHASES)[number];
+/** Roles the system creates for every workstream; implementation children are planned by the agent. */
+export const FINAL_FLOW_ROLES = ['documentation', 'tests', 'verification'] as const;
+export type FinalFlowRole = (typeof FINAL_FLOW_ROLES)[number];
+export function isFinalFlowRole(role: unknown): role is FinalFlowRole {
+  return typeof role === 'string' && (FINAL_FLOW_ROLES as readonly string[]).includes(role);
+}
+
+/** How an experiment ended; recorded when it is completed. */
+export const EXPERIMENT_OUTCOMES = ['adopt', 'reject', 'learned'] as const;
+export type ExperimentOutcome = (typeof EXPERIMENT_OUTCOMES)[number];
 
 /** A closure or creation was asked for with an inconsistent resolution or link. */
 export class TaskResolutionError extends Error {
@@ -23,6 +54,86 @@ export class TaskResolutionError extends Error {
     super(message);
     this.name = 'TaskResolutionError';
   }
+}
+
+/** A proposed task was asked to move to ready without its definition of ready. */
+export class TaskDefinitionOfReadyError extends Error {
+  readonly code = 'task_definition_of_ready';
+  readonly missing: TaskDoRField[];
+  constructor(missing: TaskDoRField[], message?: string) {
+    super(message ?? `The definition of ready is missing: ${missing.join(', ')}. Set value, acceptance and size_hint before accepting the task into ready.`);
+    this.name = 'TaskDefinitionOfReadyError';
+    this.missing = missing;
+  }
+}
+
+/** A proposed task was asked to start work before it was accepted into ready. */
+export class TaskIntakeError extends Error {
+  readonly code = 'task_intake';
+  constructor(message = 'This task is still proposed. Accept it into ready (status pending) with value, acceptance and size_hint before working it; or refuse it by closing it as cancelled with a reason.') {
+    super(message);
+    this.name = 'TaskIntakeError';
+  }
+}
+
+/** A completion was refused because the definition of done was not met. */
+export class TaskDefinitionOfDoneError extends Error {
+  readonly code = 'task_definition_of_done';
+  constructor(message = 'The definition of done is not met: move the task through verifying (status verifying) and record acceptance evidence before completing it.') {
+    super(message);
+    this.name = 'TaskDefinitionOfDoneError';
+  }
+}
+
+/** An experiment's extra readiness, outcome or type rules were violated. */
+export class TaskExperimentError extends Error {
+  readonly code = 'task_experiment';
+  constructor(message: string) {
+    super(message);
+    this.name = 'TaskExperimentError';
+  }
+}
+
+/** A flow field, role or operation was invalid. */
+export class TaskFlowError extends Error {
+  readonly code = 'task_flow';
+  constructor(message: string) {
+    super(message);
+    this.name = 'TaskFlowError';
+  }
+}
+
+/** A completion was refused because required dependency tasks are still open. */
+export class TaskDependencyError extends Error {
+  readonly code = 'task_dependencies';
+  constructor(message: string) {
+    super(message);
+    this.name = 'TaskDependencyError';
+  }
+}
+
+/** Required definition-of-ready fields that are absent or blank. */
+export function missingDefinitionOfReady(metadata: Record<string, any> | undefined | null): TaskDoRField[] {
+  return TASK_DOR_FIELDS.filter((key) => typeof metadata?.[key] !== 'string' || !metadata[key].trim());
+}
+
+export function isExperimentTask(metadata: Record<string, any> | undefined | null): boolean {
+  return metadata?.task_type === 'experiment';
+}
+
+/** A program/flow parent task is a tracker for a workstream, never pullable work. */
+export function isProgramTask(metadata: Record<string, any> | undefined | null): boolean {
+  if (metadata?.program === true) return true;
+  const tags = Array.isArray(metadata?.tags)
+    ? metadata.tags
+    : typeof metadata?.tags === 'string' ? metadata.tags.split(',') : [];
+  return tags.some((tag: unknown) => String(tag).trim() === 'program');
+}
+
+/** Extra specification an experiment needs once it is beyond proposed intake. */
+export function missingExperimentDefinition(metadata: Record<string, any> | undefined | null): Array<'hypothesis' | 'discard_criteria'> {
+  if (!isExperimentTask(metadata)) return [];
+  return ['hypothesis', 'discard_criteria'].filter((key) => typeof metadata?.[key] !== 'string' || !metadata[key].trim()) as Array<'hypothesis' | 'discard_criteria'>;
 }
 
 export function isTaskClosed(metadata: Record<string, any> | undefined | null): boolean {

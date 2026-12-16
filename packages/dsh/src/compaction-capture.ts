@@ -5,7 +5,9 @@
  * context-window compaction in long-term memory too.
  *
  * Conservative by default: salience 1.5, tagged `compaction`, sector episodic,
- * in the session's detected collection. Disable with `captureCompaction: false`.
+ * in the session's detected collection. Capture is always on; the core
+ * CAPTURE_COMPACTION environment override remains only as an internal
+ * test/debug switch.
  * The raw summary never syncs (unless SYNC_SESSION_SUMMARIES); its durable
  * facts are harvested into ordinary memories (core curation/harvest.ts).
  *
@@ -23,7 +25,7 @@ const log = (msg: string) => process.stderr.write(`[yapa] ${msg}\n`);
 export function registerCompactionCapture(ctx: Context, getResolved: () => ResolvedConfig): void {
   ctx.on('session/event', (session, event) => {
     if (event.type !== 'compaction/summary') return;
-    if (!getResolved().captureCompaction) return;
+    if (!getResolved().core.CAPTURE_COMPACTION) return;
 
     void (async () => {
       try {
