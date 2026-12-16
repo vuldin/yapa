@@ -38,9 +38,13 @@ metrics:
 5. **Rework** — reopened, duplicate and superseded rate.
 
 Check intake acceptance (accepted, refused and acceptance rate) as a secondary
-diagnostic. Compare with the previous review or baseline; use trend and
-direction, not a target score for one metric. Pick exactly **one**
-countermeasure, record it as a follow-up task (or a decision when a person
-must choose it), note the metric and the expected change, and check it at the
-next review. If the flow report is unavailable, say so rather than inventing
-numbers.
+diagnostic. Then run the task-accuracy audit for each collection in scope
+(`yapa task audit --collection <collection> --md`, or the `task_audit` tool)
+and include its drift counts and ids in the review. For every drift item, keep
+an open task or decision tracking the fix; do not clean tasks manually. Save
+the audit report next to the flow baseline. Compare with the previous review
+or baseline; use trend and direction, not a target score for one metric. Pick
+exactly **one** countermeasure, record it as a follow-up task (or a decision
+when a person must choose it), note the metric and the expected change, and
+check it at the next review. If the flow report is unavailable, say so rather
+than inventing numbers.

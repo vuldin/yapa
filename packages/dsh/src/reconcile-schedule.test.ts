@@ -36,6 +36,8 @@ describe('task reconciliation schedule', () => {
     expect(reconcileSchedulePrompt('project-yapa', '/work/yapa')).toContain('yapa-reconcile');
     expect(reconcileSchedulePrompt('project-yapa', '/work/yapa')).toContain('cleanup:reconcile');
     expect(reconcileSchedulePrompt('project-yapa', '/work/yapa')).toContain('up to 3 batches');
+    expect(reconcileSchedulePrompt('project-yapa', '/work/yapa')).toContain('yapa_task_audit');
+    expect(reconcileSchedulePrompt('project-yapa', '/work/yapa')).toContain('.cache/task-audit-project-yapa-');
   });
 
   it('does not duplicate an existing active schedule or schedule the global scope', async () => {

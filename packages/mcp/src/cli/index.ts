@@ -232,9 +232,9 @@ async function main(): Promise<void> {
       process.exit(sub ? 0 : 2);
     }
     adoptCliEnv(process.cwd());
-    const { runTask } = await import('./task.js');
+    const { runTask, taskOutputIsText } = await import('./task.js');
     const r = await runTask(sub, rest);
-    process.stdout.write((rest.includes('--text') ? r.text : JSON.stringify(r.json)) + '\n');
+    process.stdout.write((taskOutputIsText(sub, rest) ? r.text : JSON.stringify(r.json)) + '\n');
     await exitAfterFlush(r.exit);
   }
   if (command === 'memory' || command === 'waiting') {

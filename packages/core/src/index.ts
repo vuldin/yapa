@@ -38,6 +38,7 @@ export * from './tasks/status.js';
 export * from './tasks/duplicates.js';
 export * from './tasks/supervise.js';
 export * from './tasks/list.js';
+export * from './tasks/audit.js';
 export * from './tasks/update.js';
 export * from './tasks/claim.js';
 export * from './tasks/claim-meta.js';

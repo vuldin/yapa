@@ -1,6 +1,6 @@
 # YAPA × DSH — Session Flow
 
-How every default-visible `yapa_*` tool (35) and every automatic plugin hook
+How every default-visible `yapa_*` tool (36) and every automatic plugin hook
 fits into a normal agent–human session inside the DeepSeek Harness. Source of
 truth: `packages/dsh/src/{index,tools,tools-advanced,injector,lifecycle,
 response-capture,compaction-capture,schedule-bridge,approval-gate}.ts`.
@@ -27,6 +27,7 @@ flowchart LR
             direction TB
             C1["yapa_memory_recall<br/><i>more specific query</i>"]
             C3["yapa_task_list /<br/>yapa_task_search"]
+            C3b["yapa_task_audit<br/><i>read-only drift report</i>"]
             C2["yapa_memory_list"]
             C4["yapa_collection_list"]
             C5["yapa_status<br/><i>after any storage error</i>"]
@@ -129,6 +130,7 @@ flowchart LR
 | 28 | `yapa_memory_harvest_summaries` | ⑧ | agent/user | Review/apply the session-summary harvest; `save` → review → `from` maps the CLI's `--save`/`--apply --from` flow (Claude Code: `yapa memory harvest-summaries`) |
 | 29 | `yapa_janitor_status` | ⑦ | agent/user | Last janitor run, next due, and the enabled/interval/max-pairs settings (Claude Code: `yapa janitor status`) |
 | 30 | `yapa_memory_sweep_findings` | ⑦ | agent/user | The `cleanup:findings` step: judge open findings for progress-note/superseded verdicts; `save` → review → `from` (Claude Code: `yapa memory sweep-findings`) |
+| 31 | `yapa_task_audit` | ③ | agent | Read-only task-accuracy report for the weekly flow review and scheduled reconciliation; lists drift counts and task ids |
 
 ## Automatic hooks that never appear as tool calls
 

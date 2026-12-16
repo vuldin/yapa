@@ -35,7 +35,29 @@ Check **intake acceptance** (accepted, refused and acceptance rate) as a
 secondary diagnostic. A high refusal rate can be healthy; a high acceptance
 rate with a growing intake age is inventory.
 
-## 3. Decide
+## 3. Task accuracy
+
+Run the task-accuracy audit for each collection in scope:
+
+```bash
+yapa task audit --collection <collection> --md
+```
+
+In DSH call `yapa_task_audit`; in Claude Code call `task_audit`. The audit
+reports proposed intake (count, age and unreviewed), tasks overdue for review,
+pending/active tasks missing their definition of ready, duplicate open titles,
+missing dependency references, and decision-like task titles (a heuristic —
+verify those). It is read-only and lists the task ids behind every count;
+decision-like titles are review hints and do not set `needs_attention`.
+
+For every item, make sure an open task or decision already tracks the fix, or
+file one; do not manually clean tasks in the review. Save the report next to
+the flow baseline (for example `.cache/task-audit-<collection>-<date>.md`) and
+compare it with the previous review. This is how the review verifies that
+automatic task reconciliation is keeping the backlog accurate without manual
+cleanup.
+
+## 4. Decide
 
 Pick exactly **one** countermeasure for the next week. Examples: reduce WIP in
 one collection, shorten queue wait, fix a review bottleneck, or stop creating
@@ -47,7 +69,7 @@ the current value, and the expected change in the notes. If there is no
 baseline yet, record this week as the baseline and choose a countermeasure
 only when the trend is clear.
 
-## 4. Check next week
+## 5. Check next week
 
 At the next review, look at the same metric first. Did the countermeasure
 move it? Keep it if it helped, adjust it if not, and pick the next single

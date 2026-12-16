@@ -470,4 +470,14 @@ describe('registered tools over the local store', () => {
     const warned = await call('task_complete', { id: secondId });
     expect(warned.content[0].text).toContain('Definition of done warning');
   });
+
+  it('task_audit reports drift classes with the task ids', async () => {
+    const C = 'private-mcp-audit';
+    const legacy = await createTask('legacy task without ready fields', {}, C);
+    const audit = await call('task_audit', { collection: C });
+    expect(audit.content[0].text).toContain('### Task accuracy audit — private-mcp-audit');
+    expect(audit.content[0].text).toContain('Needs attention: yes');
+    expect(audit.content[0].text).toContain(legacy);
+    expect(audit.content[0].text).toContain('Definition of ready missing**: 1');
+  });
 });
