@@ -33,7 +33,8 @@ a documentation preference.
 | Automatic compaction | MCP background timer | `ctx.interval` (lifecycle) | Parity: daily, one group, recoverable |
 | Tasks from capture | extractor + `capture` | extractor + `capture` | Parity: same policy, dedupe and cap |
 | Task supervisor (auto create/claim/close) | not yet | DSH plugin (`tasksEnabled`, default on) | DSH-first: the work-item extraction and application live in core; Claude Code hooks do not pass tool/todo context or apply work items yet |
-| Task-backlog reconciliation | `cleanup:reconcile` cleanup item; no scheduled audit | `cleanup:reconcile` + `cleanup_key`, `reviewed`/`verified_commit`, `yapa-reconcile` skill, weekly per-workspace schedule (when `tasksEnabled`) | DSH-first: review metadata and cleanup item are core; Claude Code has the item but no scheduled audit/skill yet |
+| Task-backlog reconciliation | `cleanup:reconcile` cleanup item; no scheduled audit | `cleanup:reconcile` + `cleanup_key`, `reviewed`/`verified_commit`, `yapa-reconcile` skill, weekly per-workspace schedule (when `tasksEnabled`) which starts with a task-accuracy audit | DSH-first: review metadata, cleanup item and audit are core; Claude Code has the item, `task_audit` and the standup audit step, but no scheduled reconciliation/audit yet |
+| Task-accuracy audit | `task_audit` tool + `yapa task audit` CLI | `yapa_task_audit` tool | Parity (new in this change) |
 | `yapa sync repush` | CLI | `yapa_sync` action `repush` | Parity (new in this change) |
 | `yapa waiting` | CLI + `waiting` tool | `yapa_waiting` | Parity |
 | `yapa coord …` (bare leases/counters) | CLI | none | Deliberate gap: task claims cover the agent-facing need; bare leases are for scripts. Tracked below. |

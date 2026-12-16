@@ -10,7 +10,7 @@ layer works, how to run it, and how to verify it. For install steps see
 ┌──────────────────────────── DeepSeek Harness process ───────────────────────────┐
 │                                                                                 │
 │  yapa plugin (cordis, effect-scoped)                                            │
-│  ├── 35 yapa_* tools .............. ctx.tools.register(defineTool(...))         │
+│  ├── 36 yapa_* tools .............. ctx.tools.register(defineTool(...))         │
 │  ├── rules prompt section ......... ctx.systemPrompt.section (order 190)        │
 │  ├── pre-step injector ............ ctx.on('agent/pre-step', ...) waterfall     │
 │  ├── session lifecycle ............ session/disposed → journal consolidate      │
@@ -38,7 +38,7 @@ layer works, how to run it, and how to verify it. For install steps see
 
 | YAPA need | DSH seam | Notes |
 |---|---|---|
-| Tools | `ctx.tools.register(defineTool)` | Structured outputs validated against `output.schema`; `render()` projects to model-facing markdown (parity with the MCP server's text); `presentCall`/`presentResult` give GUI cards; `timeoutMs`, `isConcurrencySafe` opt into scheduling. 35 tools register by default. The five maintenance tools (`yapa_capture_status`, `yapa_memory_expire`, `yapa_memory_harvest_summaries`, `yapa_memory_sweep_findings`, `yapa_janitor_status`) close the gap with the Claude Code CLI. |
+| Tools | `ctx.tools.register(defineTool)` | Structured outputs validated against `output.schema`; `render()` projects to model-facing markdown (parity with the MCP server's text); `presentCall`/`presentResult` give GUI cards; `timeoutMs`, `isConcurrencySafe` opt into scheduling. 36 tools register by default. The five maintenance tools (`yapa_capture_status`, `yapa_memory_expire`, `yapa_memory_harvest_summaries`, `yapa_memory_sweep_findings`, `yapa_janitor_status`) close the gap with the Claude Code CLI. |
 | Standing behavioral rules | `ctx.systemPrompt.section({name: 'yapa:rules', order: 190, text})` | Replaces the CLAUDE.md/AGENTS.md install block. Includes the boundary rules vs `todo_write` / `create_goal` / `schedule_create`. |
 | Per-prompt recall + task surfacing | `agent/pre-step` waterfall | Runs after the inbox claim with the turn's actual messages. Splice position: immediately after the last claimed message (same pattern as `dsh-agent-instructions`). Injected as a durable `source: {kind: 'yapa', form: 'recall'}` message; DSH 0.3 removed the shared `plugin` kind, so `injector.ts` augments `MessageSourceMap` with `yapa`. Fail-open: store errors degrade to no context. **Not** `system-prompt/assemble` — the loop assembles before appending `user/message`, so the current prompt is invisible there (found in acceptance testing). |
 | Session lifecycle | `session/created` / `session/disposed` | Journal drafts are keyed by DSH session id (`exec.agent.id`); consolidation runs automatically on dispose. |

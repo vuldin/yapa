@@ -70,6 +70,8 @@ import {
   storeMemory,
   suggestCompaction,
   updateTask,
+  auditTaskBacklog,
+  formatTaskAudit,
   describeClaim,
   getConfig,
   DISPOSITIONS,
@@ -951,6 +953,33 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
       };
     },
     presentCall: args => ({ card: 'generic', title: `Create task: ${args.title}`, kind: 'other' }),
+  }));
+
+  registerTool(defineTool({
+    name: 'yapa_task_audit',
+    description:
+      'Read-only task-accuracy audit for a collection: proposed intake age, overdue review, tasks missing '
+      + 'their definition of ready, duplicate open titles, missing dependency references, and decision-like task '
+      + 'titles. Lists the ids that need reconciliation; it never changes a task.',
+    parameters: {
+      collection: { type: 'string', required: true, description: 'Collection to audit' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          summary: { type: 'string', required: true },
+          needs_attention: { type: 'boolean', required: true },
+        },
+      },
+      render: (_args, v) => text(v.summary),
+    },
+    async execute(args) {
+      const report = await auditTaskBacklog(args.collection);
+      return { summary: formatTaskAudit(report, 'markdown'), needs_attention: report.needs_attention };
+    },
+    presentCall: args => ({ card: 'generic', title: `Audit task accuracy in ${args.collection}`, kind: 'read' }),
   }));
 
   registerTool(defineTool({

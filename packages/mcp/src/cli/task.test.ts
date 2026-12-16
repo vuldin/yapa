@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setConfig, createConfig, resetConfig, setStore, resetStore, createLocalStore, createTask, getTask } from '@yapa/core';
-import { runTask } from './task.js';
+import { runTask, taskOutputIsText } from './task.js';
 
 let dir: string;
 
@@ -261,5 +261,33 @@ describe('yapa task verification', () => {
     expect((await getTask(id))?.metadata).toMatchObject({
       status: 'complete', evidence: 'tests pass', verified_by_actor: 'script',
     });
+  });
+});
+
+describe('yapa task audit', () => {
+  it('prints markdown for audit --md and JSON otherwise', () => {
+    expect(taskOutputIsText('audit', ['--md'])).toBe(true);
+    expect(taskOutputIsText('audit', [])).toBe(false);
+    expect(taskOutputIsText('list', ['--md'])).toBe(false);
+    expect(taskOutputIsText('list', ['--text'])).toBe(true);
+    expect(taskOutputIsText('audit', ['--text'])).toBe(true);
+  });
+
+  it('reports drift as JSON and renders markdown', async () => {
+    const C = 'project-cli-audit';
+    const legacy = await createTask('legacy without ready fields', {}, C);
+
+    const report = await runTask('audit', ['--collection', C]);
+    expect(report.exit).toBe(0);
+    expect(report.json).toMatchObject({ ok: true, collection: C, needs_attention: true });
+    expect((report.json.drift as any).missing_definition_of_ready.ids).toContain(legacy);
+
+    const md = await runTask('audit', ['--collection', C, '--md']);
+    expect(md.text).toContain('### Task accuracy audit');
+    expect(md.text).toContain(legacy);
+
+    const missing = await runTask('audit', []);
+    expect(missing.exit).not.toBe(0);
+    expect(missing.text).toContain('--collection is required');
   });
 });

@@ -122,6 +122,8 @@ import {
   syncCycle,
   readCycleRecord,
   updateTask,
+  auditTaskBacklog,
+  formatTaskAudit,
 } from '@yapa/core';
 
 // Tools whose writes should reach the shared remote within seconds instead of
@@ -683,6 +685,17 @@ export function registerTools(server: McpServer): void {
     },
   );
 
+  server.tool(
+    'task_audit',
+    'Read-only task-accuracy audit for a collection: proposed intake age, overdue review, tasks missing definition-of-ready fields, duplicate open titles, missing dependency references, and decision-like task titles. Lists the ids that need reconciliation; it never changes a task.',
+    {
+      collection: z.string().describe('Collection to audit'),
+    },
+    async ({ collection }) => {
+      const report = await auditTaskBacklog(collection);
+      return { content: [{ type: 'text' as const, text: formatTaskAudit(report, 'markdown') }] };
+    },
+  );
 
   server.tool(
     'task_update',

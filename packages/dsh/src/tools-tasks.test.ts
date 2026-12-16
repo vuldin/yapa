@@ -375,3 +375,17 @@ describe('DSH waiting with tasks disabled', () => {
     expect(value.summary).not.toContain(taskId);
   });
 });
+
+describe('DSH task accuracy audit', () => {
+  it('reports drift and lists the task ids', async () => {
+    const C = 'private-dsh-audit';
+    const legacy = await createTask('legacy task without ready fields', {}, C);
+    expect(tools.get('yapa_task_audit')).toBeDefined();
+    const r = await run('yapa_task_audit', { collection: C });
+    expect(r.value.needs_attention).toBe(true);
+    expect(r.text).toContain('### Task accuracy audit');
+    expect(r.text).toContain('Needs attention: yes');
+    expect(r.text).toContain(legacy);
+    expect(r.text).toContain('Definition of ready missing**: 1');
+  });
+});

@@ -14,12 +14,14 @@ import {
   ClaimBusyError, claimKey, claimNote, claimSession, claimsFor, closeTask, closedTaskText, completeTask, describeClaim, getTask, nextTasks, pushDocsNow, recordForTask,
   recordLastWrite, releaseTaskClaim, requestDecision, withDocLock, TaskClaimedError, TypedMemoryError, updateTask, validateLearned, checkFollowUpCollections, sessionFolder, SharedCollectionNotAllowedError, RecordsElsewhereError,
   closeText, nextOccurrenceText, releaseText, listTasksCounted, metadataList, seriesInfo, taskStatusText,
+  auditTaskBacklog, formatTaskAudit,
   type ClaimResult, type DecisionNeeded, type FollowUp, type LearnedItem, type Lease, type TaskStatus,
 } from '@yapa/core';
 import { EXIT } from '../coord.js';
 
 export const TASK_USAGE =
   'Usage: yapa task list    [--collection C] [--status S] [--tag a,b] [--include-complete] [--include-upcoming]\n' +
+  '       yapa task audit   --collection C [--md]              read-only task-accuracy audit\n' +
   '       yapa task next    --collection C [--queue ready|verification] [--tag a,b] [--exclude-tag a,b] [--auto-only] [--include-cleanup] [--claim [claim options]]\n' +
   '       yapa task claim   ID|cleanup:KIND [--collection C] [--session S] [--scope a,b] [--ttl SECONDS] [--title T] [--reclaim]\n' +
   '       yapa task close   ID --resolution cancelled|duplicate|superseded [--duplicate-of T] [--superseded-by T] [--reason R]\n' +
@@ -44,6 +46,11 @@ export interface TaskCliResult {
   exit: number;
   json: Record<string, unknown>;
   text: string;
+}
+
+/** Whether the CLI entrypoint should print the text/markdown result instead of JSON. */
+export function taskOutputIsText(sub: string | undefined, args: string[]): boolean {
+  return args.includes('--text') || (sub === 'audit' && args.includes('--md'));
 }
 
 function flag(args: string[], name: string): string | undefined {
@@ -156,6 +163,16 @@ async function dispatch(sub: string | undefined, args: string[]): Promise<TaskCl
       const t = await getTask(positional);
       if (!t) return { exit: EXIT.error, json: { ok: false, error: 'not_found' }, text: `${positional} not found` };
       return { exit: EXIT.ok, json: { ok: true, task: taskJson(t, await claimsFor(t.collection)) }, text: `${t.id} [${taskStatusText(t.metadata.status, t.metadata.resolution)}] ${t.title}` };
+    }
+    case 'audit': {
+      const collection = flag(args, '--collection');
+      if (!collection) throw new UsageError('--collection is required');
+      const report = await auditTaskBacklog(collection);
+      return {
+        exit: EXIT.ok,
+        json: { ok: true, ...report },
+        text: formatTaskAudit(report, args.includes('--md') ? 'markdown' : 'text'),
+      };
     }
     case 'next': {
       const collection = flag(args, '--collection');
