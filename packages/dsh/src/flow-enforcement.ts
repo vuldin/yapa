@@ -113,8 +113,16 @@ export class FlowEnforcer {
     // A closed parent has no remaining flow obligation. The session may still
     // hold this flow in memory until its next direct prompt clears it; do not
     // steer an agent to complete a flow that is already complete.
-    const parent = await getTask(flowId).catch(() => null);
-    if (!parent || isTaskClosed(parent.metadata)) return undefined;
+    let parent;
+    let parentKnown = true;
+    try {
+      parent = await getTask(flowId);
+    } catch {
+      // Unknown is not closed: a transient store error must not look like a
+      // missing parent and silently stop steering an open flow.
+      parentKnown = false;
+    }
+    if (parentKnown && (!parent || isTaskClosed(parent.metadata))) return undefined;
     if (view.phase === 'clarify') return undefined;
     if (view.phase === 'plan' && view.implementation.length === 0) {
       return `YAPA workstream flow ${flowId} (${title}) is still in plan. Create implementation child tasks under the parent and attach them with yapa_task_add_dependency before editing code or ending the turn.`;
