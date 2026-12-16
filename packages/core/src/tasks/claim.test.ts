@@ -19,7 +19,7 @@ function lease(collection: string, key: string, user: string, session: string, e
 
 const fakeCoordination = {
   async leaseAcquire(req: LeaseAcquireRequest & { reclaim?: boolean }) {
-    if (!reachable) throw Object.assign(new Error('could not reach the sync service'), { code: 'unreachable' });
+    if (!reachable) throw Object.assign(new Error('could not reach the remote database'), { code: 'unreachable' });
     acquireCalls.push(req);
     const k = `${req.collection}/${req.key}`;
     const cur = leases.get(k);
@@ -35,7 +35,7 @@ const fakeCoordination = {
     return { granted: true as const, lease: l, renewed: !!cur };
   },
   async leaseRelease(collection: string, key: string, session: string, outcome?: string) {
-    if (!reachable) throw Object.assign(new Error('could not reach the sync service'), { code: 'unreachable' });
+    if (!reachable) throw Object.assign(new Error('could not reach the remote database'), { code: 'unreachable' });
     releaseCalls.push({ key, session, outcome });
     const k = `${collection}/${key}`;
     const cur = leases.get(k);
@@ -45,7 +45,7 @@ const fakeCoordination = {
     return { released: true as const, lease: cur };
   },
   async leaseList(collection: string) {
-    if (!reachable) throw Object.assign(new Error('could not reach the sync service'), { code: 'unreachable' });
+    if (!reachable) throw Object.assign(new Error('could not reach the remote database'), { code: 'unreachable' });
     return { leases: [...leases.values()].filter(l => l.collection === collection), now: Math.floor(Date.now() / 1000) };
   },
   leaseHeartbeat: async () => ({ renewed: [], lost: [] }),
@@ -61,7 +61,7 @@ vi.mock('../sync/coordination.js', async importOriginal => {
     // sync off) on this machine, the rest on the fake service.
     requireCoordination: async () => {
       const svc = () => {
-        if (!reachable) throw new real.CoordinationUnavailableError('unreachable', 'YAPA sync service could not coordinate: offline');
+        if (!reachable) throw new real.CoordinationUnavailableError('unreachable', 'remote PostgreSQL database could not coordinate: offline');
         return fakeCoordination;
       };
       const pick = (c: string) => (real.coordinatedLocally(c) ? real.localCoordination() : svc());
@@ -92,7 +92,7 @@ beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), 'yapa-claim-test-'));
   process.env.YAPA_SESSION = 'sess-a'; // currentSession() reads the env, ahead of CLAUDE_CODE_SESSION_ID
   setConfig(createConfig({
-    YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'true', YAPA_SYNC_SERVICE_URL: 'https://sync.example.test',
+    YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'true', YAPA_SYNC_DATABASE_URL: 'postgres://u:p@127.0.0.1:9/db',
     YAPA_LEASE_STATE_DIR: join(dir, 'leases'), YAPA_LOCAL_COORD_DIR: join(dir, 'coord'),
   }));
   setStore(createLocalStore(join(dir, 'store')));
@@ -321,7 +321,7 @@ describe('task claims', () => {
   }, 20_000);
 
   it('with sync off, shared collections are claimed on this machine too', async () => {
-    const prev = createConfig({ YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'true', YAPA_SYNC_SERVICE_URL: 'https://sync.example.test', YAPA_LEASE_STATE_DIR: join(dir, 'leases'), YAPA_LOCAL_COORD_DIR: join(dir, 'coord') });
+    const prev = createConfig({ YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'true', YAPA_SYNC_DATABASE_URL: 'postgres://u:p@127.0.0.1:9/db', YAPA_LEASE_STATE_DIR: join(dir, 'leases'), YAPA_LOCAL_COORD_DIR: join(dir, 'coord') });
     setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_LEASE_STATE_DIR: join(dir, 'leases'), YAPA_LOCAL_COORD_DIR: join(dir, 'coord') }));
     try {
       const id = await createTask('solo work', {}, 'project-solo');

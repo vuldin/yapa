@@ -87,7 +87,6 @@ export function syncView(
       return {
         tone: 'error',
         text: withPush(since ? t('sync.signedOutSince', { since }) : t('sync.signedOut')),
-        ...(sync.signIn ? { detail: sync.signIn } : {}),
       };
     case 'unreachable':
       return {

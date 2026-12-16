@@ -45,14 +45,14 @@ task in another scope.
 | `task_search` | Semantic search across tasks |
 | `task_add_dependency` | Add depends-on/blocks relationship |
 | `task_remove_dependency` | Remove a depends-on/blocks relationship (both sides, dangling edges too) |
-| `lease` | Bare leases for non-task resources (on the sync service in a shared collection, on this machine in a local-only one or with sync off): `acquire` / `heartbeat` / `release` / `list` (also `yapa coord`) |
+| `lease` | Bare leases for non-task resources (in the remote database in a shared collection, on this machine in a local-only one or with sync off): `acquire` / `heartbeat` / `release` / `list` (also `yapa coord`) |
 | `counter_next` | Next value of a shared counter (ids that must not collide across people) |
 | `collection_list` | List all collections with doc counts |
 | `scope` | This machine's [folder rules](collections.md#folder-rules): `show` them and what they mean for this session's folder, or change one (`add_root`, `remove_root`, `add_customer`, `remove_customer`, `map`, `unmap`, `add_records_elsewhere`, `remove_records_elsewhere`), only when the user asks |
 | `collection_create` | Create a new collection (a new shared one only from a project scope; see [folder rules](collections.md#folder-rules)) |
 | `collection_merge` | Move every document of one collection into another (ids and metadata kept, synced as a move), then remove the empty source |
 | `collection_delete` | Remove a collection from this machine (`scope: "local"`, the default: a shared one stays with teammates, everything only this machine has is pushed first, and writes to it are refused until `sync subscribe` follows it again), or delete your documents in it for everyone (`scope: "everyone"`, needs `confirm: "<name>"`). A non-empty collection with no other copy (local-only, or sync off) needs `confirm` too. Not a merge |
-| `trash` | Deleted documents: `list` them, `restore` your own on the sync service, `keep` a copy someone else deleted, or `purge` one of yours for good (a leaked secret; a session summary not harvested yet needs `force: true`); see [Deleting, restoring and purging](sync.md#deleting-restoring-and-purging) |
+| `trash` | Deleted documents: `list` them, `restore` your own in the remote database, `keep` a copy someone else deleted, or `purge` one of yours for good (a leaked secret; a session summary not harvested yet needs `force: true`); see [Deleting, restoring and purging](sync.md#deleting-restoring-and-purging) |
 | `decay_sweep` | Manually trigger salience decay |
 | `sync` | Sync control via `action`: `status` (health, last pull, pending), `now` (push+pull cycle), `collections` (remote list + subscriptions), `subscribe` / `unsubscribe` (local data preserved); the DSH tool also takes `repush` (`collection`, `dryRun`, `allowUnharvested`) |
 | `uninstall` | Remove YAPA from your system |

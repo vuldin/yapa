@@ -573,8 +573,8 @@ export function registerTools(ctx: Context): void {
 
   ctx.tools.register(defineTool({
     name: 'yapa_trash',
-    description: 'Deleted documents. list: copies kept here after their owner deleted them on the sync service, and your own deleted documents there (restorable). '
-      + 'restore (ids): bring your own back on the sync service. keep (id, collection): keep a copy someone else deleted as your own. '
+    description: 'Deleted documents. list: copies kept here after their owner deleted them on the remote database, and your own deleted documents there (restorable). '
+      + 'restore (ids): bring your own back on the remote database. keep (id, collection): keep a copy someone else deleted as your own. '
       + 'purge (ids): remove documents of yours for good (only for mistakes such as a leaked secret; teammates drop their copies, the ids can never be written again). Confirm with the user before purging.',
     parameters: {
       action: { type: 'string', required: true, enum: ['list', 'restore', 'keep', 'purge'] },
@@ -593,8 +593,8 @@ export function registerTools(ctx: Context): void {
         const t = await listTrash(args.collection);
         const lines = [`Deleted by their owners, kept here: ${t.upstream.filter(c => !c.by_you).length}`];
         for (const c of t.upstream.slice(0, 50)) lines.push(`- ${c.id} [${c.collection}] deleted by ${c.by_you ? 'you on another machine' : c.deleted_by}: ${c.content.slice(0, 100).replace(/\s+/g, ' ')}`);
-        lines.push(t.remoteUnavailable ? `Your deleted documents on the sync service: unknown (${t.remoteUnavailable})` : `Your deleted documents on the sync service: ${t.remote.length}`);
-        if (t.rules) lines.push(`The sync service's rules: ${describeDataRules(t.rules)}`);
+        lines.push(t.remoteUnavailable ? `Your deleted documents on the remote database: unknown (${t.remoteUnavailable})` : `Your deleted documents on the remote database: ${t.remote.length}`);
+        if (t.rules) lines.push(`The remote database's rules: ${describeDataRules(t.rules)}`);
         for (const d of t.remote.slice(0, 50)) lines.push(`- ${d.id} [${d.collection}]: ${d.content.slice(0, 100).replace(/\s+/g, ' ')}`);
         return { report: lines.join('\n') };
       }
@@ -1508,7 +1508,7 @@ export function registerTools(ctx: Context): void {
     name: 'yapa_collection_delete',
     description:
       'Delete a collection. Not a merge; to combine or rename collections use yapa_collection_merge. '
-      + 'scope `local` (default) removes it from THIS machine only: a shared collection stays on the sync service for teammates '
+      + 'scope `local` (default) removes it from THIS machine only: a shared collection stays on the remote database for teammates '
       + '(your unpushed documents are pushed first) and this machine stops following it. scope `everyone` also deletes your '
       + 'documents in it for every teammate: only when the user explicitly asks, with `confirm` set to the exact name. '
       + 'A collection with no other copy (private-*, local-*, global, or any while sync is off) needs `confirm` when non-empty.',

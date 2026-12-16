@@ -109,7 +109,7 @@ Each memory has a salience score that rises when it's used and decays with time,
 
 ### Tasks and what waits on people
 
-- **Claims:** setting a task to `in_progress` claims it; claiming a task also claims its direct dependents (`blocks`), so the chain downstream shows as this session's. In a shared collection the claim is a lease on the sync service, or on the direct PostgreSQL backend's coordination tables, so a teammate's session is refused with who holds it and since when. In a local-only collection, or with sync off, this machine coordinates, so your own sessions don't collide. A claim lapses two hours after its session goes quiet.
+- **Claims:** setting a task to `in_progress` claims it; claiming a task also claims its direct dependents (`blocks`), so the chain downstream shows as this session's. In a shared collection the claim is a lease on the remote database's coordination tables, so a teammate's session is refused with who holds it and since when. In a local-only collection, or with sync off, this machine coordinates, so your own sessions don't collide. A claim lapses two hours after its session goes quiet.
 - **The ready queue:** `task_next` offers what to start next: tasks that are pending, unblocked and unclaimed, ranked by priority, due date and how much each unblocks. `/yapa:work` runs the loop: take the next task, do it, record what it produced, complete it, repeat.
 - **No silent duplicates:** creating a task returns an existing open task when its normalized title matches or the wording is near-identical; pass `allow_duplicate` for genuinely separate work. Closing (cancelled/duplicate/superseded) keeps history instead of deleting.
 - **Closing work records it:** `task_complete` takes `learned` (typed memories linked to the task) and `follow_ups` (new tasks). A choice only a person can make is recorded with `decision_needed`, and the task waits on it. Work that ends without being done is closed in place with `task_close` — cancelled, duplicate (linked to the task that stays) or superseded — so it stays in history instead of being deleted.
@@ -122,15 +122,15 @@ Details: [Tasks, claims, and what waits on people](docs/tasks.md).
 
 ### Sync
 
-Shared collections can sync with a remote that implements [YAPA Sync API v1](docs/sync-api.md), reached over HTTP (`sync_service_url`) or as an MCP tool (`sync_mcp_url`). This repo includes one, the YAPA sync service ([`packages/service`](packages/service/README.md)). Turn on `sync_enabled`, set the remote, and sign in. Then:
+Shared collections sync directly to a PostgreSQL+pgvector database you run (`sync_database_url`, `YAPA_SYNC_DATABASE_URL`). There is no YAPA sync server or sign-in: turn on `sync_enabled`, set the connection, and YAPA uses it as the single remote backend. Then:
 
 - Writes push within seconds.
 - In Claude Code, the hooks pull the active collection before each prompt, so a teammate's memory from a minute ago shows up on your next one.
 - A background cycle runs every 5 minutes, one per machine.
 
-Teammates' items are labeled `by <user>`. With the sync service, only the owner can delete a shared row, and deletes are restorable for 30 days.
+Teammates' items are labeled `by <user>`. Everyone with the database connection can read and write the shared collections; there is no server-side access control, secret check, or deletion feed, so use `private-*`/`local-*` for anything that must stay on this machine.
 
-The status line under the prompt shows the version, the remote and sync health, for example `yapa@v1.16.0 <-> acme ● synced 2m ago | project-api`. When your sign-in lapses it says so, with the command to fix it. Under DeepSeek Harness the same health appears in the Session panel's YAPA section, which also lists the tasks this session has claimed and, behind a toggle, the collection's unclaimed open tasks.
+The status line under the prompt shows the version, the remote and sync health, for example `yapa@v1.16.0 <-> acme ● synced 2m ago | project-api`. Under DeepSeek Harness the same health appears in the Session panel's YAPA section, which also lists the tasks this session has claimed and, behind a toggle, the collection's unclaimed open tasks.
 
 Before connecting, read [Connecting to a remote](docs/connecting-to-a-remote.md): the first sync pushes every shared collection on this machine. How sync works: [Sync](docs/sync.md).
 
@@ -167,11 +167,11 @@ The settings most people touch:
 | Plugin option (env var) | Default | Meaning |
 |---|---|---|
 | `storage` (`YAPA_STORAGE`) | `local` in the plugins; `chroma` for a server registered by hand | The embedded store, or `chroma` for a ChromaDB server |
-| `sync_enabled`, `sync_service_url` or `sync_mcp_url` | off | Team sync with a remote (see [Sync](#sync)) |
+| `sync_enabled`, `sync_database_url` | off | Team sync with a shared PostgreSQL database (see [Sync](#sync)) |
 | `remote_name` | empty | Your remote's name on the status line |
 | `response_capture` | on | Capture and record after each turn |
 | `statusline` | on | Add YAPA's status line to Claude Code |
-| `username` (`YAPA_USERNAME`) | OS login | Your name on task ids and synced documents (with a remote, the remote's name for you) |
+| `username` (`YAPA_USERNAME`) | OS login | Your name on task ids and synced documents |
 
 Folder rules aren't options: they're in the scope file above. Everything else, including the DSH settings: [Configuration](docs/configuration.md).
 
@@ -186,12 +186,11 @@ Folder rules aren't options: they're in the scope file above. Everything else, i
 - [Memory](docs/memory.md): salience, chunking, contradictions, journals, compaction, embedding providers
 - [Tasks, claims, and what waits on people](docs/tasks.md): claims, the ready queue, recurring tasks, local coordination, typed memories
 - [Sync](docs/sync.md): connecting, the status line, how a cycle works, deletes and purges, a direct database, testing
-- [Connecting to a remote](docs/connecting-to-a-remote.md) and the [Sync API](docs/sync-api.md)
+- [Connecting to a remote database](docs/connecting-to-a-remote.md)
 - [Tools and hooks](docs/tools.md): every tool and hook
 - [Configuration](docs/configuration.md): every option and variable
 - [Token cost](docs/cost.md): what YAPA adds to a session's tokens, and what it can save
 - [Training pipeline](docs/training-pipeline.md): the optional ML-ops tools
-- Team pilot: [onboarding](docs/pilot-onboarding.md), [two-person test](docs/second-user-test.md), [feedback](docs/pilot-feedback-template.md)
 - DSH: [install](packages/dsh/install.md), [architecture](packages/dsh/architecture.md), [session flow](docs/dsh-session-flow.md), [future work](docs/future-work.md)
 
 ## Repository layout
@@ -199,8 +198,6 @@ Folder rules aren't options: they're in the scope file above. Everything else, i
 - `packages/core` (`@yapa/core`): all the logic (memory, tasks, collections, folder rules, capture, sync, curation), behind a storage port with a ChromaDB adapter and the embedded local store.
 - `packages/mcp` (`yapa-mcp`): the MCP server and the `yapa` CLI, which also runs the Claude Code hooks.
 - `packages/dsh` (`@vuldin/yapa`): the DeepSeek Harness bundle.
-- `packages/service` (`@yapa/service`): the YAPA sync service, Sync API v1 over HTTP ([README](packages/service/README.md)).
-- `packages/mcp-remote`: a read-only remote MCP server over a sync service's shared store, for agents that don't run YAPA locally.
 - `plugin/`: the Claude Code plugin, a prebuilt bundle of `packages/mcp` (`plugin/dist`), its manifest, hooks and skills, built by `npm run build:all`.
 
 Building, testing and releasing: [CLAUDE.md](CLAUDE.md).

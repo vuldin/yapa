@@ -2,7 +2,7 @@
  * Several real processes sharing one coordination folder, as the MCP servers,
  * hooks and CLI calls of several Claude Code sessions on one machine do: one
  * key is granted to exactly one of them, and counters and task ids never
- * repeat, with no sync service anywhere.
+ * repeat, with no remote database anywhere.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { spawn } from 'node:child_process';
@@ -51,7 +51,7 @@ async function runAll(mode: string, n = 0): Promise<string[]> {
     VITEST: '',
     YAPA_USERNAME: 'tester',
     YAPA_SYNC_ENABLED: 'false',
-    YAPA_SYNC_SERVICE_URL: '',
+    YAPA_SYNC_DATABASE_URL: 'postgres://u:p@127.0.0.1:9/db',
     YAPA_STORAGE: 'local',
     YAPA_LOCAL_STORE_PATH: join(state, 'store'),
     YAPA_LOCAL_COORD_DIR: join(state, 'coord'),

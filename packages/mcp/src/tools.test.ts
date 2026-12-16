@@ -319,7 +319,7 @@ describe('registered tools over the local store', () => {
 
   it('collection_delete: for everyone needs confirm; here only refuses while your unpushed documents cannot be pushed', async () => {
     await expect(call('collection_delete', { name: 'project-acme', scope: 'everyone' })).rejects.toThrow(/for everyone removes your documents.*collection_merge/s);
-    // No sync service here: the unpushed tasks can't reach the team copy, so a local delete would lose them.
+    // No remote database here: the unpushed tasks can't reach the team copy, so a local delete would lose them.
     await expect(call('collection_delete', { name: 'project-acme' })).rejects.toThrow(/could not be pushed/);
     await createNewCollection('customer-into');
     const merged = await call('collection_merge', { from: 'project-acme', into: 'customer-into', dry_run: true });

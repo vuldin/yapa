@@ -32,10 +32,6 @@ export interface Config {
   /** Remote sync (PostgreSQL + pgvector). */
   syncEnabled?: boolean;
   syncDatabaseUrl?: string;
-  /** Sync API served as an MCP tool (wins over syncDatabaseUrl), and the command printing its bearer token. */
-  syncMcpUrl?: string;
-  syncMcpTokenCmd?: string;
-  syncMcpTool?: string;
   syncIntervalMs?: number;
   /** Optional name for the team's sync remote (sets REMOTE_NAME); when absent the Session panel shows "configured". */
   remoteName?: string;
@@ -131,9 +127,6 @@ export const Config: z<Config> = z.object({
   ollamaUrl: z.string(),
   syncEnabled: z.boolean(),
   syncDatabaseUrl: z.string().role('secret'),
-  syncMcpUrl: z.string(),
-  syncMcpTokenCmd: z.string(),
-  syncMcpTool: z.string(),
   syncIntervalMs: z.number(),
   remoteName: z.string(),
   projectRoots: z.array(z.string()),
@@ -265,9 +258,6 @@ export function resolveConfig(plugin: Config, settings?: Partial<Config>): Resol
     ...(merged.ollamaUrl !== undefined && { OLLAMA_URL: merged.ollamaUrl }),
     ...(merged.syncEnabled !== undefined && { SYNC_ENABLED: merged.syncEnabled }),
     ...(merged.syncDatabaseUrl !== undefined && { SYNC_DATABASE_URL: merged.syncDatabaseUrl }),
-    ...(merged.syncMcpUrl !== undefined && { SYNC_MCP_URL: merged.syncMcpUrl.trim() }),
-    ...(merged.syncMcpTokenCmd !== undefined && { SYNC_MCP_TOKEN_CMD: merged.syncMcpTokenCmd }),
-    ...(merged.syncMcpTool !== undefined && { SYNC_MCP_TOOL: merged.syncMcpTool.trim() }),
     ...(merged.syncIntervalMs !== undefined && { SYNC_INTERVAL_MS: merged.syncIntervalMs }),
     ...(merged.remoteName !== undefined && { REMOTE_NAME: merged.remoteName.trim() }),
     ...(merged.trainingPipeline !== undefined && { TRAINING_PIPELINE: merged.trainingPipeline }),

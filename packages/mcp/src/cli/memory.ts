@@ -47,7 +47,7 @@ export const MEMORY_USAGE =
   '  --force). --apply --from asks no model: the file decides. Applying twice never stores an entry twice. --ids picks\n' +
   '  summaries by id, including one held for another machine or purged upstream (never harvested otherwise).\n' +
   '  A summary purged upstream was usually purged for a secret: harvesting it can store that secret as a memory that\n' +
-  '  syncs. YAPA checks for none itself (the HTTP sync service refuses secrets; a direct Postgres remote does not):\n' +
+  '  syncs. YAPA checks for none itself (the shared PostgreSQL database does not refuse secrets):\n' +
   '  read the dry run first.\n' +
   'forget deletes a memory; a session summary not harvested yet needs --force.\n' +
   'Prints one JSON object (--text: a short summary). Exit: 0 done, 2 bad arguments, 1 other error.\n';

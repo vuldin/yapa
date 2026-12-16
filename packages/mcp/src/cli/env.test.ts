@@ -7,11 +7,11 @@ import { adoptLegacyScope, pluginSettingsEnv, resolveHostEnv } from './env.js';
 describe('pluginSettingsEnv (yapa coord from a plain shell)', () => {
   const settings = {
     enabledPlugins: { 'yapa@yapa': true },
-    pluginConfigs: { 'yapa@yapa': { options: { sync_enabled: true, sync_service_url: 'https://svc.example', username: '', status_label: 'team' } } },
+    pluginConfigs: { 'yapa@yapa': { options: { sync_enabled: true, sync_database_url: 'postgres://svc.example/db', username: '', status_label: 'team' } } },
   };
 
   it('maps the enabled plugin options to YAPA_* (booleans as strings, empty values skipped)', () => {
-    expect(pluginSettingsEnv({}, settings)).toEqual({ YAPA_SYNC_ENABLED: 'true', YAPA_SYNC_SERVICE_URL: 'https://svc.example', YAPA_STATUS_LABEL: 'team' });
+    expect(pluginSettingsEnv({}, settings)).toEqual({ YAPA_SYNC_ENABLED: 'true', YAPA_SYNC_DATABASE_URL: 'postgres://svc.example/db', YAPA_STATUS_LABEL: 'team' });
   });
 
   it('passes a path option through like any other', () => {
@@ -22,7 +22,7 @@ describe('pluginSettingsEnv (yapa coord from a plain shell)', () => {
   });
 
   it('never overrides explicit env, and ignores a disabled or absent plugin', () => {
-    expect(pluginSettingsEnv({ YAPA_SYNC_SERVICE_URL: 'http://local' }, settings).YAPA_SYNC_SERVICE_URL).toBeUndefined();
+    expect(pluginSettingsEnv({ YAPA_SYNC_DATABASE_URL: 'postgres://local/db' }, settings).YAPA_SYNC_DATABASE_URL).toBeUndefined();
     expect(pluginSettingsEnv({}, { ...settings, enabledPlugins: { 'yapa@yapa': false } })).toEqual({});
     expect(pluginSettingsEnv({}, {})).toEqual({});
   });

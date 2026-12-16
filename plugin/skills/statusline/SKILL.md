@@ -1,6 +1,6 @@
 ---
 name: statusline
-description: Show YAPA's version, team remote and sync health in the Claude Code status line (synced, signed out, offline, a newer release), add it back, rename the remote, or remove it. Use when the user asks about the YAPA status line, wants to see whether sync is working, or asks to remove it.
+description: Show YAPA's version, team remote and sync health in the Claude Code status line (synced, unavailable, offline, a newer release), add it back, rename the remote, or remove it. Use when the user asks about the YAPA status line, wants to see whether sync is working, or asks to remove it.
 ---
 
 # YAPA status line
@@ -15,7 +15,7 @@ sync health record and its daily release check (no network calls of its own):
 - `<-> acme`: the team remote's name, only when the option `remote_name` is
   set. `<->` is printed as is so ligature fonts draw one arrow.
 - The sync state: `● synced 2m ago` (green, with `· 3 to push` when local
-  writes are waiting), `● signed out since 09:12 · run: gcloud auth login`
+  writes are waiting), `● sync error since 09:12`
   (red), `● offline since 09:12` / `● sync error ...` (yellow), `○ local only` /
   `○ sync status unknown` (dim).
 - `(restart for v<installed>)` (yellow): this session's YAPA server is older
@@ -60,9 +60,6 @@ claude plugin update yapa@yapa`, then restart Claude Code.
 
 ## When it shows a problem
 
-- **signed out:** the user runs `gcloud auth login` (suggest `! gcloud auth login`
-  so it runs in this session). Sync resumes on its own, with no restart; the
-  segment turns green at the next sync check or prompt.
-- **offline:** the sync service could not be reached; writes stay local and
+- **offline:** the remote database could not be reached; writes stay local and
   push when it is back.
 - **sync error:** call the `sync` tool with action `status` for details.

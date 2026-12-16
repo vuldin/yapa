@@ -1,6 +1,6 @@
 /**
  * Task claims: a task in a shared collection that moves to `in_progress` is
- * claimed by taking a lease on its id (docs/sync-api.md section 9). The
+ * claimed by taking a lease on its id. The
  * service answers at once and atomically, so two people (or two sessions)
  * cannot both start the same task: the second is refused and told who holds
  * it. Leaving `in_progress` (complete, blocked, back to pending, deleted)
@@ -64,7 +64,7 @@ export function claimSession(explicit?: string): string {
 
 /**
  * True when a status change on a task in `collection` goes through claims:
- * always since 1.10. Shared collections are claimed on the sync service;
+ * always since 1.10. Shared collections are claimed on the remote database;
  * local-only ones, and every collection when sync is off, on this machine
  * (sync/local-coordination.ts). Kept for callers and the `local` result kind.
  */

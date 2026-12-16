@@ -336,7 +336,7 @@ export function registerTools(server: McpServer): void {
 
   server.tool(
     'memory_forget',
-    'Delete a memory by ID (searches across all collections). One of yours in a shared collection is deleted for teammates too: the sync service keeps it restorable (`trash restore`) and teammates keep an archived copy, both for the retention period. To remove a leaked secret for good, use `trash purge`. A session summary whose facts are not harvested yet needs `force`.',
+    'Delete a memory by ID (searches across all collections). One of yours in a shared collection is deleted for teammates too: the remote database keeps it restorable (`trash restore`) and teammates keep an archived copy, both for the retention period. To remove a leaked secret for good, use `trash purge`. A session summary whose facts are not harvested yet needs `force`.',
     {
       id: z.string().describe('Memory document ID to delete'),
       force: z.boolean().optional().describe('Also delete a session summary not yet harvested (its facts are lost)'),
@@ -1394,7 +1394,7 @@ export function registerTools(server: McpServer): void {
       const r = await nextTasks({ collection, tags, excludeTags: exclude_tags, claim, autoOnly: auto_only, includeCleanup: include_cleanup });
       if (r.claimed) recordLastWrite(collection);
       const lines: string[] = [];
-      if (!r.claimsKnown) lines.push('_Claims could not be read (offline or signed out): teammates may already be on some of these._');
+      if (!r.claimsKnown) lines.push('_Claims could not be read (offline or unavailable): teammates may already be on some of these._');
       if (claim) {
         if (!r.claimed) lines.push('Nothing ready to claim.');
         else lines.push(describeClaim(r.claimed) || `Started ${r.claimed.id} (local collection: no claim needed).`);
@@ -1429,7 +1429,7 @@ export function registerTools(server: McpServer): void {
 
   server.tool(
     'task_delete',
-    'Delete a task. One of yours in a shared collection is deleted for teammates too, restorable on the sync service (`trash restore`) for the retention period. Prefer task_close for redundant or abandoned work: deletion erases history.',
+    'Delete a task. One of yours in a shared collection is deleted for teammates too, restorable on the remote database (`trash restore`) for the retention period. Prefer task_close for redundant or abandoned work: deletion erases history.',
     {
       id: z.string().describe('Task ID to delete'),
     },
@@ -1495,10 +1495,10 @@ export function registerTools(server: McpServer): void {
     },
   );
 
-  // --- Coordination (leases and counters: the sync service, or this machine) ---
+  // --- Coordination (leases and counters: the remote database, or this machine) ---
   server.tool(
     'lease',
-    'Coordinate work between sessions and people: acquire, heartbeat, release or list leases in a collection. Shared collections are coordinated by the YAPA sync service; '
+    'Coordinate work between sessions and people: acquire, heartbeat, release or list leases in a collection. Shared collections are coordinated by the remote PostgreSQL database; '
       + 'local-only ones (private-*, local-*, global), and every collection when sync is off, by this machine, with the same rules. '
       + 'acquire is granted only if no live lease (anyone else\'s, or this user\'s other sessions unless reclaim) has the same key or an overlapping scope; '
       + 're-acquiring your own lease renews it, keeping its scope and ttl_seconds unless you pass new ones; '
@@ -1533,7 +1533,7 @@ export function registerTools(server: McpServer): void {
 
   server.tool(
     'counter_next',
-    'Take the next value of an atomic counter in a collection (e.g. numbered record ids): on the YAPA sync service for a shared collection, on this machine for a local-only one (private-*, local-*, global) or with sync off. '
+    'Take the next value of an atomic counter in a collection (e.g. numbered record ids): on the remote PostgreSQL database for a shared collection, on this machine for a local-only one (private-*, local-*, global) or with sync off. '
       + 'Never hands out a value twice, and never one at or below floor (pass the highest id you already have).',
     {
       collection: z.string().describe('Collection, e.g. project-acme or private-acme'),
@@ -1609,8 +1609,8 @@ export function registerTools(server: McpServer): void {
   server.tool(
     'collection_delete',
     'Delete a collection. Not a merge; to combine or rename collections use collection_merge. '
-      + 'scope `local` (default) removes it from THIS machine only: a shared collection stays on the sync service for teammates (your unpushed documents are pushed first) and this machine stops following it; `sync subscribe` brings it back. '
-      + 'scope `everyone` also deletes your documents in it from the sync service and every teammate\'s machine: use it only when the user explicitly asks to remove it for the team, with `confirm` set to the exact name. '
+      + 'scope `local` (default) removes it from THIS machine only: a shared collection stays on the remote database for teammates (your unpushed documents are pushed first) and this machine stops following it; `sync subscribe` brings it back. '
+      + 'scope `everyone` also deletes your documents in it from the remote database and every teammate\'s machine: use it only when the user explicitly asks to remove it for the team, with `confirm` set to the exact name. '
       + 'A collection with no other copy (private-*, local-*, global, or any collection while sync is off) is gone for good, so a non-empty one needs `confirm` too.',
     {
       name: z.string().describe('Collection name to delete'),
@@ -1627,8 +1627,8 @@ export function registerTools(server: McpServer): void {
   // --- Trash: what deletions left behind, restore and purge ---
   server.tool(
     'trash',
-    'Deleted documents. `list`: copies kept here after their owner deleted them on the sync service (hidden, never pushed, removed after the retention period), and your own deleted documents on the sync service (restorable within its retention). '
-      + '`restore` (ids): bring your own deleted documents back on the sync service; every machine, teammates\' included, gets them on its next pull. '
+    'Deleted documents. `list`: copies kept here after their owner deleted them on the remote database (hidden, never pushed, removed after the retention period), and your own deleted documents on the remote database (restorable within its retention). '
+      + '`restore` (ids): bring your own deleted documents back on the remote database; every machine, teammates\' included, gets them on its next pull. '
       + '`keep` (id, collection): keep a copy someone else deleted as a new document of yours. '
       + '`purge` (ids): remove documents of yours for good, only for mistakes such as a leaked secret: no restorable copy remains, teammates\' copies are dropped even with local edits, and the id can never be written again. Confirm with the user before purging.',
     {
@@ -1655,10 +1655,10 @@ export function registerTools(server: McpServer): void {
             for (const c of mine.slice(0, 50)) lines.push(copyLine(c));
           }
           lines.push('');
-          if (t.remoteUnavailable) lines.push(`Your deleted documents on the sync service: unknown (${t.remoteUnavailable}).`);
+          if (t.remoteUnavailable) lines.push(`Your deleted documents on the remote database: unknown (${t.remoteUnavailable}).`);
           else {
-            lines.push(t.remote.length ? `**Your deleted documents on the sync service** (${t.remote.length}, restorable):` : 'You have no deleted documents on the sync service.');
-            if (t.rules) lines.push(`The sync service's rules: ${describeDataRules(t.rules)}.`);
+            lines.push(t.remote.length ? `**Your deleted documents on the remote database** (${t.remote.length}, restorable):` : 'You have no deleted documents on the remote database.');
+            if (t.rules) lines.push(`The remote database's rules: ${describeDataRules(t.rules)}.`);
             for (const d of t.remote.slice(0, 50)) lines.push(`- ${d.id} [${d.collection}] ${d.reason === 'retract' ? 'moved into a private collection' : 'deleted'} ${when(d.deleted_at)}: ${d.content.slice(0, 100).replace(/\s+/g, ' ')}`);
           }
           return text(lines.join('\n').trim());
@@ -1674,7 +1674,7 @@ export function registerTools(server: McpServer): void {
           const results = await restoreDeleted(ids);
           const by = (s: string) => results.filter(r => r.status === s).map(r => r.id);
           const parts = [
-            by('restored').length ? `Restored on the sync service: ${by('restored').join(', ')} (back here and on teammates' machines with the next pull).` : '',
+            by('restored').length ? `Restored on the remote database: ${by('restored').join(', ')} (back here and on teammates' machines with the next pull).` : '',
             by('not_found').length ? `Not found among your deleted documents (past retention, or not yours): ${by('not_found').join(', ')}.` : '',
             by('id_taken').length ? `Not restored, the id is in use again: ${by('id_taken').join(', ')}.` : '',
           ].filter(Boolean);
@@ -1688,9 +1688,9 @@ export function registerTools(server: McpServer): void {
         const sent = r.queued.filter(x => !waiting.includes(x));
         const keepsContent = sent.length ? (await remoteDataRules())?.erasure === 'none' : false;
         const parts = [
-          sent.length && keepsContent ? `Removed here and deleted on the sync service: ${sent.join(', ')}. That service can't erase, so the content stays on it, hidden from everyone; ask its administrators to remove it for good.` : '',
-          sent.length && !keepsContent ? `Purged here and on the sync service: ${sent.join(', ')}. Teammates' copies are dropped on their next pull, and these ids can't be written again. (A sync service without purge deletes them instead, restorable there for its retention period.)` : '',
-          waiting.length ? `Purged here; the sync service couldn't purge yet: ${waiting.join(', ')}. It stays queued and is retried on every sync.` : '',
+          sent.length && keepsContent ? `Removed here and deleted on the remote database: ${sent.join(', ')}. That database can't erase, so the content stays on it, hidden from everyone; ask its administrators to remove it for good.` : '',
+          sent.length && !keepsContent ? `Purged here and on the remote database: ${sent.join(', ')}. Teammates' copies are dropped on their next pull, and these ids can't be written again. (A remote database without purge deletes them instead, restorable there for its retention period.)` : '',
+          waiting.length ? `Purged here; the remote database couldn't purge yet: ${waiting.join(', ')}. It stays queued and is retried on every sync.` : '',
           r.local.length ? `Removed for good (it never left this machine): ${r.local.join(', ')}.` : '',
           r.refused.length ? `Not yours, not purged: ${r.refused.map(x => `${x.id} (${x.owner})`).join(', ')}. Ask the owner to purge it.` : '',
           r.unharvested.length ? `Not purged, session summaries whose facts are not harvested yet: ${r.unharvested.map(x => x.id).join(', ')}. Harvest them first (\`yapa memory harvest-summaries --apply\`), or pass force.` : '',
@@ -1705,7 +1705,7 @@ export function registerTools(server: McpServer): void {
   // --- Sync (consolidated: one tool, action-dispatched) ---
   server.tool(
     'sync',
-    'Team sync control (through the YAPA sync service, or a self-hosted database). Actions: `status` (health, last sync, pending), `now` (run a push+pull cycle immediately), `collections` (list remote collections with subscription status), `subscribe` / `unsubscribe` (manage pull subscriptions; pass `collections`; unsubscribe keeps local data).',
+    'Team sync control (a direct PostgreSQL database). Actions: `status` (health, last sync, pending), `now` (run a push+pull cycle immediately), `collections` (list remote collections with subscription status), `subscribe` / `unsubscribe` (manage pull subscriptions; pass `collections`; unsubscribe keeps local data).',
     {
       action: z.enum(['status', 'now', 'collections', 'subscribe', 'unsubscribe']).describe('Sync operation to perform'),
       collections: z.array(z.string()).optional().describe('Collection names (required for subscribe/unsubscribe)'),
@@ -1722,7 +1722,7 @@ export function registerTools(server: McpServer): void {
       } catch (e) {
         return text(`Sync is misconfigured: ${e instanceof Error ? e.message : e}`);
       }
-      if (!backend) return text('Remote sync is enabled but has no target. Set the `sync_service_url` option (YAPA_SYNC_SERVICE_URL) and run `gcloud auth login`, or set `sync_mcp_url` and `sync_mcp_token_cmd` for a remote served over MCP.');
+      if (!backend) return text('Remote sync is enabled but has no target. Set the `sync_database_url` option (YAPA_SYNC_DATABASE_URL).');
       const remoteCollections = () => backend.collections();
 
       switch (action) {
@@ -1734,7 +1734,7 @@ export function registerTools(server: McpServer): void {
             lines.push(`Connection: error - ${e}`);
           }
           lines.push(`Identity: user \`${getConfig().USERNAME}\`, device \`${getDeviceId()}\``);
-          if (backend.kind !== 'service' && !process.env.YAPA_USERNAME) lines.push(`Warning: username defaults to the OS login; set the \`username\` option to a name unique on your team (task ids and ownership use it)`);
+          if (!process.env.YAPA_USERNAME) lines.push(`Warning: username defaults to the OS login; set the \`username\` option to a name unique on your team (task ids and ownership use it)`);
           lines.push('global: local only (never synced; like private-/local- collections)');
           try {
             const lastPull = await getSyncPullTimestamp();

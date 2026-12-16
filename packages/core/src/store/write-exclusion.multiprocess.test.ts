@@ -95,7 +95,6 @@ const env = {
   VITEST: '',
   YAPA_USERNAME: 'tester',
   YAPA_SYNC_ENABLED: 'false',
-  YAPA_SYNC_SERVICE_URL: '',
   YAPA_STORAGE: 'local',
   YAPA_LOCAL_STORE_PATH: join(dir, 'store'),
   YAPA_LOCAL_COORD_DIR: join(dir, 'coord'),

@@ -10,9 +10,9 @@ import {
   deleteDocument,
   getDocumentsByFilter,
   getDocumentsByIds,
-  listCollections as chromaListCollections,
-  createCollection as chromaCreateCollection,
-  deleteCollection as chromaDeleteCollection,
+  listCollections as storeListCollections,
+  createCollection as storeCreateCollection,
+  deleteCollection as storeDeleteCollection,
   getCollectionCount,
 } from '../store/index.js';
 import { isSyncableCollection, isReadOnlyDoc } from '../sync/syncable.js';
@@ -28,7 +28,7 @@ export interface CollectionInfo {
 
 /** List all collections with document counts. */
 export async function listCollectionsWithCounts(): Promise<CollectionInfo[]> {
-  const collections = await chromaListCollections();
+  const collections = await storeListCollections();
 
   const results = await Promise.all(
     collections.map(async (c) => {
@@ -49,7 +49,7 @@ export async function listCollectionsWithCounts(): Promise<CollectionInfo[]> {
  * machine brings it back: its redirect is dropped.
  */
 export async function createNewCollection(name: string): Promise<void> {
-  await chromaCreateCollection(name);
+  await storeCreateCollection(name);
   await clearCollectionRedirect(name);
   // Left earlier: followed again, with its whole history on the next pull.
   if (isSyncable(name)) await rejoinCollection(name);
@@ -61,7 +61,7 @@ const isSyncable = isSyncableCollection;
 export interface RemoveCollectionOptions {
   /**
    * `local` (default): remove the collection from this machine only. A shared
-   * collection stays on the sync service for teammates; this machine stops
+   * collection stays on the remote database for teammates; this machine stops
    * following it. `everyone`: also delete your documents in it from the sync
    * service, for every teammate (teammates' own documents stay there).
    */
@@ -81,7 +81,7 @@ export interface RemoveCollectionResult {
   removed: number;
   /** Your unpushed documents pushed first, so the team copy has them. */
   pushed: number;
-  /** Your documents queued for deletion on the sync service (scope `everyone`). */
+  /** Your documents queued for deletion on the remote database (scope `everyone`). */
   deletedRemotely: number;
   /** True when the collection syncs (shared), false for private-*, local-*, global. */
   shared: boolean;
@@ -103,9 +103,9 @@ export class CollectionDeleteRefusedError extends Error {
  * - shared, scope `local`, sync on: your unpushed documents are pushed first
  *   (refused if that fails, unless confirmed), then the collection is removed
  *   here, unsubscribed and recorded as left (sentinel.ts). Teammates and the
- *   sync service keep everything; `sync subscribe` brings it back.
+ *   remote database keep everything; `sync subscribe` brings it back.
  * - shared, scope `everyone`: requires `confirm`. Your documents are deleted
- *   on the sync service (and so from teammates' machines); teammates' own
+ *   on the remote database (and so from teammates' machines); teammates' own
  *   documents stay there, tombstoned here.
  * - local-only (private-*, local-*, global), or shared with sync off: there is
  *   no other copy, so a non-empty collection requires `confirm`.
@@ -134,30 +134,30 @@ export async function removeCollection(name: string, opts: RemoveCollectionOptio
     if (!shared) refuse(`"${name}" is local only, with ${n} and no copy anywhere else: deleting it is permanent.`);
     if (!syncOn) refuse(`"${name}" has ${n} and sync is off, so this machine holds the only copy: deleting it is permanent.`);
     if (scope === 'everyone') {
-      refuse(`deleting "${name}" for everyone removes your documents in it from the sync service and from every teammate's machine (${n} here).`);
+      refuse(`deleting "${name}" for everyone removes your documents in it from the remote database and from every teammate's machine (${n} here).`);
     }
   }
 
   const me = getConfig().USERNAME;
   const mine = (d: { metadata: Record<string, any> }) => !d.metadata.origin_user || d.metadata.origin_user === me;
   if (shared && syncOn && scope === 'local') {
-    // Refused by the sync service (a secret, a bad embedding) and unchanged
+    // Refused by the remote database (a secret, a bad embedding) and unchanged
     // since: no push will take it, so this machine holds the only copy.
     const stuck = docs.filter(d => d.metadata.is_synced === false && isRejectedUnchanged(d));
     if (stuck.length && !confirmed) {
-      refuse(`${stuck.length} document${stuck.length === 1 ? '' : 's'} in "${name}" (${stuck.slice(0, 3).map(d => d.id).join(', ')}${stuck.length > 3 ? ', ...' : ''}) ${stuck.length === 1 ? 'was refused by the sync service and exists' : 'were refused by the sync service and exist'} only on this machine: deleting it here loses ${stuck.length === 1 ? 'it' : 'them'}.`);
+      refuse(`${stuck.length} document${stuck.length === 1 ? '' : 's'} in "${name}" (${stuck.slice(0, 3).map(d => d.id).join(', ')}${stuck.length > 3 ? ', ...' : ''}) ${stuck.length === 1 ? 'was refused by the remote database and exists' : 'were refused by the remote database and exist'} only on this machine: deleting it here loses ${stuck.length === 1 ? 'it' : 'them'}.`);
     }
     // Everything else only this machine has reaches the team copy first:
-    // your new docs, and your edits to teammates' docs (the service keeps
+    // your new docs, and your edits to teammates' docs (the remote database keeps
     // the owner and records you as the last editor).
     const unpushed = (await normalizeSummaries(name, docs)).filter(isPushable).map(d => d.id);
     if (unpushed.length) {
       const r = await pushDocsNow(name, unpushed).catch(() => ({ pushed: [] as string[], errors: unpushed.length }));
       result.pushed = r.pushed.length;
-      // Not "no errors": with the service unreachable nothing is pushed and nothing errs.
+      // Not "no errors": with the remote database unreachable nothing is pushed and nothing errs.
       const missing = unpushed.length - r.pushed.length;
       if (missing > 0 && !confirmed) {
-        refuse(`${missing} of your documents in "${name}" could not be pushed to the sync service, so deleting it here would lose them.`);
+        refuse(`${missing} of your documents in "${name}" could not be pushed to the remote database, so deleting it here would lose them.`);
       }
     }
   }
@@ -174,7 +174,7 @@ export async function removeCollection(name: string, opts: RemoveCollectionOptio
     await removeSyncSubscriptions([name]);
     if (scope === 'local' && (opts.markLeft ?? true)) await addLeftCollection(name);
   }
-  await chromaDeleteCollection(name);
+  await storeDeleteCollection(name);
   return result;
 }
 
@@ -183,10 +183,10 @@ export function removeReport(r: RemoveCollectionResult): string {
   const docs = `${r.removed} document${r.removed === 1 ? '' : 's'}`;
   if (!r.shared) return `Deleted "${r.name}" (${docs}) from this machine. It was local only, so it is gone.`;
   if (r.scope === 'everyone') {
-    return `Deleted "${r.name}" (${docs}) here and, for everyone, your ${r.deletedRemotely} document${r.deletedRemotely === 1 ? '' : 's'} in it on the sync service. Teammates' own documents in it stay shared.`;
+    return `Deleted "${r.name}" (${docs}) here and, for everyone, your ${r.deletedRemotely} document${r.deletedRemotely === 1 ? '' : 's'} in it on the remote database. Teammates' own documents in it stay shared.`;
   }
   return `Removed "${r.name}" (${docs}) from this machine only${r.pushed ? ` after pushing ${r.pushed} unpushed document${r.pushed === 1 ? '' : 's'} of yours` : ''}. `
-    + `Teammates and the sync service keep it; this machine no longer follows it (sync subscribe ${r.name} to follow it again).`;
+    + `Teammates and the remote database keep it; this machine no longer follows it (sync subscribe ${r.name} to follow it again).`;
 }
 
 export interface MergeResult {
@@ -205,21 +205,21 @@ export interface MergeResult {
   sourceRemoved: boolean;
   /**
    * Shared -> private merges only: teammates' docs whose shared rows stay in
-   * the source on the sync service (only the owner can remove a shared row;
+   * the source on the remote database (only the owner can remove a shared row;
    * this store keeps a personal copy).
    */
   teammateRowsKept: number;
   /**
    * Shared -> private merges only: an upper bound on your own docs whose
-   * shared rows the next push removes from the sync service (retracts), as
+   * shared rows the next push removes from the remote database (retracts), as
    * for any doc moved into a private collection. Every doc of yours that
-   * retraction checks is counted; only those that reached the service have a
+   * retraction checks is counted; only those that reached the remote database have a
    * row to remove.
    */
   ownRowsRetracted: number;
-  /** The sync service declares it cannot erase, so retracted rows keep their content there, hidden. */
+  /** The remote database declares it cannot erase, so retracted rows keep their content there, hidden. */
   remoteKeepsContent?: boolean;
-  /** Sync is on but the service's data rules are not known yet (nothing has asked it this run). */
+  /** Sync is on but the remote database's data rules are not known yet (nothing has asked it this run). */
   remoteRulesUnknown?: boolean;
 }
 
@@ -232,7 +232,7 @@ const MERGE_BATCH = 100;
  * origin_user, related_ids, ...) are kept; the store re-embeds the unchanged
  * content with the same embedder, so the vectors match. Each moved doc is
  * marked unsynced: the next push upserts it under its existing id with the
- * new collection, which the sync service applies as an in-place move (the
+ * new collection, which the remote database applies as an in-place move (the
  * row keeps its owner and is never deleted), and other devices relocate their
  * copy on pull. Nothing is queued for remote deletion. Into a private
  * collection, the next push instead retracts your own shared rows (push.ts
@@ -263,7 +263,7 @@ export async function mergeCollections(from: string, into: string, opts: { dryRu
     // merge redirects) next to its notes; moving it would lose all of that.
     throw new Error('Refused: "global" cannot be merged into another collection. It holds this machine\'s sync state (subscriptions, pull point, merge redirects). Move specific memories with memory_store instead.');
   }
-  const names = new Set((await chromaListCollections()).map(c => c.name));
+  const names = new Set((await storeListCollections()).map(c => c.name));
   if (!names.has(from)) throw new Error(`Collection "${from}" not found`);
   if (!names.has(into)) {
     throw new Error(`Target collection "${into}" does not exist. Confirm the name with the user and create it first (collection_create), then merge.`);
@@ -271,7 +271,7 @@ export async function mergeCollections(from: string, into: string, opts: { dryRu
   if (!isSyncable(from) && isSyncable(into)) {
     throw new Error(
       `Refused: "${from}" is private (never synced) and "${into}" is shared. Merging would publish every document in "${from}" `
-      + 'to all teammates on the sync service. Merge into another private collection, or store the specific documents that should be shared.',
+      + 'to all teammates on the remote database. Merge into another private collection, or store the specific documents that should be shared.',
     );
   }
 
@@ -297,7 +297,7 @@ export async function mergeCollections(from: string, into: string, opts: { dryRu
     : 0;
   // Upper bound on what retractSharedCopies removes: every doc of yours it
   // checks (it also retracts synced docs with unpushed edits, so is_synced is
-  // no guide). Docs that never reached the service have no row to remove.
+  // no guide). Docs that never reached the remote database have no row to remove.
   const ownRowsRetracted = sharedToPrivate
     ? docs.filter(d => !d.id.startsWith('__') && d.metadata.type !== 'journal_draft' && !isReadOnlyDoc(d.metadata)
       && (!d.metadata.origin_user || d.metadata.origin_user === me) && Number(d.metadata.created_at) > 0).length
@@ -362,14 +362,14 @@ export async function mergeCollections(from: string, into: string, opts: { dryRu
 }
 
 function erasureLines(r: MergeResult): string[] {
-  if (r.remoteKeepsContent) return ['This sync service cannot erase: it keeps their content, hidden from everyone. Ask its administrators to remove it for good.'];
-  if (r.remoteRulesUnknown) return ["This sync service's data rules aren't known yet (see `sync status`): if it cannot erase, it keeps their content."];
+  if (r.remoteKeepsContent) return ['This remote database cannot erase: it keeps their content, hidden from everyone. Ask its administrators to remove it for good.'];
+  if (r.remoteRulesUnknown) return ["This remote database's data rules aren't known yet (see `sync status`): if it cannot erase, it keeps their content."];
   return [];
 }
 
 /**
  * The user-facing report of a merge, shared by the MCP and DSH tools. For a
- * shared -> private merge it spells out what happens on the sync service:
+ * shared -> private merge it spells out what happens on the remote database:
  * your shared rows are retracted at the next push, teammates' rows stay
  * shared in `from`, and `from` is not followed again unless asked.
  */
@@ -380,7 +380,7 @@ export function mergeReportLines(r: MergeResult): string[] {
   if (r.dryRun) {
     const lines = [`Dry run: would move ${r.moved} document(s) from "${r.from}" into "${r.into}" (${types}), then remove "${r.from}". Nothing changed.`];
     if (sharedToPrivate && r.ownRowsRetracted > 0) {
-      lines.push(`Up to ${docs(r.ownRowsRetracted)} of yours would be removed from the shared copy (retracted) at the next push (those that reached the sync service).`);
+      lines.push(`Up to ${docs(r.ownRowsRetracted)} of yours would be removed from the shared copy (retracted) at the next push (those that reached the remote database).`);
       lines.push(...erasureLines(r));
     }
     if (sharedToPrivate && r.teammateRowsKept > 0) {
@@ -391,7 +391,7 @@ export function mergeReportLines(r: MergeResult): string[] {
   const lines = [`Moved ${r.moved} document(s) from "${r.from}" into "${r.into}" (${types}) and removed the empty "${r.from}".`];
   if (sharedToPrivate) {
     if (r.ownRowsRetracted > 0) {
-      lines.push(`Up to ${docs(r.ownRowsRetracted)} of yours will be removed from the shared copy (retracted) at the next push (those that reached the sync service).`);
+      lines.push(`Up to ${docs(r.ownRowsRetracted)} of yours will be removed from the shared copy (retracted) at the next push (those that reached the remote database).`);
       lines.push(...erasureLines(r));
     }
     if (r.teammateRowsKept > 0) {
@@ -401,7 +401,7 @@ export function mergeReportLines(r: MergeResult): string[] {
   if (r.redirectError) lines.push(`Could not record that "${r.from}" moved here (${r.redirectError}): a prompt in its folder may recreate it; run collection_merge again to record it.`);
   if (r.leases?.moved) lines.push(`${r.leases.moved} of your claims moved with their tasks to "${r.into}".`);
   if (r.leases?.kept.length) lines.push(`Claims still on "${r.from}" (the target refused them): ${r.leases.kept.join(', ')}.`);
-  if (r.leases?.unchecked) lines.push(`Your claims in "${r.from}" could not be checked (the sync service did not answer): claim the moved tasks you were working on again in "${r.into}".`);
+  if (r.leases?.unchecked) lines.push(`Your claims in "${r.from}" could not be checked (the remote database did not answer): claim the moved tasks you were working on again in "${r.into}".`);
   if (isSyncable(r.from)) {
     lines.push(`"${r.from}" won't come back here (sync subscribe ${r.from} to follow it again).`);
     lines.push(

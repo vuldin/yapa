@@ -20,7 +20,7 @@ export interface TaskListFilters {
   project?: string;
   collection?: string;
   includeComplete?: boolean;
-  /** Also tasks archived here after their owner deleted them on the sync service. */
+  /** Also tasks archived here after their owner deleted them on the remote database. */
   includeArchived?: boolean;
   /** Also recurring occurrences that haven't opened yet (see tasks/recurrence.ts). */
   includeUpcoming?: boolean;
@@ -62,7 +62,7 @@ export async function listTasksCounted(filters: TaskListFilters = {}): Promise<{
       for (const task of tasks) {
         // A closed task (done, cancelled, duplicate, superseded) is terminal.
         if (!filters.includeComplete && isTaskClosed(task.metadata)) continue;
-        // Deleted on the sync service by its owner, kept here archived.
+        // Deleted on the remote database by its owner, kept here archived.
         if (task.metadata.archived === true && !filters.includeArchived) continue;
         if (filters.tags?.length) {
           const tags = metadataList(task.metadata.tags);

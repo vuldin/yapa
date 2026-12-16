@@ -7,9 +7,7 @@
   "workspaces": [
     "packages/core",
     "packages/dsh",
-    "packages/mcp",
-    "packages/service",
-    "packages/mcp-remote"
+    "packages/mcp"
   ],
   "scripts": {
     "build": "npm run build --workspaces --if-present",
@@ -20,13 +18,8 @@
     "build:plugin": "node scripts/build-plugin.mjs",
     "build:all": "npm run build && npm run build:plugin",
     "release:assets": "node scripts/build-release-assets.mjs",
-    "conformance": "node scripts/conformance.mjs",
     "release:preflight": "node scripts/release-preflight.mjs",
-    "test:release-assets": "node --test scripts/build-release-assets.test.mjs",
-    "test:service": "npm test -w packages/service",
-    "test:service:integration": "npm run test:integration -w packages/service",
-    "test:mcp-remote": "npm test -w packages/mcp-remote",
-    "test:mcp-remote:integration": "npm run test:integration -w packages/mcp-remote"
+    "test:release-assets": "node --test scripts/build-release-assets.test.mjs"
   },
   "devDependencies": {
     "@modelcontextprotocol/sdk": "^1.32.1",

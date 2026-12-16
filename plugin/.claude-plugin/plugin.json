@@ -1,7 +1,7 @@
 {
   "name": "yapa",
   "version": "1.24.0",
-  "description": "Persistent, team-shareable memory and tasks for Claude Code: per-prompt recall, teammate sync through the YAPA sync service (Google sign-in), journal and compaction capture.",
+  "description": "Persistent, team-shareable memory and tasks for Claude Code: per-prompt recall, teammate sync through a shared PostgreSQL database, journal and compaction capture.",
   "author": {
     "name": "Josh Purcell"
   },
@@ -19,7 +19,7 @@
     "username": {
       "type": "string",
       "title": "Username",
-      "description": "Your name in task IDs and on everything you sync. With the sync service it comes from your Google account and this is informational. Empty = your OS login name.",
+      "description": "Your name in task IDs and on everything you sync. Empty = your OS login name.",
       "default": ""
     },
     "storage": {
@@ -41,37 +41,13 @@
     "sync_enabled": {
       "type": "boolean",
       "title": "Team sync",
-      "description": "Share memories and tasks with your team through the YAPA sync service.",
+      "description": "Share memories and tasks with your team through a shared PostgreSQL database.",
       "default": false
-    },
-    "sync_service_url": {
-      "type": "string",
-      "title": "Sync service URL",
-      "description": "Base URL of a YAPA sync service (any remote implementing YAPA Sync API v1), e.g. https://sync.example.com or https://example.com/api/yapa. Sign in once with `gcloud auth login`. See docs/connecting-to-a-remote.md before the first sync.",
-      "default": ""
-    },
-    "sync_mcp_url": {
-      "type": "string",
-      "title": "Sync MCP URL",
-      "description": "URL of an MCP server (usually through an MCP gateway) that serves YAPA Sync API v1 as its yapa_sync tool. Wins over the service URL. Needs the MCP token command. See docs/connecting-to-a-remote.md before the first sync.",
-      "default": ""
-    },
-    "sync_mcp_token_cmd": {
-      "type": "string",
-      "title": "Sync MCP token command",
-      "description": "Command that prints your bearer token for the MCP gateway in Sync MCP URL. YAPA reruns it when the token expires or is rejected.",
-      "default": ""
-    },
-    "sync_mcp_tool": {
-      "type": "string",
-      "title": "Sync MCP tool name",
-      "description": "The sync tool's exact name on the MCP server, when it is neither yapa_sync nor a single prefixed name such as remote__yapa_sync (for example when the gateway lists several).",
-      "default": ""
     },
     "sync_database_url": {
       "type": "string",
       "title": "Sync database URL (advanced)",
-      "description": "Advanced/self-host: direct database URL (ignored when a service URL is set)",
+      "description": "Direct PostgreSQL+pgvector database URL for team sync.",
       "sensitive": true,
       "default": ""
     },

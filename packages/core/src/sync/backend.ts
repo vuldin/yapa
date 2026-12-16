@@ -1,16 +1,7 @@
 /**
- * The remote side of sync, behind one interface. Two implementations:
- *
- * - HttpBackend (http-backend.ts): Sync API v1. No database credentials on
- *   the client. Over MCP (mcp-transport.ts) when YAPA_SYNC_MCP_URL is set: a
- *   remote that serves the API as the `yapa_sync` tool, signed in with the
- *   token from YAPA_SYNC_MCP_TOKEN_CMD. Otherwise over HTTPS to
- *   YAPA_SYNC_SERVICE_URL, signed in with a Google ID token.
- * - PostgresBackend (postgres-backend.ts): a direct PostgreSQL+pgvector
- *   connection (advanced/self-host). Selected by YAPA_SYNC_DATABASE_URL when
- *   neither URL above is set.
- *
- * Precedence: MCP URL, then service URL, then database URL.
+ * The remote side of sync, behind one interface: PostgresBackend
+ * (postgres-backend.ts), a direct PostgreSQL+pgvector connection selected
+ * by YAPA_SYNC_DATABASE_URL.
  *
  * push.ts, pull.ts, index.ts, task numbering, the MCP tools and the hooks only
  * talk to the remote through `getSyncBackend()`.
@@ -45,7 +36,7 @@ export interface RemoteDeletion {
 }
 
 // ------------------------------------------------------------- soft delete
-// Service schema v4 (infra/cloudsql/sql/07_soft_delete.sql). A delete keeps
+// A remote soft-delete may keep the row; a delete keeps
 // the row restorable by its owner for the remote's retention window
 // (GET /v1/me `limits.deleted_retention_days`, default 30).
 
@@ -79,13 +70,13 @@ export type PurgeResult =
   | { id: string; status: 'error'; code: string; message: string; permanent?: boolean };
 
 /**
- * The remote does not have this route (an older sync service answers
+ * The remote does not have this route (an older remote database answers
  * `404 not_found`). Nothing was changed; tell the user the feature needs a
  * newer service.
  */
 export class UnsupportedByRemoteError extends Error {
   readonly code = 'unsupported_by_remote';
-  constructor(readonly feature: string, message = `the sync service does not support ${feature} yet (it needs a newer service release)`) {
+  constructor(readonly feature: string, message = `the remote database does not support ${feature} yet (it needs a newer service release)`) {
     super(message);
     this.name = 'UnsupportedByRemoteError';
   }
@@ -144,11 +135,11 @@ export interface RemoteOwner {
   createdAt: number;
 }
 
-export type SyncBackendKind = 'service' | 'postgres';
+export type SyncBackendKind = 'postgres';
 
 // ------------------------------------------------------------ coordination
-// Leases and counters (service schema v3, docs/service-design.md section 5
-// "Coordination"). Synchronous: the answer is the service's, not a queued push.
+// Leases and counters (coordination tables shared across clients). Synchronous:
+// the answer is the remote's, not a queued push.
 
 export interface Lease {
   collection: string;
@@ -200,7 +191,7 @@ export interface Coordination {
   leaseAcquire(req: LeaseAcquireRequest): Promise<LeaseAcquireResult>;
   /**
    * No collection: renew the session's leases in every collection. `unreachable`
-   * set: the sync service could not be asked, so only this machine's leases
+   * set: the remote database could not be asked, so only this machine's leases
    * were renewed (the message says why).
    */
   leaseHeartbeat(collection: string | undefined, session: string, keys?: string[]): Promise<{ renewed: Lease[]; lost: string[]; unreachable?: string }>;
@@ -216,7 +207,7 @@ export interface SyncBackend {
   readonly kind: SyncBackendKind;
   /** Where it syncs to, safe to show (credentials redacted). */
   readonly target: string;
-  /** Pull pages and returns deletions (the service); Postgres returns everything in one page, no deletions. */
+  /** Pull pages and returns deletions (the remote database); Postgres returns everything in one page, no deletions. */
   readonly capabilities: { deletionsFeed: boolean };
 
   pull(collection: string, req: PullRequest): Promise<PullPage>;
@@ -245,7 +236,7 @@ export interface SyncBackend {
   createdAt(id: string): Promise<number | undefined>;
   /** Highest `<caller>-<n>` task number remotely (0 if none). */
   maxTaskNumber(): Promise<number>;
-  /** Leases and counters; only the sync service has them. */
+  /** Leases and counters; only the remote database has them. */
   readonly coordination?: Coordination;
   similar(collection: string, embedding: number[], threshold?: number): Promise<SimilarMatch[]>;
   addRelatedIds(id: string, add: string[]): Promise<void>;
@@ -270,18 +261,9 @@ export interface SyncBackend {
   close(): Promise<void>;
 }
 
-/** Which backend the config selects: an MCP or service URL (both the Sync API) wins over a database URL. */
+/** Which backend the config selects: the direct PostgreSQL target. */
 export function syncBackendKind(config: YapaConfig = getConfig()): SyncBackendKind | undefined {
-  if (config.SYNC_MCP_URL || config.SYNC_SERVICE_URL) return 'service';
-  if (config.SYNC_DATABASE_URL) return 'postgres';
-  return undefined;
-}
-
-/** How the Sync API is reached: MCP wins over a service URL. */
-export function syncTransportKind(config: YapaConfig = getConfig()): 'mcp' | 'http' | undefined {
-  if (config.SYNC_MCP_URL) return 'mcp';
-  if (config.SYNC_SERVICE_URL) return 'http';
-  return undefined;
+  return config.SYNC_DATABASE_URL ? 'postgres' : undefined;
 }
 
 /** Sync is enabled and has somewhere to sync to. */
@@ -293,7 +275,7 @@ let override: SyncBackend | undefined;
 let active: { key: string; backend: SyncBackend } | undefined;
 
 function keyOf(config: YapaConfig): string {
-  return JSON.stringify([config.SYNC_MCP_URL, config.SYNC_MCP_TOKEN_CMD, config.SYNC_MCP_TOOL, config.SYNC_SERVICE_URL, config.SYNC_ID_TOKEN_CMD, config.SYNC_DATABASE_URL, config.SYNC_CA_CERT, config.SYNC_HTTP_TIMEOUT_MS]);
+  return JSON.stringify([config.SYNC_DATABASE_URL, config.SYNC_CA_CERT]);
 }
 
 /**
@@ -302,11 +284,7 @@ function keyOf(config: YapaConfig): string {
  * backend never touches the network.
  */
 export async function getSyncBackend(): Promise<SyncBackend | undefined> {
-  const b = await selectBackend();
-  // A host may re-install its config (hot reload) with the configured
-  // username; keep the server's username in force.
-  if (b?.kind === 'service' && serverUsername && getConfig().USERNAME !== serverUsername) applyServerUsername(serverUsername);
-  return b;
+  return selectBackend();
 }
 
 async function selectBackend(): Promise<SyncBackend | undefined> {
@@ -318,24 +296,15 @@ async function selectBackend(): Promise<SyncBackend | undefined> {
   if (active?.key === key) return active.backend;
   if (active) await active.backend.close().catch(() => undefined);
   serverUsername = undefined;
-  const backend: SyncBackend = kind === 'postgres'
-    ? new (await import('./postgres-backend.js')).PostgresBackend()
-    : syncTransportKind(config) === 'mcp'
-      ? await mcpBackend(config)
-      : new (await import('./http-backend.js')).HttpBackend();
+  const backend: SyncBackend = new (await import('./postgres-backend.js')).PostgresBackend();
   active = { key, backend };
   return backend;
-}
-
-async function mcpBackend(config: YapaConfig): Promise<SyncBackend> {
-  const [{ HttpBackend }, { McpTransport, mcpTokenProvider }] = await Promise.all([import('./http-backend.js'), import('./mcp-transport.js')]);
-  return new HttpBackend({ transport: new McpTransport(config.SYNC_MCP_URL, { tool: config.SYNC_MCP_TOOL }), tokens: mcpTokenProvider(config) });
 }
 
 /** Like getSyncBackend, but throws a clear error when sync has no target. */
 export async function requireSyncBackend(): Promise<SyncBackend> {
   const b = await getSyncBackend();
-  if (!b) throw new Error('sync has no target: set YAPA_SYNC_SERVICE_URL (plugin option sync_service_url) or YAPA_SYNC_MCP_URL (sync_mcp_url)');
+  if (!b) throw new Error('sync has no target: set YAPA_SYNC_DATABASE_URL (plugin option sync_database_url)');
   return b;
 }
 
@@ -394,13 +363,13 @@ export function isCycleFatal(e: unknown): boolean {
   const code = (e as { code?: unknown })?.code;
   return typeof code === 'string' && [
     'unreachable', 'unauthenticated', 'cloud_run_unauthenticated', 'cloud_run_forbidden', 'not_member', 'user_inactive',
-    'rate_limited', 'unavailable', 'token_command', 'gateway_forbidden', 'no_sync_tool', 'ambiguous_sync_tool',
+    'rate_limited', 'unavailable', 'token_command',
   ].includes(code);
 }
 
 // ---------------------------------------------------------------- identity
 //
-// With the sync service, the username is not a client setting: the service
+// With the remote database, the username is not a client setting: the remote database
 // derives it from the verified Google account (GET /v1/me) and rejects task
 // ids and ownership under any other name. Once known, it replaces
 // YAPA_USERNAME in the active config, so task ids, origin_user stamping,
@@ -431,7 +400,7 @@ export function isOwnAuthor(metadata: Record<string, any>): boolean {
 }
 
 /**
- * The effective username: the service's (fetched once per token, then
+ * The effective username: the remote database's (fetched once per token, then
  * cached) or YAPA_USERNAME for backends without server identity. Fails open:
  * an unreachable service leaves the current value.
  */
@@ -447,7 +416,7 @@ export async function resolveSyncUsername(): Promise<string> {
   return getConfig().USERNAME;
 }
 
-/** docs/sync-api.md section 5, "Remotes with stricter data rules". */
+/** Data rules a remote may declare; absent keys use the reference values. */
 export interface DataRules {
   /** Days a deleted row stays restorable; null: until it is purged; undefined: declared but not understood. */
   deletedRetentionDays: number | null | undefined;
@@ -504,5 +473,5 @@ export function describeDataRules(r: DataRules): string {
 /** Explanation for `sync status` when the configured username was replaced. */
 export function syncUsernameNote(source = (override ?? active?.backend)?.identitySource): string | undefined {
   if (!serverUsername || !configuredUsername || configuredUsername === serverUsername) return undefined;
-  return `Username: using '${serverUsername}' from ${source ?? 'your Google account'} (the username option '${configuredUsername}' is informational with the sync service)`;
+  return `Username: using '${serverUsername}' from ${source ?? 'your Google account'} (the username option '${configuredUsername}' is informational with the remote database)`;
 }

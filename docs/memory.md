@@ -207,9 +207,8 @@ harvested on its own: not by the hook, the job or a plain
 `harvest-summaries --apply`. Status lines count it ("N purged upstream, kept
 locally, not harvested"); harvest one on purpose with `--ids`, and it is
 removed once its harvest is done. Harvesting it can store, as a memory that
-syncs, whatever it was purged for. YAPA has no secret check of its own: the
-HTTP sync service refuses documents that hold a secret, but a direct
-Postgres remote doesn't, so read the dry run before applying. Turn harvesting off with the `summary_harvest_enabled` plugin
+syncs, whatever it was purged for. YAPA has no secret check of its own, and the direct PostgreSQL
+database does not refuse secrets, so read the dry run before applying. Turn harvesting off with the `summary_harvest_enabled` plugin
 option (`YAPA_SUMMARY_HARVEST_ENABLED=false`).
 
 **Nothing drops a summary before its harvest.** Until a summary is `done`

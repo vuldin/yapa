@@ -144,7 +144,7 @@ const COLLECTIONS_LEFT_ID = '__collections_left__';
 
 /**
  * Shared collections removed from this machine only (`collection_delete`
- * with scope `local`): teammates keep them on the sync service, and this
+ * with scope `local`): teammates keep them on the remote database, and this
  * machine stops following them. Kept in `global` beside the subscriptions,
  * so it never syncs. Like a redirect, a left name is never re-followed
  * implicitly (no backfill, recovery or push auto-subscribe, no pull); an

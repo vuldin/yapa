@@ -23,7 +23,7 @@ let remoteRows = new Set<string>();
 let pullFeed: any[] = [];
 
 const stub = (): SyncBackend => ({
-  kind: 'service', target: 'stub',
+  kind: 'postgres', target: 'stub',
   pull: async () => ({ documents: pullFeed, deletions: [], hasMore: false }) as any,
   upsertMany: async (docs: Array<{ id: string; metadata: Record<string, any> }>) => {
     upserts.push(...docs.map(d => ({ id: d.id, metadata: d.metadata })));
@@ -37,7 +37,7 @@ const stub = (): SyncBackend => ({
 }) as unknown as SyncBackend;
 
 function configure(env: Record<string, string> = {}) {
-  setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_DEVICE_ID: 'dev-A', YAPA_SYNC_ENABLED: 'true', YAPA_SYNC_SERVICE_URL: 'https://sync.example.test', YAPA_LOCAL_COORD_DIR: join(dir, 'coord'), ...env }));
+  setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_DEVICE_ID: 'dev-A', YAPA_SYNC_ENABLED: 'true', YAPA_SYNC_DATABASE_URL: 'postgres://u:p@127.0.0.1:9/db', YAPA_LOCAL_COORD_DIR: join(dir, 'coord'), ...env }));
 }
 
 beforeEach(async () => {

@@ -229,7 +229,7 @@ describe('status snapshot', () => {
     expect(snapshot.sync.at).toBe(now - 20 * 60_000);
   });
 
-  it('surfaces a signed-out state with the sign-in hint', async () => {
+  it('surfaces a signed-out state', async () => {
     const now = 1_000_000_000;
     writeFileSync(join(dir, 'sync-health.json'), JSON.stringify({
       status: 'signed_out', at: now, since: now - 3_600_000,
@@ -239,7 +239,8 @@ describe('status snapshot', () => {
       () => resolveConfig({ syncEnabled: true, syncDatabaseUrl: 'postgres://x' }),
       { now },
     );
-    expect(snapshot.sync).toMatchObject({ state: 'signed_out', signIn: 'run: gcloud auth login' });
+    expect(snapshot.sync).toMatchObject({ state: 'signed_out' });
+    expect(snapshot.sync).not.toHaveProperty('signIn');
   });
 
   it('does not advertise an update that is not newer than this release', async () => {

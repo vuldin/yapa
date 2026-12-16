@@ -190,7 +190,7 @@ export async function freshenFromRemote(collection: string, opts: { gate?: boole
     // worth a request. A first visit (backfill) is never skipped.
     if (opts.gate && followed && !shouldPull(collection)) return 0;
     const since = followed ? Math.max(0, (await getSyncPullTimestamp()) - HOOK_PULL_OVERLAP_SECONDS) : 0;
-    // The service's username (Google account) drives "by <user>" attribution.
+    // The remote database's username (Google account) drives "by <user>" attribution.
     const stats = await withTimeout(resolveSyncUsername().then(() => pullCollection(collection, since)), config.HOOK_PULL_TIMEOUT_MS);
     if (!stats) {
       process.stderr.write(`[yapa-hook] remote pull for ${collection} timed out\n`);
@@ -236,9 +236,9 @@ export function syncDownLine(health: SyncHealth | undefined = readSyncHealth()):
   const since = health.since ? ` since ${new Date(health.since).toISOString().slice(0, 16).replace('T', ' ')} UTC` : '';
   switch (health.status) {
     case 'signed_out':
-      return `_YAPA sync is signed out${since}: writes stay on this machine until the user ${health.sign_in ? `signs in again (${health.sign_in})` : 'runs `gcloud auth login`'} (sync resumes by itself, no restart)._`;
+      return `_YAPA sync is failing${since}: writes stay on this machine for now._`;
     case 'unreachable':
-      return `_YAPA sync service is unreachable${since}: writes stay on this machine and push when it is back._`;
+      return `_remote PostgreSQL database is unreachable${since}: writes stay on this machine and push when it is back._`;
     case 'error':
       return `_YAPA sync is failing${since}${health.message ? ` (${health.message.slice(0, 160)})` : ''}: writes stay on this machine for now._`;
     default:
@@ -468,14 +468,14 @@ export function presenceLines(leases: Lease[], now: number, mySessions: Array<st
  * could not be read (no holders shown rather than guessed).
  */
 async function presence(collection: string, input: BaseHookInput): Promise<{ lines: string[]; claims?: Map<string, Lease> }> {
-  // Shared collections ask the service; local-only ones (and all with sync off) this machine.
+  // Shared collections ask the remote database; local-only ones (and all with sync off) this machine.
   try {
     const r = await withTimeout((async () => (await requireCoordination()).leaseList(collection))(), LEASE_LIST_BUDGET_MS);
     if (!r) return { lines: [] };
     const live = r.leases.filter(l => !l.expired);
     return { lines: presenceLines(r.leases, r.now, leaseSessions(input), getConfig().USERNAME), claims: new Map(live.map(l => [l.key, l])) };
   } catch {
-    return { lines: [] }; // offline, older service, signed out: presence is optional
+    return { lines: [] }; // offline, older service, unavailable: presence is optional
   }
 }
 

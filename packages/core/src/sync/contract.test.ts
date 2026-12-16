@@ -1,12 +1,7 @@
 /**
- * Backend contract: the same sync scenarios against both SyncBackend
- * implementations, driving the real push/pull code with one local store per
- * device:
- *
- * - PostgresBackend over a fresh database with the core schema (schema.ts)
- * - HttpBackend over the in-process @yapa/service app (YAPA_AUTH_MODE
- *   insecure-test verifier) on a fresh database with infra/cloudsql/sql
- *   00-04 applied (RLS in force; see packages/service/test/pgsetup.ts)
+ * Backend contract: the sync scenarios against the direct PostgreSQL backend,
+ * driving the real push/pull code with one local store per device over a fresh
+ * database with the core schema (schema.ts).
  *
  * Skipped unless YAPA_CONTRACT_DB_URL names a superuser connection to a
  * throwaway pgvector server; both databases are created and dropped here:
@@ -19,7 +14,6 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { AddressInfo } from 'node:net';
 import { randomBytes } from 'node:crypto';
 import pg from 'pg';
 
@@ -27,7 +21,6 @@ import { setConfig, resetConfig, createConfig } from '../config.js';
 import { setStore, resetStore, createLocalStore, getStore, getDocumentsByIds, type VectorStore } from '../store/index.js';
 import { generateEmbedding } from '../embeddings.js';
 import { setSyncBackend, type SyncBackend } from './backend.js';
-import { HttpBackend, IdTokenProvider } from './http-backend.js';
 import { PostgresBackend } from './postgres-backend.js';
 import { closePool } from './postgres.js';
 import { pushToRemote } from './push.js';
@@ -41,7 +34,7 @@ const NOW = Math.floor(Date.now() / 1000);
 const COL = 'project-contract';
 
 interface Harness {
-  name: 'postgres' | 'service';
+  name: 'postgres';
   /** Make `user` on `device` the current identity (config, store, backend). */
   as(user: string, device: string): void;
   teardown(): Promise<void>;
@@ -78,45 +71,6 @@ async function postgresHarness(dir: string): Promise<Harness> {
   return h;
 }
 
-async function serviceHarness(dir: string): Promise<Harness> {
-  // Service sources, run in-process (test-only cross-package import).
-  const { createItDb } = await import('../../../service/test/pgsetup.js');
-  const { createApp } = await import('../../../service/src/app.js');
-  const { InsecureTestVerifier } = await import('../../../service/src/auth.js');
-  const { setLogSink } = await import('../../../service/src/log.js');
-  const { serve } = await import('@hono/node-server');
-
-  const restoreLog = setLogSink(() => undefined);
-  const db = await createItDb(ADMIN_URL!);
-  await db.adminPool.query(`INSERT INTO users (username, email, active) VALUES ('alice', 'alice@example.com', true), ('bob', 'bob@example.com', true)`);
-  const pool = new pg.Pool({ connectionString: db.runtimeUrl, max: 4, statement_timeout: 5000 });
-  const app = createApp({ pool, config: { similarityThreshold: 0.95, rateLimits: false, dailyWriteAlert: 20000 }, verifier: new InsecureTestVerifier() });
-  const server = serve({ fetch: app.fetch, port: 0, hostname: '127.0.0.1' });
-  await new Promise<void>(resolve => (server.listening ? resolve() : server.once('listening', () => resolve())));
-  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-
-  const stores = new Map<string, VectorStore>();
-  const backends = new Map<string, HttpBackend>();
-  return {
-    name: 'service',
-    as(user, device) {
-      setConfig(createConfig({ YAPA_USERNAME: user, YAPA_DEVICE_ID: device, YAPA_SYNC_ENABLED: 'true', YAPA_SYNC_SERVICE_URL: base, YAPA_SYNC_PUSH_DEBOUNCE_MS: '0', YAPA_SYNC_ID_TOKEN_CACHE: 'off' }));
-      if (!stores.has(device)) stores.set(device, createLocalStore(join(dir, `svc-${device}`)));
-      setStore(stores.get(device)!);
-      if (!backends.has(user)) {
-        backends.set(user, new HttpBackend({ baseUrl: base, tokens: new IdTokenProvider(async () => `test:${user}@example.com`) }));
-      }
-      setSyncBackend(backends.get(user)!);
-    },
-    async teardown() {
-      await new Promise(resolve => server.close(resolve));
-      await pool.end();
-      await db.drop();
-      restoreLog();
-    },
-  };
-}
-
 async function backendNow(): Promise<SyncBackend> {
   const { getSyncBackend } = await import('./backend.js');
   return (await getSyncBackend())!;
@@ -129,15 +83,14 @@ async function write(id: string, content: string, metadata: Record<string, any> 
 
 const has = async (id: string, collection = COL) => (await getDocumentsByIds(collection, [id]).catch(() => [])).length === 1;
 
-for (const kind of ['postgres', 'service'] as const) {
-  describe.skipIf(!ADMIN_URL)(`sync contract: ${kind} backend`, () => {
-    let dir: string;
-    let h: Harness;
+describe.skipIf(!ADMIN_URL)('sync contract: postgres backend', () => {
+  let dir: string;
+  let h: Harness;
 
-    beforeAll(async () => {
-      dir = mkdtempSync(join(tmpdir(), `yapa-contract-${kind}-`));
-      h = kind === 'postgres' ? await postgresHarness(dir) : await serviceHarness(dir);
-    }, 120_000);
+  beforeAll(async () => {
+    dir = mkdtempSync(join(tmpdir(), 'yapa-contract-postgres-'));
+    h = await postgresHarness(dir);
+  }, 120_000);
 
     afterAll(async () => {
       setSyncBackend(undefined);
@@ -250,18 +203,13 @@ for (const kind of ['postgres', 'service'] as const) {
       expect(await (await backendNow()).createdAt('ct-mem-3')).toBeUndefined();
     });
 
-    it('a doc the remote refuses stays local and unsynced (service: secret_detected)', async () => {
+    it('a doc with secret-looking content is accepted by a direct database (no server-side checks)', async () => {
       h.as('alice', 'a1');
       await write('ct-sec-1', 'aws key AKIAIOSFODNN7EXAMPLQ for the deploy');
       const stats = await pushToRemote();
+      expect(stats.rejected).toBe(0);
       const [doc] = await getDocumentsByIds(COL, ['ct-sec-1']);
-      if (h.name === 'service') {
-        expect(stats.rejected).toBe(1);
-        expect(doc.metadata).toMatchObject({ is_synced: false, sync_rejected: 'secret_detected' });
-        expect(await (await backendNow()).createdAt('ct-sec-1')).toBeUndefined();
-      } else {
-        expect(doc.metadata.is_synced).toBe(true); // no server-side checks on a direct database
-      }
+      expect(doc.metadata.is_synced).toBe(true);
     });
 
     it('coordinates leases, counters and task ids through the shared database', async () => {
@@ -345,4 +293,3 @@ for (const kind of ['postgres', 'service'] as const) {
       await updateTask(id, { status: 'pending' }, { session: 'sess-claim' });
     });
   });
-}

@@ -186,7 +186,7 @@ async function pushAll(): Promise<PushStats> {
         } catch (e) {
           if (!(e instanceof UnsupportedByRemoteError)) throw e;
           // An older service: delete instead (its copy may stay restorable there).
-          process.stderr.write(`[yapa-sync] The sync service can't purge yet: deleting ${purges.length} doc(s) instead\n`);
+          process.stderr.write(`[yapa-sync] The remote database can't purge yet: deleting ${purges.length} doc(s) instead\n`);
           stats.deleted += await backend.delete(purges, 'delete');
         }
       } else {

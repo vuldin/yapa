@@ -774,7 +774,7 @@ export function registerAdvancedTools(ctx: Context, getResolved: () => ResolvedC
   reg(defineTool({
     name: 'yapa_sync',
     description:
-      'Team sync control (YAPA sync service, or a self-hosted database). Actions: `status` (health, last sync, pending), '
+      'Team sync control (a direct PostgreSQL database). Actions: `status` (health, last sync, pending), '
       + '`now` (run a push+pull cycle immediately), `collections` (list remote collections with '
       + 'subscription status), `subscribe` / `unsubscribe` (manage pull subscriptions — pass '
       + '`collections`; unsubscribe keeps local data), `repush` (send everything of yours in shared '
@@ -826,7 +826,7 @@ export function registerAdvancedTools(ctx: Context, getResolved: () => ResolvedC
       } catch (e) {
         return { text: `Sync is misconfigured: ${e instanceof Error ? e.message : e}` };
       }
-      if (!backend) return { text: 'Remote sync is enabled but has no target (set YAPA_SYNC_SERVICE_URL or YAPA_SYNC_MCP_URL).' };
+      if (!backend) return { text: 'Remote sync is enabled but has no target (set syncDatabaseUrl or YAPA_SYNC_DATABASE_URL).' };
       const getRemoteCollections = () => backend.collections();
 
       switch (args.action) {

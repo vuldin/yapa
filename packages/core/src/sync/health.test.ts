@@ -6,7 +6,6 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createConfig, setConfig, resetConfig } from '../config.js';
 import { healthStatusFor, readSyncHealth, recordSyncHealth, recordUnpushed } from './health.js';
 import { isSignedOutError, lastSyncError, noteSyncError, noteSyncOk } from './backend.js';
-import { ServiceError } from './http-backend.js';
 
 let dir: string;
 let file: string;
@@ -68,9 +67,9 @@ describe('sync health record', () => {
 
 describe('noteSyncError / noteSyncOk', () => {
   it('record failures by code and clear the in-memory error on success', () => {
-    noteSyncError(new ServiceError('could not get a Google ID token. Run `gcloud auth login`.', 0, 'token_command'));
+    noteSyncError(Object.assign(new Error('token command failed'), { code: 'token_command' }));
     expect(readSyncHealth()).toMatchObject({ status: 'signed_out', code: 'token_command' });
-    expect(lastSyncError()?.message).toContain('gcloud auth login');
+    expect(lastSyncError()?.message).toContain('token command failed');
     noteSyncOk(2);
     expect(readSyncHealth()).toMatchObject({ status: 'ok', unpushed: 2 });
     expect(lastSyncError()).toBeUndefined();
@@ -82,8 +81,8 @@ describe('noteSyncError / noteSyncOk', () => {
   });
 
   it('isSignedOutError picks out sign-in failures only', () => {
-    expect(isSignedOutError(new ServiceError('x', 401, 'unauthenticated'))).toBe(true);
-    expect(isSignedOutError(new ServiceError('x', 503, 'unavailable'))).toBe(false);
+    expect(isSignedOutError(Object.assign(new Error('x'), { code: 'unauthenticated' }))).toBe(true);
+    expect(isSignedOutError(Object.assign(new Error('x'), { code: 'unavailable' }))).toBe(false);
   });
 });
 

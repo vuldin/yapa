@@ -6,7 +6,7 @@ Notes for changing YAPA itself. To install or use it, see [README.md](README.md)
 
 - `npm ci`, then `npm run build:all`: the workspaces (including the DSH bundle in
   `packages/dsh/dist`), then the Claude Code plugin bundle in `plugin/dist`.
-- `npm test` builds first, then runs every workspace's tests: core, mcp, dsh, service and mcp-remote. The mcp and DSH tests import the built `@yapa/core`. The first run downloads the embedding model.
+- `npm test` builds first, then runs every workspace's tests: core, mcp and dsh. The mcp and DSH tests import the built `@yapa/core`. The first run downloads the embedding model.
 - Under vitest, the scope file, lease and coordination state default to temp paths, and the sync health file (with the state derived from it), the status line and the update check are off. Tests set their own store and config; don't rely on the defaults for anything else.
 - Suites against real databases and services are opt-in: see [docs/sync.md](docs/sync.md#testing-sync).
 - Docs are part of a change. A user-visible behavior goes in the README or the page under `docs/` that covers it.
@@ -37,8 +37,8 @@ dist.tarball`, and only then open a listing or marketplace PR. Run
 public PR must reference only live artifacts; if a prerequisite is missing,
 keep the PR draft or closed and state what is missing.
 
-1. Bump `"version"` in the eight manifests: `package.json`, `packages/{core,dsh,mcp,service,mcp-remote}/package.json`, `plugin/package.json` and `plugin/.claude-plugin/plugin.json`.
-2. Bump the matching seven lines in `package-lock.json` by hand: the root's top-level `version`, its `packages[""]` entry, and the five workspace entries (core, dsh, mcp, mcp-remote, service). Leave every dependency's version alone.
+1. Bump `"version"` in the six manifests: `package.json`, `packages/{core,dsh,mcp}/package.json`, `plugin/package.json` and `plugin/.claude-plugin/plugin.json`.
+2. Bump the matching five lines in `package-lock.json` by hand: the root's top-level `version`, its `packages[""]` entry, and the three workspace entries (core, dsh, mcp). Leave every dependency's version alone.
 3. Run `npm run build:all` and `npm test`.
 4. Run `npm run release:assets -- X.Y.Z`. It builds both release tarballs, strips onnxruntime's optional GPU provider libraries (CPU-only, ~152 MB), checks the bundle's `bundledDependencies`, and fails if a provider survives or the bundle exceeds 250 MB. Do not assemble either tarball by hand.
 5. Add the dated CHANGELOG section, with an **Upgrading** note when users must do anything.

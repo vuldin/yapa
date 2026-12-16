@@ -127,13 +127,13 @@ already captured in git history or in an existing memory.
 
 ### Task Claims
 - Setting a task to \`in_progress\` claims it for this session (a lease on
-  its id: on the sync service in a shared collection, on this machine in a
+  its id: on the remote database in a shared collection, on this machine in a
   local-only one such as \`private-*\`); completing, blocking, resetting or
   deleting it releases the claim. Set \`in_progress\` when you start a task.
 - If the update is refused, nothing changed: tell the user who holds the
   task and since when, and offer other work. Use \`reclaim: true\` only for
   your own other session, after the user confirms.
-- If the claim is NOT shared (offline, signed out), tell the user others may
+- If the claim is NOT shared (offline, unavailable), tell the user others may
   start the same task.
 
 ### Shared Work (leases)

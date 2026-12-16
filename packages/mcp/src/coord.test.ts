@@ -9,9 +9,9 @@ let dir: string;
 
 beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), 'yapa-coord-cli-'));
-  // Sync on, but the service is never reached for a private collection.
+  // Sync on, but the remote database is never reached for a private collection.
   setConfig(createConfig({
-    YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'true', YAPA_SYNC_SERVICE_URL: 'http://127.0.0.1:9',
+    YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'true', YAPA_SYNC_DATABASE_URL: 'postgres://u:p@127.0.0.1:9/db',
     YAPA_LOCAL_COORD_DIR: join(dir, 'coord'), YAPA_LEASE_STATE_DIR: join(dir, 'leases'),
   }));
 });
@@ -36,7 +36,7 @@ describe('yapa coord on a private collection', () => {
     expect((await counterNext('private-acme', 'FIND-2026')).json.value).toBe(201);
   });
 
-  it('a shared collection still goes to the service (unreachable here: exit 4, nothing shared)', async () => {
+  it('a shared collection still goes to the remote database (unreachable here: exit 4, nothing shared)', async () => {
     const r = await leaseAcquire({ collection: 'project-acme', key: 'k', session: 's1' });
     expect(r.exit).toBe(EXIT.unavailable);
     expect(r.text).toMatch(/^not shared: /);

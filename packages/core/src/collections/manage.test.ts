@@ -250,7 +250,7 @@ describe('removeCollection', () => {
 
     const r = await removeCollection('project-keep');
     expect(r).toMatchObject({ scope: 'local', removed: 2, pushed: 0, deletedRemotely: 0, shared: true });
-    expect(removeReport(r)).toMatch(/^Removed "project-keep" \(2 documents\) from this machine only\. Teammates and the sync service keep it/);
+    expect(removeReport(r)).toMatch(/^Removed "project-keep" \(2 documents\) from this machine only\. Teammates and the remote database keep it/);
     expect(await names()).not.toContain('project-keep');
     expect(await getPendingDeletes()).not.toEqual(expect.arrayContaining(['project-keep:k-1']));
     expect((await getLocalTombstones()).has('k-2')).toBe(false);
@@ -284,7 +284,7 @@ describe('removeCollection', () => {
     expect(vi.mocked(upsertRemoteDocument).mock.calls.some(c => (c[0] as any).id === 'mate-dec')).toBe(true);
   });
 
-  it('documents the sync service refused (unchanged since) are named as existing only here, not as a failed push', async () => {
+  it('documents the remote database refused (unchanged since) are named as existing only here, not as a failed push', async () => {
     const { syncFingerprint } = await import('../sync/push.js');
     await getStore().createCollection('project-rej');
     const doc = { id: 'rej-1', content: 'token=abc', metadata: { type: 'memory', origin_user: 'tester', is_synced: false, sync_rejected: 'secret_detected' } as Record<string, any> };
@@ -292,7 +292,7 @@ describe('removeCollection', () => {
     await getStore().addDocument('project-rej', doc.id, doc.content, doc.metadata);
     vi.mocked(upsertRemoteDocument).mockClear();
     const err = await removeCollection('project-rej').catch(e => e);
-    expect(err.message).toMatch(/1 document in "project-rej" \(rej-1\) was refused by the sync service and exists only on this machine/);
+    expect(err.message).toMatch(/1 document in "project-rej" \(rej-1\) was refused by the remote database and exists only on this machine/);
     expect(vi.mocked(upsertRemoteDocument)).not.toHaveBeenCalled();
     await removeCollection('project-rej', { confirm: 'project-rej' });
     expect(await names()).not.toContain('project-rej');
@@ -322,12 +322,12 @@ describe('removeCollection', () => {
     await getStore().addDocument('project-team', 't-2', 'two', { type: 'memory', origin_user: 'teammate' });
     const err = await removeCollection('project-team', { scope: 'everyone' }).catch(e => e);
     expect(err).toBeInstanceOf(CollectionDeleteRefusedError);
-    expect(err.message).toMatch(/for everyone removes your documents in it from the sync service and from every teammate's machine \(2 documents here\)/);
+    expect(err.message).toMatch(/for everyone removes your documents in it from the remote database and from every teammate's machine \(2 documents here\)/);
     expect(err.message).toMatch(/collection_merge/);
     await expect(removeCollection('project-team', { scope: 'everyone', confirm: 'project-tea' })).rejects.toThrow(/Refused/);
     const r = await removeCollection('project-team', { scope: 'everyone', confirm: 'project-team' });
     expect(r.deletedRemotely).toBe(1);
-    expect(removeReport(r)).toMatch(/for everyone, your 1 document in it on the sync service/);
+    expect(removeReport(r)).toMatch(/for everyone, your 1 document in it on the remote database/);
     expect(await getPendingDeletes()).toContain('project-team:t-1');
     expect((await getLocalTombstones()).has('t-2')).toBe(true);
     expect(await getLeftCollections()).not.toContain('project-team');

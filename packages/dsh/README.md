@@ -49,7 +49,7 @@ need no database: memories and tasks live in `~/.local/share/yapa/store`.
   each reviewed. `taskReconcileSchedule` (default on) ensures a weekly
   unattended audit session per project workspace when the schedule service is
   available.
-- Optional team sync through any remote implementing YAPA Sync API v1.
+- Optional team sync through a shared PostgreSQL database.
 - The `yapa-standup`, `yapa-work`, and `yapa-reconcile` skills.
 - A **YAPA** section in the DSH Session panel: version, sync/remote/capture
   health, the session's collection, this session's claimed tasks, and open
