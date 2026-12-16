@@ -78,6 +78,27 @@ describe('intake gate', () => {
     expect((await getTask(id))?.metadata.status).toBe('proposed');
   });
 
+  it('lets the task supervisor claim or close a proposed task from recorded session work', async () => {
+    const claimed = await createTask('supervisor claims a proposed task', { status: 'proposed' }, C);
+    await updateTask(claimed, { status: 'in_progress' }, { actor: 'supervisor', session: 'sess-sup' });
+    expect((await getTask(claimed))?.metadata.status).toBe('in_progress');
+
+    const finished = await createTask('supervisor completes a proposed task', { status: 'proposed' }, C);
+    await closeTask(finished, { resolution: 'done', reason: 'session work finished' }, { actor: 'supervisor', session: 'sess-sup' });
+    expect((await getTask(finished))?.metadata).toMatchObject({
+      status: 'complete', resolution: 'done', close_reason: 'session work finished',
+    });
+    expect(readImpactEvents().some(e =>
+      e.kind === 'task.accepted' && e.collection === C && e.source === 'supervisor')).toBe(true);
+  });
+
+  it('still gates proposed tasks for non-supervisor actors', async () => {
+    const id = await createTask('ordinary proposal stays gated', { status: 'proposed' }, C);
+    await expect(updateTask(id, { status: 'in_progress' }, { actor: 'user' })).rejects.toThrow(TaskIntakeError);
+    await expect(completeTask(id, undefined, { actor: 'script' })).rejects.toThrow(TaskIntakeError);
+    expect((await getTask(id))?.metadata.status).toBe('proposed');
+  });
+
   it('requires the definition of ready when a create explicitly asks for ready', async () => {
     await expect(createTask('ready without a specification', { status: 'pending' }, C)).rejects.toThrow(TaskDefinitionOfReadyError);
     const id = await createTask('ready with a specification', {

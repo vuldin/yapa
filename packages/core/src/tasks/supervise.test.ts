@@ -72,19 +72,20 @@ describe('applyWorkItems', () => {
     expect(parent?.metadata.depends_on).not.toContain(r.created[1]);
    });
 
-  it('creates planned and in-progress work in intake, unclaimed', async () => {
-    const r = await applyWorkItems(C, S, [
+  it('claims in-progress work in the current session and leaves planned work in intake', async () => {
+    const C3 = 'private-supervise-active';
+    const r = await applyWorkItems(C3, S, [
       work('Bootstrap the runtime', { state: 'in_progress', evidence: 'install running' }),
       work('Write the Caddy config', { state: 'planned' }),
     ]);
     expect(r.created).toHaveLength(2);
-    expect(r.claimed).toEqual([]);
+    expect(r.claimed).toEqual([r.created[0]]);
     const active = await getTask(r.created[0]);
-    expect(active?.metadata.status).toBe('proposed');
-    expect((await claimsFor(C))?.get(r.created[0])).toBeUndefined();
+    expect(active?.metadata.status).toBe('in_progress');
+    expect((await claimsFor(C3))?.get(r.created[0])?.holder.session).toBe(S);
     const planned = await getTask(r.created[1]);
     expect(planned?.metadata.status).toBe('proposed');
-    expect((await claimsFor(C))?.get(r.created[1])).toBeUndefined();
+    expect((await claimsFor(C3))?.get(r.created[1])).toBeUndefined();
   });
 
   it('closes an owned existing task once, and claims an owned pending task for in-progress work', async () => {
@@ -112,13 +113,59 @@ describe('applyWorkItems', () => {
     expect(t?.metadata.resolution ?? undefined).toBeUndefined();
   });
 
-  it('keeps doubtful completion in intake with a verification note', async () => {
+  it('keeps doubtful completion open and claimed with a verification note', async () => {
     const r = await applyWorkItems(C, S, [work('Remove the test episode', { state: 'done', certain: false, evidence: 'may still be cached' })]);
     expect(r.created).toHaveLength(1);
     expect(r.closed).toEqual([]);
+    expect(r.claimed).toEqual(r.created);
     const t = await getTask(r.created[0]);
-    expect(t?.metadata.status).toBe('proposed');
+    expect(t?.metadata.status).toBe('in_progress');
     expect(String(t?.metadata.notes)).toContain('Completion was not certain');
+    expect((await claimsFor(C))?.get(r.created[0])?.holder.session).toBe(S);
+  });
+
+  it('claims or closes an owned proposed task from session work evidence', async () => {
+    const C3 = 'private-supervise-proposed';
+    const active = await createTask('Proposed active work', { status: 'proposed', created_by_session: S }, C3);
+    const finished = await createTask('Proposed finished work', { status: 'proposed', created_by_session: S }, C3);
+    const r = await applyWorkItems(C3, S, [
+      work('Proposed active work', { state: 'in_progress', task_id: active, evidence: 'started' }),
+      work('Proposed finished work', { state: 'done', certain: true, task_id: finished, evidence: 'verified' }),
+    ]);
+    expect(r.created).toEqual([]);
+    expect(r.claimed).toEqual([active]);
+    expect(r.closed).toEqual([finished]);
+    expect((await getTask(active))?.metadata.status).toBe('in_progress');
+    expect((await claimsFor(C3))?.get(active)?.holder.session).toBe(S);
+    expect((await getTask(finished))?.metadata).toMatchObject({
+      status: 'complete', resolution: 'done', close_reason: 'verified',
+    });
+  });
+
+  it('claims an existing owned task when completion is doubtful', async () => {
+    const C3 = 'private-supervise-doubtful';
+    const pending = await createTask('Pending doubtful work', { created_by_session: S }, C3);
+    const proposed = await createTask('Proposed doubtful work', { status: 'proposed', created_by_session: S }, C3);
+    const r = await applyWorkItems(C3, S, [
+      work('Pending doubtful work', { state: 'done', certain: false, task_id: pending, evidence: 'maybe done' }),
+      work('Proposed doubtful work', { state: 'done', certain: false, task_id: proposed, evidence: 'maybe done' }),
+    ]);
+    expect(r.claimed).toEqual([pending, proposed]);
+    expect((await getTask(pending))?.metadata.status).toBe('in_progress');
+    expect((await getTask(proposed))?.metadata.status).toBe('in_progress');
+    expect((await claimsFor(C3))?.get(pending)?.holder.session).toBe(S);
+    expect((await claimsFor(C3))?.get(proposed)?.holder.session).toBe(S);
+  });
+
+  it('leaves an unowned proposed task alone even when work matches it', async () => {
+    const C3 = 'private-supervise-foreign-proposed';
+    const foreign = await createTask('Foreign proposed work', { status: 'proposed' }, C3);
+    const r = await applyWorkItems(C3, S, [
+      work('Foreign proposed work', { state: 'done', certain: true, task_id: foreign, evidence: 'done' }),
+    ]);
+    expect(r.closed).toEqual([]);
+    expect(r.claimed).toEqual([]);
+    expect((await getTask(foreign))?.metadata.status).toBe('proposed');
   });
 
   it('skips work referring to a task it does not own or that is missing', async () => {

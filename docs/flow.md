@@ -34,9 +34,11 @@ the same core report and does not impose a cross-project cap.
   and count. Tasks created before these timestamps were recorded fall back to
   `updated_at` (then `created_at`).
 - **Blocked:** open tasks with status `blocked`, total and per collection.
-- **Intake:** proposed tasks accepted into ready and proposed tasks refused
-  (closed as cancelled) in the window. `acceptance_rate = accepted / (accepted
-  + refused)`; `n/a` when there were no intake outcomes.
+- **Intake:** proposed tasks accepted into ready (or accepted directly by the
+  session supervisor when recording work already underway or done) and
+  proposed tasks refused (closed as cancelled) in the window.
+  `acceptance_rate = accepted / (accepted + refused)`; `n/a` when there were
+  no intake outcomes.
 - **Throughput:** tasks closed with resolution `done` in the window, by the
   UTC week (Monday) of the close. Cancelled, duplicate and superseded closures
   are not throughput; experiment/spike closures and program/flow parent

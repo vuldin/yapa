@@ -27,6 +27,7 @@ import {
 import { resolveConflict } from './resolver.js';
 import { candidateStoreOptions, decideCandidate } from './candidates.js';
 import { createTask } from '../tasks/create.js';
+import { getTask } from '../tasks/update.js';
 import { duplicateTaskInNeighbors, findReferencedTask, normalizeTaskTitle } from '../tasks/duplicates.js';
 import { applyWorkItems, type WorkApplyResult } from '../tasks/supervise.js';
 import { attachImplementationChild } from '../flows/workstream.js';
@@ -319,8 +320,23 @@ async function runCapture(
     : undefined;
   if (workResult) written.push(...workResult.written);
 
-  const taskResult = taskCandidates.length
-    ? await createCapturedTasks(collection, taskCandidates, {
+  // Turn work already recorded by the supervisor must not also become a
+  // second proposed task for the same title.
+  const recordedIds = workResult
+    ? [...new Set([...workResult.created, ...workResult.closed, ...workResult.claimed])]
+    : [];
+  let remainingTaskCandidates = taskCandidates;
+  if (taskCandidates.length && recordedIds.length) {
+    const recordedTitles = new Set<string>();
+    for (const id of recordedIds) {
+      const task = await getTask(id).catch(() => null);
+      if (task) recordedTitles.add(normalizeTaskTitle(task.title));
+    }
+    remainingTaskCandidates = taskCandidates.filter(task => !recordedTitles.has(normalizeTaskTitle(task.title)));
+  }
+
+  const taskResult = remainingTaskCandidates.length
+    ? await createCapturedTasks(collection, remainingTaskCandidates, {
       sessionId,
       turn,
       maxTasks: options.maxTasks ?? 5,

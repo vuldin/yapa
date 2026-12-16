@@ -155,9 +155,13 @@ export async function updateTask(
   }
 
   // Intake gate: proposed work neither starts nor completes as done until it
-  // is accepted into ready with its definition of ready.
+  // is accepted into ready with its definition of ready. The task supervisor
+  // is the exception: it records session work that is already underway or
+  // confirmed done, so it may claim or close a proposed task with evidence.
   if (task.metadata.status === 'proposed') {
-    if (updates.status === 'in_progress' || updates.status === 'verifying') throw new TaskIntakeError();
+    if (updates.status === 'verifying' || (updates.status === 'in_progress' && ctx.actor !== 'supervisor')) {
+      throw new TaskIntakeError();
+    }
     if (updates.status === 'pending') {
       const missing = missingDefinitionOfReady({ ...task.metadata, ...updates });
       if (missing.length) throw new TaskDefinitionOfReadyError(missing);
@@ -246,12 +250,16 @@ export async function updateTask(
     const transitionFrom = cur.metadata.status as string | undefined;
     const transitionTo = updatedMetadata.status as string | undefined;
     if (transitionFrom === 'proposed') {
-      if (transitionTo === 'in_progress' || transitionTo === 'verifying') throw new TaskIntakeError();
+      if (transitionTo === 'verifying' || (transitionTo === 'in_progress' && ctx.actor !== 'supervisor')) {
+        throw new TaskIntakeError();
+      }
       if (transitionTo === 'pending') {
         const missing = missingDefinitionOfReady(updatedMetadata);
         if (missing.length) throw new TaskDefinitionOfReadyError(missing);
       } else if (transitionTo === 'complete' && String(updatedMetadata.resolution ?? 'done') === 'done') {
-        throw new TaskIntakeError('A proposed task cannot be completed as done. Accept it into ready with value, acceptance and size_hint first, or refuse it by closing it as cancelled with a reason.');
+        if (ctx.actor !== 'supervisor') {
+          throw new TaskIntakeError('A proposed task cannot be completed as done. Accept it into ready with value, acceptance and size_hint first, or refuse it by closing it as cancelled with a reason.');
+        }
       }
     }
     const firstStart = transitionTo === 'in_progress' && transitionFrom !== 'in_progress' && updatedMetadata.started_at == null;
@@ -367,7 +375,10 @@ export async function updateTask(
   const afterStatus = prev.metadata?.status;
   const eventSource = String(ctx.actor ?? 'unknown');
   const programEvent = isProgramTask(prev.metadata) ? { program: true } : {};
-  if (beforeStatus === 'proposed' && afterStatus === 'pending') {
+  const supervisorAccepted = beforeStatus === 'proposed' && ctx.actor === 'supervisor'
+    && (afterStatus === 'in_progress'
+      || (afterStatus === 'complete' && String(prev.metadata?.resolution ?? 'done') === 'done'));
+  if (beforeStatus === 'proposed' && (afterStatus === 'pending' || supervisorAccepted)) {
     const acceptedAt = Number(prev.metadata?.updated_at);
     const createdAt = Number(prev.metadata?.created_at);
     recordImpact({

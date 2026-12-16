@@ -15,7 +15,7 @@
 
 import { callCurationLLM } from './provider.js';
 
-export const EXTRACTOR_PROMPT_VERSION = 'v8';
+export const EXTRACTOR_PROMPT_VERSION = 'v9';
 
 export const EXTRACTOR_SYSTEM_PROMPT = `You are a memory extractor for a long-term memory system. Given ONE conversation turn — the user's message and the assistant's response — decide whether anything said is worth storing in long-term memory, and extract it.
 
@@ -75,7 +75,7 @@ Also return 0 to 6 significant work items from this turn: deliverables the assis
 - priority: "critical" | "high" | "medium" | "low" (optional).
 - tags: 1-4 short lowercase tags.
 - flow_required: when the context names an ACTIVE WORKSTREAM FLOW, true only if this work item is required to satisfy that flow parent's outcome/acceptance; false or omit for optional work. Never invent an active flow when none is shown.
-When the turn clearly finishes an existing OPEN SESSION TASK (including a task the supervisor matched to the session), return a work item with that task_id, state "done", certain true, and the evidence.
+When the turn clearly finishes an existing OPEN SESSION TASK (including a proposed task this session created or the supervisor matched), return a work item with that task_id, state "done", certain true, and the evidence. When the turn clearly shows work already started on an existing proposed task, return state "in_progress"; the supervisor claims it rather than leaving it proposed. Do not also return a TASKS item for the same work.
 The SESSION TASKS list may also include recently CLOSED tasks; they are already recorded history. Do not create a new work item or task for work any SESSION TASK already describes, including a CLOSED one; if this turn revisited that work, omit it from WORK (or reference the closed task_id, which will be skipped as history). Only create a work item for work no listed task already covers. Exclude micro-steps, exploration, narration, plans that were only discussed, and anything not actually part of this session's work. WORK and TASKS are disjoint: use TASKS for future work that was not done here.
 Tasks marked (CREATED THIS TURN) were created during this turn; creating them or linking their dependencies is not completion.
 

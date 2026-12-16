@@ -156,9 +156,26 @@ describe('capture creates tasks from a multi-task turn', () => {
     expect(String(docs[0].metadata.tags)).toContain('ledger');
   });
 
-  it('lets the extractor close a matched existing task presented in the work context', async () => {
+  it('does not create a second proposed task for work the supervisor already recorded', async () => {
+    const W = 'private-capture-work-overlap';
+    const d = deps([]);
+    d.extractTurn = vi.fn(async () => ({
+      memories: [],
+      tasks: [{ title: 'Ship the unified feed', requested: true, tags: [] }],
+      work: [{ title: 'Ship the unified feed', state: 'done', certain: true, tags: [], evidence: 'deployed' }],
+    })) as any;
+    const r = await captureTurn({ ...input, collection: W }, { ...options, trackWork: true }, d as CaptureDeps);
+    expect(r.work?.created).toHaveLength(1);
+    expect(r.work?.closed).toEqual(r.work?.created);
+    expect(r.tasks).toBeUndefined();
+    const docs = await getDocumentsByFilter(W, { type: 'task' }, 50);
+    expect(docs).toHaveLength(1);
+    expect(docs[0].metadata).toMatchObject({ status: 'complete', resolution: 'done' });
+  });
+
+  it('lets the extractor close a matched proposed session task presented in the work context', async () => {
     const W = 'private-capture-matched';
-    const matched = await createTask('Restart DSH and verify the task supervisor live', {}, W);
+    const matched = await createTask('Restart DSH and verify the task supervisor live', { status: 'proposed' }, W);
     const d = deps([]);
     d.extractTurn = vi.fn(async () => ({
       memories: [], tasks: [],
@@ -167,7 +184,7 @@ describe('capture creates tasks from a multi-task turn', () => {
     const r = await captureTurn(
       {
         ...input, collection: W,
-        workContext: { tasks: [{ id: matched, title: 'Restart DSH and verify the task supervisor live', status: 'pending' }] },
+        workContext: { tasks: [{ id: matched, title: 'Restart DSH and verify the task supervisor live', status: 'proposed' }] },
       },
       { ...options, trackWork: true },
       d as CaptureDeps,
