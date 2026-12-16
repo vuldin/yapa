@@ -389,25 +389,17 @@ They are created and kept current in the normal course of work:
 The capture after each turn also looks for concrete follow-up work in what the
 person and the assistant said. One turn starts at the human prompt and ends
 when the assistant stops — it includes every tool call and file read in
-between, so one response can surface several findings. For each distinct action:
+between, so one response can surface several follow-ups. Each follow-up becomes
+its own proposed task:
 
 - An explicit request or commitment (the person asked for it, or committed to
-  it) becomes an individual proposed task tagged `auto` and `capture`: after
-  acceptance, the normal ready queue may work it.
-- An observed defect or idea the assistant merely surfaced becomes
-  proposed with `needs-human` and `capture`, so it appears in `waiting` but
+  it) becomes a proposed task tagged `auto` and `capture`: after acceptance,
+  the normal ready queue may work it.
+- An observed defect or idea the assistant merely surfaced becomes a proposed
+  task with `needs-human` and `capture`, so it appears in `waiting` but
   `task_next` does not start it before triage and acceptance.
-- When a turn has more than one of those unrequested findings, they are
-  combined into ONE proposed review task tagged `review-batch` (alongside
-  `capture` and `needs-human`): its title is the first finding, its notes list
-  every finding with the original context, its priority is the highest of the
-  findings, and it lands at the position of the first finding. This stops a
-  review from refilling intake with one task per finding. A finding marked
-  `flow_required` stays an individual task so an active workstream flow keeps
-  each required child.
-- The title is imperative and specific for an individual task, the notes carry
-  the source session and turn, and the source memory is named when one was
-  stored.
+- The title is imperative and specific, the notes carry the source session and
+  turn, and the source memory is named when one was stored.
 - A candidate that already tracks an existing open task — for example its
   notes say “Tracked as vuldin-318” — or whose title is a near-copy of the
   referenced task is skipped instead of creating a duplicate. A distinct
@@ -415,14 +407,9 @@ between, so one response can surface several findings. For each distinct action:
 
 The shared creation dedupe (see [Task creation dedupe](#task-creation-dedupe))
 catches the same issue mentioned twice, so it becomes one task. Capture creates at most
-`YAPA_CAPTURE_MAX_TASKS` (5) tasks per turn as a circuit breaker; a batched
-review task counts as one. Any overflow is stored as a `capture-backlog` note
-instead of being silently dropped. Turn the behavior off with
-`YAPA_CAPTURE_TASKS_ENABLED=false` (DSH: `tasksEnabled: false`).
-
-The task-accuracy audit's proposed-intake count is the measure of this
-behavior: the weekly flow review reports whether batching is reducing the
-proposed-task inflow.
+`YAPA_CAPTURE_MAX_TASKS` (5) tasks per turn as a circuit breaker; any overflow
+is stored as a `capture-backlog` note instead of being silently dropped. Turn
+the behavior off with `YAPA_CAPTURE_TASKS_ENABLED=false` (DSH: `tasksEnabled: false`).
 
 `waiting` (and `yapa waiting`) lists everything waiting on people; session start lists what waits on you. An `owner` is matched to a YAPA user case-insensitively (an email address by the part before the `@`); an owner who is no YAPA user (a customer, another team) is someone to ask, so the item waits on whoever recorded it (`for josh, ask Dana`). Triage tags on tasks: `auto` (an unattended session may do all of it), `needs-human` (a step only a person takes), `needs:<user>`; `task_next` never offers `needs-human` tasks, and `auto_only` offers only `auto` ones. When nothing is ready it offers cleanup items (`cleanup:triage`, `cleanup:findings`, `cleanup:compaction`, `cleanup:reconcile`), each claimable like a task; `cleanup:findings` also shows beside ready tasks once a collection holds `FINDINGS_CLEANUP_THRESHOLD` (default 20) of your open findings older than two days with no disposition. `yapa memory sweep-findings --collection C --save FILE` lists the ones that are only progress notes or superseded by a newer finding, decision or limitation, and `--apply --from FILE` resolves exactly that list as no-action once you've checked it. The `/yapa:work` skill runs the loop: take the next task, do it, record what it produced, complete it, repeat; its `cleanup:reconcile` step uses the `yapa-reconcile` skill.
 
