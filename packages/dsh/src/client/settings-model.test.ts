@@ -84,6 +84,10 @@ describe('YAPA settings model', () => {
     expect(settingSecretConfigured(field('syncDatabaseUrl'), state)).toBe(true);
     expect(settingSecretConfigured(field('syncEnabled'), state)).toBe(false);
     expect(settingSecretConfigured(field('syncDatabaseUrl'), { user: { syncDatabaseUrl: null } })).toBe(true);
+    expect(settingSecretConfigured(field('syncDatabaseUrl'), {
+      value: { syncDatabaseUrl: 'postgres://env-secret' },
+      configured: { syncDatabaseUrl: false },
+    })).toBe(false);
   });
 
   it('falls back to the effective boolean when the row has no value', () => {

@@ -108,6 +108,36 @@ describe('YAPA settings route', () => {
     }
   });
 
+  it('does not report an env-only secret as configured', async () => {
+    const prev = process.env.YAPA_SYNC_DATABASE_URL;
+    process.env.YAPA_SYNC_DATABASE_URL = 'postgres://env-secret@host/db';
+    try {
+      const result = publicEffective({}, {});
+      expect(result.sources.syncDatabaseUrl).toBe('env');
+      expect(result.configured.syncDatabaseUrl).toBe(false);
+      expect(JSON.stringify(result)).not.toContain('postgres://env-secret');
+
+      const { route } = harness({});
+      const response = await route.fetch(new Request(`http://localhost${SETTINGS_PATH}`));
+      const body = await response.json() as any;
+      expect(body.configured.syncDatabaseUrl).toBe(false);
+      expect(JSON.stringify(body)).not.toContain('postgres://env-secret');
+    } finally {
+      if (prev === undefined) delete process.env.YAPA_SYNC_DATABASE_URL;
+      else process.env.YAPA_SYNC_DATABASE_URL = prev;
+    }
+  });
+
+  it('marks a row or override secret configured without exposing it', () => {
+    const row = publicEffective({ syncDatabaseUrl: 'postgres://row-secret@host/db' }, {});
+    expect(row.configured.syncDatabaseUrl).toBe(true);
+    expect(JSON.stringify(row)).not.toContain('postgres://row-secret');
+
+    const override = publicEffective({}, { syncDatabaseUrl: 'postgres://override-secret@host/db' });
+    expect(override.configured.syncDatabaseUrl).toBe(true);
+    expect(JSON.stringify(override)).not.toContain('postgres://override-secret');
+  });
+
   it('reports an explicit empty override as the effective source', () => {
     const prev = process.env.YAPA_STATUS_LABEL;
     process.env.YAPA_STATUS_LABEL = 'Team';

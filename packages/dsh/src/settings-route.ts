@@ -64,7 +64,9 @@ function sourceOf(key: string, row: Record<string, unknown>, user: Record<string
 
 /**
  * Resolved effective values and their highest-precedence layer, plus a
- * configured marker for secret fields. Secret values never leave the Host.
+ * configured marker for secret fields. The marker is true only when the row
+ * or the user override explicitly carries the secret; an environment-only
+ * secret is not reported. Secret values never leave the Host.
  */
 export function publicEffective(config: unknown, user: unknown): {
   effective: Record<string, string | number | boolean>;
@@ -92,9 +94,7 @@ export function publicEffective(config: unknown, user: unknown): {
   for (const field of SETTING_FIELDS) {
     sources[field.key] = sourceOf(field.key, row, override);
     if (field.kind === 'secret') {
-      configured[field.key] = field.key === 'syncDatabaseUrl'
-        ? Boolean(resolved.core.SYNC_DATABASE_URL)
-        : false;
+      configured[field.key] = sources[field.key] === 'row' || sources[field.key] === 'override';
     } else if (values[field.key] !== undefined) {
       effective[field.key] = values[field.key];
     }

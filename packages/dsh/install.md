@@ -115,7 +115,9 @@ The plugin reads, lowest to highest precedence:
    section directly on **Plugins → YAPA** edits it. An ordinary field change
    restarts the plugin, which re-runs `apply` with the new values. The section
    shows every supported option with an explanation of its values; secret
-   fields are write-only.
+   fields are write-only. A secret supplied only through the environment is
+   not shown as configured: the configured marker reflects the row config or
+   a user override.
 
 On DSH 0.3, a `yapa:` section left in `~/.dsh/settings.yaml` by an earlier
 install is imported once into the row by the settings migration; after that the
