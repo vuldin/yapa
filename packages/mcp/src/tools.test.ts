@@ -9,7 +9,7 @@ vi.mock('@yapa/core', async importOriginal => ({ ...(await importOriginal<any>()
 
 import {
   createConfig, createLocalStore, createNewCollection, createTask, ensureWorkstreamFlow, getTask, listCollections,
-  readImpactEvents, readLastWrite, resetConfig, resetStore, setConfig, setStore, claimsFor,
+  readImpactEvents, readLastWrite, resetConfig, resetStore, setConfig, setStore, claimsFor, updateTask,
 } from '@yapa/core';
 import { withSyncOnWrite, SYNC_ON_WRITE_TOOLS, registerTools } from './tools.js';
 
@@ -239,6 +239,21 @@ describe('registered tools over the local store', () => {
     const bad = await call('task_add_dependency', { task_id: flow.parentId, depends_on_id: flow.final.documentation });
     expect(bad.isError).toBe(true);
     expect(bad.content[0].text).toMatch(/required documentation/);
+  });
+
+  it('treats a tag-only legacy program parent as a workstream in task tools', async () => {
+    const C = 'private-mcp-legacy-program';
+    const flow = await ensureWorkstreamFlow({
+      collection: C, title: 'Legacy MCP attachment', key: 'legacy-mcp-attach',
+      brief: { outcome: 'v', acceptance: 'a', non_goals: 'none', constraints: 'follow project rules', access: 'local repo', human_actions: 'none' },
+    });
+    await updateTask(flow.parentId, { program: false, flow_kind: undefined });
+    const impl = await createTask('Legacy MCP implementation', { status: 'pending', value: 'v', acceptance: 'a', size_hint: 'small' }, C);
+
+    expect((await call('task_list', { id: flow.parentId })).content[0].text).toContain('Program: yes');
+    const ok = await call('task_add_dependency', { task_id: flow.parentId, depends_on_id: impl });
+    expect(ok.content[0].text).toBe(`${flow.parentId} now depends on ${impl}`);
+    expect((await getTask(flow.parentId))?.metadata.flow_phase).toBe('execute');
   });
 
   it('memory_store records a typed memory; memory_update records the choice; waiting lists it until then', async () => {

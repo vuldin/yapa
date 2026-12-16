@@ -327,7 +327,7 @@ export async function updateTask(
         if (dep && !isTaskClosed(dep.metadata)) openDeps.push(depId);
       }
       if (openDeps.length) {
-        const message = `${updatedMetadata.program === true ? 'Program parent' : 'Task'} ${t.id} has open dependencies: ${openDeps.join(', ')}.`;
+        const message = `${isProgramTask(updatedMetadata) ? 'Program parent' : 'Task'} ${t.id} has open dependencies: ${openDeps.join(', ')}.`;
         if (isProgramTask(updatedMetadata) || getConfig().TASK_DEPENDENCY_STRICT) {
           throw new TaskDependencyError(`${message} Complete the required dependency task(s) first.`);
         }

@@ -23,6 +23,7 @@ import { taskNeedsPeople } from './waiting.js';
 import { isUpcoming } from './recurrence.js';
 import { metadataList } from '../metadata-adapter.js';
 import { isFinalFlowRole, isProgramTask, isTaskClosed } from './status.js';
+import { isWorkstreamFlowParent } from '../flows/workstream.js';
 
 const PRIORITY_RANK: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
 
@@ -171,8 +172,7 @@ export async function nextTasks(opts: NextOptions): Promise<NextResult> {
         const parent = byId.get(parentId) ?? await getTask(parentId).catch(() => null);
         const parentPhase = parent?.metadata.flow_phase ?? 'plan';
         if (parent
-          && parent.metadata.program === true
-          && parent.metadata.flow_kind === 'workstream'
+          && isWorkstreamFlowParent(parent.metadata)
           && (parentPhase === 'plan' || parentPhase === 'clarify')) {
           waitingOnPlan = true;
           break;

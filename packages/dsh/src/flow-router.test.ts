@@ -248,6 +248,31 @@ describe('DSH flow router', () => {
     expect(call.activeFlow).toContain(first!.id);
   });
 
+  it('restores a tag-only program workstream after a restart', async () => {
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'Legacy restart', value: 'v', acceptance: 'a', size_hint: 'program tracker',
+      non_goals: 'none', constraints: 'follow project rules', access: 'local repo', human_actions: 'none',
+    });
+    await routePrompt('agent-legacy-restart', 'please rework this project');
+    const first = router.flowForSession('agent-legacy-restart');
+    expect(first).toMatchObject({ kind: 'workstream' });
+    await updateTask(first!.id, { program: false, flow_kind: undefined });
+    expect((await getTask(first!.id))?.metadata.program).toBe(false);
+    expect((await getTask(first!.id))?.metadata.flow_kind).toBeUndefined();
+
+    let listener: any;
+    const ctx = { on: (name: string, fn: any) => { if (name === 'agent/pre-step') listener = fn; } };
+    const fresh = new FlowRouter(ctx as any, () => resolveConfig({ tasksEnabled: true }));
+    fresh.register();
+    classify.mockResolvedValueOnce({ kind: 'answer' });
+    const prompt = createUserMessage({ content: [{ type: 'text', text: 'continue please' }], source: { kind: 'user' } as any });
+    await listener(
+      { agent: agent('agent-legacy-restart', TEST_CWD()), messages: [prompt] },
+      async () => ({ kind: 'enter', messages: [prompt] }),
+    );
+    expect(fresh.flowForSession('agent-legacy-restart')).toMatchObject({ kind: 'workstream', id: first!.id });
+  });
+
   it('hydrates the active flow on a step with no direct human prompt (goal round/restart)', async () => {
     classify.mockResolvedValueOnce({
       kind: 'workstream', title: 'Goal flow', value: 'v', acceptance: 'a', size_hint: 'program tracker',

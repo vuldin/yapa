@@ -72,9 +72,7 @@ const clipTitle = (s: string, max = 140): string => {
 
 /** A workstream parent, including legacy tasks tagged `program` before the explicit marker existed. */
 export function isWorkstreamFlowParent(metadata: Record<string, any> | undefined | null): boolean {
-  const tags = metadataList(metadata?.tags);
-  const program = metadata?.program === true || tags.includes('program');
-  return program && (metadata?.flow_kind === 'workstream' || metadata?.flow_kind === undefined);
+  return isProgramTask(metadata) && (metadata?.flow_kind === 'workstream' || metadata?.flow_kind === undefined);
 }
 
 const roleTitle = (role: FinalFlowRole, title: string): string => {
@@ -234,8 +232,7 @@ export async function ensureWorkstreamFlow(options: WorkstreamFlowOptions): Prom
     if (options.key) {
       const all = await listTasks({ collection: options.collection, includeComplete: true, includeUpcoming: true });
       const matches = all.filter(t =>
-        t.metadata.program === true
-        && t.metadata.flow_kind === 'workstream'
+        isWorkstreamFlowParent(t.metadata)
         && t.metadata.flow_key === options.key);
       // A key identifies one durable flow: an open flow wins, but a completed
       // one is still returned instead of silently creating a second parent.
@@ -318,7 +315,9 @@ export async function ensureWorkstreamFlow(options: WorkstreamFlowOptions): Prom
       ? 'execute'
       : phaseBase;
     const updates: Record<string, any> = {};
-    if (!parent.metadata.program) updates.program = true;
+    // Normalize a legacy tag-only parent to the explicit marker; whether it
+    // is a program parent is already decided by the helpers above.
+    if (parent.metadata.program !== true) updates.program = true;
     if (parent.metadata.flow_kind !== 'workstream') updates.flow_kind = 'workstream';
     if (JSON.stringify(mergedBrief) !== JSON.stringify(existingBrief)) updates.flow_brief = mergedBrief;
     if (mergedBrief.outcome && parent.metadata.value !== mergedBrief.outcome) updates.value = mergedBrief.outcome;

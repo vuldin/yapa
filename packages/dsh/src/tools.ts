@@ -72,6 +72,8 @@ import {
   updateTask,
   auditTaskBacklog,
   formatTaskAudit,
+  isProgramTask,
+  isWorkstreamFlowParent,
   describeClaim,
   getConfig,
   DISPOSITIONS,
@@ -248,7 +250,7 @@ function toTaskItem(t: { id: string; title: string; collection: string; metadata
     ...(t.metadata.non_goals !== undefined && { non_goals: t.metadata.non_goals }),
     ...(t.metadata.size_hint !== undefined && { size_hint: t.metadata.size_hint }),
     ...(t.metadata.task_type !== undefined && { task_type: t.metadata.task_type }),
-    ...(t.metadata.program === true && { program: true }),
+    ...(isProgramTask(t.metadata) && { program: true }),
     ...(t.metadata.hypothesis !== undefined && { hypothesis: t.metadata.hypothesis }),
     ...(t.metadata.discard_criteria !== undefined && { discard_criteria: t.metadata.discard_criteria }),
     ...(t.metadata.outcome !== undefined && { outcome: t.metadata.outcome }),
@@ -1446,7 +1448,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
     },
     async execute(args) {
       const parent = await getTask(args.task_id).catch(() => null);
-      if (parent?.metadata.program === true && parent.metadata.flow_kind === 'workstream') {
+      if (parent && isWorkstreamFlowParent(parent.metadata)) {
         await attachImplementationChild(args.task_id, args.depends_on_id);
       } else {
         await addDependency(args.task_id, args.depends_on_id);
