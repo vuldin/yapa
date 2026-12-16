@@ -567,12 +567,12 @@ export class FlowRouter implements FlowStateViewer {
     const open = await listTasks({ collection, includeComplete: false, includeUpcoming: true }).catch(() => []);
     const candidates = open
       .filter(t => typeof t.metadata.flow_key === 'string' && t.metadata.flow_key.startsWith(prefix))
-      .filter(t => (t.metadata.program === true && t.metadata.flow_kind === 'workstream')
+      .filter(t => (isWorkstreamFlowParent(t.metadata))
         || t.metadata.flow_kind === 'change')
       .sort((a, b) => Number(b.metadata.created_at ?? 0) - Number(a.metadata.created_at ?? 0));
     const task = candidates[0];
     if (!task) return undefined;
-    return task.metadata.program === true && task.metadata.flow_kind === 'workstream'
+    return isWorkstreamFlowParent(task.metadata)
       ? { kind: 'workstream', id: task.id, title: task.title }
       : { kind: 'change', id: task.id, title: task.title };
   }

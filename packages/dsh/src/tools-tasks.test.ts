@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { addDependency, createConfig, createLocalStore, createTask, ensureWorkstreamFlow, getTask, resetConfig, resetStore, setConfig, setStore, storeMemory } from '@yapa/core';
+import { addDependency, createConfig, createLocalStore, createTask, ensureWorkstreamFlow, getTask, resetConfig, resetStore, setConfig, setStore, storeMemory, updateTask } from '@yapa/core';
 import { registerTools } from './tools.js';
 
 let dir: string;
@@ -125,6 +125,21 @@ describe('DSH flow child attachment', () => {
     });
     await expect(run('yapa_task_add_dependency', { task_id: flow.parentId, depends_on_id: flow.final.documentation }))
       .rejects.toThrow(/required documentation/);
+  });
+
+  it('treats a tag-only legacy program parent as a workstream in task tools', async () => {
+    const C = 'private-dsh-legacy-program';
+    const flow = await ensureWorkstreamFlow({
+      collection: C, title: 'Legacy tool attachment', key: 'legacy-tool-attach',
+      brief: { outcome: 'v', acceptance: 'a', non_goals: 'none', constraints: 'follow project rules', access: 'local repo', human_actions: 'none' },
+    });
+    await updateTask(flow.parentId, { program: false, flow_kind: undefined });
+    const impl = await createTask('Legacy implementation', { status: 'pending', value: 'v', acceptance: 'a', size_hint: 'small' }, C);
+
+    expect((await run('yapa_task_list', { id: flow.parentId })).text).toContain('Program: yes');
+    const r = await run('yapa_task_add_dependency', { task_id: flow.parentId, depends_on_id: impl });
+    expect(r.text).toBe(`${flow.parentId} now depends on ${impl}`);
+    expect((await getTask(flow.parentId))?.metadata.flow_phase).toBe('execute');
   });
 });
 

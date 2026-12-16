@@ -10,6 +10,7 @@ import { addDependency } from './dependencies.js';
 import { nextTasks } from './next.js';
 import { getTask, updateTask } from './update.js';
 import { TaskDependencyError } from './status.js';
+import { ensureWorkstreamFlow } from '../flows/workstream.js';
 
 let root: string;
 let storeDir: string;
@@ -39,6 +40,11 @@ const DOR = {
   value: 'test value',
   acceptance: 'test acceptance',
   size_hint: '<= 1 day',
+};
+
+const BRIEF = {
+  outcome: 'v', acceptance: 'a', non_goals: 'none',
+  constraints: 'follow project rules', access: 'local repo', human_actions: 'none',
 };
 
 describe('program parents', () => {
@@ -100,6 +106,24 @@ describe('program parents', () => {
 
     const child = await createTask('legacy child', DOR, C);
     await addDependency(parent, child);
-    await expect(updateTask(parent, { status: 'complete' })).rejects.toThrow(TaskDependencyError);
+    const failure = await updateTask(parent, { status: 'complete' }).catch(e => e);
+    expect(failure).toBeInstanceOf(TaskDependencyError);
+    expect(failure.message).toMatch(/Program parent/);
+  });
+
+  it('gates final flow children on a tag-only program parent in plan', async () => {
+    const C = 'private-program-next-flow';
+    const flow = await ensureWorkstreamFlow({
+      brief: BRIEF, collection: C, title: 'Tag-only flow', key: 'program-next-flow',
+    });
+    await updateTask(flow.parentId, { program: false, flow_kind: undefined });
+    expect((await getTask(flow.parentId))?.metadata.program).toBe(false);
+    expect((await getTask(flow.parentId))?.metadata.flow_kind).toBeUndefined();
+
+    const next = await nextTasks({ collection: C });
+    for (const id of Object.values(flow.final).filter((value): value is string => !!value)) {
+      expect(next.ready.map(t => t.id)).not.toContain(id);
+      expect(next.skipped.find(s => s.id === id)?.reason).toContain('waiting on flow plan');
+    }
   });
 });

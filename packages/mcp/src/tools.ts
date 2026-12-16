@@ -124,6 +124,8 @@ import {
   updateTask,
   auditTaskBacklog,
   formatTaskAudit,
+  isProgramTask,
+  isWorkstreamFlowParent,
 } from '@yapa/core';
 
 // Tools whose writes should reach the shared remote within seconds instead of
@@ -619,7 +621,7 @@ export function registerTools(server: McpServer): void {
         if (task.metadata.non_goals) lines.push(`Non-goals: ${task.metadata.non_goals}`);
         if (task.metadata.size_hint) lines.push(`Size hint: ${task.metadata.size_hint}`);
         if (task.metadata.task_type === 'experiment') lines.push('Type: experiment');
-        if (task.metadata.program === true) lines.push('Program: yes (tracker, not pullable work)');
+        if (isProgramTask(task.metadata)) lines.push('Program: yes (tracker, not pullable work)');
         if (task.metadata.hypothesis) lines.push(`Hypothesis: ${task.metadata.hypothesis}`);
         if (task.metadata.discard_criteria) lines.push(`Discard criteria: ${task.metadata.discard_criteria}`);
         if (task.metadata.outcome) lines.push(`Outcome: ${task.metadata.outcome}`);
@@ -975,7 +977,7 @@ export function registerTools(server: McpServer): void {
     async ({ task_id, depends_on_id }) => {
       try {
         const parent = await getTask(task_id).catch(() => null);
-        if (parent?.metadata.program === true && parent.metadata.flow_kind === 'workstream') {
+        if (parent && isWorkstreamFlowParent(parent.metadata)) {
           await attachImplementationChild(task_id, depends_on_id);
         } else {
           await addDependency(task_id, depends_on_id);

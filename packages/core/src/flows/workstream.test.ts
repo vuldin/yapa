@@ -82,6 +82,20 @@ describe('workstream flows', () => {
     expect((await listTasks({ collection: C, includeComplete: true })).length).toBe(countAfterComplete);
   });
 
+  it('reuses a legacy tag-only program parent by flow key', async () => {
+    const C = 'private-flow-legacy-key';
+    const first = await ensureWorkstreamFlow({ brief: BRIEF, collection: C, title: 'Legacy flow', key: 'legacy-flow' });
+    await updateTask(first.parentId, { program: false, flow_kind: undefined });
+    expect((await getTask(first.parentId))?.metadata.program).toBe(false);
+    expect((await getTask(first.parentId))?.metadata.flow_kind).toBeUndefined();
+
+    const second = await ensureWorkstreamFlow({ brief: BRIEF, collection: C, title: 'Legacy flow', key: 'legacy-flow' });
+    expect(second.created).toBe(false);
+    expect(second.parentId).toBe(first.parentId);
+    expect(second.final).toEqual(first.final);
+    expect((await getTask(first.parentId))?.metadata).toMatchObject({ program: true, flow_kind: 'workstream' });
+  });
+
   it('attaches implementation children to the parent and final children and leaves the plan phase', async () => {
     const C = 'private-flow-attach';
     const flow = await ensureWorkstreamFlow({ brief: BRIEF, collection: C, title: 'Attach implementation', key: 'sess-3' });

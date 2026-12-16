@@ -133,7 +133,8 @@ throughput, lead/cycle time, intake outcomes and rework so a long-lived
 tracker cannot distort the delivery metrics.
 
 Legacy tasks tagged `program` (from before the explicit marker) are treated
-as program parents too.
+as program parents too, including workstream flow reuse, final-child gating
+and the same plan/clarify handling as an explicit `program: true` parent.
 
 ## Workstream flows
 
