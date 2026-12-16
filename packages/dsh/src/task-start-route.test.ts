@@ -1,0 +1,154 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  createConfig,
+  createLocalStore,
+  getStore,
+  getTask,
+  resetConfig,
+  resetStore,
+  setConfig,
+  setStore,
+} from '@yapa/core';
+import { TASK_START_PATH, registerTaskStartRoute } from './task-start-route.js';
+
+const ENV_KEYS = [
+  'YAPA_SYNC_HEALTH_FILE',
+  'YAPA_SCOPE_FILE',
+  'YAPA_LEASE_STATE_DIR',
+  'YAPA_LOCAL_COORD_DIR',
+  'YAPA_USERNAME',
+  'YAPA_SYNC_ENABLED',
+  'YAPA_UPDATE_CHECK',
+  'YAPA_DEVICE_ID',
+] as const;
+
+let dir: string;
+let previousEnv: Record<string, string | undefined>;
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'yapa-dsh-task-start-'));
+  previousEnv = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
+  process.env.YAPA_SYNC_HEALTH_FILE = join(dir, 'sync-health.json');
+  process.env.YAPA_SCOPE_FILE = join(dir, 'scope.json');
+  process.env.YAPA_LEASE_STATE_DIR = join(dir, 'leases');
+  process.env.YAPA_LOCAL_COORD_DIR = join(dir, 'coord');
+  process.env.YAPA_USERNAME = 'tester';
+  process.env.YAPA_SYNC_ENABLED = 'false';
+  process.env.YAPA_UPDATE_CHECK = 'false';
+  process.env.YAPA_DEVICE_ID = 'test-device';
+  setConfig(createConfig({
+    YAPA_SYNC_HEALTH_FILE: join(dir, 'sync-health.json'),
+    YAPA_SCOPE_FILE: join(dir, 'scope.json'),
+    YAPA_LEASE_STATE_DIR: join(dir, 'leases'),
+    YAPA_LOCAL_COORD_DIR: join(dir, 'coord'),
+    YAPA_USERNAME: 'tester',
+    YAPA_SYNC_ENABLED: 'false',
+    YAPA_UPDATE_CHECK: 'false',
+    YAPA_DEVICE_ID: 'test-device',
+  }));
+  setStore(createLocalStore(join(dir, 'store')));
+});
+
+afterEach(() => {
+  resetStore();
+  resetConfig();
+  for (const key of ENV_KEYS) {
+    if (previousEnv[key] === undefined) delete process.env[key];
+    else process.env[key] = previousEnv[key];
+  }
+  rmSync(dir, { recursive: true, force: true });
+});
+
+function route() {
+  const routes: any[] = [];
+  const ctx = {
+    inject: (_deps: string[], callback: (child: any) => void) => {
+      callback({ connection: { fetch: { register: (value: any) => { routes.push(value); return () => {}; } } } });
+    },
+  };
+  registerTaskStartRoute(ctx as any);
+  return routes[0];
+}
+
+function post(body: unknown): Request {
+  return new Request(`http://localhost${TASK_START_PATH}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+describe('task start route', () => {
+  it('claims an open task for the approved session', async () => {
+    await getStore().addDocument('project-demo', 'task-1', 'Task one', {
+      type: 'task', status: 'pending', priority: 'medium', tags: [], notes: '',
+    });
+    const response = await route().fetch(post({
+      taskId: 'task-1', collection: 'project-demo', sessionId: 'ds-new',
+    }));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ id: 'task-1', collection: 'project-demo' });
+    const task = await getTask('task-1');
+    expect(task?.metadata.status).toBe('in_progress');
+    expect(task?.metadata.claim).toMatchObject({ session: 'ds-new' });
+  });
+
+  it('refuses a task another session already claimed', async () => {
+    await getStore().addDocument('project-demo', 'task-2', 'Task two', {
+      type: 'task', status: 'pending', priority: 'medium', tags: [], notes: '',
+    });
+    const handler = route();
+    expect((await handler.fetch(post({
+      taskId: 'task-2', collection: 'project-demo', sessionId: 'session-one',
+    }))).status).toBe(200);
+    const second = await handler.fetch(post({
+      taskId: 'task-2', collection: 'project-demo', sessionId: 'session-two',
+    }));
+    expect(second.status).toBe(409);
+    expect(await second.json()).toMatchObject({
+      code: 'task_claimed',
+      error: 'Task is already claimed',
+      message: expect.stringContaining('task-2'),
+    });
+  });
+
+  it('refuses a proposed task with the intake reason and leaves it untouched', async () => {
+    await getStore().addDocument('project-demo', 'task-proposed', 'Proposed task', {
+      type: 'task', status: 'proposed', priority: 'high', tags: [], notes: '',
+    });
+    const response = await route().fetch(post({
+      taskId: 'task-proposed', collection: 'project-demo', sessionId: 'ds-new',
+    }));
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({
+      code: 'task_intake',
+      error: 'Task is still proposed',
+      message: expect.stringContaining('still proposed'),
+    });
+    expect((await getTask('task-proposed'))?.metadata.status).toBe('proposed');
+  });
+
+  it('refuses a verifying task instead of moving it back to work', async () => {
+    await getStore().addDocument('project-demo', 'task-verifying', 'Verifying task', {
+      type: 'task', status: 'verifying', priority: 'medium', tags: [], notes: '',
+    });
+    const response = await route().fetch(post({
+      taskId: 'task-verifying', collection: 'project-demo', sessionId: 'ds-new',
+    }));
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({
+      code: 'task_verifying',
+      error: 'Task is awaiting verification',
+      message: expect.stringContaining('verification lane'),
+    });
+    expect((await getTask('task-verifying'))?.metadata.status).toBe('verifying');
+  });
+
+  it('rejects malformed requests without claiming', async () => {
+    const response = await route().fetch(post(Object.create(null)));
+    expect(response.status).toBe(400);
+  });
+});

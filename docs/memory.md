@@ -104,8 +104,9 @@ record beside the sync health file, at most `YAPA_FINDINGS_SWEEP_MAX_FINDINGS`
 
 The manual tool remains for review (`save` a dry run, then `apply` `from` the
 file, optionally `ids`). Turn the daily run off with
-`YAPA_FINDINGS_SWEEP_ENABLED=false` (DSH: `findingsSweepEnabled`). `capture
-status` reports the last run and its counts.
+`YAPA_FINDINGS_SWEEP_ENABLED=false`; under DSH the job runs always-on with
+that core environment setting. `capture status` reports the last run and its
+counts.
 
 ### Automatic compaction
 
@@ -121,8 +122,8 @@ left for the next run.
 The manual path still works and is useful when you want to review or edit the
 summary first: `compaction_suggest`, write the summary, then
 `compaction_apply`. Turn the automatic run off with
-`YAPA_COMPACTION_AUTO_ENABLED=false` (DSH: `autoCompaction`). `capture
-status` reports the last run.
+`YAPA_COMPACTION_AUTO_ENABLED=false`; under DSH the job runs always-on with
+that core environment setting. `capture status` reports the last run.
 
 ## Session summaries
 
@@ -299,30 +300,15 @@ Tunables:
 | `YAPA_COMPACTION_AUTO_INTERVAL_MS` | `86400000` | Time between automatic compaction runs |
 | `YAPA_COMPACTION_AUTO_MAX_GROUPS` | `1` | Groups compacted per automatic run |
 
-## Embedding providers
+## Embeddings
 
-Embeddings always run **in-process** — no storage backend embeds server-side,
-and the default needs no server and no API key. (The default provider is named
-`chromadb` for historical reasons: it is the quantized all-MiniLM-L6-v2 ONNX
-model run by `@huggingface/transformers` — the same model the earlier
-`chromadb-default-embed` package used, so existing vectors stay valid — and has
-nothing to do with running a ChromaDB *server*.) Set `YAPA_MODEL_CACHE_DIR` to
-keep the downloaded weights somewhere persistent (the plugin uses its data dir).
+Embeddings always run **in-process** with the quantized all-MiniLM-L6-v2 ONNX
+model (`@huggingface/transformers`), 384 dimensions, no server and no API key.
+There is no provider or model selection: every stored vector comes from this
+model. Set `YAPA_MODEL_CACHE_DIR` to keep the downloaded weights somewhere
+persistent (the plugin uses its data dir).
 
-ChromaDB collections created before YAPA pinned cosine space use the server
-default (squared L2). YAPA reads each collection's space and converts those
-distances to cosine, so thresholds behave the same on old and new collections.
-
-| Provider | Model | Dimensions | Config |
-|----------|-------|------------|--------|
-| In-process MiniLM (default) | all-MiniLM-L6-v2 | 384 | Zero-config |
-| Fireworks | nomic-embed-text-v1 | 768 | `YAPA_EMBEDDING_PROVIDER=fireworks` |
-| OpenAI | text-embedding-3-small | 768 | `YAPA_EMBEDDING_PROVIDER=openai` |
-| Voyage AI | voyage-3-lite | 512 | `YAPA_EMBEDDING_PROVIDER=voyage` |
-| Ollama | nomic-embed-text | 768 | `YAPA_EMBEDDING_PROVIDER=ollama` |
-
-To use a non-default provider, add the relevant env vars to your MCP host config's `env` block (or the plugin's cordis `config:` under DSH). See `.env.example` for all options.
-
-Note: the embedding provider and the **storage backend** are independent
-choices — the in-process embedder pairs with both the embedded local store
-(the default for the Claude Code and DSH plugins) and a ChromaDB server (the default for a server registered by hand without `YAPA_STORAGE`).
+The embedded local store is the only storage backend. It records
+`embedding_model` on each document; vectors written before this change under
+the historical `chromadb:default` identity are the same MiniLM vectors and
+remain readable, while vectors from other former providers are skipped.

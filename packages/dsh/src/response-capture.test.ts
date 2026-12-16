@@ -107,7 +107,7 @@ describe('response capture', () => {
     const [content, opts] = storeMemory.mock.calls[0];
     expect(content).toContain('8-byte alignment');
     expect(opts.collection).toBe('project-acme');
-    expect(opts.salience).toBe(2); // clamped from 3 to captureMaxSalience
+    expect(opts.salience).toBe(2); // clamped from 3 to the core CAPTURE_MAX_SALIENCE default
     expect(opts.tags).toContain('auto-capture');
     expect(opts.tags).toContain('codec');
     expect(opts.metadata).toMatchObject({ source: 'auto-capture', session_id: 's1', turn: 1 });
@@ -214,21 +214,13 @@ describe('response capture', () => {
     expect(extractMemories.mock.calls[0][0].userText).not.toContain('INJECTED CONTEXT');
   });
 
-  it('does nothing when captureResponses is disabled', async () => {
-    const off = resolveConfig({ captureResponses: false });
-    const { listeners } = makeCtx(off);
-    driveTurn(listeners, { userText: longText, assistantText: longText });
-    await whenCapturesIdle();
-    expect(extractMemories).not.toHaveBeenCalled();
-  });
-
   it('passes the supervisor work context into extraction', async () => {
     const workContext = { todos: [{ content: 'Ship the feed', status: 'completed' }] };
     const supervisor = { workContext: vi.fn(async () => workContext) };
     const { listeners } = makeCtx(resolved, supervisor);
     driveTurn(listeners, { userText: longText, assistantText: longText });
     await whenCapturesIdle();
-    expect(supervisor.workContext).toHaveBeenCalledWith('s1');
+    expect(supervisor.workContext).toHaveBeenCalledWith('s1', 1);
     expect(extractMemories.mock.calls[0][0].workContext).toEqual(workContext);
   });
 
@@ -249,5 +241,29 @@ describe('response capture', () => {
     fire('turn/end', { turn: 1, reason: { kind: 'completed' } });
     await whenCapturesIdle();
     expect(extractMemories).not.toHaveBeenCalled();
+  });
+
+  it('ignores the removed captureResponses:false option and still captures', async () => {
+    const err = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const legacy = resolveConfig({
+        captureResponses: false, captureMaxSalience: 9, captureDedupeDistance: 0.4,
+      } as any);
+      const { listeners } = makeCtx(legacy);
+      driveTurn(listeners, { userText: longText, assistantText: longText });
+      await whenCapturesIdle();
+      expect(extractMemories).toHaveBeenCalledOnce();
+      expect(storeMemory.mock.calls[0][1].salience).toBe(2);
+    } finally {
+      err.mockRestore();
+    }
+  });
+
+  it('captures memories when tasks are disabled', async () => {
+    const { listeners } = makeCtx(resolveConfig({ tasksEnabled: false }));
+    driveTurn(listeners, { userText: longText, assistantText: longText });
+    await whenCapturesIdle();
+    expect(extractMemories).toHaveBeenCalledOnce();
+    expect(storeMemory).toHaveBeenCalledOnce();
   });
 });

@@ -57,6 +57,8 @@ export interface WaitingOptions {
   collection?: string;
   /** Only items for this user or for anyone. */
   user?: string;
+  /** Read task-derived waiting (actions and blocked tasks); default true. Set false to keep memory waiting only. */
+  includeTasks?: boolean;
 }
 
 
@@ -75,12 +77,13 @@ export function taskNeedsPeople(tags: string[]): string[] | undefined {
 
 export async function waitingOn(opts: WaitingOptions = {}): Promise<WaitingResult> {
   const names = opts.collection ? [opts.collection] : (await listCollections().catch(() => [])).map(c => c.name);
+  const includeTasks = opts.includeTasks !== false;
   const out: WaitingResult = { decisions: [], questions: [], actions: [], blocked: [] };
   const read = await Promise.all(names.map(async collection => {
     const [decisions, questions, tasks] = await Promise.all([
       getDocumentsByFilter(collection, { type: 'memory', kind: 'decision' }, 2000).catch(() => []),
       getDocumentsByFilter(collection, { type: 'memory', kind: 'question' }, 2000).catch(() => []),
-      getDocumentsByFilter(collection, { type: 'task' }, 5000).catch(() => []),
+      includeTasks ? getDocumentsByFilter(collection, { type: 'task' }, 5000).catch(() => []) : Promise.resolve([]),
     ]);
     return { collection, decisions, questions, tasks };
   }));

@@ -22,22 +22,6 @@
       "description": "Your name in task IDs and on everything you sync. Empty = your OS login name.",
       "default": ""
     },
-    "storage": {
-      "type": "string",
-      "title": "Storage backend",
-      "description": "'local' = embedded store, no server needed. 'chroma' = a ChromaDB server at the URL below.",
-      "options": [
-        "local",
-        "chroma"
-      ],
-      "default": "local"
-    },
-    "chroma_url": {
-      "type": "string",
-      "title": "ChromaDB URL",
-      "description": "Only used when storage is 'chroma'.",
-      "default": "http://localhost:8000"
-    },
     "sync_enabled": {
       "type": "boolean",
       "title": "Team sync",

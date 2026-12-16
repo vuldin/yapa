@@ -18,17 +18,23 @@ import {
   closeTask,
   createTaskWithMetadata,
   getTask,
+  getWorkstreamFlow,
   isTaskClosed,
+  isWorkstreamFlowParent,
   listTasks,
   localClaimsFor,
   matchOpenTask,
+  taskIdsInText,
   TaskClaimedError,
   updateTask,
+  workstreamParentsOfTask,
   type ExtractorWorkContext,
+  type TaskResult,
 } from '@yapa/core';
 import type { ResolvedConfig } from './config.js';
 import { detectCollection, ensureSessionScope } from './scope.js';
 import { whenCapturesIdle } from './response-capture.js';
+import type { FlowStateViewer } from './flow-router.js';
 
 const log = (msg: string): void => { process.stderr.write(`[yapa] Task supervisor: ${msg}\n`); };
 
@@ -49,8 +55,10 @@ interface SessionState {
   tools: ToolActivity[];
   calls: Map<string, ToolActivity>;
   turn?: number;
+  /** Tasks created by this session, keyed by turn, so a late capture still knows which were fresh. */
+  createdByTurn: Map<number, Set<string>>;
   primaryTaskId?: string;
-  primarySource?: 'agent' | 'supervisor' | 'prompt' | 'resume';
+  primarySource?: 'agent' | 'supervisor' | 'prompt' | 'resume' | 'flow';
   workSignalSeen: boolean;
   primaryBusy?: Promise<void>;
   /** A prompt-to-task match in flight; work signals wait for it. */
@@ -65,6 +73,10 @@ const MUTATING_TOOLS = new Set([
 ]);
 /** Tools whose use means the session is doing work (not just reading or bookkeeping). */
 const WORK_TOOLS = new Set([...MUTATING_TOOLS, 'bash', 'shell', 'exec', 'run_command', 'terminal']);
+/** Prompt adoption is stricter than the core matcher default, so generic continuations cannot claim unrelated work. */
+const PROMPT_MATCH_MAX_DISTANCE = 0.35;
+const PROMPT_MATCH_MARGIN = 0.20;
+const TASK_CONTINUATION_CUE = /\b(?:continue|resume|work\s+on|pick\s+up|take\s+over|claim|proceed\s+with|finish|complete|handle|tackle|start)\b|\blet(?:'s|\s+us)\s+(?:do|work\s+on|continue|resume|start)\b/i;
 
 function parseArgs(args: unknown): Record<string, any> {
   if (args && typeof args === 'object') return args as Record<string, any>;
@@ -124,13 +136,17 @@ export class TaskSupervisor {
   private states = new Map<string, SessionState>();
   private pending = new Set<Promise<unknown>>();
 
-  constructor(private ctx: Context, private getResolved: () => ResolvedConfig) {}
+  constructor(
+    private ctx: Context,
+    private getResolved: () => ResolvedConfig,
+    private flowRouter?: FlowStateViewer,
+  ) {}
 
   /** Attach the session and tool-result listeners. Call before response capture registers. */
   register(): void {
     this.ctx.on('session/event', (session, event) => {
       try {
-        if (!this.getResolved().taskSupervisor) return;
+        if (!this.getResolved().tasksEnabled) return;
         const state = this.stateFor(session.id, session.header?.cwd);
         const type = (event as { type: string }).type;
         const data = ((event as { data?: any }).data ?? {}) as Record<string, any>;
@@ -142,7 +158,7 @@ export class TaskSupervisor {
 
     this.ctx.on('tools/result', (exec, result) => {
       try {
-        if (!this.getResolved().taskSupervisor) return;
+        if (!this.getResolved().tasksEnabled) return;
         this.onToolResult(exec as any, result as any);
       } catch (e) {
         log(`tool-result listener failed (non-fatal): ${e}`);
@@ -150,7 +166,7 @@ export class TaskSupervisor {
     });
 
     this.ctx.on('session/disposed', session => {
-      if (!this.getResolved().taskSupervisor) return;
+      if (!this.getResolved().tasksEnabled) return;
       this.track(this.disposeSession(session.id));
     });
   }
@@ -166,7 +182,7 @@ export class TaskSupervisor {
   }
 
   /** Context for the turn extractor: owned tasks plus the session's goal, todo and tool trace. */
-  async workContext(sessionId: string): Promise<ExtractorWorkContext | undefined> {
+  async workContext(sessionId: string, turn?: number): Promise<ExtractorWorkContext | undefined> {
     const state = this.states.get(sessionId);
     if (!state || state.disposed) return undefined;
     if (!state.workSignalSeen && !state.primaryTaskId && !state.todos.length && !state.goal) return undefined;
@@ -176,25 +192,51 @@ export class TaskSupervisor {
     } catch {
       return undefined;
     }
-    const open = await listTasks({ collection, includeComplete: false, includeUpcoming: true }).catch(() => []);
+    const all = await listTasks({ collection, includeComplete: true, includeUpcoming: true }).catch(() => []);
+    const open = all.filter(t => !isTaskClosed(t.metadata));
     const relevant = new Map<string, (typeof open)[number]>();
     for (const t of open) if (t.metadata.created_by_session === sessionId) relevant.set(t.id, t);
     // A task matched from the prompt is part of this session's work even
     // though an earlier session created it.
     if (state.primaryTaskId) {
-      const primary = open.find(t => t.id === state.primaryTaskId);
+      const primary = all.find(t => t.id === state.primaryTaskId);
       if (primary) relevant.set(primary.id, primary);
     }
-    const tasks = [...relevant.values()].slice(0, 25);
+    // Work already finished earlier in this session is history, not a fresh
+    // ledger task. Show it to the extractor so it references/omits instead of
+    // creating a duplicate closed task for the same turn work.
+    const recentlyClosed = all
+      .filter(t => isTaskClosed(t.metadata) && (t.metadata.created_by_session === sessionId || t.metadata.closed_by_session === sessionId))
+      .sort((a, b) => Number(b.metadata.closed_at ?? b.metadata.completed_at ?? b.metadata.updated_at ?? 0)
+        - Number(a.metadata.closed_at ?? a.metadata.completed_at ?? a.metadata.updated_at ?? 0))
+      .slice(0, 25);
+    for (const t of recentlyClosed) if (!relevant.has(t.id)) relevant.set(t.id, t);
+    const tasks = [...relevant.values()].slice(0, 40);
     const ctx: ExtractorWorkContext = {};
     if (state.goal?.objective) ctx.goal = state.goal;
     if (state.todos.length) ctx.todos = state.todos;
     if (state.tools.length) ctx.tools = state.tools.slice(-40);
+    const flowParent = await this.findFlowParent(state).catch(() => null);
+    if (flowParent) {
+      const view = await getWorkstreamFlow(flowParent.id).catch(() => null);
+      ctx.flow = {
+        id: flowParent.id,
+        title: flowParent.title,
+        ...(view ? { phase: view.phase } : {}),
+        ...(view?.brief.outcome ? { value: view.brief.outcome } : {}),
+        ...(view?.brief.acceptance ? { acceptance: view.brief.acceptance } : {}),
+        ...(view?.brief.non_goals ? { non_goals: view.brief.non_goals } : {}),
+      };
+    }
+    const contextTurn = turn ?? state.turn;
+    const freshIds = contextTurn !== undefined ? state.createdByTurn.get(contextTurn) : undefined;
     if (tasks.length) ctx.tasks = tasks.map(t => ({
       id: t.id,
       title: t.title,
       status: String(t.metadata.status ?? 'pending'),
       ...(t.id === state.primaryTaskId ? { primary: true } : {}),
+      ...(isTaskClosed(t.metadata) ? { closed: true } : {}),
+      ...(freshIds?.has(t.id) ? { createdThisTurn: true } : {}),
     }));
     return Object.keys(ctx).length ? ctx : undefined;
   }
@@ -202,7 +244,7 @@ export class TaskSupervisor {
   private stateFor(sessionId: string, cwd?: string): SessionState {
     let state = this.states.get(sessionId);
     if (!state) {
-      state = { sessionId, cwd, todos: [], tools: [], calls: new Map(), workSignalSeen: false };
+      state = { sessionId, cwd, todos: [], tools: [], calls: new Map(), createdByTurn: new Map(), workSignalSeen: false };
       this.states.set(sessionId, state);
     } else if (cwd && !state.cwd) {
       state.cwd = cwd;
@@ -222,6 +264,10 @@ export class TaskSupervisor {
       state.turn = typeof data.turn === 'number' ? data.turn : undefined;
       state.tools = [];
       state.calls.clear();
+      while (state.createdByTurn.size > 20) {
+        const oldest = [...state.createdByTurn.keys()].sort((a, b) => a - b)[0];
+        state.createdByTurn.delete(oldest);
+      }
       return;
     }
     if (type === 'user/message') {
@@ -249,12 +295,16 @@ export class TaskSupervisor {
       state.tools.push(activity);
       if (typeof data.callId === 'string') state.calls.set(data.callId, activity);
       const args = parseArgs(data.arguments);
+      if (state.primaryTaskId && this.releasesPrimaryTask(name, args, state.primaryTaskId)) {
+        state.primaryTaskId = undefined;
+        state.primarySource = undefined;
+      }
       if (name === 'todo_write' && Array.isArray(args.todos)) {
         const todos = normalizeTodos(args.todos);
         if (todos) {
           state.todos = todos;
           state.workSignalSeen = true;
-          this.signal(state, 'todo');
+          if (todos.some(t => t.status !== 'completed')) this.signal(state, 'todo');
         }
       }
       if (WORK_TOOLS.has(name)) {
@@ -276,7 +326,7 @@ export class TaskSupervisor {
       state.todos = todos;
       if (todos.length) {
         state.workSignalSeen = true;
-        this.signal(state, 'todo');
+        if (todos.some(t => t.status !== 'completed')) this.signal(state, 'todo');
       }
     }
   }
@@ -311,7 +361,13 @@ export class TaskSupervisor {
     }
     if (name === 'yapa_task_create') {
       const id = typeof value?.id === 'string' ? value.id : undefined;
-      if (id && !state.primaryTaskId) {
+      if (id && value?.created === true && state.turn !== undefined) {
+        const turn = state.turn;
+        const fresh = state.createdByTurn.get(turn) ?? new Set<string>();
+        fresh.add(id);
+        state.createdByTurn.set(turn, fresh);
+      }
+      if (id && !state.primaryTaskId && value?.status !== 'proposed') {
         // Do not decide before a prompt match that is already in flight: the
         // prompt may belong to an existing task, and making the newly created
         // task primary would claim the wrong one.
@@ -369,6 +425,7 @@ export class TaskSupervisor {
 
     if (kind === 'work') {
       if (state.primaryTaskId) await this.claimPrimary(state);
+      else if (await this.adoptFlowParent(state)) await this.claimPrimary(state);
       return;
     }
 
@@ -395,8 +452,73 @@ export class TaskSupervisor {
       await this.claimPrimary(state);
       return;
     }
+    if (await this.adoptFlowParent(state)) {
+      await this.claimPrimary(state);
+      return;
+    }
+    // A fully completed todo list is the end of work, not the start of a new
+    // session objective. Do not create a fresh umbrella after the agent's
+    // task has already been completed (the turn capture records any ledger).
+    const todoDone = kind === 'todo' && state.todos.length > 0 && !state.todos.some(t => t.status !== 'completed');
+    if (todoDone) return;
     await this.createUmbrella(state, kind === 'goal' ? state.goal?.objective : undefined);
     await this.claimPrimary(state);
+  }
+
+  /**
+   * The session's active workstream parent, when one exists. It is the
+   * canonical tracker, so the supervisor references/claims it instead of
+   * creating a second session umbrella.
+   */
+  private async adoptFlowParent(state: SessionState): Promise<boolean> {
+    if (state.primaryTaskId) return false;
+    const task = await this.findFlowParent(state);
+    if (!task) return false;
+    state.primaryTaskId = task.id;
+    state.primarySource = 'flow';
+    state.collection = task.collection;
+    return true;
+  }
+
+  /** The active workstream parent for this session, preferring router state, then the goal/primary task graph. */
+  private async findFlowParent(state: SessionState): Promise<TaskResult | null> {
+    const { collection } = await this.collectionFor(state);
+    const acceptable = (t: TaskResult | null): t is TaskResult =>
+      !!t && t.collection === collection && !isTaskClosed(t.metadata) && isWorkstreamFlowParent(t.metadata);
+    let task: TaskResult | null = null;
+    const active = this.flowRouter?.flowForSession(state.sessionId);
+    if (active?.kind === 'workstream') {
+      task = await getTask(active.id).catch(() => null);
+    }
+    if (!task && state.goal?.objective) {
+      for (const id of taskIdsInText(state.goal.objective)) {
+        const candidate = await getTask(id).catch(() => null);
+        if (acceptable(candidate)) {
+          task = candidate;
+          break;
+        }
+        for (const parent of await workstreamParentsOfTask(id).catch(() => [])) {
+          if (acceptable(parent)) {
+            task = parent;
+            break;
+          }
+        }
+        if (task) break;
+      }
+    }
+    if (!task && state.primaryTaskId) {
+      const primary = await getTask(state.primaryTaskId).catch(() => null);
+      if (acceptable(primary)) task = primary;
+      else {
+        for (const parent of await workstreamParentsOfTask(state.primaryTaskId).catch(() => [])) {
+          if (acceptable(parent)) {
+            task = parent;
+            break;
+          }
+        }
+      }
+    }
+    return acceptable(task) ? task : null;
   }
 
   private async matchPromptTask(state: SessionState): Promise<void> {
@@ -420,10 +542,34 @@ export class TaskSupervisor {
       }
     }
     if (state.disposed || state.primaryTaskId) return;
-    const match = await matchOpenTask(collection, text);
+    // A prompt that names task ids is handled only by the explicit-reference
+    // path below. Otherwise a question mentioning one task could semantically
+    // adopt a different open task.
+    const referencedIds = taskIdsInText(text);
+    if (referencedIds.length) {
+      const referenced: TaskResult[] = [];
+      for (const id of referencedIds) {
+        const task = await getTask(id).catch(() => null);
+        if (!task || task.collection !== collection || isTaskClosed(task.metadata)) continue;
+        if (task.metadata.status !== 'pending' && task.metadata.status !== 'in_progress') continue;
+        referenced.push(task);
+      }
+      if (TASK_CONTINUATION_CUE.test(text) && referenced.length === 1) {
+        await this.adoptPromptTask(state, referenced[0]);
+      }
+      return;
+    }
+    const match = await matchOpenTask(collection, text, {
+      maxDistance: PROMPT_MATCH_MAX_DISTANCE,
+      margin: PROMPT_MATCH_MARGIN,
+    });
     if (!match || state.disposed || state.primaryTaskId) return;
     const task = await getTask(match.id).catch(() => null);
-    if (!task || isTaskClosed(task.metadata)) return;
+    if (task) await this.adoptPromptTask(state, task);
+  }
+
+  private async adoptPromptTask(state: SessionState, task: TaskResult): Promise<void> {
+    if (state.disposed || state.primaryTaskId || !task || isTaskClosed(task.metadata)) return;
     if (task.metadata.status !== 'pending' && task.metadata.status !== 'in_progress') return;
     try {
       await updateTask(task.id, { status: 'in_progress' }, { session: state.sessionId, actor: 'supervisor' });
@@ -440,6 +586,16 @@ export class TaskSupervisor {
     state.primarySource = 'prompt';
     state.workSignalSeen = true;
     state.collection = task.collection;
+  }
+
+  /** A direct release/closure of the primary task must stick without a host restart. */
+  private releasesPrimaryTask(name: string, args: Record<string, any>, primaryId: string): boolean {
+    const id = typeof args.id === 'string' ? args.id : typeof args.taskId === 'string' ? args.taskId : undefined;
+    if (id !== primaryId) return false;
+    if (name === 'yapa_task_complete' || name === 'yapa_task_close' || name === 'yapa_task_delete') return true;
+    if (name !== 'yapa_task_update') return false;
+    const status = typeof args.status === 'string' ? args.status : undefined;
+    return status !== undefined && status !== 'in_progress' && status !== 'verifying';
   }
 
   private async collectionFor(state: SessionState): Promise<{ collection: string }> {
@@ -462,15 +618,24 @@ export class TaskSupervisor {
     const plan = state.todos.length
       ? `\n\nPlan:\n${state.todos.map(t => `- [${t.status}] ${t.content}`).join('\n')}`
       : '';
+    const request = state.firstUserText?.replace(/\s+/g, ' ').trim();
+    const requestContext = request
+      ? `\n\nStarted from:\n${request.length > 1200 ? `${request.slice(0, 1199)}…` : request}`
+      : '';
     const made = await createTaskWithMetadata(title, {
       priority: 'medium',
       tags: ['supervisor', 'auto'],
-      notes: `Session work tracked by the YAPA task supervisor for session ${state.sessionId}.${objective ? `\n\nGoal: ${objective}` : ''}${plan}`,
+      notes: `Session work tracked by the YAPA task supervisor for session ${state.sessionId}.${objective ? `\n\nGoal: ${objective}` : ''}${requestContext}${plan}`,
       created_by_session: state.sessionId,
       created_by_actor: 'supervisor',
     }, collection);
     state.primaryTaskId = made.id;
     state.primarySource = 'supervisor';
+    if (state.turn !== undefined) {
+      const fresh = state.createdByTurn.get(state.turn) ?? new Set<string>();
+      fresh.add(made.id);
+      state.createdByTurn.set(state.turn, fresh);
+    }
   }
 
   private async claimPrimary(state: SessionState): Promise<void> {
@@ -506,7 +671,8 @@ export class TaskSupervisor {
       return;
     }
     try {
-      await closeTask(id, { resolution: 'done', reason }, { session: state.sessionId, actor: 'supervisor' });
+      const closed = await closeTask(id, { resolution: 'done', reason }, { session: state.sessionId, actor: 'supervisor' });
+      if (closed.verificationWarning) log(`Task supervisor: ${closed.verificationWarning}`);
     } catch (e) {
       log(`could not close ${id} on goal completion: ${e}`);
       return;

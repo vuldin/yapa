@@ -7,7 +7,7 @@ import { setStore, resetStore, createLocalStore } from '../store/index.js';
 import { createTask, createTaskWithMetadata } from './create.js';
 import { getTask } from './update.js';
 import { listTasks } from './list.js';
-import { duplicateTaskInNeighbors, matchOpenTask } from './duplicates.js';
+import { duplicateTaskInNeighbors, findReferencedTask, matchOpenTask, taskIdsInText } from './duplicates.js';
 
 let dir: string;
 const C = 'private-dedupe';
@@ -101,5 +101,40 @@ describe('shared task creation dedupe', () => {
     expect(hit?.id).toBe(target);
     expect(await matchOpenTask(P, 'just restarted dsh', { maxDistance: 0.3 })).toBeUndefined();
     expect(await matchOpenTask(P, 'completely unrelated question about gardening')).toBeUndefined();
+  });
+
+  it('matches a follow-up prompt at the 0.50 threshold', async () => {
+    const P = 'private-prompt-match-capture';
+    const target = await createTask('Decide whether to hide or remove the Capture row in the DSH YAPA panel', {}, P);
+    expect((await matchOpenTask(P, 'remove capture as recommended'))?.id).toBe(target);
+  });
+
+  it('extracts task ids from text and ignores memory ids and version strings', () => {
+    expect(taskIdsInText('Tracked as tester-318; see vuldin-12.')).toEqual(['tester-318', 'vuldin-12']);
+    expect(taskIdsInText('mem-vuldin-1797272113-jpb06m and v1.24.0')).toEqual([]);
+  });
+
+  it('finds a referenced open task only with a tracking cue or a near-copy title', async () => {
+    const existing = await createTask('Add cross-month window and content-leakage tests for impact ledger', {}, C);
+    expect((await findReferencedTask(C, {
+      title: 'Add cross-month window and content-leakage tests for YAPA impact measurement',
+      notes: `Tracked as ${existing}; keep the work there.`,
+    }))?.id).toBe(existing);
+    expect((await findReferencedTask(C, {
+      title: 'Add cross-month window and content-leakage tests for YAPA impact measurement',
+      notes: `Related to ${existing}.`,
+    }))?.id).toBe(existing);
+
+    const distinct = await findReferencedTask(C, {
+      title: 'Write the deployment runbook',
+      notes: `Follow-up to ${existing}.`,
+    });
+    expect(distinct).toBeUndefined();
+
+    const closed = await createTaskWithMetadata('Close the old report', { status: 'complete' }, C);
+    expect((await findReferencedTask(C, {
+      title: 'Close the old report',
+      notes: `Tracked as ${closed.id}.`,
+    }))).toBeUndefined();
   });
 });

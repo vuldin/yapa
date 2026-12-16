@@ -5,7 +5,7 @@
  *
  *   0  done (listed, claimed, renewed, released)
  *   3  refused (someone else holds the task)
- *   4  done locally but NOT shared (offline, signed out): others may take it
+ *   4  done locally but NOT shared (offline, unavailable): others may take it
  *   2  bad arguments
  *   1  any other error
  */
@@ -20,11 +20,13 @@ import { EXIT } from '../coord.js';
 
 export const TASK_USAGE =
   'Usage: yapa task list    [--collection C] [--status S] [--tag a,b] [--include-complete] [--include-upcoming]\n' +
-  '       yapa task next    --collection C [--tag a,b] [--exclude-tag a,b] [--auto-only] [--include-cleanup] [--claim [claim options]]\n' +
+  '       yapa task next    --collection C [--queue ready|verification] [--tag a,b] [--exclude-tag a,b] [--auto-only] [--include-cleanup] [--claim [claim options]]\n' +
   '       yapa task claim   ID|cleanup:KIND [--collection C] [--session S] [--scope a,b] [--ttl SECONDS] [--title T] [--reclaim]\n' +
   '       yapa task close   ID --resolution cancelled|duplicate|superseded [--duplicate-of T] [--superseded-by T] [--reason R]\n' +
   '                         [--learned-file F] [--follow-ups-file F] [--session S]\n' +
-  '       yapa task release ID --status pending|blocked|complete [--reason R] [--note N] [--tag a,b] [--duration MIN]\n' +
+  '       yapa task release ID --status pending|verifying|blocked|complete [--reason R] [--note N] [--tag a,b] [--duration MIN]\n' +
+  '                         [--value S] [--acceptance S] [--non-goals S] [--size-hint S] [--evidence E]\n' +
+  '                         [--task-type task|experiment] [--hypothesis S] [--discard-criteria S] [--outcome adopt|reject|learned]\n' +
   '                         [--waits-on MEM,..] [--learned-file F] [--follow-ups-file F] [--decision-needed-file F] [--session S]\n' +
   '       yapa task release cleanup:KIND --collection C [--session S]\n' +
   '       yapa task show    ID\n' +
@@ -60,7 +62,7 @@ function int(v: string | undefined, name: string): number | undefined {
 
 class UsageError extends Error {}
 
-const STATUSES = ['pending', 'in_progress', 'blocked', 'complete'];
+const STATUSES = ['proposed', 'pending', 'in_progress', 'verifying', 'blocked', 'complete'];
 
 function taskJson(t: { id: string; title: string; collection: string; metadata: Record<string, any> }, claims?: Map<string, Lease>) {
   const m = t.metadata;
@@ -70,6 +72,10 @@ function taskJson(t: { id: string; title: string; collection: string; metadata: 
     tags: metadataList(m.tags), depends_on: metadataList(m.depends_on), blocks: metadataList(m.blocks),
     claim_scope: metadataList(m.claim_scope), waits_on: metadataList(m.waits_on), memory_ids: metadataList(m.memory_ids),
     blocked_reason: m.blockedReason || m.blocked_reason || null,
+    value: m.value ?? null, acceptance: m.acceptance ?? null, non_goals: m.non_goals ?? null, size_hint: m.size_hint ?? null,
+    task_type: m.task_type ?? null, hypothesis: m.hypothesis ?? null, discard_criteria: m.discard_criteria ?? null, outcome: m.outcome ?? null,
+    evidence: m.evidence ?? null, verifying_at: m.verifying_at ?? null, verified_at: m.verified_at ?? null,
+    verified_by_actor: m.verified_by_actor ?? null, verified_by_session: m.verified_by_session ?? null,
     notes: m.notes ?? '', due_date: m.due_date || null, owner: m.origin_user ?? null,
     resolution: m.resolution ?? (m.status === 'complete' ? 'done' : null),
     closed_at: m.closed_at ?? null, closed_by_session: m.closed_by_session ?? null, closed_by_actor: m.closed_by_actor ?? null,
@@ -154,16 +160,20 @@ async function dispatch(sub: string | undefined, args: string[]): Promise<TaskCl
     case 'next': {
       const collection = flag(args, '--collection');
       if (!collection) throw new UsageError('--collection is required');
+      const queue = flag(args, '--queue');
+      if (queue && !['ready', 'verification'].includes(queue)) throw new UsageError('--queue must be ready or verification');
       const r = await nextTasks({
         collection, tags: list(flag(args, '--tag')), excludeTags: list(flag(args, '--exclude-tag')), claim: args.includes('--claim'),
-        autoOnly: args.includes('--auto-only'), includeCleanup: args.includes('--include-cleanup'), ...claimOpts,
+        autoOnly: args.includes('--auto-only'), includeCleanup: args.includes('--include-cleanup'),
+        ...(queue ? { queue: queue as 'ready' | 'verification' } : {}), ...claimOpts,
       });
       if (r.claimed) recordLastWrite(collection);
-      const json = { ok: true, claims_known: r.claimsKnown, ready: r.ready, skipped: r.skipped, cleanup: r.cleanup, claimed: claimJson(r.claimed) };
+      const json = { ok: true, queue: r.queue, claims_known: r.claimsKnown, ready: r.ready, skipped: r.skipped, cleanup: r.cleanup, claimed: claimJson(r.claimed) };
+      const noun = r.queue === 'verification' ? 'to verify' : 'ready';
       if (!args.includes('--claim')) {
-        return { exit: EXIT.ok, json, text: r.ready.length ? `next: ${r.ready[0].id} ${r.ready[0].title} (${r.ready.length} ready)` : 'nothing ready' };
+        return { exit: EXIT.ok, json, text: r.ready.length ? `next: ${r.ready[0].id} ${r.ready[0].title} (${r.ready.length} ${noun})` : `nothing ${noun}` };
       }
-      if (!r.claimed) return { exit: EXIT.ok, json: { ...json, ok: true }, text: 'nothing ready' };
+      if (!r.claimed) return { exit: EXIT.ok, json: { ...json, ok: true }, text: `nothing ${noun}` };
       return { exit: claimExit(r.claimed), json, text: describeClaim(r.claimed) || `started ${r.claimed.id}` };
     }
     case 'claim': {
@@ -218,11 +228,20 @@ async function dispatch(sub: string | undefined, args: string[]): Promise<TaskCl
         return { exit: rel.kind === 'unshared' ? EXIT.unavailable : EXIT.ok, json: { ok: true, id: positional, release: rel }, text: `${positional} released` };
       }
       const status = flag(args, '--status');
-      if (!status || !['pending', 'blocked', 'complete'].includes(status)) throw new UsageError('--status must be pending, blocked or complete');
+      if (!status || !['pending', 'verifying', 'blocked', 'complete'].includes(status)) throw new UsageError('--status must be pending, verifying, blocked or complete');
       const t = await getTask(positional);
       if (!t) return { exit: EXIT.error, json: { ok: false, error: 'not_found' }, text: `${positional} not found` };
       const note = flag(args, '--note');
       const addTags = list(flag(args, '--tag')) ?? [];
+      const value = flag(args, '--value');
+      const acceptance = flag(args, '--acceptance');
+      const nonGoals = flag(args, '--non-goals');
+      const sizeHint = flag(args, '--size-hint');
+      const taskType = flag(args, '--task-type');
+      const hypothesis = flag(args, '--hypothesis');
+      const discardCriteria = flag(args, '--discard-criteria');
+      const outcome = flag(args, '--outcome');
+      const evidence = flag(args, '--evidence');
       const learned = jsonFile<LearnedItem[]>(flag(args, '--learned-file'), 'array');
       const followUps = jsonFile<FollowUp[]>(flag(args, '--follow-ups-file'), 'array');
       const decisionNeeded = jsonFile<DecisionNeeded>(flag(args, '--decision-needed-file'), 'object');
@@ -245,22 +264,43 @@ async function dispatch(sub: string | undefined, args: string[]): Promise<TaskCl
       let release;
       let recorded: { memories: string[]; follow_ups: string[] } | undefined;
       let nudge: string | undefined;
+      let verificationWarning: string | undefined;
+      let dependencyWarning: string | undefined;
       let decision: string | undefined;
       let regenerated: { id: string; due_date: number; opens_at: number } | undefined;
       let nextLine = '';
       let existingNext: string | undefined;
       if (status === 'complete') {
         const durationMinutes = int(flag(args, '--duration'), '--duration');
-        const c = await completeTask(t.id, durationMinutes, { session, actor: 'script' }, { learned, follow_ups: followUps });
+        const c = await completeTask(t.id, durationMinutes, { session, actor: 'script' }, { learned, follow_ups: followUps }, {
+          ...(evidence !== undefined ? { evidence } : {}),
+          ...(taskType !== undefined ? { task_type: taskType as 'task' | 'experiment' } : {}),
+          ...(hypothesis !== undefined ? { hypothesis } : {}),
+          ...(discardCriteria !== undefined ? { discard_criteria: discardCriteria } : {}),
+          ...(outcome !== undefined ? { outcome: outcome as 'adopt' | 'reject' | 'learned' } : {}),
+        });
         release = c.release;
         recorded = c.recorded;
         nudge = c.nudge;
+        verificationWarning = c.verificationWarning;
+        dependencyWarning = c.dependencyWarning;
         if (c.regeneratedId && c.next) regenerated = { id: c.regeneratedId, ...c.next };
         nextLine = nextOccurrenceText(c);
         existingNext = c.existingNext;
       } else {
         const reason = flag(args, '--reason');
-        const fields = { ...(reason ? { blockedReason: reason } : {}) };
+        const fields = {
+          ...(reason ? { blockedReason: reason } : {}),
+          ...(value !== undefined ? { value } : {}),
+          ...(acceptance !== undefined ? { acceptance } : {}),
+          ...(nonGoals !== undefined ? { non_goals: nonGoals } : {}),
+          ...(sizeHint !== undefined ? { size_hint: sizeHint } : {}),
+          ...(taskType !== undefined ? { task_type: taskType as 'task' | 'experiment' } : {}),
+          ...(hypothesis !== undefined ? { hypothesis } : {}),
+          ...(discardCriteria !== undefined ? { discard_criteria: discardCriteria } : {}),
+          ...(outcome !== undefined ? { outcome: outcome as 'adopt' | 'reject' | 'learned' } : {}),
+          ...(evidence !== undefined ? { evidence } : {}),
+        };
         if (decisionNeeded) {
           const d = await requestDecision(t.id, decisionNeeded, { session, actor: 'script' }, fields);
           release = d.release;
@@ -277,10 +317,10 @@ async function dispatch(sub: string | undefined, args: string[]): Promise<TaskCl
       // The first line keeps its format for scripts ("ID -> status; claim released", the holder's full session id).
       const released = releaseText(release, { fullSession: true });
       const text = `${t.id} -> ${status}${released ? `; ${released[0].toLowerCase()}${released.slice(1, -1)}` : ''}`;
-      const more = [nextLine, decision ? `decision ${decision} recorded; the task waits on it` : '', closeText({ recorded, nudge })].filter(Boolean);
+      const more = [nextLine, decision ? `decision ${decision} recorded; the task waits on it` : '', verificationWarning ?? '', dependencyWarning ?? '', closeText({ recorded, nudge })].filter(Boolean);
       return {
         exit,
-        json: { ok: true, id: t.id, status, release: release ?? null, decision: decision ?? null, recorded: recorded ?? null, nudge: nudge ?? null, regenerated: regenerated ?? null, existing_next: existingNext ?? null },
+        json: { ok: true, id: t.id, status, release: release ?? null, decision: decision ?? null, recorded: recorded ?? null, nudge: nudge ?? null, verification_warning: verificationWarning ?? null, dependency_warning: dependencyWarning ?? null, regenerated: regenerated ?? null, existing_next: existingNext ?? null },
         text: more.length ? `${text}\n${more.join('\n')}` : text,
       };
     }

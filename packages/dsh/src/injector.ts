@@ -10,7 +10,7 @@
  * human prompt — and lets us splice an injected context message into the
  * durable batch (source `{kind: 'yapa', form: 'recall'}`).
  *
- * Every store call is fail-open: a ChromaDB outage degrades to no injected
+ * Every store call is fail-open: a storage failure degrades to no injected
  * context, never a blocked or failed step.
  *
  * @module yapa/injector
@@ -35,6 +35,8 @@ declare module '@deepseek-ai/dsh-llm' {
   }
 }
 import {
+  CHARS_PER_TOKEN,
+  recordImpact,
   recallMemory,
   listTasks,
   getTask,
@@ -42,6 +44,8 @@ import {
   listCollections,
   collectionSize,
   getConfig,
+  getWorkstreamFlow,
+  briefQuestionsFor,
   claimNote,
   claimSession,
   localClaimsFor,
@@ -63,6 +67,7 @@ import type { ResolvedConfig } from './config.js';
 import { takeCaptureNotice } from './response-capture.js';
 import { detectCollection, ensureSessionScope, isDetectionStale, scopeFileVersion, scopeNotes, type CollectionDetection } from './scope.js';
 import type { TaskSupervisor } from './task-supervisor.js';
+import type { FlowStateViewer } from './flow-router.js';
 
 interface AgentState {
   /** Cache of the detected collection for this agent's session. */
@@ -99,7 +104,12 @@ export { detectCollection } from './scope.js';
  * Register the pre-step injector. State is keyed by agent (== session) id and
  * dropped on session disposal; registration is effect-scoped to the plugin.
  */
-export function registerInjector(ctx: Context, getResolved: () => ResolvedConfig, supervisor?: TaskSupervisor): void {
+export function registerInjector(
+  ctx: Context,
+  getResolved: () => ResolvedConfig,
+  supervisor?: TaskSupervisor,
+  flowRouter?: FlowStateViewer,
+): void {
   const states = new Map<string, AgentState>();
 
   ctx.on('session/disposed', session => {
@@ -150,18 +160,45 @@ export function registerInjector(ctx: Context, getResolved: () => ResolvedConfig
       const promptMessage = human.at(-1);
       const promptText = promptMessage ? messageText(promptMessage).trim() : '';
 
-      const doRecall = resolved.injectRecall
-        && promptMessage
+      const doRecall = promptMessage
         && promptText
         && state.recalledMessageId !== promptMessage.id;
-      const doTasks = resolved.injectTasks && !state.tasksSurfaced.has(collection);
+      // Task-derived waiting and open-task injection follow tasksEnabled;
+      // memory-derived waiting (decisions and questions) survives when off.
+      const tasksEnabled = resolved.tasksEnabled;
+      const doTasks = tasksEnabled && !state.tasksSurfaced.has(collection);
       const captureNotice = takeCaptureNotice(agent.id);
       const claimNotices = takeClaimNotices();
       const activeTaskId = supervisor?.activeTaskId(agent.id);
       const activeTask = activeTaskId ? await getTask(activeTaskId).catch(() => null) : null;
-      const active = activeTask && activeTask.collection === collection && activeTask.metadata.status !== 'complete' ? activeTask : null;
+      const active = tasksEnabled && activeTask && activeTask.collection === collection && activeTask.metadata.status !== 'complete' ? activeTask : null;
+      const flow = tasksEnabled ? flowRouter?.flowForSession(agent.id) : undefined;
+      const flowNotice = tasksEnabled ? flowRouter?.takeNotice?.(agent.id) : undefined;
 
-      if (!doRecall && !doTasks && !captureNotice && !claimNotices.length && !active) return decision;
+      let waitingLines: string[] = [];
+      if (!state.waitingSurfaced) {
+        const me = getConfig().USERNAME;
+        // Memory-derived waiting (decisions/questions) is independent of the
+        // task feature; only task actions/blocked items follow tasksEnabled.
+        const all = await waitingOn({ user: me, includeTasks: tasksEnabled }).catch(() => undefined);
+        signal.throwIfAborted();
+        state.waitingSurfaced = true;
+        if (all) {
+          // In a shared scope, private-*/local-* items are only counted.
+          const { waiting: w, hidden } = fenceWaiting(all, collection);
+          const items = [...w.decisions, ...w.questions, ...w.actions, ...w.blocked];
+          const mine = items.filter(i => includesUser(i.for, me));
+          const anyone = items.filter(i => i.for.length === 0).length;
+          if (mine.length || anyone || hidden) {
+            for (const i of mine.slice(0, 8)) waitingLines.push(waitingLine(i, { collection: true }));
+            if (mine.length > 8) waitingLines.push(`- _…${mine.length - 8} more (call \`yapa_waiting\`)`);
+            if (anyone) waitingLines.push(`- _${anyone} item(s) wait on anyone with the role (call \`yapa_waiting\`)`);
+            if (hidden) waitingLines.push(`- _${hidden} more in private collections, not listed in this shared scope (call \`yapa_waiting\` to see them)_`);
+          }
+        }
+      }
+
+      if (!doRecall && !doTasks && !waitingLines.length && !captureNotice && !claimNotices.length && !active && !flow && !flowNotice) return decision;
       const lines: string[] = ['# YAPA Context', ''];
       if (detection.ambiguous) {
         lines.push(
@@ -174,9 +211,11 @@ export function registerInjector(ctx: Context, getResolved: () => ResolvedConfig
       }
 
       if (captureNotice) lines.push('', `## Auto-capture\n${captureNotice}`);
+      if (flowNotice) lines.push('', `**YAPA flow:** ${flowNotice}`);
       for (const n of claimNotices) lines.push('', `**YAPA claim:** ${n}`);
 
       let fresh: RecallResult[] = [];
+      let recallRepeats = 0;
       if (doRecall && promptMessage) {
         const results = await recallMemory(promptText, {
           collection,
@@ -188,6 +227,7 @@ export function registerInjector(ctx: Context, getResolved: () => ResolvedConfig
         const split = splitShown(results, recalled);
         fresh = [...split.fresh, ...split.edited];
         const repeats = split.repeats;
+        recallRepeats = repeats.length;
         if (fresh.length) {
           lines.push('', '## Recalled memories (for the current prompt)');
           for (const r of fresh) {
@@ -217,28 +257,14 @@ export function registerInjector(ctx: Context, getResolved: () => ResolvedConfig
           if (tasks.length > 10) lines.push(`- _…${tasks.length - 10} more (call \`yapa_task_list\`)_`);
         }
         state.tasksSurfaced.add(collection);
+      }
 
-        if (!state.waitingSurfaced) {
-          state.waitingSurfaced = true;
-          const me = getConfig().USERNAME;
-          const all = await waitingOn({ user: me }).catch(() => undefined);
-          signal.throwIfAborted();
-          if (all) {
-            // In a shared scope, private-*/local-* items are only counted.
-            const { waiting: w, hidden } = fenceWaiting(all, collection);
-            const items = [...w.decisions, ...w.questions, ...w.actions, ...w.blocked];
-            const mine = items.filter(i => includesUser(i.for, me));
-            const anyone = items.filter(i => i.for.length === 0).length;
-            if (mine.length || anyone || hidden) {
-              lines.push('', '## Waiting on you');
-              for (const i of mine.slice(0, 8)) lines.push(waitingLine(i, { collection: true }));
-              if (mine.length > 8) lines.push(`- _…${mine.length - 8} more (call \`yapa_waiting\`)_`);
-              if (anyone) lines.push(`- _${anyone} item(s) wait on anyone with the role (call \`yapa_waiting\`)_`);
-              if (hidden) lines.push(`- _${hidden} more in private collections, not listed in this shared scope (call \`yapa_waiting\` to see them)_`);
-            }
-          }
-        }
+      if (waitingLines.length) {
+        lines.push('', '## Waiting on you');
+        lines.push(...waitingLines);
+      }
 
+      if (doTasks) {
         const captureDown = captureDownLine();
         if (captureDown) lines.push('', captureDown);
 
@@ -268,12 +294,50 @@ export function registerInjector(ctx: Context, getResolved: () => ResolvedConfig
         lines.push('', '## Active task', `- **${active.id}** [${status}${prio}${claim ? `; ${claim}` : ''}] ${active.title}`);
       }
 
+      if (flow) {
+        if (flow.kind === 'workstream') {
+          const view = await getWorkstreamFlow(flow.id).catch(() => null);
+          lines.push(
+            '',
+            '## Active flow',
+            `- Workstream **${flow.id}**: ${flow.title}${view ? ` (phase: ${view.phase})` : ''}`,
+          );
+          if (view) {
+            lines.push(`- Required final children: documentation ${view.final.documentation ?? '(missing)'}, tests ${view.final.tests ?? '(missing)'}, verification ${view.final.verification ?? '(missing)'}`);
+            if (view.phase === 'clarify') {
+              lines.push('- Clarification needed before work can start. Ask the user in one concise batch with ask_user_question; use each brief field name as the question id and its question text, and do not edit files or run commands:');
+              for (const q of briefQuestionsFor(view.missing_brief)) lines.push(`  - ${q.field}: ${q.question}`);
+            } else if (view.phase === 'plan' && view.implementation.length === 0) {
+              lines.push('- Next: create implementation child tasks under the parent and attach each with yapa_task_add_dependency from the parent. Mutations and shell commands are blocked until the first implementation child is attached.');
+            } else {
+              lines.push(`- Implementation children: ${view.implementation.length ? view.implementation.join(', ') : '(none)'}`);
+              lines.push('- Next: work ready flow children with yapa_task_next; complete the parent only when all required children are complete.');
+            }
+          }
+        } else {
+          lines.push('', '## Active flow', `- Change **${flow.id}**: ${flow.title}`);
+        }
+      }
+
       let text = lines.join('\n');
       if (text.length > resolved.maxContextBytes) {
         text = `${text.slice(0, resolved.maxContextBytes)}\n\n_(truncated)_`;
       }
       // Only hits that made it into the message count as shown.
-      for (const r of fresh) if (text.includes(`**${r.id}**`)) state.recalled?.add(shownKey(r));
+      const shownFresh = fresh.filter(r => text.includes(`**${r.id}**`));
+      for (const r of shownFresh) state.recalled?.add(shownKey(r));
+      const shownRepeats = recallRepeats > 0 && text.includes('shown earlier in this session:') ? recallRepeats : 0;
+      recordImpact({
+        kind: 'context.injected',
+        session: agent.id,
+        collection,
+        form: 'prompt_context',
+        chars: text.length,
+        tokens_est: Math.round(text.length / CHARS_PER_TOKEN),
+        ...(shownFresh.length || shownRepeats
+          ? { hits: shownFresh.length + shownRepeats, fresh: shownFresh.length, repeats: shownRepeats }
+          : {}),
+      });
 
       const injected = createUserMessage({
         content: [{ type: 'text', text }],

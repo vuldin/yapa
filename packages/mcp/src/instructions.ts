@@ -7,38 +7,8 @@ const INSTRUCTIONS_BLOCK = `
 
 You have access to YAPA memory and task tools via MCP. Follow these rules:
 
-### ChromaDB Prerequisite
-Before using any YAPA tool, verify ChromaDB is reachable:
-1. Run: \`curl -sf http://localhost:8000/api/v2/heartbeat\`
-2. If it succeeds, ChromaDB is running — proceed normally.
-3. If it fails, tell the user:
-   > "YAPA needs ChromaDB to store memories and tasks, but it doesn't appear to be running locally. How would you like to install it?"
-   Then offer these options (Docker is recommended):
-   - **Docker (recommended):** \`docker run -d --name chromadb --restart unless-stopped -p 8000:8000 -v chromadb_data:/data chromadb/chroma\`
-   - **pip:** \`pip install chromadb && chroma run --host 0.0.0.0 --port 8000\`
-   - **NixOS service:** add \`services.chromadb.enable = true;\` to your NixOS config
-4. After the user installs and starts ChromaDB, re-check the heartbeat before continuing.
-5. Do NOT silently swallow connection errors from YAPA tools — if ChromaDB goes down mid-session, notify the user immediately.
-
-### ChromaDB Version Requirement (v2+ Required)
-YAPA requires **ChromaDB version 2** (0.x.x series, e.g., 0.4.0, 0.5.0 or higher).
-
-**Check version:** \`curl http://localhost:8000/api/v2/version\`
-**Required format:** Version should start with "0." (e.g., "0.4.0")
-
-**If ChromaDB v1 is detected:**
-YAPA will refuse to start with an error message. You must upgrade ChromaDB.
-
-**Upgrade instructions:**
-- **Docker:** \`docker pull chromadb/chroma:latest && docker restart chromadb\`
-- **pip:** \`pip install --upgrade chromadb && chroma run --host 0.0.0.0 --port 8000\`
-- **NixOS:** Update chromadb package to latest version and restart the service
-
-**Troubleshooting:**
-If tasks or memories are not found after migration, ensure metadata has correct 'type' field:
-- Tasks: metadata.type = "task"
-- Memories: metadata.type = "memory"
-Multiple filters require ChromaDB v2 format using $and operators.
+### Storage
+YAPA stores memories and tasks in an embedded local store on this machine; no database server is required. Do NOT silently swallow storage errors from YAPA tools — if a tool reports a storage error, tell the user and check the local store/disk before continuing.
 
 ### Per-Prompt Routine (run on EVERY user message)
 Run these steps in order, in parallel where possible, before drafting your response:
@@ -58,7 +28,11 @@ Run these steps in order, in parallel where possible, before drafting your respo
    detected collection BEFORE starting work when the prompt implies multi-step
    work, work that will take time, or work that will outlive the current turn
    (investigations, code changes, bug fixes, meeting prep, ongoing initiatives).
-   Skip for one-shot questions, lookups, or single-turn answers.
+   New tasks start \`proposed\`; when the user explicitly asked for this work
+   and you can state \`value\`, \`acceptance\` and \`size_hint\`, create it with
+   \`status: pending\` (and those fields) so it is ready; otherwise leave it
+   proposed for acceptance. Skip for one-shot questions, lookups, or
+   single-turn answers.
 
 ### Auto-Capture During Work
 Capture as soon as the trigger fires — do NOT batch to the end of the session.
@@ -76,6 +50,9 @@ Capture as soon as the trigger fires — do NOT batch to the end of the session.
 - The user asks for something that can't be finished this turn
 - A blocker is discovered (also: \`task_update\` the parent task to "blocked")
 - An action item shows up in a customer meeting or Slack thread
+
+Follow-ups start \`proposed\`; pass \`status: pending\` only with \`value\`,
+\`acceptance\` and \`size_hint\` for explicit work you are ready to do.
 
 **Contradiction check:** \`memory_store\` returns a \`potential_conflicts\` field
 listing near-duplicate memories in the same collection. Read it — if a conflict
@@ -126,15 +103,30 @@ already captured in git history or in an existing memory.
 - A project's own instructions win where they keep these records elsewhere.
 
 ### Task Claims
-- Setting a task to \`in_progress\` claims it for this session (a lease on
+- Setting a task to \`in_progress\` or \`verifying\` claims it for this session (a lease on
   its id: on the remote database in a shared collection, on this machine in a
   local-only one such as \`private-*\`); completing, blocking, resetting or
-  deleting it releases the claim. Set \`in_progress\` when you start a task.
+  deleting it releases the claim. Set \`in_progress\` when you start a task and
+  \`verifying\` when implementation is done and acceptance evidence is needed.
 - If the update is refused, nothing changed: tell the user who holds the
   task and since when, and offer other work. Use \`reclaim: true\` only for
   your own other session, after the user confirms.
 - If the claim is NOT shared (offline, unavailable), tell the user others may
   start the same task.
+
+### Verification
+- Move finished work to \`verifying\` (it claims the task and counts as WIP),
+  record the acceptance check as \`evidence\`, then complete. Default mode warns
+  when either is missing; \`YAPA_TASK_VERIFICATION_STRICT=true\` refuses
+  completion unless the task came through \`verifying\` with evidence. The ready
+  queue never offers \`verifying\` tasks; \`task_next\` with
+  \`queue: "verification"\` pulls an unclaimed verifying task and claims it
+  without leaving \`verifying\`. Keep
+  \`reviewed_at\`/\`verified_commit\` for backlog reconciliation, not this gate.
+- Experiments/spikes use \`task_type: "experiment"\` with \`hypothesis\` and
+  \`discard_criteria\`; completing one requires an \`outcome\` (\`adopt\`, \`reject\` or
+  \`learned\`), recorded as a decision or finding. They count as WIP capacity but
+  not throughput, lead/cycle time or rework.
 
 ### Shared Work (leases)
 - For other shared resources, some projects coordinate through bare YAPA
@@ -142,7 +134,7 @@ already captured in git history or in an existing memory.
   Take a lease only when the project's own instructions or tooling call for it.
 - If an acquire is refused, tell the user who holds the work and since when,
   and offer something else. If you took over an expired lease, say whose it
-  was. If the service is unreachable, say the work is not shared.
+  was. If the remote database is unreachable, say the work is not shared.
 
 ### Periodic Compaction
 - When YAPA emits a "compaction candidate" reminder at session start, call
@@ -164,7 +156,7 @@ already captured in git history or in an existing memory.
 
 ### Uninstall
 If the user says "uninstall yapa":
-1. Use AskUserQuestion to ask "Do you want to keep your ChromaDB collections (memories and tasks)?" with exactly two options: "Yes" (first), "No". Do not ask this as plain text.
+1. Use AskUserQuestion to ask "Do you want to keep your YAPA collections (memories and tasks)?" with exactly two options: "Yes" (first), "No". Do not ask this as plain text.
 2. Call the \`uninstall\` MCP tool with \`delete_collections: true\` if the user answered "No", or \`delete_collections: false\` if "Yes".
 3. Execute every step the tool returns without asking anything else.
 `.trim();

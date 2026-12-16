@@ -35,6 +35,7 @@ describe('task reconciliation schedule', () => {
     }, 'session-a');
     expect(reconcileSchedulePrompt('project-yapa', '/work/yapa')).toContain('yapa-reconcile');
     expect(reconcileSchedulePrompt('project-yapa', '/work/yapa')).toContain('cleanup:reconcile');
+    expect(reconcileSchedulePrompt('project-yapa', '/work/yapa')).toContain('up to 3 batches');
   });
 
   it('does not duplicate an existing active schedule or schedule the global scope', async () => {
@@ -49,6 +50,31 @@ describe('task reconciliation schedule', () => {
       collection: 'global', cwd: '/work', sessionId: 'session-a',
     })).toBe('skipped');
     expect(skipped.create).not.toHaveBeenCalled();
+  });
+
+  it('refreshes the stored prompt of an existing active schedule', async () => {
+    const title = reconcileScheduleTitle('project-yapa');
+    const s = {
+      list: vi.fn(async () => ({
+        items: [{ id: 'schedule-1', title, prompt: 'old prompt', status: 'active' }],
+        total: 1,
+      })),
+      create: vi.fn(async () => ({ id: 'schedule-2' })),
+      edit: vi.fn(async () => ({ id: 'schedule-1' })),
+    };
+    const r = await ensureTaskReconcileSchedule(s, {
+      collection: 'project-yapa',
+      cwd: '/work/yapa',
+      sessionId: 'session-a',
+      timeZone: 'America/Chicago',
+    });
+    expect(r).toBe('exists');
+    expect(s.create).not.toHaveBeenCalled();
+    expect(s.edit).toHaveBeenCalledWith({
+      id: 'schedule-1',
+      action: 'update',
+      patch: { prompt: reconcileSchedulePrompt('project-yapa', '/work/yapa') },
+    }, 'session-a');
   });
 
   it('schedules once for a project workspace with open tasks after a human prompt', async () => {
@@ -72,7 +98,7 @@ describe('task reconciliation schedule', () => {
         },
         get: (name: string) => name === 'schedule' ? s : undefined,
       };
-      registerTaskReconcileSchedule(ctx as any, () => ({ taskReconcileSchedule: true }) as any);
+      registerTaskReconcileSchedule(ctx as any, () => ({ tasksEnabled: true }) as any);
       const session = { id: 'session-a', header: { cwd: join(dir, 'projects', 'proj') } };
       const fire = () => {
         for (const fn of listeners.get('session/event') ?? []) {

@@ -44,7 +44,7 @@ export function registerScheduleBridge(ctx: Context, getResolved: () => Resolved
   ctx.on('tools/result', (exec, result) => {
     void (async () => {
       try {
-        if (!getResolved().scheduleBridge) return;
+        if (!getResolved().tasksEnabled) return;
         if (result.isError) return;
         const agent = exec.agent;
         if (!agent) return;

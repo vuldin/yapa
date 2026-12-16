@@ -16,16 +16,16 @@ and bundles):
 
 | Seam | API | What yapa uses it for |
 |---|---|---|
-| Tool registry | `ctx.tools.register(defineTool({...}))` (`dsh-tools`) | 25 visible by default (+18 gated ML-ops). Structured outputs are **mandatory** (`output.schema` + pure `render()`); `presentCall`/`presentResult` drive GUI cards; `isConcurrencySafe`, `timeoutMs` feed the scheduler. Code mode (`run_code`) compatibility comes free. |
-| Tool policy | `tools/pre-execute` / `tools/post-execute` / `tools/result` (waterfall/emit) | Approval gate (pre), schedule bridge + promoted-section refresh (result). |
-| Prompt sections | `ctx.systemPrompt.section({name, order, text\|fn})` | Rules (order 190), promoted memories (order 50). `-100` identity, `0` persona, `100–199` tool guidance. Section text fns are **synchronous** — dynamic content needs a cache. |
+| Tool registry | `ctx.tools.register(defineTool({...}))` (`dsh-tools`) | 35 visible by default. Structured outputs are **mandatory** (`output.schema` + pure `render()`); `presentCall`/`presentResult` drive GUI cards; `isConcurrencySafe`, `timeoutMs` feed the scheduler. Code mode (`run_code`) compatibility comes free. |
+| Tool policy | `tools/pre-execute` / `tools/post-execute` / `tools/result` (waterfall/emit) | Approval gate (pre), schedule bridge (result). |
+| Prompt sections | `ctx.systemPrompt.section({name, order, text\|fn})` | Rules (order 190). `-100` identity, `0` persona, `100–199` tool guidance. Section text fns are **synchronous** — dynamic content needs a cache. |
 | Prompt assembly | `system-prompt/assemble` waterfall (async, mutable assembly) | **Not** usable for per-prompt recall: the loop assembles before appending `user/message`. (Learned by acceptance-test failure.) |
 | Turn seam | `agent/pre-step` waterfall: `{agent, messages, turn, step, signal}` after inbox claim | The correct recall/injection point. Splice after the last claimed message (pattern from `dsh-agent-instructions`). |
 | Sessions | `session/created`, `session/event`, `session/disposed`, `session/flush`; `session.header.cwd`; `session.id` | Journal keying, scope detection, compaction capture, injector state cleanup. |
 | Injected messages | `createUserMessage({content, source: {kind:'plugin', plugin:'yapa', form:'recall'}})` | 0.1 only. 0.3 removed the shared `plugin` kind; YAPA now augments `MessageSourceMap` with `kind:'yapa'`. |
 | Skills | `ctx.skills.register({name, description, whenToUse?, content, source, provider})` | `yapa-standup`. Programmatic (runtime) skills need no filesystem. |
 | Settings | `ctx.settings.register(ns, schema, {base, applies})` → `SettingsScope.get/watch/update/replace` | 0.1 only. 0.3 has `SettingsForms` (native config forms) and no plugin-owned namespace; the `yapa` row's `config:` is the source and edits restart the plugin. |
-| LLM routes | `ctx.llm.stream({provider, model, messages, system?, temperature, maxTokens, signal})` | Aux calls (curation/judge/synthesis) via `setHostLLMCaller` in core. Route: `auxProvider`/`auxModel` → `agent-default-model` settings value. |
+| LLM routes | `ctx.llm.stream({provider, model, messages, system?, temperature, maxTokens, signal})` | Aux calls (capture extraction, follow-through, janitor, compaction, findings sweep, summary harvest) via `setHostLLMCaller` in core. Route: the harness `agent-default-model` settings value. |
 | Approval | `tools/pre-execute → {kind:'ask'}`; policy `ask`\|`never`; `effectiveApprovalPolicy(session.events)` | 0.1 helper; 0.3 exposes `ctx.approval.overrideOf(session)`. Gate only under `ask`; `never` = user opted out of prompts; headless with no answerer fails closed. |
 | Background work | `ctx.interval` (cordis-plugin-timer, effect-scoped); `ctx.jobs` (`dsh-jobs-local`) | Decay/sync timers. Jobs (agent-visible, GUI-listed) are available for sync cycles if desired. |
 | Goals | `dsh-goal` + `tool-goal` + `/goal` | One persisted same-session objective with autonomous continuation rounds. Distinct from yapa tasks (durable, cross-session, passive). |
@@ -38,7 +38,7 @@ and bundles):
 
 ## Part 2 — Shipped as a result of the investigation
 
-Always-on pre-step injection; rules + promoted-memories prompt sections;
+Always-on pre-step injection; rules prompt section;
 settings namespace with hot reload (superseded in 0.3 by the row config and
 native form); LLM bridge; schedule bridge; compaction
 capture; **response capture** (per-turn aux-LLM extraction from
@@ -52,7 +52,7 @@ path, and janitor all share it);
 approval gate; programmatic standup skill; per-session journals with
 dispose-time consolidation; effect-scoped decay/sync timers; embedded local
 store (cosine contract, embedding-model partition, batch flush, mtime
-freshness); Chroma→local importer.
+freshness); Chroma→local importer (removed once the local store became the only path).
 
 ## Part 3 — Blocked upstream (revisit when DSH changes)
 
@@ -75,11 +75,10 @@ freshness); Chroma→local importer.
 ## Part 4 — Ideas not yet built (no blockers, just roadmap)
 
 **Near-term, high value**
-- **Memory → skill graduation.** The system-prompt bucket promotes memories
-  into the prompt; a natural next bucket promotes a cluster of related
-  memories into a generated *skill* (`ctx.skills.register`), i.e. learned,
-  model-invocable workflows. The curation scores (trainable etc.) already
-  identify candidates.
+- **Memory → skill graduation.** A future feature could promote a cluster of
+  related memories into a generated *skill* (`ctx.skills.register`), i.e.
+  learned, model-invocable workflows; the removed training/bucket pipeline
+  would need to be redesigned for this.
 - **Goal ↔ task lifecycle link.** `yapa_task_create` with intent "work this
   now" could optionally arm a DSH goal; goal completion could complete the
   linked task. The two systems are complementary (driver vs record).
@@ -162,18 +161,10 @@ freshness); Chroma→local importer.
 - **Per-scope tool restriction**: restrict yapa tools in delegated subagent
   scopes (read-only recall for workers, writes for roots) using
   `ctx.tools.restrict` on agent scopes.
-- **Eval presets through harness routes**: per-purpose model routes
-  (cheap classifier vs strong judge) once DSH exposes purpose-based routing
-  beyond `purpose: 'compaction' | 'session-title'`.
-- **Training defaults from the harness**: base-model selection from the
-  deployment's configured routes instead of `YAPA_TRAINING_BASE_MODEL`.
+- **Per-purpose model routes**: cheap vs strong auxiliary models once DSH
+  exposes purpose-based routing beyond `purpose: 'compaction' | 'session-title'`.
 
-## Part 5 — Known open items from the pre-DSH review (still applicable)
+## Part 5 — Known open items from the pre-DSH review
 
-From REVIEW_NOTES.md, carried into the monorepo untouched: curation/bucket
-scans paginate at 500/2000 then filter client-side (silent cliff past N);
-`findDocByManifestId` is O(M×C×2000); `EVAL_MIN_IMPROVEMENT` and
-`VERIFICATION_ATTEMPTS_MAX` remain unwired (the latter's stray re-export was
-removed during the Phase 0 codemod); router "already routed" check is a
-`startsWith`; no integration tests for eval/verification/promotion
-orchestrators. None of these block daily use; all are good first issues.
+The curation/bucket/training/eval findings from REVIEW_NOTES.md became moot
+when that pipeline was removed in 2026-12 (vuldin-387).

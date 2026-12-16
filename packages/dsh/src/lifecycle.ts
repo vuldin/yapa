@@ -49,7 +49,6 @@ export function registerLifecycle(ctx: Context, getResolved: () => ResolvedConfi
   // consolidate there; scoped collections are handled when the agent calls
   // yapa_journal_consolidate itself).
   ctx.on('session/disposed', session => {
-    if (!getResolved().autoJournalConsolidate) return;
     void journalConsolidate({ sessionId: session.id })
       .then(result => {
         if (result) log(`Session ${session.id} journal consolidated (${result.draft_count} drafts → ${result.memory_id})`);
@@ -69,7 +68,7 @@ export function registerLifecycle(ctx: Context, getResolved: () => ResolvedConfi
       log(`Decay sweep skipped: ${e}`);
     }
   };
-  if (getResolved().decayOnStartup) void runDecayIfDue();
+  void runDecayIfDue();
   ctx.interval(() => void runDecayIfDue(), DECAY_CHECK_INTERVAL_MS);
 
   // --- Contradiction janitor ----------------------------------------------------
@@ -80,10 +79,10 @@ export function registerLifecycle(ctx: Context, getResolved: () => ResolvedConfi
   let janitorRunning = false;
   const runJanitor = async () => {
     const cfg = getResolved();
-    if (!cfg.janitorEnabled || janitorRunning) return;
+    if (!cfg.core.JANITOR_ENABLED || janitorRunning) return;
     janitorRunning = true;
     try {
-      const stats = await runJanitorIfDue({ enabled: true, maxPairs: cfg.janitorMaxPairs });
+      const stats = await runJanitorIfDue({ maxPairs: cfg.core.JANITOR_MAX_PAIRS });
       if (stats && (stats.superseded > 0 || stats.skippedDuplicates > 0)) {
         log(`Janitor: ${stats.skippedDuplicates} duplicates archived, ${stats.superseded} superseded (${stats.pairsConsidered} pairs judged)`);
       }
@@ -101,10 +100,10 @@ export function registerLifecycle(ctx: Context, getResolved: () => ResolvedConfi
   let findingsSweepRunning = false;
   const runFindingsSweep = async () => {
     const cfg = getResolved();
-    if (!cfg.findingsSweepEnabled || findingsSweepRunning) return;
+    if (!cfg.core.FINDINGS_SWEEP_ENABLED || findingsSweepRunning) return;
     findingsSweepRunning = true;
     try {
-      const r = await runFindingsSweepIfDue({ enabled: true });
+      const r = await runFindingsSweepIfDue();
       if (r && r.closed > 0) log(`Findings sweep: ${r.closed} closed, ${r.kept} kept (${r.considered} judged)`);
     } catch (e) {
       log(`Findings sweep skipped: ${e}`);
@@ -121,10 +120,10 @@ export function registerLifecycle(ctx: Context, getResolved: () => ResolvedConfi
   let compactionRunning = false;
   const runCompaction = async () => {
     const cfg = getResolved();
-    if (!cfg.autoCompaction || compactionRunning) return;
+    if (!cfg.core.COMPACTION_AUTO_ENABLED || compactionRunning) return;
     compactionRunning = true;
     try {
-      const r = await runCompactionIfDue({ enabled: true });
+      const r = await runCompactionIfDue();
       if (r && r.compacted > 0) log(`Auto-compaction: ${r.compacted} group(s), ${r.archived} memories archived`);
     } catch (e) {
       log(`Auto-compaction skipped: ${e}`);
@@ -143,7 +142,7 @@ export function registerLifecycle(ctx: Context, getResolved: () => ResolvedConfi
     if (!cfg.core.SUMMARY_HARVEST_ENABLED || harvestRunning) return;
     harvestRunning = true;
     try {
-      const r = await runSummaryHarvestIfDue({ enabled: true });
+      const r = await runSummaryHarvestIfDue();
       if (r?.attempted) log(`Summary harvest: ${r.harvested} of ${r.attempted} summaries harvested, ${r.stored} memories stored, ${r.remaining} still pending`);
     } catch (e) {
       log(`Summary harvest skipped: ${e}`);

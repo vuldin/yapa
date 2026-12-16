@@ -18,44 +18,6 @@ describe('metadata-adapter round trip', () => {
     expect(roundTripped.tags).toEqual(['a', 'b']);
   });
 
-  it('round-trips new classifier score fields as primitives', () => {
-    const input = {
-      trainable: 0.85,
-      durability: 0.9,
-      generalizability: 0.5,
-      classified_at: 1700000000,
-    };
-    const roundTripped = fromChroma(toChroma(input));
-    expect(roundTripped.trainable).toBe(0.85);
-    expect(roundTripped.durability).toBe(0.9);
-    expect(roundTripped.generalizability).toBe(0.5);
-    expect(roundTripped.classified_at).toBe(1700000000);
-  });
-
-  it('round-trips promotion state-machine fields', () => {
-    const input = {
-      selected_for: 'training-v7',
-      selected_at: 1700001000,
-      promoted_to: 'system-prompt-v3',
-      promoted_at: 1700002000,
-    };
-    const roundTripped = fromChroma(toChroma(input));
-    expect(roundTripped.selected_for).toBe('training-v7');
-    expect(roundTripped.selected_at).toBe(1700001000);
-    expect(roundTripped.promoted_to).toBe('system-prompt-v3');
-    expect(roundTripped.promoted_at).toBe(1700002000);
-  });
-
-  it('round-trips verification fields', () => {
-    const input = {
-      verification_attempts: 2,
-      verification_last_result: 'failed',
-    };
-    const roundTripped = fromChroma(toChroma(input));
-    expect(roundTripped.verification_attempts).toBe(2);
-    expect(roundTripped.verification_last_result).toBe('failed');
-  });
-
   it('decodes objects and lists, and keeps free text that looks like JSON as text', () => {
     const input = {
       kind: 'decision', recommendation: '["retry", "give up"]', exit_criteria: '{"p99_ms": 5}', title: '[2026] plan', notes: '{draft}',
@@ -68,17 +30,17 @@ describe('metadata-adapter round trip', () => {
     expect(out).toEqual(input);
   });
 
-    it('drops null/undefined new fields (consistent with existing adapter behavior)', () => {
+    it('drops null/undefined fields (consistent with existing adapter behavior)', () => {
     const input = {
       salience: 1.0,
-      trainable: null,
-      durability: undefined,
-      promoted_to: null,
+      title: null,
+      notes: undefined,
+      recommendation: null,
     };
     const chroma = toChroma(input);
-    expect('trainable' in chroma).toBe(false);
-    expect('durability' in chroma).toBe(false);
-    expect('promoted_to' in chroma).toBe(false);
+    expect('title' in chroma).toBe(false);
+    expect('notes' in chroma).toBe(false);
+    expect('recommendation' in chroma).toBe(false);
     expect(chroma.salience).toBe(1.0);
   });
 });

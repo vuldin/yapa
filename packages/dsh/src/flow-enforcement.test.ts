@@ -1,0 +1,118 @@
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  attachImplementationChild, createConfig, createLocalStore, createTask, ensureWorkstreamFlow,
+  getTask, resetConfig, resetStore, setConfig, setStore, updateTask,
+} from '@yapa/core';
+import { FlowEnforcer } from './flow-enforcement.js';
+import { resolveConfig } from './config.js';
+
+let dir: string;
+let preExecute: (exec: any, next: () => Promise<any>) => Promise<any>;
+let turnStopping: (event: any) => Promise<void>;
+const flows = new Map<string, any>();
+
+beforeAll(() => {
+  dir = mkdtempSync(join(tmpdir(), 'yapa-flow-enforce-'));
+  setConfig(createConfig({ YAPA_USERNAME: 'tester' }));
+  setStore(createLocalStore(join(dir, 'store')));
+  const ctx = {
+    on: (name: string, fn: any) => {
+      if (name === 'tools/pre-execute') preExecute = fn;
+      else if (name === 'agent/turn-stopping') turnStopping = fn;
+    },
+  };
+  const enforcer = new FlowEnforcer(
+    ctx as any,
+    () => resolveConfig({ tasksEnabled: true }),
+    { flowForSession: id => flows.get(id) } as any,
+  );
+  enforcer.register();
+});
+
+afterAll(() => {
+  resetStore();
+  resetConfig();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+const DOR = { status: 'pending' as const, value: 'v', acceptance: 'a', size_hint: '<= 1 day' };
+const BRIEF = { outcome: 'v', acceptance: 'a', non_goals: 'none', constraints: 'follow project rules', access: 'local repo', human_actions: 'none' };
+
+describe('DSH flow enforcement', () => {
+  it('denies mutations and shell while a workstream is in plan, and allows them after an implementation child is attached', async () => {
+    const C = 'private-enforce-plan';
+    const flow = await ensureWorkstreamFlow({ brief: BRIEF, collection: C, title: 'Enforce plan', key: 'enforce-1' });
+    flows.set('sess-a', { kind: 'workstream', id: flow.parentId, title: flow.title });
+    const next = vi.fn(async () => ({ kind: 'allow' }));
+
+    const denied = await preExecute({ name: 'apply_patch', agent: { id: 'sess-a' } }, next);
+    expect(denied).toMatchObject({ kind: 'deny' });
+    expect(denied.reason).toMatch(/still in plan/);
+    expect(next).not.toHaveBeenCalled();
+
+    expect(await preExecute({ name: 'read', agent: { id: 'sess-a' } }, next)).toEqual({ kind: 'allow' });
+    expect(await preExecute({ name: 'bash', agent: { id: 'sess-a' } }, next)).toMatchObject({ kind: 'deny' });
+    expect(await preExecute({ name: 'str_replace_editor', agent: { id: 'sess-a' } }, next)).toMatchObject({ kind: 'deny' });
+    expect(await preExecute({ name: 'write_to_file', agent: { id: 'sess-a' } }, next)).toMatchObject({ kind: 'deny' });
+    expect(await preExecute({ name: 'some_read_only_probe', agent: { id: 'sess-a' } }, next)).toEqual({ kind: 'allow' });
+
+    const impl = await createTask('Implementation work', DOR, C);
+    await attachImplementationChild(flow.parentId, impl);
+    expect(await preExecute({ name: 'apply_patch', agent: { id: 'sess-a' } }, next)).toEqual({ kind: 'allow' });
+  });
+
+  it('steers at most twice per turn back to a flow in plan, and resets on the next turn', async () => {
+    const C = 'private-enforce-steer';
+    const flow = await ensureWorkstreamFlow({ brief: BRIEF, collection: C, title: 'Steer flow', key: 'enforce-2' });
+    flows.set('sess-b', { kind: 'workstream', id: flow.parentId, title: flow.title });
+    const steer = vi.fn();
+    const agent = { id: 'sess-b', steer };
+    const signal = new AbortController().signal;
+
+    await turnStopping({ agent, turn: 1, signal });
+    await turnStopping({ agent, turn: 1, signal });
+    await turnStopping({ agent, turn: 1, signal });
+    expect(steer).toHaveBeenCalledTimes(2);
+    expect(steer.mock.calls[0][0].content[0].text).toMatch(/still in plan/);
+
+    await turnStopping({ agent, turn: 2, signal });
+    expect(steer).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not steer when there is no active workstream flow', async () => {
+    const steer = vi.fn();
+    await turnStopping({ agent: { id: 'sess-none', steer }, turn: 1, signal: new AbortController().signal });
+    expect(steer).not.toHaveBeenCalled();
+  });
+
+  it('does not steer once the workstream parent is complete', async () => {
+    const C = 'private-enforce-complete';
+    const flow = await ensureWorkstreamFlow({ brief: BRIEF, collection: C, title: 'Completed flow', key: 'enforce-4' });
+    flows.set('sess-complete', { kind: 'workstream', id: flow.parentId, title: flow.title });
+    for (const id of Object.values(flow.final)) await updateTask(id!, { status: 'complete' });
+    await updateTask(flow.parentId, { status: 'complete' });
+    expect((await getTask(flow.parentId))?.metadata.status).toBe('complete');
+
+    const steer = vi.fn();
+    await turnStopping({ agent: { id: 'sess-complete', steer }, turn: 1, signal: new AbortController().signal });
+    expect(steer).not.toHaveBeenCalled();
+  });
+
+  it('denies mutations and does not steer while a workstream brief is awaiting clarification', async () => {
+    const C = 'private-enforce-clarify';
+    const flow = await ensureWorkstreamFlow({
+      collection: C, title: 'Clarify enforcement', key: 'enforce-3',
+      brief: { outcome: 'v', acceptance: 'a', non_goals: 'none' },
+    });
+    flows.set('sess-clarify', { kind: 'workstream', id: flow.parentId, title: flow.title });
+    const denied = await preExecute({ name: 'apply_patch', agent: { id: 'sess-clarify' } }, vi.fn(async () => ({ kind: 'allow' })));
+    expect(denied).toMatchObject({ kind: 'deny' });
+    expect(denied.reason).toMatch(/needs clarification/);
+    const steer = vi.fn();
+    await turnStopping({ agent: { id: 'sess-clarify', steer }, turn: 1, signal: new AbortController().signal });
+    expect(steer).not.toHaveBeenCalled();
+  });
+});

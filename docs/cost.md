@@ -2,6 +2,8 @@
 
 What YAPA adds to a session's token bill, and what it can save, from one user's real sessions.
 
+For continuous measurement from your own sessions, see [Impact measurement](impact.md) and `yapa impact`.
+
 **How it was measured:**
 - **Session totals are measured.** Claude Code transcripts record the token usage of every request.
 - **YAPA's part is computed.** It's computed from the text YAPA added to the context, at 2.34 bytes per token. That ratio was measured on a real call, and it matches the median of 1,574 tool results, where each result's size could be compared with how much the context grew. It's then priced with a model of the prompt cache, described below.

@@ -8,8 +8,8 @@ const { scheduleSyncSoon } = vi.hoisted(() => ({ scheduleSyncSoon: vi.fn() }));
 vi.mock('@yapa/core', async importOriginal => ({ ...(await importOriginal<any>()), scheduleSyncSoon }));
 
 import {
-  createConfig, createLocalStore, createNewCollection, createTask, getTask, listCollections,
-  readLastWrite, resetConfig, resetStore, setConfig, setStore, claimsFor,
+  createConfig, createLocalStore, createNewCollection, createTask, ensureWorkstreamFlow, getTask, listCollections,
+  readImpactEvents, readLastWrite, resetConfig, resetStore, setConfig, setStore, claimsFor,
 } from '@yapa/core';
 import { withSyncOnWrite, SYNC_ON_WRITE_TOOLS, registerTools } from './tools.js';
 
@@ -34,6 +34,23 @@ describe('withSyncOnWrite', () => {
     expect(scheduleSyncSoon).toHaveBeenCalledTimes(1);
   });
 
+  it('records tool calls by name in the impact ledger', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'yapa-tool-impact-'));
+    setConfig(createConfig({ YAPA_IMPACT_ENABLED: 'true', YAPA_IMPACT_DIR: dir, YAPA_USERNAME: 'tester' }));
+    try {
+      const { server, handlers } = fakeServer();
+      withSyncOnWrite(server);
+      server.tool('memory_recall', 'desc', {}, async () => ({ content: [] }));
+      await handlers.get('memory_recall')!({});
+      const events = readImpactEvents({ dir }).filter(e => e.kind === 'tool.called');
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ kind: 'tool.called', tool: 'memory_recall' });
+    } finally {
+      resetConfig();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('covers every tool that mutates syncable state', () => {
     for (const name of ['memory_store', 'memory_update', 'memory_forget', 'task_create', 'task_update', 'task_complete', 'task_close', 'task_delete', 'task_remove_dependency', 'collection_merge', 'journal_consolidate', 'compaction_apply']) {
       expect(SYNC_ON_WRITE_TOOLS.has(name)).toBe(true);
@@ -50,6 +67,8 @@ describe('registered tools over the local store', () => {
     const t = tools.get(name)!;
     return t.handler(z.object(t.schema).parse(args));
   };
+  const ready = { status: 'pending', value: 'test value', acceptance: 'test acceptance', size_hint: 'small' };
+  const createReady = (args: Record<string, any>) => call('task_create', { ...ready, ...args });
 
   beforeAll(async () => {
     dir = await mkdtemp(join(tmpdir(), 'yapa-mcp-tools-test-'));
@@ -120,7 +139,7 @@ describe('registered tools over the local store', () => {
       const id = await createTask('existing work', {}, 'project-existing');
       outside();
       try {
-        expect((await call('task_create', { title: 'more', collection: 'project-existing' })).content[0].text).toMatch(/^Created task/);
+        expect((await createReady({ title: 'more', collection: 'project-existing' })).content[0].text).toMatch(/^Created task/);
         await expect(call('task_complete', { id, follow_ups: [{ title: 'next', collection: 'project-brandnew' }] })).rejects.toThrow(/Refused/);
         expect((await getTask(id))?.status).not.toBe('done');
       } finally {
@@ -149,6 +168,41 @@ describe('registered tools over the local store', () => {
     await expect(call('task_update', { id, title: '  ' })).rejects.toThrow();
   });
 
+  it('task_next reads the verification queue', async () => {
+    const C = 'private-mcp-verify';
+    const id = await createTask('verify the MCP queue', { ...ready, status: 'verifying' }, C);
+    const listed = await call('task_next', { collection: C, queue: 'verification' });
+    expect(listed.content[0].text).toContain('Verification queue');
+    expect(listed.content[0].text).toContain(id);
+  });
+
+  it('task_next reports an empty verification queue', async () => {
+    const listed = await call('task_next', { collection: 'private-mcp-verify-empty', queue: 'verification' });
+    expect(listed.content[0].text).toContain('No verifying tasks.');
+  });
+
+  it('task_create and task_update carry experiment fields and completion requires an outcome', async () => {
+    const C = 'private-mcp-experiment';
+    const created = await createReady({
+      title: 'spike the MCP path',
+      collection: C,
+      task_type: 'experiment',
+      hypothesis: 'The shorter path halves p95',
+      discard_criteria: 'Stop if p95 does not improve',
+    });
+    const id = created.content[0].text.match(/(tester-\d+)/)![1];
+    await call('task_update', { id, status: 'in_progress' });
+    await call('task_update', { id, status: 'verifying' });
+    expect((await call('task_list', { id })).content[0].text).toContain('Type: experiment');
+
+    const missing = await call('task_complete', { id, evidence: 'benchmark ran' });
+    expect(missing.isError).toBe(true);
+    expect(missing.content[0].text).toContain('outcome');
+    const done = await call('task_complete', { id, evidence: 'benchmark ran', outcome: 'adopt' });
+    expect(done.isError).toBeUndefined();
+    expect((await getTask(id))?.metadata).toMatchObject({ status: 'complete', outcome: 'adopt' });
+  });
+
   it('auto-creates a project scope for the session folder when no rule covers it', async () => {
     const workspace = join(dir, 'workspaces', 'yapa');
     const saved = process.env.CLAUDE_PROJECT_DIR;
@@ -170,6 +224,21 @@ describe('registered tools over the local store', () => {
     const res = await call('task_remove_dependency', { task_id: a, depends_on_id: b });
     expect(res.content[0].text).toBe(`${a} no longer depends on ${b}`);
     expect((await getTask(a))?.metadata.depends_on ?? []).toEqual([]);
+  });
+
+  it('task_add_dependency from a workstream parent attaches an implementation child and rejects a final child', async () => {
+    const C = 'private-mcp-flow-attach';
+    const flow = await ensureWorkstreamFlow({
+      collection: C, title: 'MCP flow attachment', key: 'mcp-attach',
+      brief: { outcome: 'v', acceptance: 'a', non_goals: 'none', constraints: 'follow project rules', access: 'local repo', human_actions: 'none' },
+    });
+    const impl = await createTask('MCP implementation', { status: 'pending', value: 'v', acceptance: 'a', size_hint: 'small' }, C);
+    const ok = await call('task_add_dependency', { task_id: flow.parentId, depends_on_id: impl });
+    expect(ok.content[0].text).toBe(`${flow.parentId} now depends on ${impl}`);
+    expect((await getTask(flow.parentId))?.metadata.flow_phase).toBe('execute');
+    const bad = await call('task_add_dependency', { task_id: flow.parentId, depends_on_id: flow.final.documentation });
+    expect(bad.isError).toBe(true);
+    expect(bad.content[0].text).toMatch(/required documentation/);
   });
 
   it('memory_store records a typed memory; memory_update records the choice; waiting lists it until then', async () => {
@@ -205,7 +274,7 @@ describe('registered tools over the local store', () => {
     const upd = await call('memory_update', { id, kind: 'finding' });
     expect(upd.isError).toBe(true);
     expect(upd.content[0].text).toMatch(/^Refused: giving .* a kind in private-recs/);
-    const task = (await call('task_create', { title: 'recs rollout', collection: 'private-recs' })).content[0].text.match(/(tester-\d+)/)[1];
+    const task = (await createReady({ title: 'recs rollout', collection: 'private-recs' })).content[0].text.match(/(tester-\d+)/)[1];
     const dec = await call('task_update', { id: task, decision_needed: { question: 'Ship?', options: ['yes', 'no'] } });
     expect(dec.isError).toBe(true);
     expect(dec.content[0].text).toMatch(/set the task to blocked/);
@@ -217,12 +286,12 @@ describe('registered tools over the local store', () => {
   it('recurring tasks: created, listed (upcoming hidden unless asked), changed, stopped, and regenerated with dates', async () => {
     const C = 'project-recurring';
     const idOf = (r: any) => r.content[0].text.match(/(tester-\d+)/)[1];
-    expect((await call('task_create', { title: 'x', collection: C, is_recurring: true })).isError).toBe(true);
+    expect((await createReady({ title: 'x', collection: C, is_recurring: true })).isError).toBe(true);
     expect(() => z.object(tools.get('task_create')!.schema).parse({ title: 'x', recurrence_pattern: 'hourly' })).toThrow();
 
-    const daily = await call('task_create', { title: 'check the backups', collection: C, recurrence_pattern: 'daily' });
+    const daily = await createReady({ title: 'check the backups', collection: C, recurrence_pattern: 'daily' });
     expect(daily.content[0].text).toMatch(/\nRepeats daily, opens on the day it is due; this occurrence is due .*, open now\.$/);
-    const later = await call('task_create', { title: 'file the quarterly report', collection: C, recurrence_pattern: 'quarterly', due: 'in 60 days', notes: 'figures, review' });
+    const later = await createReady({ title: 'file the quarterly report', collection: C, recurrence_pattern: 'quarterly', due: 'in 60 days', notes: 'figures, review' });
     expect(later.content[0].text).toMatch(/Repeats quarterly, opens 14 day\(s\) before it is due; .*, opens \w{3}, \w{3} \d+ \(hidden from task lists until then\)\.$/);
     const laterId = idOf(later);
 
@@ -262,7 +331,7 @@ describe('registered tools over the local store', () => {
 
   it('task_update status complete continues a series like task_complete, with the other fields written with it', async () => {
     const C = 'private-recurring';
-    const id = (await call('task_create', { title: 'send the monthly summary', collection: C, recurrence_pattern: 'monthly', notes: 'v1' })).content[0].text.match(/(tester-\d+)/)[1];
+    const id = (await createReady({ title: 'send the monthly summary', collection: C, recurrence_pattern: 'monthly', notes: 'v1' })).content[0].text.match(/(tester-\d+)/)[1];
     const r = await call('task_update', { id, status: 'complete', series_notes: 'v2', duration: '30m' });
     expect(r.content[0].text.split('\n')[0]).toMatch(new RegExp(`^Completed task ${id} \\(effort: 30m\\) → regenerated as (tester-\\d+) \\(recurring\\), due .*, opens `));
     const next = r.content[0].text.match(/regenerated as (tester-\d+)/)[1];
@@ -276,7 +345,7 @@ describe('registered tools over the local store', () => {
     const stopped = await call('task_update', { id: third, status: 'complete', recurrence_pattern: 'none' });
     expect(stopped.content[0].text.split('\n').slice(0, 2)).toEqual([`Completed task ${third}`, 'Series stopped: no next occurrence.']);
 
-    const another = (await call('task_create', { title: 'send the monthly summary again', collection: C, recurrence_pattern: 'monthly' })).content[0].text.match(/(tester-\d+)/)[1];
+    const another = (await createReady({ title: 'send the monthly summary again', collection: C, recurrence_pattern: 'monthly' })).content[0].text.match(/(tester-\d+)/)[1];
     const refused = await call('task_update', { id: another, status: 'complete', recurrence_pattern: 'none', lead_days: 3 });
     expect(refused.isError).toBe(true);
     expect((await getTask(another))?.metadata.status).toBe('pending');
@@ -306,7 +375,7 @@ describe('registered tools over the local store', () => {
       expect(last()).toBe('project-lw-b');
       await call('memory_recall', { query: 'lw port', collection: 'project-lw-a' }); // reads change nothing
       expect(last()).toBe('project-lw-b');
-      await call('task_create', { title: 'lw default' });
+      await createReady({ title: 'lw default' });
       expect(last()).toBe('project-acme');
       await call('task_delete', { id });
       expect(last()).toBe('project-lw-b');
@@ -332,8 +401,8 @@ describe('registered tools over the local store', () => {
   it('task_close closes a duplicate without deleting it, and labels closed tasks', async () => {
     const C = 'private-mcp-closed';
     const idOf = (r: any) => r.content[0].text.match(/(tester-\d+)/)[1];
-    const canonicalId = idOf(await call('task_create', { title: 'evaluate ad skipping', collection: C }));
-    const dupId = idOf(await call('task_create', { title: 'test ad skipping on one feed', collection: C }));
+    const canonicalId = idOf(await createReady({ title: 'evaluate ad skipping', collection: C }));
+    const dupId = idOf(await createReady({ title: 'test ad skipping on one feed', collection: C }));
     const closed = await call('task_close', { id: dupId, resolution: 'duplicate', duplicate_of: canonicalId, reason: 'same work' });
     expect(closed.content[0].text).toBe(`Closed task ${dupId} as a duplicate of ${canonicalId}: same work`);
     expect((await getTask(dupId))?.metadata).toMatchObject({ status: 'complete', resolution: 'duplicate', duplicate_of: canonicalId });
@@ -353,15 +422,52 @@ describe('registered tools over the local store', () => {
 
   it('task_create returns an existing open task and honors allow_duplicate', async () => {
     const C = 'private-mcp-dedupe';
-    const first = await call('task_create', { title: 'Repair the podcast feed timeout', collection: C });
+    const first = await createReady({ title: 'Repair the podcast feed timeout', collection: C });
     const firstId = first.content[0].text.match(/(tester-\d+)/)[1];
-    const duplicate = await call('task_create', { title: 'repair the podcast feed timeout!', collection: C });
+    const duplicate = await createReady({ title: 'repair the podcast feed timeout!', collection: C });
     expect(duplicate.content[0].text).toMatch(new RegExp(`^Task ${firstId} already exists: "Repair the podcast feed timeout" \\(title match\\)`));
     expect(duplicate.content[0].text).toContain('allow_duplicate: true');
     expect((await call('task_list', { collection: C })).content[0].text.match(/tester-\d+/g)).toHaveLength(1);
 
-    const separate = await call('task_create', { title: 'Repair the podcast feed timeout', collection: C, allow_duplicate: true });
+    const separate = await createReady({ title: 'Repair the podcast feed timeout', collection: C, allow_duplicate: true });
     expect(separate.content[0].text).toMatch(/^Created task tester-\d+/);
     expect((await call('task_list', { collection: C })).content[0].text.match(/tester-\d+/g)).toHaveLength(2);
+  });
+
+  it('task_create starts proposed and accepts only with the definition of ready', async () => {
+    const C = 'private-mcp-intake';
+    const made = await call('task_create', { title: 'unready idea', collection: C });
+    expect(made.content[0].text).toContain('[proposed]');
+    expect(made.content[0].text).toContain('Proposed intake');
+    const id = made.content[0].text.match(/(tester-\d+)/)[1];
+    const refused = await call('task_update', { id, status: 'pending' });
+    expect(refused.isError).toBe(true);
+    expect(refused.content[0].text).toMatch(/definition of ready/);
+    const accepted = await call('task_update', {
+      id, status: 'pending', value: 'worth doing', acceptance: 'the check passes', size_hint: 'small',
+    });
+    expect(accepted.isError).not.toBe(true);
+    expect((await getTask(id))?.metadata).toMatchObject({ status: 'pending', value: 'worth doing', size_hint: 'small' });
+  });
+
+  it('task_complete records evidence after verifying, and warns without evidence', async () => {
+    const C = 'private-mcp-verification';
+    const first = await createReady({ title: 'verify the mcp flow', collection: C });
+    const firstId = first.content[0].text.match(/(tester-\d+)/)[1];
+    await call('task_update', { id: firstId, status: 'in_progress' });
+    await call('task_update', { id: firstId, status: 'verifying' });
+    const done = await call('task_complete', { id: firstId, evidence: 'npm test: 161 passed' });
+    expect(done.content[0].text).toContain(`Completed task ${firstId}`);
+    expect(done.content[0].text).not.toContain('Definition of done warning');
+    expect((await getTask(firstId))?.metadata).toMatchObject({
+      status: 'complete', evidence: 'npm test: 161 passed', verified_by_actor: 'agent',
+    });
+
+    const second = await createReady({ title: 'complete without evidence', collection: C });
+    const secondId = second.content[0].text.match(/(tester-\d+)/)[1];
+    await call('task_update', { id: secondId, status: 'in_progress' });
+    await call('task_update', { id: secondId, status: 'verifying' });
+    const warned = await call('task_complete', { id: secondId });
+    expect(warned.content[0].text).toContain('Definition of done warning');
   });
 });

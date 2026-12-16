@@ -21,3 +21,26 @@ Produce a standup from YAPA's durable task store. Steps:
    name you, and steps only a person can take). Omit empty sections.
 4. Close with one sentence suggesting the single highest-priority next action,
    and offer to create or update tasks with `task_create` / `task_update`.
+
+## Weekly flow review
+
+When the user asks for a weekly review, or once a week, run
+`yapa flow --since 7d --md` (the CLI) and read this standup. Review five
+metrics:
+
+1. **WIP and aging** — in-progress and verifying tasks by collection, and how
+   long they have been open.
+2. **Throughput** — done resolutions in the window; cancellations, duplicates
+   and superseded tasks are not done.
+3. **Lead and cycle time** — created → done and first start → done, with p50
+   and p85.
+4. **Blocked and queue wait** — blocked count/age and start wait.
+5. **Rework** — reopened, duplicate and superseded rate.
+
+Check intake acceptance (accepted, refused and acceptance rate) as a secondary
+diagnostic. Compare with the previous review or baseline; use trend and
+direction, not a target score for one metric. Pick exactly **one**
+countermeasure, record it as a follow-up task (or a decision when a person
+must choose it), note the metric and the expected change, and check it at the
+next review. If the flow report is unavailable, say so rather than inventing
+numbers.

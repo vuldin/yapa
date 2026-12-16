@@ -16,13 +16,13 @@ import { collectionSize } from '../memory/compact.js';
 import type { Lease } from '../sync/backend.js';
 import { coordinatedLocally, requireCoordination } from '../sync/coordination.js';
 import { LEASE_TTL_DEFAULT } from '../sync/local-coordination.js';
-import { claimKey, claimsFor, describeHolder, TaskClaimedError, type ClaimOptions, type ClaimResult } from './claim.js';
+import { claimKey, claimSession, claimsFor, describeHolder, TaskClaimedError, type ClaimOptions, type ClaimResult } from './claim.js';
 import { getTask, updateTask } from './update.js';
 import { describeWaits, openWaits } from './close.js';
 import { taskNeedsPeople } from './waiting.js';
 import { isUpcoming } from './recurrence.js';
 import { metadataList } from '../metadata-adapter.js';
-import { isTaskClosed } from './status.js';
+import { isFinalFlowRole, isProgramTask, isTaskClosed } from './status.js';
 
 const PRIORITY_RANK: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
 
@@ -40,6 +40,8 @@ export interface NextOptions extends ClaimOptions {
   includeCleanup?: boolean;
   /** Only offer/claim this cleanup item (for example cleanup:reconcile); ready tasks are not offered. */
   cleanupKey?: string;
+  /** Which queue to read: ready work (default) or the verification queue of verifying tasks. */
+  queue?: 'ready' | 'verification';
 }
 
 /**
@@ -77,6 +79,8 @@ export interface ReadyTask {
 }
 
 export interface NextResult {
+  /** The queue this result came from. */
+  queue: 'ready' | 'verification';
   ready: ReadyTask[];
   skipped: Array<{ id: string; reason: string }>;
   /** False when live claims could not be read (offline): readiness then ignores claims. */
@@ -98,7 +102,29 @@ async function expiredLeaseKeys(collection: string): Promise<Set<string>> {
   }
 }
 
+/**
+ * An in_progress task whose claim is gone: the same lapsed rule the ready
+ * queue uses to decide that nobody is actually working it.
+ */
+function lapsedInProgress(
+  d: { id: string; metadata: Record<string, any> },
+  claims: Map<string, Lease> | undefined,
+  local: boolean,
+  expired: Set<string> | undefined,
+  now: number,
+): boolean {
+  if (d.metadata.status !== 'in_progress') return false;
+  if (!claims || claims.has(d.id) || d.metadata.claim_unshared) return false;
+  if (local && !expired?.has(d.id)) {
+    const quiet = now - Number(d.metadata.updated_at ?? d.metadata.created_at ?? 0);
+    if (quiet < LEASE_TTL_DEFAULT) return false;
+  }
+  return true;
+}
+
 export async function nextTasks(opts: NextOptions): Promise<NextResult> {
+  const queue = opts.queue ?? 'ready';
+  const verificationQueue = queue === 'verification';
   const docs = (await getDocumentsByFilter(opts.collection, { type: 'task' }, 5000).catch(() => [])).filter(d => d.metadata.archived !== true);
   const nowS = Math.floor(Date.now() / 1000);
   // A recurring occurrence that hasn't opened yet isn't offered, and isn't counted as open work.
@@ -132,8 +158,31 @@ export async function nextTasks(opts: NextOptions): Promise<NextResult> {
     return depCache.get(id);
   };
 
-  for (const d of open) {
+  const candidates = verificationQueue ? open.filter(d => d.metadata.status === 'verifying') : open;
+  for (const d of candidates) {
     const tags = metadataList(d.metadata.tags);
+    if (isProgramTask(d.metadata)) {
+      skipped.push({ id: d.id, reason: 'program parent (tracker, not work)' });
+      continue;
+    }
+    if (isFinalFlowRole(d.metadata.flow_role)) {
+      let waitingOnPlan = false;
+      for (const parentId of metadataList(d.metadata.blocks)) {
+        const parent = byId.get(parentId) ?? await getTask(parentId).catch(() => null);
+        const parentPhase = parent?.metadata.flow_phase ?? 'plan';
+        if (parent
+          && parent.metadata.program === true
+          && parent.metadata.flow_kind === 'workstream'
+          && (parentPhase === 'plan' || parentPhase === 'clarify')) {
+          waitingOnPlan = true;
+          break;
+        }
+      }
+      if (waitingOnPlan) {
+        skipped.push({ id: d.id, reason: 'waiting on flow plan or clarification' });
+        continue;
+      }
+    }
     if (opts.tags?.length && !opts.tags.every(t => tags.includes(t))) continue;
     if (opts.excludeTags?.some(t => tags.includes(t))) {
       skipped.push({ id: d.id, reason: `tagged ${opts.excludeTags.filter(t => tags.includes(t)).join(', ')}` });
@@ -149,8 +198,20 @@ export async function nextTasks(opts: NextOptions): Promise<NextResult> {
       continue;
     }
     const status = d.metadata.status ?? 'pending';
+    if (status === 'proposed') {
+      skipped.push({ id: d.id, reason: 'proposed (needs acceptance into ready)' });
+      continue;
+    }
+    if (status === 'verifying' && !verificationQueue) {
+      skipped.push({ id: d.id, reason: 'verifying (awaiting acceptance evidence)' });
+      continue;
+    }
     if (status === 'blocked') {
       skipped.push({ id: d.id, reason: `blocked${d.metadata.blockedReason ? `: ${d.metadata.blockedReason}` : ''}` });
+      continue;
+    }
+    if (verificationQueue && !claims) {
+      skipped.push({ id: d.id, reason: 'verifying (claims unknown: offline)' });
       continue;
     }
     const held = claims?.get(d.id);
@@ -173,6 +234,10 @@ export async function nextTasks(opts: NextOptions): Promise<NextResult> {
         skipped.push({ id: d.id, reason: `in_progress with no claim on record (started without one); offered again after ${left} min untouched` });
         continue;
       }
+    }
+    if (status === 'verifying' && d.metadata.claim_unshared) {
+      skipped.push({ id: d.id, reason: 'verifying (claimed on this machine, not shared yet)' });
+      continue;
     }
     const waiting: string[] = [];
     for (const dep of metadataList(d.metadata.depends_on)) {
@@ -210,18 +275,27 @@ export async function nextTasks(opts: NextOptions): Promise<NextResult> {
     || b.unblocks - a.unblocks
     || created(a.id) - created(b.id));
 
-  const result: NextResult = { ready: opts.cleanupKey ? [] : ready, skipped, claimsKnown: claims !== undefined, cleanup: [] };
-  if (opts.cleanupKey) result.cleanup = await cleanupItems(opts.collection, open, claims, [opts.cleanupKey], opts.session);
-  else if (!ready.length || opts.includeCleanup) result.cleanup = await cleanupItems(opts.collection, open, claims, undefined, opts.session);
-  else result.cleanup = (await cleanupItems(opts.collection, open, claims, ['cleanup:findings'], opts.session))
-    .filter(c => c.count >= getConfig().FINDINGS_CLEANUP_THRESHOLD);
+  const result: NextResult = {
+    queue,
+    ready: verificationQueue ? ready : (opts.cleanupKey ? [] : ready),
+    skipped,
+    claimsKnown: claims !== undefined,
+    cleanup: [],
+  };
+  if (!verificationQueue) {
+    if (opts.cleanupKey) result.cleanup = await cleanupItems(opts.collection, open, claims, [opts.cleanupKey], opts.session, local, expired);
+    else if (!ready.length || opts.includeCleanup) result.cleanup = await cleanupItems(opts.collection, open, claims, undefined, opts.session, local, expired);
+    else result.cleanup = (await cleanupItems(opts.collection, open, claims, ['cleanup:findings'], opts.session, local, expired))
+      .filter(c => c.count >= getConfig().FINDINGS_CLEANUP_THRESHOLD);
+  }
   if (!opts.claim) return result;
 
-  const { collection: _c, tags: _t, excludeTags: _x, claim: _k, autoOnly: _a, includeCleanup: _i, cleanupKey: _ck, ...claimOpts } = opts;
-  if (!opts.cleanupKey) {
+  const { collection: _c, tags: _t, excludeTags: _x, claim: _k, autoOnly: _a, includeCleanup: _i, cleanupKey: _ck, queue: _q, ...claimOpts } = opts;
+  if (verificationQueue || !opts.cleanupKey) {
+    const claimStatus: 'verifying' | 'in_progress' = verificationQueue ? 'verifying' : 'in_progress';
     for (const r of ready) {
       try {
-        const u = await updateTask(r.id, { status: 'in_progress' }, claimOpts);
+        const u = await updateTask(r.id, { status: claimStatus }, claimOpts);
         result.claimed = u.claim ?? { kind: 'local', id: u.id };
         return result;
       } catch (e) {
@@ -235,8 +309,14 @@ export async function nextTasks(opts: NextOptions): Promise<NextResult> {
       }
     }
   }
-  // Nothing to start: take the first cleanup item nobody holds.
-  for (const c of result.cleanup.filter(x => !x.held_by)) {
+  // Nothing to start: take the first cleanup item nobody else holds. The same
+  // session may renew its own lease so an audit run can drain several batches.
+  const session = claimSession(claimOpts.session);
+  for (const c of result.cleanup) {
+    if (c.held_by) {
+      const lease = claims?.get(c.key);
+      if (!lease || lease.holder.session !== session || lease.holder.user !== getConfig().USERNAME) continue;
+    }
     const r = await claimKey(opts.collection, c.key, claimOpts);
     result.claimed = r;
     if (r.kind !== 'refused') return result;
@@ -248,7 +328,7 @@ export async function nextTasks(opts: NextOptions): Promise<NextResult> {
 
 async function cleanupItems(
   collection: string, open: Array<{ id: string; metadata: Record<string, any> }>, claims: Map<string, Lease> | undefined,
-  only?: string[], session?: string,
+  only?: string[], session?: string, local = false, expired?: Set<string>,
 ): Promise<CleanupItem[]> {
   const items: CleanupItem[] = [];
   const want = (key: string) => !only || only.includes(key);
@@ -270,7 +350,8 @@ async function cleanupItems(
     const now = Math.floor(Date.now() / 1000);
     const cutoff = now - getConfig().TASK_RECONCILE_AGE_DAYS * 86400;
     const stale = open
-      .filter(d => d.metadata.status !== 'in_progress' && !claims?.has(d.id)
+      .filter(d => !claims?.has(d.id)
+        && (d.metadata.status !== 'in_progress' || lapsedInProgress(d, claims, local, expired, now))
         && (!Number.isFinite(Number(d.metadata.reviewed_at)) || Number(d.metadata.reviewed_at ?? 0) <= 0 || Number(d.metadata.reviewed_at) < cutoff))
       .sort((a, b) => Number(a.metadata.reviewed_at ?? 0) - Number(b.metadata.reviewed_at ?? 0)
         || Number(a.metadata.updated_at ?? 0) - Number(b.metadata.updated_at ?? 0));

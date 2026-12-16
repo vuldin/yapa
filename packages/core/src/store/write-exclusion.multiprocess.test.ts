@@ -95,7 +95,7 @@ const env = {
   VITEST: '',
   YAPA_USERNAME: 'tester',
   YAPA_SYNC_ENABLED: 'false',
-  YAPA_STORAGE: 'local',
+  YAPA_SYNC_DATABASE_URL: 'postgres://u:p@127.0.0.1:9/db',
   YAPA_LOCAL_STORE_PATH: join(dir, 'store'),
   YAPA_LOCAL_COORD_DIR: join(dir, 'coord'),
   YAPA_LEASE_STATE_DIR: join(dir, 'leases'),

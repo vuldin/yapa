@@ -39,7 +39,7 @@ describe('local store', () => {
 
     const memories = await store.getDocumentsByFilter('alpha', { type: 'memory' });
     expect(memories.map(d => d.id).sort()).toEqual(['doc-1', 'doc-2']);
-    // metadata round-trips through the chroma adapter shape (arrays rejoin)
+    // metadata round-trips through the stored metadata shape (arrays rejoin)
     expect(memories.find(d => d.id === 'doc-1')?.metadata.tags).toEqual(['a', 'b']);
 
     const byId = await store.getDocumentsByIds('alpha', ['doc-2', 'missing']);
@@ -104,6 +104,35 @@ describe('local store', () => {
     const fresh = createLocalStore(dir);
     const results = await fresh.queryDocuments('alpha', 'what color is the sky', 5);
     expect(results.map(r => r.id)).not.toContain('doc-1');
+  });
+
+  it('accepts historical chromadb embedding ids as the same local MiniLM space', async () => {
+    await store.createCollection('legacy-space');
+    await store.addDocument('legacy-space', 'old', 'a legacy vector', { type: 'memory' });
+    const file = join(dir, 'legacy-space.json');
+    const raw = JSON.parse(await readFile(file, 'utf-8'));
+    raw.docs.old.embedding_model = 'chromadb:default';
+    await writeFile(file, JSON.stringify(raw));
+
+    const fresh = createLocalStore(dir);
+    const results = await fresh.queryDocuments('legacy-space', 'a legacy vector', 5);
+    expect(results.map(r => r.id)).toContain('old');
+  });
+
+  it('skips vectors from another provider and wrong-dimension vectors', async () => {
+    await store.createCollection('foreign-space');
+    await store.addDocument('foreign-space', 'foreign', 'another provider vector', { type: 'memory' });
+    await store.addDocument('foreign-space', 'wrong-dim', 'wrong dimension vector', { type: 'memory' });
+    const file = join(dir, 'foreign-space.json');
+    const raw = JSON.parse(await readFile(file, 'utf-8'));
+    raw.docs.foreign.embedding_model = 'openai:text-embedding-3-small';
+    raw.docs['wrong-dim'].embedding_model = 'chromadb:default';
+    raw.docs['wrong-dim'].embedding = [1, 0];
+    await writeFile(file, JSON.stringify(raw));
+
+    const fresh = createLocalStore(dir);
+    const results = await fresh.queryDocuments('foreign-space', 'another provider vector', 5);
+    expect(results.map(r => r.id)).toEqual([]);
   });
 
   it('supports queryAllCollections across stores on disk', async () => {

@@ -12,11 +12,9 @@ import { registerPrompts } from './prompts.js';
 
 import {
   getConfig,
-  detectChromaVersion,
   markDecayRun,
   runDecaySweep,
   shouldRunDecay,
-  startCuration,
   startSync,
   startUpdateChecks,
   stopSync,
@@ -30,6 +28,7 @@ import {
   consolidateSessionEverywhere,
   recordSessionStart,
   removeSessionRecord,
+  setImpactContext,
 } from '@yapa/core';
 
 const server = new McpServer({
@@ -40,41 +39,6 @@ const server = new McpServer({
 registerTools(server);
 registerResources(server);
 registerPrompts(server);
-
-async function healthCheck(): Promise<{healthy: boolean, error?: string, version?: string}> {
-  const versionCheck = await detectChromaVersion();
-  
-  if (!versionCheck.isV2) {
-    return {
-      healthy: false,
-      version: versionCheck.version,
-      error: versionCheck.error || 'ChromaDB v2 required'
-    };
-  }
-  
-  // Verify heartbeat works
-  try {
-    const response = await fetch(`${getConfig().CHROMA_URL}/api/v2/heartbeat`);
-    if (!response.ok) {
-      return {
-        healthy: false,
-        version: versionCheck.version,
-        error: `ChromaDB v2 (${versionCheck.version}) is not responding to heartbeat`
-      };
-    }
-  } catch (e) {
-    return {
-      healthy: false,
-      version: versionCheck.version,
-      error: `Cannot connect to ChromaDB v2: ${e}`
-    };
-  }
-  
-  return {
-    healthy: true,
-    version: versionCheck.version
-  };
-}
 
 async function startupDecay(): Promise<void> {
   try {
@@ -92,39 +56,24 @@ async function startupDecay(): Promise<void> {
 
 async function main(): Promise<void> {
   adoptLegacyScope();
+  const retired = ['YAPA_STORAGE', 'YAPA_CHROMA_URL', 'YAPA_EMBEDDING_PROVIDER', 'YAPA_EMBEDDING_MODEL', 'YAPA_VOYAGE_API_KEY']
+    .filter(key => process.env[key] !== undefined && process.env[key] !== '');
+  if (retired.length) {
+    process.stderr.write(
+      `[yapa] ignoring removed storage/embedding environment options (${retired.join(', ')}): `
+      + 'the embedded local store and in-process MiniLM are the only path; data in an old ChromaDB store is not read.\n',
+    );
+  }
+  setImpactContext({ host: 'claude-code', version: YAPA_VERSION });
   // Which YAPA this session runs, for the status line (sessions/<id>.json).
   recordSessionStart(YAPA_VERSION);
-  if (getConfig().STORAGE === 'local') {
-    // Embedded store: no server to health-check.
-    process.stderr.write(`✅ YAPA started with the embedded local store at ${getConfig().LOCAL_STORE_PATH} (embeddings: ${getConfig().EMBEDDING_PROVIDER})\n`);
-  } else {
-    const health = await healthCheck();
-
-    if (!health.healthy) {
-      process.stderr.write(`\n❌ YAPA failed to start:\n`);
-      process.stderr.write(`   ${health.error}\n\n`);
-      process.stderr.write(`To upgrade ChromaDB:\n`);
-      process.stderr.write(`  • Docker: docker pull chromadb/chroma:latest && docker restart chromadb\n`);
-      process.stderr.write(`  • pip: pip install --upgrade chromadb && chroma run --host 0.0.0.0 --port 8000\n`);
-      process.stderr.write(`  • NixOS: Update to latest chromadb package\n\n`);
-      process.stderr.write(`  • Or skip the server entirely: YAPA_STORAGE=local\n\n`);
-      process.stderr.write(`ChromaDB URL: ${getConfig().CHROMA_URL}\n`);
-      process.exit(1);
-    }
-
-    process.stderr.write(`✅ YAPA started with ChromaDB v${health.version} at ${getConfig().CHROMA_URL} (embeddings: ${getConfig().EMBEDDING_PROVIDER})\n`);
-  }
+  process.stderr.write(`✅ YAPA started with the embedded local store at ${getConfig().LOCAL_STORE_PATH} (embeddings: in-process MiniLM)\n`);
   
   // Run decay in background, don't block startup — and keep checking hourly,
   // since a server can stay up for days (decay is wall-clock, so checking
   // often never over-decays; the 24h gate just bounds write volume).
   startupDecay();
   setInterval(() => { startupDecay(); }, 3600_000).unref();
-
-  // Start background curation if enabled
-  if (getConfig().CURATION_ENABLED) {
-    startCuration().catch(e => process.stderr.write(`[yapa] Curation startup error: ${e}\n`));
-  }
 
   // Start remote sync if enabled
   if (getConfig().SYNC_ENABLED) {

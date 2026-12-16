@@ -2,6 +2,8 @@
 
 import { dirname, join } from 'node:path';
 import { adoptCliEnv, adoptHostEnv } from './env.js';
+import { setImpactContext } from '@yapa/core';
+import { YAPA_VERSION } from '../version.js';
 
 const USAGE =
   'Usage: yapa hook <session-start|user-prompt-submit|stop|post-compact|session-end>\n' +
@@ -21,7 +23,10 @@ const USAGE =
   '       yapa janitor status|run                   the duplicate janitor: last run and next due, or run it now\n' +
   '       yapa sync repush [--collection C] [--dry-run] [--allow-unharvested]  push everything of yours again (a new remote)\n' +
   '       yapa scope [--cwd DIR] [--text]           the collection YAPA uses for a folder\n' +
-  '       yapa scope <command> [options]            list and change the folder rules: project roots, customers, mappings (yapa scope help)\n';
+  '       yapa scope <command> [options]            list and change the folder rules: project roots, customers, mappings (yapa scope help)\n' +
+  '       yapa impact [--since 30d] [--until 7d] [--features] [--md|--json]  what YAPA cost and did (tokens, memories, tasks) from the local impact ledger\n' +
+  '       yapa usage  [--since 30d] [--until 7d] [--md|--json]  which settings and tools are used, and which available ones are never used\n' +
+  '       yapa flow [--since 30d] [--until 7d] [--collection C] [--md|--json]  WIP, aging, throughput, lead/cycle time and rework\n';
 
 const COORD_USAGE =
   'Usage: yapa coord acquire   --collection C --key K [--session S] [--scope a,b] [--ttl SECONDS] [--title T] [--reclaim]\n' +
@@ -215,6 +220,7 @@ async function runCoord(sub: string | undefined, args: string[]): Promise<number
 
 async function main(): Promise<void> {
   const [command, sub, ...rest] = process.argv.slice(2);
+  setImpactContext({ host: command === 'hook' ? 'claude-code' : 'cli', version: YAPA_VERSION });
   if (command === 'coord') {
     // Exit explicitly: an idle keep-alive socket or timer must not hold the process.
     await exitAfterFlush(await runCoord(sub, rest));
@@ -275,6 +281,39 @@ async function main(): Promise<void> {
     const text = args.includes('--text') || (args[0] !== undefined && !args[0].startsWith('--') && !args.includes('--json'));
     (r.exit ? process.stderr : process.stdout).write((text ? r.text : JSON.stringify(r.json)) + '\n');
     await exitAfterFlush(r.exit ?? 0);
+  }
+  if (command === 'impact' || command === 'usage') {
+    adoptCliEnv(process.cwd());
+    const { runImpact, IMPACT_USAGE, wantsJson } = await import('./impact.js');
+    const args = [sub, ...rest].filter((a): a is string => a !== undefined);
+    if (command === 'usage' && !args.includes('--features') && !args.includes('--usage')) args.unshift('--features');
+    if (sub === 'help' || args.includes('--help')) {
+      process.stderr.write(IMPACT_USAGE);
+      await exitAfterFlush(sub ? 0 : 2);
+    }
+    const r = runImpact(args, Date.now());
+    if (r.exit !== 0) {
+      process.stderr.write(r.text + '\n');
+      await exitAfterFlush(r.exit);
+    }
+    process.stdout.write((wantsJson(args) ? JSON.stringify(r.json, null, 2) : r.text) + '\n');
+    await exitAfterFlush(r.exit);
+  }
+  if (command === 'flow') {
+    adoptCliEnv(process.cwd());
+    const { runFlow, FLOW_USAGE, wantsJson } = await import('./flow.js');
+    const args = [sub, ...rest].filter((a): a is string => a !== undefined);
+    if (sub === 'help' || args.includes('--help')) {
+      process.stderr.write(FLOW_USAGE);
+      await exitAfterFlush(sub ? 0 : 2);
+    }
+    const r = await runFlow(args, Date.now());
+    if (r.exit !== 0) {
+      process.stderr.write(r.text + '\n');
+      await exitAfterFlush(r.exit);
+    }
+    process.stdout.write((wantsJson(args) ? JSON.stringify(r.json, null, 2) : r.text) + '\n');
+    await exitAfterFlush(r.exit);
   }
   if (command === 'hooks') {
     await runHooksCommand(sub, rest);

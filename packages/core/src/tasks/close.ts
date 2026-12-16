@@ -107,7 +107,7 @@ export async function recordForTask(
   for (const f of input.follow_ups ?? []) {
     if (!f.title?.trim()) continue;
     const notes = [f.notes?.trim(), `From ${task.id}.`].filter(Boolean).join('\n');
-    out.follow_ups.push(await createTask(f.title.trim(), { priority: f.priority, tags: f.tags, notes }, f.collection ?? task.collection));
+    out.follow_ups.push(await createTask(f.title.trim(), { status: 'proposed', priority: f.priority, tags: f.tags, notes }, f.collection ?? task.collection));
   }
   return out;
 }
@@ -257,6 +257,8 @@ export function completedText(id: string, result: CompleteResult, opts: { durati
   if (opts.seriesChanged && result.metadata) {
     lines.push(isRecurring(result.metadata) ? `${recurrenceSentence(result.metadata)}.` : 'Series stopped: no next occurrence.');
   }
+  if (result.verificationWarning) lines.push(result.verificationWarning);
+  if (result.dependencyWarning) lines.push(result.dependencyWarning);
   lines.push(releaseText(result.release), closeText(result));
   return lines.filter(Boolean).join('\n');
 }

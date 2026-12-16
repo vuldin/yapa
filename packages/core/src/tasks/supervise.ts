@@ -13,6 +13,7 @@ import { createTaskWithMetadata } from './create.js';
 import { TaskClaimedError } from './claim.js';
 import { closeTask, getTask, updateTask, type TaskResult } from './update.js';
 import { isTaskClosed } from './status.js';
+import { attachImplementationChild } from '../flows/workstream.js';
 
 const log = (msg: string) => process.stderr.write(`[yapa] ${msg}\n`);
 
@@ -24,6 +25,10 @@ export interface WorkApplyOptions {
   /** The session's umbrella task, and the extractor's verdict on whether this turn finished it. */
   primaryTaskId?: string;
   primary?: ExtractedPrimary;
+  /** Tasks created during this turn; creation is not completion, so they are not auto-closed from this turn. */
+  createdThisTurn?: string[];
+  /** Active workstream parent; flow_required work items are attached as blocking children. */
+  flowParentId?: string;
 }
 
 export interface WorkApplyResult {
@@ -64,13 +69,20 @@ export async function applyWorkItems(
   const out: WorkApplyResult = { created: [], closed: [], claimed: [], skipped: 0, written: [] };
   const ctx = { session: sessionId, actor: 'supervisor' as const };
   const allowed = new Set(opts.allowTaskIds ?? []);
+  const fresh = new Set(opts.createdThisTurn ?? []);
   const mayMutate = (task: TaskResult) => ownedBy(task, sessionId) || allowed.has(task.id);
 
   const applyToTask = async (task: TaskResult, item: ExtractedWork): Promise<void> => {
     if (isTaskClosed(task.metadata)) return;
     if (item.state === 'done' && item.certain) {
+      if (fresh.has(task.id)) {
+        out.skipped++;
+        log(`Task supervisor: not auto-closing ${task.id} from a same-turn work item (created this turn).`);
+        return;
+      }
       const reason = item.evidence?.trim() || item.notes?.trim() || 'Completed work confirmed by the session supervisor.';
-      await closeTask(task.id, { resolution: 'done', reason }, ctx);
+      const closed = await closeTask(task.id, { resolution: 'done', reason, evidence: reason }, ctx);
+      if (closed.verificationWarning) log(`Task supervisor: ${closed.verificationWarning}`);
       out.closed.push(task.id);
       out.written.push({ collection, id: task.id });
       return;
@@ -87,6 +99,15 @@ export async function applyWorkItems(
     }
   };
 
+  const attachFlowChild = async (task: TaskResult, item: ExtractedWork): Promise<void> => {
+    if (!item.flow_required || !opts.flowParentId || isTaskClosed(task.metadata)) return;
+    try {
+      await attachImplementationChild(opts.flowParentId, task.id);
+    } catch (e) {
+      log(`Task supervisor could not attach ${task.id} to flow ${opts.flowParentId}: ${e}`);
+    }
+  };
+
   for (const item of work) {
     const title = item.title.trim();
     if (!title) {
@@ -100,10 +121,15 @@ export async function applyWorkItems(
           out.skipped++;
           continue;
         }
+        await attachFlowChild(task, item);
         await applyToTask(task, item);
         continue;
       }
       const made = await createTaskWithMetadata(title, {
+        // Completed-and-certain work with no task is a ledger entry, not a
+        // proposal; it is created ready and closed below. Planned or
+        // in-progress work starts in intake.
+        ...(item.state === 'done' && item.certain ? {} : { status: 'proposed' as const }),
         ...(item.priority ? { priority: item.priority } : {}),
         tags: workTags(item),
         notes: workNotes(item, sessionId, opts.turn),
@@ -126,13 +152,14 @@ export async function applyWorkItems(
         out.skipped++;
         continue;
       }
+      await attachFlowChild(task, item);
       await applyToTask(task, item);
     } catch (e) {
       out.skipped++;
       log(`Task supervisor work item "${title}" failed: ${e}`);
     }
   }
-  if (opts.primary?.done && opts.primary.certain && opts.primaryTaskId) {
+  if (opts.primary?.done && opts.primary.certain && opts.primaryTaskId && !fresh.has(opts.primaryTaskId)) {
     try {
       const task = await getTask(opts.primaryTaskId);
       if (task && task.collection === collection && mayMutate(task) && !isTaskClosed(task.metadata) && !out.closed.includes(task.id)) {

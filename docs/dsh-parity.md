@@ -17,9 +17,10 @@ a documentation preference.
 | Capture after each turn | `Stop` hook → extractor | `session/event` → `turn/end` → extractor | Parity |
 | Compaction capture + harvest | `PostCompact` hook | `session/event` → `compaction/summary` | Parity |
 | Session end | `SessionEnd` hook → journal | `session/disposed` → journal | Parity |
-| Skills | `/yapa:standup`, `/yapa:work`, `/yapa:statusline` | `yapa-standup`, `yapa-work` | No statusline skill: the Session panel section is automatic |
-| Status / health | `yapa statusline …` | YAPA section in the DSH Session panel (Host `/api/yapa.status` + Client section) | Information parity, different surface: version, sync, remote, scope, capture, release hint |
-| Session tasks | not in Claude Code UI | this session's claimed tasks, open tasks behind a toggle, in the same Session panel section | Other sessions' claims are not listed; open tasks are unclaimed open work, up to 12 rows |
+| Skills | `/yapa:standup`, `/yapa:work`, `/yapa:statusline`, `/yapa:ready-done` | `yapa-standup`, `yapa-work`, `yapa-ready-done` (plus `yapa-reconcile`) | No statusline skill: the Session panel section is automatic |
+| Status / health | `yapa statusline …` | YAPA section in the DSH Session panel (Host `/api/yapa.status` + Client section) | Information parity, different surface: version, sync (when configured), scope, release hint |
+| Session tasks | not in Claude Code UI | this session's claimed tasks, open tasks behind a toggle grouped by whether this session opened them, in the same Session panel section | Other sessions' claims are not listed; open tasks are unclaimed open work, up to 12 rows per group |
+| Flow metrics | `yapa flow` CLI | Last-seven-day flow in the Session panel plus a read-only cross-project portfolio | Visibility only; no cross-project cap; reuses the core flow report |
 | Sync | background cycle + prompt-hook pull | background cycle; `yapa_sync` | Parity except the per-prompt pull (DSH pulls in its 5-minute cycle) |
 | `yapa scope` | CLI + MCP scope tool | `yapa_scope` | Parity |
 | `yapa task …` | CLI | `yapa_task_*` tools | Parity (CLI's JSON/exit-code contract is for scripts) |
@@ -31,14 +32,14 @@ a documentation preference.
 | Automatic findings sweep | MCP background timer | `ctx.interval` (lifecycle) | Parity: conservative, daily, one run per machine |
 | Automatic compaction | MCP background timer | `ctx.interval` (lifecycle) | Parity: daily, one group, recoverable |
 | Tasks from capture | extractor + `capture` | extractor + `capture` | Parity: same policy, dedupe and cap |
-| Task supervisor (auto create/claim/close) | not yet | DSH plugin (`taskSupervisor`, default on) | DSH-first: the work-item extraction and application live in core; Claude Code hooks do not pass tool/todo context or apply work items yet |
-| Task-backlog reconciliation | `cleanup:reconcile` cleanup item; no scheduled audit | `cleanup:reconcile` + `cleanup_key`, `reviewed`/`verified_commit`, `yapa-reconcile` skill, weekly per-workspace schedule (`taskReconcileSchedule`) | DSH-first: review metadata and cleanup item are core; Claude Code has the item but no scheduled audit/skill yet |
+| Task supervisor (auto create/claim/close) | not yet | DSH plugin (`tasksEnabled`, default on) | DSH-first: the work-item extraction and application live in core; Claude Code hooks do not pass tool/todo context or apply work items yet |
+| Task-backlog reconciliation | `cleanup:reconcile` cleanup item; no scheduled audit | `cleanup:reconcile` + `cleanup_key`, `reviewed`/`verified_commit`, `yapa-reconcile` skill, weekly per-workspace schedule (when `tasksEnabled`) | DSH-first: review metadata and cleanup item are core; Claude Code has the item but no scheduled audit/skill yet |
 | `yapa sync repush` | CLI | `yapa_sync` action `repush` | Parity (new in this change) |
 | `yapa waiting` | CLI + `waiting` tool | `yapa_waiting` | Parity |
 | `yapa coord …` (bare leases/counters) | CLI | none | Deliberate gap: task claims cover the agent-facing need; bare leases are for scripts. Tracked below. |
 | `yapa memory sweep-findings` | CLI | `yapa_memory_sweep_findings`, `save`/`from` params | Parity (new in this change); the `yapa-work` skill's `cleanup:findings` now works without the CLI |
 | `yapa hooks install/uninstall/print` | CLI | none | Not applicable: DSH is a native plugin with no hook CLI. |
-| Status / storage import | `status` tool, `storage_import` | `yapa_status`, `yapa_storage_import` | Parity |
+| Status | `status` tool | `yapa_status` | Reports the embedded store path, username and sync state |
 | Display metadata | Claude Code plugin manifest | `locale/{en,zh}.json`, `icon.svg`, `docs/DETAIL.md` | Present; rendered display not verified (no browser control) |
 
 ## 2. What changed to make it a first-class bundle
@@ -117,9 +118,8 @@ a documentation preference.
   less readable than the Claude Code plugin's `userConfig` labels. Add
   `.description()` if schemastery supports it, or ship a UI card once the
   client build is available.
-- **Secret config fields.** `fireworksApiKey`, `openaiApiKey`,
-  `anthropicApiKey`, `voyageApiKey` and `syncDatabaseUrl` now declare
-  schemastery's `role('secret')`, so form projections redact them. Confirm the
+- **Secret config fields.** `syncDatabaseUrl` declares schemastery's
+  `role('secret')`, so form projections redact it. Confirm the
   native form honors the role (not rendered here); storing them in the
   credentials service would be stronger.
 - **`yapa coord …`** (bare leases/counters for resources that aren't tasks) is
@@ -127,10 +127,17 @@ a documentation preference.
 - **No Claude Code status line.** DSH has no terminal-style status line. Instead
   the bundle's client half registers a YAPA section in the Session panel
   (`conversation.session.panel.section`, not the live-work
-  `sessionPanelActivities` island). It shows the same version, remote, sync,
-  collection and capture health, plus the session's claimed tasks and a toggled
-  open-task list. `yapa_status` and `yapa_capture_status` remain the detailed
-  tool surfaces.
+  `sessionPanelActivities` island). It shows version, sync (when configured),
+  and collection health, plus the session's claimed tasks and a toggled
+  open-task list grouped by opener. `yapa_status` and `yapa_capture_status` remain the detailed
+  tool surfaces. Every task row has one **Expand** control. Expanding opens a
+  full-width task card above the composer in the current Session with the
+  task's current details. A ready task offers **Start here** and **Start in new
+  session**, claiming it for the chosen Session before sending the work prompt;
+  a proposed task offers **Review here** and **Review in new session** for the
+  guided acceptance review. A new Session is opened in the same workspace only
+  when a new-session action is chosen. Verifying and claimed tasks show details
+  only; **Dismiss** closes the card.
 - **A linked local bundle does not hot-reload after its `dist` changes.**
   `install_bundle` applied the first time (`application: applied`), but after
   rebuilding the linked checkout, `set_plugin` on `include:yapa` returned
@@ -187,7 +194,7 @@ a documentation preference.
   just-written memory can be up to one cycle late. This is a DSH design point,
   not a regression.
 - **No Claude Code status line or hook CLI.** Those are Claude Code surfaces.
-  DSH shows sync/capture health in the Session panel's YAPA section instead.
+  DSH shows sync health in the Session panel's YAPA section instead.
 - **Aux-LLM routing is the harness's.** Claude Code falls back to
   `claude -p --model haiku`; DSH routes through `ctx.llm` (or the configured
   default model). This is the intended platform difference.
@@ -198,7 +205,11 @@ The guide's listing is one YAML file in
 [`awesome-dsh-plugin/awesome-dsh-plugin`](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin):
 `data/plugins/vuldin__yapa--packages-dsh.yml` (a monorepo subpackage entry).
 The listing name stays `vuldin/yapa#dsh` (the GitHub repo); the npm package is
-`@vuldin/yapa`, installed with `dsh plugin add @vuldin/yapa`.
+`@vuldin/yapa`. Users find it in DSH's **Plugin Market** (`dshmarket`) by
+searching for YAPA; the market installs the release pinned by the listing
+(currently its prebuilt release tarball, or the npm package once the registry
+mapping is live). Manual install: `dsh plugin add @vuldin/yapa`. See
+[install.md](../packages/dsh/install.md) for the full method.
 
 ```yaml
 url: https://github.com/vuldin/yapa/tree/main/packages/dsh
@@ -207,7 +218,7 @@ category: memory
 description:
   en: Durable, project-scoped memory and tasks with per-prompt recall, turn capture, summary harvest and optional team sync.
   zh: 持久、按项目归类的记忆与任务，含逐提示召回、逐轮捕获、摘要梳理与可选团队同步。
-tarball: https://github.com/vuldin/yapa/releases/download/v1.22.0/vuldin-yapa-1.22.0-dsh.tgz
+tarball: https://github.com/vuldin/yapa/releases/download/v1.24.0/vuldin-yapa-1.24.0-dsh.tgz
 ```
 
 Checklist against the guide:
@@ -215,13 +226,13 @@ Checklist against the guide:
 - `dsh.bundle` in `packages/dsh/package.json` with `cordis.patch.yml`: yes.
 - Repository older than one day, real working code, actively maintained: yes.
 - `dsh-plugin` topic on the GitHub repo: added (live).
-- Prebuilt tarball attached to the `v1.22.0` release and install-tested from
-  its release URL (live). npm `@vuldin/yapa@1.22.0` is published (public); a
+- Prebuilt tarball attached to the `v1.24.0` release and install-tested from
+  its release URL (live). npm `@vuldin/yapa@1.24.0` is published (public); a
   storefront install can use it (the guide's 24-hour pnpm delay applies; name
   the version to test immediately).
-- Listing PR: [awesome-dsh-plugin/awesome-dsh-plugin#22857](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/22857)
-  is **reopened** after `node scripts/release-preflight.mjs 1.22.0 --listing`
-  passed; its body references the published npm package and the tarball.
+- Listing PRs:
+  [awesome-dsh-plugin/awesome-dsh-plugin#22857](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/22857)
+  added the entry (merged); #23156 updates its tarball to the `v1.24.0` release.
 - Publication gate: release/tag/assets, then npm publish and verification,
   then any listing/marketplace PR. `CLAUDE.md` and
   `scripts/release-preflight.mjs` record and enforce the order.
@@ -229,7 +240,7 @@ Checklist against the guide:
   the bundle's own `icon.svg` is for the DSH plugin manager, not the list).
 - One entry, under the three-entry limit; `category: memory` matches what the
   plugin does.
-- Release naming: tag and title are `vX.Y.Z` (`v1.22.0`); all historical
+- Release naming: tag and title are `vX.Y.Z` (`v1.24.0`); all historical
   release titles were normalized to their tags, and `CLAUDE.md` records the
   convention.
 
@@ -273,8 +284,8 @@ the error also interpolated the finish-reason object as `[object Object]`.
 This was not caused by the bundle conversion — the 0.1 plugin had the same
 `ctx.llm.stream` call — but the DSH 0.3 route made it visible.
 
-Fixed in `llm-bridge.ts`: aux calls default to `reasoningEffort: 'off'`
-(overridable with `auxReasoningEffort`), the output cap fallback is 8,192, and
+Fixed in `llm-bridge.ts`: aux calls use `reasoningEffort: 'off'`
+(no per-plugin override), the output cap fallback is 8,192, and
 the failure names the finish reason (`max-tokens`, `stop`, …). `tsc` and the
 48 DSH tests pass; a restart applies the bridge change. The other session's
 task `vuldin-5` records the same diagnosis.

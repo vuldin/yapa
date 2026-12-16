@@ -1,0 +1,103 @@
+/**
+ * Gate DSH goal completion on its linked YAPA workstream flow. A goal whose
+ * current objective names a workstream parent (or one of its children) cannot
+ * be completed while that flow parent or any required child is still open.
+ *
+ * DSH goals have no task link, so the association is the stable flow-parent
+ * pointer in the goal objective (for example "Complete YAPA flow vuldin-411").
+ *
+ * @module yapa/flow-goal-gate
+ */
+import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-tools';
+import {
+  getTask, isTaskClosed, isWorkstreamFlowParent, taskIdsInText, workstreamOpenChildren, workstreamParentsOfTask,
+} from '@yapa/core';
+import type { ResolvedConfig } from './config.js';
+import { detectCollection } from './scope.js';
+
+const log = (msg: string): void => { process.stderr.write(`[yapa] Flow goal gate: ${msg}\n`); };
+
+function parseArgs(value: unknown): Record<string, any> {
+  if (value && typeof value === 'object') return value as Record<string, any>;
+  if (typeof value !== 'string') return {};
+  try {
+    const v = JSON.parse(value);
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  } catch {
+    return {};
+  }
+}
+
+function currentGoalObjective(ctx: Context, agent: unknown): string | undefined {
+  try {
+    const context = ctx as unknown as {
+      get?: (name: string) => any;
+      reflect?: { get?: (name: string) => any };
+    };
+    const goals = context.get?.('goals') ?? context.reflect?.get?.('goals');
+    const goal = goals?.get?.(agent);
+    return typeof goal?.objective === 'string' ? goal.objective : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function registerFlowGoalGate(ctx: Context, getResolved: () => ResolvedConfig): void {
+  ctx.on('tools/pre-execute', async (exec, next) => {
+    if (!getResolved().tasksEnabled) return next();
+    if (String(exec.name ?? '') !== 'update_goal') return next();
+    const args = parseArgs((exec as any).arguments ?? (exec as any).args ?? (exec as any).input);
+    if (args.action !== 'complete') return next();
+    const agent = (exec as any).agent;
+    const objective = currentGoalObjective(ctx, agent);
+    if (!objective) return next();
+    const stablePointer = objective.trimStart().startsWith('Complete YAPA flow ');
+    try {
+      let sessionCollection: string | undefined;
+      const folder = agent?.session?.header?.cwd;
+      if (folder) {
+        try {
+          sessionCollection = (await detectCollection(folder)).collection;
+        } catch {
+          sessionCollection = undefined;
+        }
+      }
+      const flowParents = new Set<string>();
+      for (const id of taskIdsInText(objective)) {
+        const task = await getTask(id).catch(() => null);
+        if (!task) continue;
+        if (sessionCollection && task.collection !== sessionCollection && !stablePointer) continue;
+        if (isWorkstreamFlowParent(task.metadata)) flowParents.add(task.id);
+        for (const parent of await workstreamParentsOfTask(id)) {
+          if (!sessionCollection || parent.collection === sessionCollection || stablePointer) flowParents.add(parent.id);
+        }
+      }
+      if (stablePointer && flowParents.size === 0) {
+        return {
+          kind: 'deny',
+          reason: 'Goal names a YAPA flow pointer, but its flow parent could not be resolved. Verify the task id and collection before completing the goal.',
+        };
+      }
+      for (const parentId of flowParents) {
+        const parent = await getTask(parentId).catch(() => null);
+        const openChildren = await workstreamOpenChildren(parentId).catch(() => []);
+        if ((parent && !isTaskClosed(parent.metadata)) || openChildren.length) {
+          const title = parent ? ` (${parent.title})` : '';
+          const open = openChildren.length
+            ? ` with required children still open: ${openChildren.join(', ')}`
+            : ' and its flow parent is still open';
+          return {
+            kind: 'deny',
+            reason: `Goal is tied to YAPA workstream flow ${parentId}${title}${open}. Complete the flow parent with acceptance evidence before completing the goal.`,
+          };
+        }
+      }
+      return next();
+    } catch (e) {
+      // Fail open: this gate must never make an unrelated goal impossible to finish.
+      log(`could not check the flow for this goal (non-fatal): ${e}`);
+      return next();
+    }
+  });
+}

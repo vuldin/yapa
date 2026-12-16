@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { adoptLegacyScope, pluginSettingsEnv, resolveHostEnv } from './env.js';
+import { adoptLegacyScope, pluginSettingsEnv, resolveHostEnv, retiredStorageEnvWarning } from './env.js';
 
 describe('pluginSettingsEnv (yapa coord from a plain shell)', () => {
   const settings = {
@@ -28,6 +28,16 @@ describe('pluginSettingsEnv (yapa coord from a plain shell)', () => {
   });
 });
 
+describe('retiredStorageEnvWarning', () => {
+  it('warns about removed storage/embedding options and says old ChromaDB data is not read', () => {
+    expect(retiredStorageEnvWarning({ YAPA_USERNAME: 'ada' })).toBeUndefined();
+    const warning = retiredStorageEnvWarning({ YAPA_STORAGE: 'chroma', YAPA_EMBEDDING_PROVIDER: 'openai' });
+    expect(warning).toMatch(/ignoring removed storage\/embedding environment options/);
+    expect(warning).toMatch(/YAPA_STORAGE/);
+    expect(warning).toMatch(/ChromaDB store is not read/);
+  });
+});
+
 const claudeConfig = {
   mcpServers: { yapa: { env: { YAPA_USERNAME: 'josh', YAPA_SYNC_ENABLED: 'true', YAPA_SYNC_DATABASE_URL: 'postgres://u:p@h/yapa' } } },
   projects: { '/work/acme': { mcpServers: { yapa: { env: { YAPA_USERNAME: 'josh-acme' } } } } },
@@ -45,9 +55,9 @@ describe('resolveHostEnv', () => {
   });
 
   it('maps plugin options to YAPA_* and lets them beat ~/.claude.json', () => {
-    const add = resolveHostEnv({ CLAUDE_PLUGIN_OPTION_USERNAME: 'teammate', CLAUDE_PLUGIN_OPTION_STORAGE: 'local' }, claudeConfig);
+    const add = resolveHostEnv({ CLAUDE_PLUGIN_OPTION_USERNAME: 'teammate', CLAUDE_PLUGIN_OPTION_RECALL_RESULTS: '5' }, claudeConfig);
     expect(add.YAPA_USERNAME).toBe('teammate');
-    expect(add.YAPA_STORAGE).toBe('local');
+    expect(add.YAPA_RECALL_RESULTS).toBe('5');
     expect(add.YAPA_SYNC_DATABASE_URL).toBe('postgres://u:p@h/yapa');
   });
 
@@ -59,9 +69,9 @@ describe('resolveHostEnv', () => {
   });
 
   it('never overrides an explicitly set variable, and skips empty option values', () => {
-    const add = resolveHostEnv({ YAPA_USERNAME: 'explicit', CLAUDE_PLUGIN_OPTION_CHROMA_URL: '' }, claudeConfig);
+    const add = resolveHostEnv({ YAPA_USERNAME: 'explicit', CLAUDE_PLUGIN_OPTION_REMOTE_NAME: '' }, claudeConfig);
     expect(add.YAPA_USERNAME).toBeUndefined();
-    expect(add.YAPA_CHROMA_URL).toBeUndefined();
+    expect(add.YAPA_REMOTE_NAME).toBeUndefined();
   });
 
   it('shares the model cache with the plugin\'s server when running as a plugin hook', () => {

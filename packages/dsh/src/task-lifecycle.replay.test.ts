@@ -43,7 +43,7 @@ afterAll(() => {
 function harness() {
   const listeners = new Map<string, Array<(...args: any[]) => any>>();
   const ctx = { on: (event: string, fn: (...args: any[]) => any) => { listeners.set(event, [...(listeners.get(event) ?? []), fn]); return () => {}; } };
-  const supervisor = new TaskSupervisor(ctx as any, () => ({ taskSupervisor: true }) as any);
+  const supervisor = new TaskSupervisor(ctx as any, () => ({ tasksEnabled: true }) as any);
   supervisor.register();
   const fire = (event: string, ...args: any[]) => { for (const fn of listeners.get(event) ?? []) fn(...args); };
   const cwd = join(dir, 'projects', 'replay');
@@ -111,7 +111,7 @@ describe('session-1cc9ea30 task-lifecycle replay (redacted, scripted extractor)'
     expect((await getTask(ledgerPlan))?.metadata).toMatchObject({ status: 'complete', resolution: 'done', close_reason: 'PLAN.md written' });
     expect(String((await getTask(ledgerPlan))?.metadata.tags)).toContain('ledger');
     const verifyPlan = await listTasks({ collection: COLLECTION }).then(ts => ts.find(t => t.title === 'Verify the feed in Podcast Addict'));
-    expect(verifyPlan?.metadata.status).toBe('pending');
+    expect(verifyPlan?.metadata.status).toBe('proposed');
 
     // Turn 2: a todo plan arrives; completed work is recorded, uncertain work stays open.
     turnStart(2);
@@ -129,14 +129,14 @@ describe('session-1cc9ea30 task-lifecycle replay (redacted, scripted extractor)'
       ],
     });
     expect(t2.work?.closed).toHaveLength(1);
-    expect(t2.work?.claimed).toHaveLength(1);
+    expect(t2.work?.claimed).toHaveLength(0);
     const cloudflare = t2.work!.closed[0];
-    const bootstrap = t2.work!.claimed[0];
     expect((await getTask(cloudflare))?.metadata).toMatchObject({ status: 'complete', resolution: 'done' });
-    expect((await getTask(bootstrap))?.metadata.status).toBe('in_progress');
-    expect((await claimsFor(COLLECTION))?.get(bootstrap)?.holder.session).toBe(SID);
+    const bootstrap = await listTasks({ collection: COLLECTION }).then(ts => ts.find(t => t.title === 'Bootstrap the local runtime'));
+    expect(bootstrap?.metadata.status).toBe('proposed');
+    expect((await claimsFor(COLLECTION))?.get(bootstrap!.id)).toBeUndefined();
     const uncertain = await listTasks({ collection: COLLECTION }).then(ts => ts.find(t => t.title === 'Remove the temporary test episode'));
-    expect(uncertain?.metadata.status).toBe('pending');
+    expect(uncertain?.metadata.status).toBe('proposed');
     expect(String(uncertain?.metadata.notes)).toContain('Completion was not certain');
 
     // Turn 3: the agent adds a SponsorBlock task; capture later proposes a near-related follow-up.
@@ -164,7 +164,7 @@ describe('session-1cc9ea30 task-lifecycle replay (redacted, scripted extractor)'
       status: 'complete', resolution: 'duplicate', duplicate_of: sponsor.id,
     });
     const history = await listTasks({ collection: COLLECTION, includeComplete: true });
-    expect(history.map(t => t.id)).toEqual(expect.arrayContaining([umbrella.id, sponsor.id, duplicate, bootstrap, cloudflare, ledgerPlan]));
+    expect(history.map(t => t.id)).toEqual(expect.arrayContaining([umbrella.id, sponsor.id, duplicate, bootstrap!.id, cloudflare, ledgerPlan]));
 
     // Session end: unfinished work is returned to pending and the claim is released.
     fire('session/disposed', session);
@@ -172,9 +172,9 @@ describe('session-1cc9ea30 task-lifecycle replay (redacted, scripted extractor)'
     const afterUmbrella = await getTask(umbrella.id);
     expect(afterUmbrella?.metadata.status).toBe('pending');
     expect(String(afterUmbrella?.metadata.notes)).toContain('returned this task to pending');
-    expect((await getTask(bootstrap))?.metadata.status).toBe('pending');
+    expect((await getTask(bootstrap!.id))?.metadata.status).toBe('proposed');
     expect((await claimsFor(COLLECTION))?.get(umbrella.id)).toBeUndefined();
-    expect((await claimsFor(COLLECTION))?.get(bootstrap)).toBeUndefined();
+    expect((await claimsFor(COLLECTION))?.get(bootstrap!.id)).toBeUndefined();
     // Open views never show closed work; history still keeps everything.
     expect((await listTasks({ collection: COLLECTION })).map(t => t.id)).not.toContain(duplicate);
     expect((await listTasks({ collection: COLLECTION, includeComplete: true })).map(t => t.id)).toContain(duplicate);

@@ -273,6 +273,7 @@ export async function followThrough(
     temperature: 0,
     max_tokens: 800,
     json_mode: true,
+    purpose: 'follow_through',
   });
   const byId = new Map(items.map(i => [i.id, i]));
   const changes: FollowThroughResult['changes'] = [];

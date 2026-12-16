@@ -23,28 +23,26 @@ import {
   describeClaim,
   nextTasks,
   TaskClaimedError,
+  TaskDefinitionOfDoneError,
+  TaskDefinitionOfReadyError,
+  TaskExperimentError,
+  TaskDependencyError,
+  TaskFlowError,
+  TaskIntakeError,
   TaskResolutionError,
   type Lease,
-  adapterDemote,
-  adapterPromote,
   addDependency,
+  attachImplementationChild,
   applyCompaction,
-  bucketRouteNow,
-  bucketRoutePreview,
-  bucketStatus,
   formatSyncStats,
   getSyncBackend,
   listRejectedDocs,
-  classifyMemories,
   completeTask,
   closeTask,
   closedTaskText,
   createNewCollection,
   createTaskWithMetadata,
-  curationCycle,
   deleteTask,
-  evalCompare,
-  evalRun,
   forgetMemory,
   UnharvestedSummaryError,
   harvestBacklog,
@@ -55,11 +53,6 @@ import {
   listHeldDocs,
   formatDuration,
   formatTaskDate,
-  getAdapter,
-  getCurationModel,
-  getCurationState,
-  getDocumentsByFilter,
-  getDueTasks,
   getOrCreateCollection,
   getPendingDeletes,
   getSyncPullTimestamp,
@@ -76,10 +69,8 @@ import {
   useSubscriptionModelIfNoKey,
   journalAppend,
   journalConsolidate,
-  listCollections,
   listCollectionsWithCounts,
   listMemories,
-  listSessionDrafts,
   parseDuration,
   parseRelativeDate,
   pullCollection,
@@ -119,6 +110,7 @@ import {
   seriesChanged,
   seriesInfo,
   metadataList,
+  recordImpact,
   upcomingNote,
   redirectNote,
   removeCollection,
@@ -129,17 +121,7 @@ import {
   suggestCompaction,
   syncCycle,
   readCycleRecord,
-  systemPromptActivate,
-  systemPromptDeactivate,
-  trainingCancel,
-  trainingDatasetPreview,
-  trainingGet,
-  trainingStatus,
-  trainingTrigger,
-  updateAdapter,
-  updateSyncSubscriptions,
   updateTask,
-  verifyAdapterAgainstManifest,
 } from '@yapa/core';
 
 // Tools whose writes should reach the shared remote within seconds instead of
@@ -154,14 +136,16 @@ export const SYNC_ON_WRITE_TOOLS = new Set([
  * Wrap `server.tool` so every write tool schedules a debounced sync after its
  * handler resolves. One seam instead of a call in every handler's return paths.
  */
-export function withSyncOnWrite(server: McpServer): McpServer {
+export function withSyncOnWrite(server: McpServer, onRegister?: (name: string) => void): McpServer {
   const register = server.tool.bind(server) as (...args: any[]) => any;
   (server as any).tool = (name: string, ...rest: any[]) => {
-    if (SYNC_ON_WRITE_TOOLS.has(name)) {
-      const handler = rest[rest.length - 1];
+    onRegister?.(name);
+    const handler = rest[rest.length - 1];
+    if (typeof handler === 'function') {
       rest[rest.length - 1] = async (...args: any[]) => {
         const result = await handler(...args);
-        scheduleSyncSoon();
+        recordImpact({ kind: 'tool.called', tool: name });
+        if (SYNC_ON_WRITE_TOOLS.has(name)) scheduleSyncSoon();
         return result;
       };
     }
@@ -198,6 +182,8 @@ const LEARNED_ITEM = z.object({
   ...TYPED_PARAMS,
 });
 const CLOSE_PARAMS = {
+  evidence: z.string().optional().describe('Definition of done: the acceptance evidence (commit/PR, test output, review note). Required for strict completion; in warn mode missing it warns.'),
+  outcome: z.enum(['adopt', 'reject', 'learned']).optional().describe('Experiment/spike outcome; required when completing an experiment task.'),
   learned: z.array(LEARNED_ITEM).optional().describe('What this task produced, stored as typed memories linked to it: findings (results, root causes, traps), decisions made, limitations, questions for others, ideas. Record these when closing work; do not leave them only in chat.'),
   follow_ups: z.array(z.object({
     title: z.string().min(1),
@@ -221,14 +207,15 @@ async function sessionCollection(): Promise<string> {
 }
 
 function typedError(e: unknown) {
-  if (e instanceof TypedMemoryError || e instanceof MemoryNotFoundError || e instanceof RecordsElsewhereError || e instanceof RecurrenceError || e instanceof TaskResolutionError) {
+  if (e instanceof TypedMemoryError || e instanceof MemoryNotFoundError || e instanceof RecordsElsewhereError || e instanceof RecurrenceError || e instanceof TaskResolutionError || e instanceof TaskDefinitionOfDoneError || e instanceof TaskDefinitionOfReadyError || e instanceof TaskExperimentError || e instanceof TaskIntakeError || e instanceof TaskDependencyError || e instanceof TaskFlowError) {
     return { content: [{ type: 'text' as const, text: e.message }], isError: true };
   }
   throw e;
 }
 
 export function registerTools(server: McpServer): void {
-  withSyncOnWrite(server);
+  const toolNames: string[] = [];
+  withSyncOnWrite(server, name => toolNames.push(name));
 
   // --- Setup ---
   server.tool(
@@ -294,7 +281,7 @@ export function registerTools(server: McpServer): void {
 
   server.tool(
     'memory_recall',
-    'Semantic search for memories with optional collection/tag filters. Results are ranked by a combination of vector distance and salience. With `collection`, a few strongly relevant hits from OTHER collections are included too (labeled with their collection) — a fix found for one customer often applies to another. Omit `collection` to search everything. Promoted memories (already moved to the system-prompt companion or a trained adapter) and compaction summaries of past sessions are excluded by default.',
+    'Semantic search for memories with optional collection/tag filters. Results are ranked by a combination of vector distance and salience. With `collection`, a few strongly relevant hits from OTHER collections are included too (labeled with their collection) — a fix found for one customer often applies to another. Omit `collection` to search everything. Compaction summaries of past sessions are excluded by default.',
     {
       query: z.string().describe('Semantic search query'),
       collection: z.string().optional().describe('Primary collection to search (omit to search all collections equally)'),
@@ -303,16 +290,9 @@ export function registerTools(server: McpServer): void {
       tags: z.array(z.string()).optional().describe('Filter by tags'),
       kind: z.enum(MEMORY_KINDS).optional().describe('Only typed memories of this kind'),
       status: z.string().optional().describe('Only typed memories with this status'),
-      include_promoted: z.boolean().optional().describe('Include memories already promoted to system-prompt or training buckets. Default: false.'),
       include_sessions: z.boolean().optional().describe('Include compaction summaries of past sessions (for "what happened in the session where..."). Default: false.'),
-      filters: z.object({
-        trainable_min: z.number().min(0).max(1).optional().describe('Minimum trainable score (0-1)'),
-        durability_min: z.number().min(0).max(1).optional().describe('Minimum durability score (0-1)'),
-        generalizability_min: z.number().min(0).max(1).optional().describe('Minimum generalizability score (0-1)'),
-        classified: z.boolean().optional().describe('If true, only classified memories. If false, only unclassified.'),
-      }).optional().describe('Optional range filters on classifier scores'),
     },
-    async ({ query, collection, other_collections, n_results, tags, kind, status, include_promoted, include_sessions, filters }) => {
+    async ({ query, collection, other_collections, n_results, tags, kind, status, include_sessions }) => {
       const results = await recallMemory(query, {
         collection,
         crossCollection: other_collections ?? getConfig().CROSS_COLLECTION_RESULTS,
@@ -320,9 +300,7 @@ export function registerTools(server: McpServer): void {
         tags,
         kind,
         status,
-        include_promoted,
         include_sessions,
-        filters,
       });
       if (results.length === 0) {
         return { content: [{ type: 'text' as const, text: 'No memories found.' }] };
@@ -358,7 +336,7 @@ export function registerTools(server: McpServer): void {
 
   server.tool(
     'memory_list',
-    'List memories with optional metadata filters. Promoted memories are excluded by default.',
+    'List memories with optional metadata filters.',
     {
       collection: z.string().optional().describe('Filter by collection'),
       tags: z.array(z.string()).optional().describe('Filter by tags'),
@@ -367,16 +345,9 @@ export function registerTools(server: McpServer): void {
       status: z.string().optional().describe('Only typed memories with this status'),
       owner: z.string().optional().describe('Only typed memories for this owner'),
       limit: z.number().optional().describe('Max results (default 50)'),
-      include_promoted: z.boolean().optional().describe('Include memories already promoted to system-prompt or training buckets. Default: false.'),
       include_archived: z.boolean().optional().describe('Include archived memories (superseded, compacted, duplicates, expired); restore one with memory_update restore. Default: false.'),
-      filters: z.object({
-        trainable_min: z.number().min(0).max(1).optional().describe('Minimum trainable score (0-1)'),
-        durability_min: z.number().min(0).max(1).optional().describe('Minimum durability score (0-1)'),
-        generalizability_min: z.number().min(0).max(1).optional().describe('Minimum generalizability score (0-1)'),
-        classified: z.boolean().optional().describe('If true, only classified memories. If false, only unclassified.'),
-      }).optional().describe('Optional range filters on classifier scores'),
     },
-    async ({ collection, tags, sector, kind, status, owner, limit, include_promoted, include_archived, filters }) => {
+    async ({ collection, tags, sector, kind, status, owner, limit, include_archived }) => {
       const results = await listMemories({
         collection,
         tags,
@@ -385,18 +356,14 @@ export function registerTools(server: McpServer): void {
         status,
         owner,
         limit,
-        include_promoted,
         include_archived,
-        filters,
       });
       if (results.length === 0) {
         return { content: [{ type: 'text' as const, text: 'No memories found.' }] };
       }
       const text = results.map(r => {
-        const promoted = r.metadata.promoted_to ? ` promoted: ${r.metadata.promoted_to}` : '';
-        const selected = r.metadata.selected_for ? ` selected: ${r.metadata.selected_for}` : '';
         const label = typedLabel(r.metadata) ? ` ${typedLabel(r.metadata)}` : '';
-        return `- **${r.id}**${label} [${r.collection}] (salience: ${r.metadata.salience?.toFixed(2) ?? '?'}${r.metadata.pinned ? ', pinned' : ''}${r.metadata.archived ? ', archived' : ''}, sector: ${r.metadata.sector ?? '?'}${selected}${promoted}): ${r.content.slice(0, 100)}${r.content.length > 100 ? '...' : ''}`;
+        return `- **${r.id}**${label} [${r.collection}] (salience: ${r.metadata.salience?.toFixed(2) ?? '?'}${r.metadata.pinned ? ', pinned' : ''}${r.metadata.archived ? ', archived' : ''}, sector: ${r.metadata.sector ?? '?'}): ${r.content.slice(0, 100)}${r.content.length > 100 ? '...' : ''}`;
       }).join('\n');
       return { content: [{ type: 'text' as const, text }] };
     },
@@ -562,543 +529,25 @@ export function registerTools(server: McpServer): void {
     },
   );
 
-  if (getConfig().TRAINING_PIPELINE) {
-  // ML-ops surface (curation classifier / buckets / system-prompt companion /
-  // training / eval / adapter promotion): operator workflows, gated on
-  // YAPA_TRAINING_PIPELINE=true. 18 tools.
-  server.tool(
-    'curation_now',
-    'Trigger an immediate curation cycle: classifies unscored memories with trainable/durability/generalizability scores.',
-    {},
-    async () => {
-      const { CURATION_ENABLED } = getConfig();
-      if (!CURATION_ENABLED) {
-        return { content: [{ type: 'text' as const, text: 'Curation is disabled. Set YAPA_CURATION_ENABLED=true to enable.' }] };
-      }
-      try {
-        
-        const stats = await curationCycle();
-        if (!stats) {
-          return { content: [{ type: 'text' as const, text: 'Curation skipped — previous cycle still running.' }] };
-        }
-        const text = `Curation cycle complete. Scored ${stats.scored}/${stats.pending} pending, ${stats.batches} batch(es), ${stats.errors} error(s).`;
-        return { content: [{ type: 'text' as const, text }] };
-      } catch (e) {
-        return { content: [{ type: 'text' as const, text: `Curation error: ${e}` }] };
-      }
-    },
-  );
-
-  server.tool(
-    'curation_status',
-    'Check curation status — enabled, provider, last run, cycle count, memories scored.',
-    {},
-    async () => {
-      const { CURATION_ENABLED, CURATION_INTERVAL_MS, CURATION_LLM_PROVIDER } = getConfig();
-      if (!CURATION_ENABLED) {
-        return { content: [{ type: 'text' as const, text: 'Curation is disabled. Set YAPA_CURATION_ENABLED=true to enable.' }] };
-      }
-      
-      const state = getCurationState();
-      const lines = [
-        `Curation: **enabled** (provider: ${CURATION_LLM_PROVIDER}, model: ${getCurationModel()}, interval: ${CURATION_INTERVAL_MS / 1000}s)`,
-        `Background timer: ${state.timerActive ? 'active' : 'inactive'}`,
-        `Cycles completed: ${state.cycleCount}`,
-        `Memories scored this process: ${state.totalScored}`,
-        state.lastRunAt ? `Last cycle: ${new Date(state.lastRunAt).toISOString()}` : 'Last cycle: never',
-      ];
-      if (state.lastError) lines.push(`Last error: ${state.lastError}`);
-      return { content: [{ type: 'text' as const, text: lines.join('\n') }] };
-    },
-  );
-
-  server.tool(
-    'curation_preview',
-    'Dry-run the classifier on a small sample without persisting. Useful for sanity-checking prompt output before running a full cycle.',
-    {
-      collection: z.string().optional().describe('Restrict sampling to this collection'),
-      limit: z.number().optional().describe('Max memories to classify (default 5)'),
-    },
-    async ({ collection, limit }) => {
-      const limitNum = Math.max(1, Math.min(50, limit ?? 5));
-      
-      
-
-      const collectionNames = collection
-        ? [collection]
-        : (await listCollections()).map(c => c.name);
-
-      const sample: Array<{ id: string; content: string }> = [];
-      for (const name of collectionNames) {
-        if (sample.length >= limitNum) break;
-        try {
-          const docs = await getDocumentsByFilter(name, { type: 'memory' }, limitNum);
-          for (const d of docs) {
-            if (sample.length >= limitNum) break;
-            sample.push({ id: d.id, content: d.content });
-          }
-        } catch {
-          continue;
-        }
-      }
-
-      if (sample.length === 0) {
-        return { content: [{ type: 'text' as const, text: 'No memories found to preview.' }] };
-      }
-
-      try {
-        const scored = await classifyMemories(sample);
-        const blocks = scored.map(s => {
-          const doc = sample.find(d => d.id === s.id);
-          const preview = doc ? doc.content.slice(0, 140) + (doc.content.length > 140 ? '…' : '') : '';
-          return `**${s.id}**\n  trainable: ${s.trainable.toFixed(2)} | durability: ${s.durability.toFixed(2)} | generalizability: ${s.generalizability.toFixed(2)}\n  rationale: ${s.rationale}\n  preview: ${preview}`;
-        });
-        return { content: [{ type: 'text' as const, text: blocks.join('\n\n---\n\n') }] };
-      } catch (e) {
-        return { content: [{ type: 'text' as const, text: `Curation preview error: ${e}` }] };
-      }
-    },
-  );
-
-  }
-
-  if (getConfig().TRAINING_PIPELINE) {
-  // --- Buckets ---
-  server.tool(
-    'bucket_route_preview',
-    'Dry-run: show which memories would be routed to the system-prompt companion and training manifest, and why. No state change.',
-    {},
-    async () => {
-      
-      const preview = await bucketRoutePreview();
-      const lines: string[] = [
-        `System-prompt bucket (next version v${preview.systemPromptVersion}): ${preview.systemPromptCandidates.length} candidate(s)`,
-        `  thresholds: trainable≥${preview.thresholds.systemPrompt.trainable}, durability≥${preview.thresholds.systemPrompt.durability}, generalizability≥${preview.thresholds.systemPrompt.generalizability}`,
-        `Training bucket (next version v${preview.trainingVersion}): ${preview.trainingCandidates.length} candidate(s)`,
-        `  thresholds: trainable≥${preview.thresholds.training.trainable}, durability≥${preview.thresholds.training.durability}, generalizability≥${preview.thresholds.training.generalizability}`,
-      ];
-      if (preview.systemPromptCandidates.length > 0) {
-        lines.push('', '**System-prompt candidates:**');
-        for (const c of preview.systemPromptCandidates.slice(0, 20)) {
-          lines.push(`  - ${c.id} [${c.collection}]: ${c.reasons['system-prompt']}`);
-        }
-        if (preview.systemPromptCandidates.length > 20) {
-          lines.push(`  ...and ${preview.systemPromptCandidates.length - 20} more`);
-        }
-      }
-      if (preview.trainingCandidates.length > 0) {
-        lines.push('', '**Training candidates:**');
-        for (const c of preview.trainingCandidates.slice(0, 20)) {
-          lines.push(`  - ${c.id} [${c.collection}]: ${c.reasons.training}`);
-        }
-        if (preview.trainingCandidates.length > 20) {
-          lines.push(`  ...and ${preview.trainingCandidates.length - 20} more`);
-        }
-      }
-      return { content: [{ type: 'text' as const, text: lines.join('\n') }] };
-    },
-  );
-
-  server.tool(
-    'bucket_route_now',
-    'Execute bucket routing: write the system-prompt companion file and training-manifest JSONL, then tag qualifying memories with `selected_for`. Memories remain visible in default RAG until a bucket-specific activation step runs (system_prompt_activate, or adapter_promote in Phase 4).',
-    {},
-    async () => {
-      
-      const result = await bucketRouteNow();
-      const lines: string[] = [
-        `System-prompt v${result.systemPromptVersion}: ${result.systemPromptCandidates.length} memory(ies)`,
-        `Training v${result.trainingVersion}: ${result.trainingCandidates.length} memory(ies)`,
-        `Tagged with selected_for: ${result.tagged}`,
-        `Routing decisions: ${result.routingDecisionsPath}`,
-      ];
-      if (result.systemPromptArtifact) {
-        lines.push(`System-prompt companion: ${result.systemPromptArtifact.companionPath}`);
-      }
-      if (result.trainingArtifact) {
-        lines.push(`Training manifest: ${result.trainingArtifact.manifestPath}`);
-      }
-      lines.push('', 'Next steps:');
-      if (result.systemPromptCandidates.length > 0) {
-        lines.push(`  - Review the companion file, wire it into your workflow, then run \`system_prompt_activate --version ${result.systemPromptVersion}\` to hide those memories from default RAG.`);
-      }
-      if (result.trainingCandidates.length > 0) {
-        lines.push(`  - Run \`training_dataset_preview --manifest v${result.trainingVersion}\` when Phase 3 is live.`);
-      }
-      return { content: [{ type: 'text' as const, text: lines.join('\n') }] };
-    },
-  );
-
-  server.tool(
-    'bucket_status',
-    'Show current bucket state: counts of memories in selected_for vs promoted_to for each bucket + version.',
-    {},
-    async () => {
-      
-      const status = await bucketStatus();
-      const lines: string[] = [
-        `Pending classification: ${status.pendingClassification}`,
-        '',
-        '**Selected (intermediate — still visible in RAG):**',
-      ];
-      const selKeys = Object.keys(status.bySelection).sort();
-      if (selKeys.length === 0) {
-        lines.push('  (none)');
-      } else {
-        for (const k of selKeys) lines.push(`  - ${k}: ${status.bySelection[k]}`);
-      }
-      lines.push('', '**Promoted (hidden from default RAG):**');
-      const promKeys = Object.keys(status.byPromotion).sort();
-      if (promKeys.length === 0) {
-        lines.push('  (none)');
-      } else {
-        for (const k of promKeys) lines.push(`  - ${k}: ${status.byPromotion[k]}`);
-      }
-      return { content: [{ type: 'text' as const, text: lines.join('\n') }] };
-    },
-  );
-
-  server.tool(
-    'system_prompt_activate',
-    'Confirm that a system-prompt companion version is now being consumed by your workflow. Transitions its memories from selected_for → promoted_to so they no longer appear in default memory_recall results.',
-    {
-      version: z.number().int().positive().describe('Companion version to activate (from bucket_route_now output)'),
-      confirm: z.literal(true).describe('Required safety flag — must be true'),
-    },
-    async ({ version, confirm }) => {
-      if (confirm !== true) {
-        return { content: [{ type: 'text' as const, text: 'Refused — `confirm: true` is required.' }] };
-      }
-      
-      const { promoted } = await systemPromptActivate(version);
-      const text = `Activated system-prompt-v${version}. ${promoted} memory(ies) promoted from selected_for → promoted_to and are now hidden from default RAG.`;
-      return { content: [{ type: 'text' as const, text }] };
-    },
-  );
-
-  server.tool(
-    'system_prompt_deactivate',
-    'Rollback a previously-activated system-prompt companion version. Clears promoted_to on all affected memories so they reappear in default RAG.',
-    {
-      version: z.number().int().positive().describe('Companion version to deactivate'),
-      confirm: z.literal(true).describe('Required safety flag — must be true'),
-    },
-    async ({ version, confirm }) => {
-      if (confirm !== true) {
-        return { content: [{ type: 'text' as const, text: 'Refused — `confirm: true` is required.' }] };
-      }
-      
-      const { rolledBack } = await systemPromptDeactivate(version);
-      const text = `Deactivated system-prompt-v${version}. ${rolledBack} memory(ies) rolled back — now visible in default RAG again.`;
-      return { content: [{ type: 'text' as const, text }] };
-    },
-  );
-
-  // --- Training ---
-  server.tool(
-    'training_dataset_preview',
-    'Read a training manifest, run synthesis (memory → chat-format training examples), and write a preview JSONL. Returns a SHA-256 reference you must pass back to training_trigger.',
-    {
-      manifest_version: z.number().int().positive().describe('Manifest version from bucket_route_now'),
-    },
-    async ({ manifest_version }) => {
-      try {
-        
-        const result = await trainingDatasetPreview(manifest_version);
-        const lines = [
-          `Preview written: ${result.previewPath}`,
-          `preview_ref (sha256): ${result.previewRef}`,
-          `Examples: ${result.exampleCount}`,
-          `Memories skipped (synthesis returned empty or errored): ${result.skippedMemories}`,
-          '',
-          `Next step: review the preview file, then call training_trigger with manifest_version=${result.manifestVersion}, preview_path=<path above>, preview_ref=<sha256 above>, confirm=true.`,
-        ];
-        return { content: [{ type: 'text' as const, text: lines.join('\n') }] };
-      } catch (e) {
-        return { content: [{ type: 'text' as const, text: `Preview error: ${e}` }] };
-      }
-    },
-  );
-
-  server.tool(
-    'training_trigger',
-    'Submit a training job. Requires confirm=true AND a matching preview_ref from training_dataset_preview. The preview file on disk must hash to preview_ref — if it was modified, this refuses.',
-    {
-      manifest_version: z.number().int().positive(),
-      preview_path: z.string().describe('Absolute path to the preview JSONL generated by training_dataset_preview'),
-      preview_ref: z.string().describe('SHA-256 hex returned by training_dataset_preview'),
-      confirm: z.literal(true).describe('Required safety flag — must be true'),
-      adapter_id: z.string().optional().describe('Optional custom adapter id (auto-generated otherwise)'),
-      hyperparameters: z.object({
-        epochs: z.number().optional(),
-        learningRate: z.number().optional(),
-        loraRank: z.number().optional(),
-        earlyStop: z.boolean().optional(),
-      }).optional(),
-    },
-    async ({ manifest_version, preview_path, preview_ref, confirm, adapter_id, hyperparameters }) => {
-      try {
-        
-        const result = await trainingTrigger({
-          manifestVersion: manifest_version,
-          previewPath: preview_path,
-          previewRef: preview_ref,
-          confirm,
-          adapterId: adapter_id,
-          hyperparameters,
-        });
-        return {
-          content: [{
-            type: 'text' as const,
-            text: `Submitted training job. adapter_id=${result.adapterId} backend=${result.handle.backend} job_id=${result.handle.jobId}`,
-          }],
-        };
-      } catch (e) {
-        return { content: [{ type: 'text' as const, text: `Trigger error: ${e}` }] };
-      }
-    },
-  );
-
-  server.tool(
-    'training_status',
-    'List all training runs in the adapter registry with their current status.',
-    {},
-    async () => {
-      
-      const { adapters } = await trainingStatus();
-      if (adapters.length === 0) {
-        return { content: [{ type: 'text' as const, text: 'No training runs in the registry.' }] };
-      }
-      const text = adapters.map(a => {
-        const parts = [
-          `**${a.id}** [${a.status}]`,
-          `  base: ${a.baseModel}`,
-          `  backend: ${a.backend}${a.backendJobId ? ' / ' + a.backendJobId : ''}`,
-          `  manifest: v${a.manifestVersion}`,
-        ];
-        if (a.outputModelRef) parts.push(`  output: ${a.outputModelRef}`);
-        if (a.error) parts.push(`  error: ${a.error}`);
-        return parts.join('\n');
-      }).join('\n\n');
-      return { content: [{ type: 'text' as const, text }] };
-    },
-  );
-
-  server.tool(
-    'training_get',
-    'Get details on a single training run. Polls the backend for live status if the run is still pending/running.',
-    {
-      adapter_id: z.string(),
-    },
-    async ({ adapter_id }) => {
-      
-      const result = await trainingGet(adapter_id);
-      if (!result) {
-        return { content: [{ type: 'text' as const, text: `Adapter ${adapter_id} not found in registry.` }] };
-      }
-      const { entry, remoteStatus } = result;
-      const lines = [
-        `**${entry.id}** [${entry.status}]`,
-        `  base: ${entry.baseModel}`,
-        `  backend: ${entry.backend}${entry.backendJobId ? ' / ' + entry.backendJobId : ''}`,
-        `  manifest: v${entry.manifestVersion}`,
-        `  dataset: ${entry.datasetPath}`,
-        `  preview_ref: ${entry.previewRef.slice(0, 12)}…`,
-        `  created: ${new Date(entry.createdAt * 1000).toISOString()}`,
-        `  updated: ${new Date(entry.updatedAt * 1000).toISOString()}`,
-      ];
-      if (entry.outputModelRef) lines.push(`  output: ${entry.outputModelRef}`);
-      if (entry.error) lines.push(`  error: ${entry.error}`);
-      if (remoteStatus) {
-        lines.push('', `remote state: ${remoteStatus.state}`);
-        if (remoteStatus.error) lines.push(`remote error: ${remoteStatus.error}`);
-      }
-      return { content: [{ type: 'text' as const, text: lines.join('\n') }] };
-    },
-  );
-
-  server.tool(
-    'training_cancel',
-    'Cancel an in-flight training run. Also clears selected_for on all memories routed into its manifest (they return to full RAG visibility).',
-    {
-      adapter_id: z.string(),
-      confirm: z.literal(true).describe('Required safety flag — must be true'),
-    },
-    async ({ adapter_id, confirm }) => {
-      if (confirm !== true) {
-        return { content: [{ type: 'text' as const, text: 'Refused — `confirm: true` is required.' }] };
-      }
-      
-      const entry = await trainingCancel(adapter_id);
-      if (!entry) {
-        return { content: [{ type: 'text' as const, text: `Adapter ${adapter_id} not found.` }] };
-      }
-      return { content: [{ type: 'text' as const, text: `Cancelled ${adapter_id}. Memories from manifest v${entry.manifestVersion} returned to default RAG visibility.` }] };
-    },
-  );
-
-  // --- Eval + promotion ---
-  server.tool(
-    'eval_run',
-    'Run aggregate eval on a trained adapter against the holdout slice of its training manifest. Returns an average 0-1 score and per-item detail. Incurs inference cost.',
-    {
-      adapter_id: z.string(),
-    },
-    async ({ adapter_id }) => {
-      try {
-        
-        const entry = getAdapter(adapter_id);
-        if (!entry) return { content: [{ type: 'text' as const, text: `Adapter ${adapter_id} not in registry.` }] };
-        if (!entry.outputModelRef) {
-          return { content: [{ type: 'text' as const, text: `Adapter ${adapter_id} has no outputModelRef yet. Poll training_get first.` }] };
-        }
-        
-        const result = await evalRun({ adapterRef: entry.outputModelRef, manifestVersion: entry.manifestVersion });
-        
-        updateAdapter(adapter_id, { evalScore: result.averageScore });
-        const lines = [
-          `Eval for ${adapter_id}:`,
-          `  items: ${result.itemCount}`,
-          `  average score: ${result.averageScore.toFixed(3)}`,
-          '',
-          ...result.items.slice(0, 10).map(i =>
-            `  - ${i.memoryId}: score=${i.score.toFixed(2)} winner=${i.winner} — ${i.rationale}`),
-        ];
-        if (result.items.length > 10) lines.push(`  ...and ${result.items.length - 10} more`);
-        return { content: [{ type: 'text' as const, text: lines.join('\n') }] };
-      } catch (e) {
-        return { content: [{ type: 'text' as const, text: `Eval error: ${e}` }] };
-      }
-    },
-  );
-
-  server.tool(
-    'eval_compare',
-    'Side-by-side eval comparison of two adapters on the same holdout. Use to decide whether a new adapter beats the incumbent before promoting.',
-    {
-      adapter_id_a: z.string(),
-      adapter_id_b: z.string(),
-    },
-    async ({ adapter_id_a, adapter_id_b }) => {
-      try {
-        
-        const a = getAdapter(adapter_id_a);
-        const b = getAdapter(adapter_id_b);
-        if (!a || !b) return { content: [{ type: 'text' as const, text: 'Both adapters must exist in the registry.' }] };
-        if (a.manifestVersion !== b.manifestVersion) {
-          return { content: [{ type: 'text' as const, text: `Refusing — adapters trained on different manifests (v${a.manifestVersion} vs v${b.manifestVersion}).` }] };
-        }
-        if (!a.outputModelRef || !b.outputModelRef) {
-          return { content: [{ type: 'text' as const, text: 'Both adapters must have outputModelRef. Poll training_get.' }] };
-        }
-        
-        const result = await evalCompare(a.outputModelRef, b.outputModelRef, a.manifestVersion);
-        const lines = [
-          `${adapter_id_a}: avg ${result.adapterA.averageScore.toFixed(3)}`,
-          `${adapter_id_b}: avg ${result.adapterB.averageScore.toFixed(3)}`,
-          `delta (B-A): ${result.delta.toFixed(3)}`,
-          `winner: ${result.winner}`,
-        ];
-        return { content: [{ type: 'text' as const, text: lines.join('\n') }] };
-      } catch (e) {
-        return { content: [{ type: 'text' as const, text: `Compare error: ${e}` }] };
-      }
-    },
-  );
-
-  server.tool(
-    'eval_verify',
-    'Per-memory verification: for every memory in the adapter\'s training manifest, query the adapter and judge whether the answer covers the memory. Writes verification_last_result back onto each memory. Requires YAPA_VERIFICATION_ENABLED=true (acknowledges inference cost).',
-    {
-      adapter_id: z.string(),
-    },
-    async ({ adapter_id }) => {
-      try {
-        
-        const entry = getAdapter(adapter_id);
-        if (!entry) return { content: [{ type: 'text' as const, text: `Adapter ${adapter_id} not in registry.` }] };
-        if (!entry.outputModelRef) {
-          return { content: [{ type: 'text' as const, text: `Adapter has no outputModelRef yet.` }] };
-        }
-        
-        const result = await verifyAdapterAgainstManifest(entry.outputModelRef, entry.manifestVersion);
-        const lines = [
-          `Verification for ${adapter_id}:`,
-          `  passed: ${result.passedCount}`,
-          `  failed: ${result.failedCount}`,
-          '',
-          ...result.items.slice(0, 15).map(i =>
-            `  - ${i.memoryId}: ${i.passed ? 'PASS' : 'FAIL'} (conf ${i.confidence.toFixed(2)}) — ${i.rationale}`),
-        ];
-        if (result.items.length > 15) lines.push(`  ...and ${result.items.length - 15} more`);
-        lines.push('', 'Next: call adapter_promote to move verified memories out of default RAG.');
-        return { content: [{ type: 'text' as const, text: lines.join('\n') }] };
-      } catch (e) {
-        return { content: [{ type: 'text' as const, text: `Verify error: ${e}` }] };
-      }
-    },
-  );
-
-  server.tool(
-    'adapter_promote',
-    'Promote a trained adapter: transition verified memories from selected_for → promoted_to. Memories that failed verification have their selected_for cleared and return to default RAG. Requires the adapter to be in `completed` status and verification to have been run.',
-    {
-      adapter_id: z.string(),
-      confirm: z.literal(true),
-    },
-    async ({ adapter_id, confirm }) => {
-      if (confirm !== true) {
-        return { content: [{ type: 'text' as const, text: 'Refused — confirm must be true.' }] };
-      }
-      try {
-        
-        const result = await adapterPromote({ adapterId: adapter_id, confirm: true });
-        const lines = [
-          `Promoted adapter ${result.adapterId} (manifest v${result.manifestVersion}).`,
-          `  Memories promoted (hidden from default RAG): ${result.promoted}`,
-          `  Memories rolled back (failed verification, back in RAG): ${result.rolledBackSelections}`,
-        ];
-        if (result.outputModelRef) lines.push(`  Adapter ref: ${result.outputModelRef}`);
-        return { content: [{ type: 'text' as const, text: lines.join('\n') }] };
-      } catch (e) {
-        return { content: [{ type: 'text' as const, text: `Promote error: ${e}` }] };
-      }
-    },
-  );
-
-  server.tool(
-    'adapter_demote',
-    'Rollback an adapter promotion. Clears promoted_to for every memory associated with the adapter\'s manifest. Restores full RAG visibility.',
-    {
-      adapter_id: z.string(),
-      confirm: z.literal(true),
-    },
-    async ({ adapter_id, confirm }) => {
-      if (confirm !== true) {
-        return { content: [{ type: 'text' as const, text: 'Refused — confirm must be true.' }] };
-      }
-      try {
-        
-        const result = await adapterDemote(adapter_id);
-        return { content: [{ type: 'text' as const, text: `Demoted ${result.adapterId}. ${result.rolledBack} memory(ies) returned to default RAG.` }] };
-      } catch (e) {
-        return { content: [{ type: 'text' as const, text: `Demote error: ${e}` }] };
-      }
-    },
-  );
-
-  }
-
   // --- Tasks ---
   server.tool(
     'task_create',
-    'Create a task with title, priority, due date, tags, and collection. If an open task already covers the same work (normalized title or very close wording), returns that task instead of making a duplicate; pass allow_duplicate for genuinely separate work.',
+    'Create a task with title, priority, due date, tags, and collection. New tasks start proposed (intake); to make one ready now, pass status pending with value, acceptance and size_hint. If an open task already covers the same work (normalized title or very close wording), returns that task instead of making a duplicate; pass allow_duplicate for genuinely separate work.',
     {
       title: z.string().describe('Task title'),
+      status: z.enum(['proposed', 'pending']).optional().describe('proposed (default) is intake awaiting acceptance; pending is ready and requires value, acceptance and size_hint'),
       priority: z.enum(['critical', 'high', 'medium', 'low']).optional().describe('Priority level (default: medium)'),
       due: z.string().optional().describe('Due date: "today", "tomorrow", "next Monday", "in 3 days", "May 27"'),
       tags: z.array(z.string()).optional().describe('Tags for categorization'),
       notes: z.string().optional().describe('Additional notes'),
+      value: z.string().optional().describe('Definition of ready: the problem or why this is worth doing'),
+      acceptance: z.string().optional().describe('Definition of ready: the check that proves the work is done'),
+      non_goals: z.string().optional().describe('Definition of ready: explicit exclusions; recommended, especially when refusing scope'),
+      size_hint: z.string().optional().describe('Definition of ready: a size hint, e.g. "<= 1 day"'),
+      task_type: z.enum(['task', 'experiment']).optional().describe('Ordinary delivery work (default) or a timeboxed experiment/spike; experiments need hypothesis and discard_criteria and record an outcome'),
+      program: z.boolean().optional().describe('Mark this as a program/flow parent tracker (not work; never offered by task_next)'),
+      hypothesis: z.string().optional().describe('Experiment: what the spike tests'),
+      discard_criteria: z.string().optional().describe('Experiment: when to stop or reject it'),
       customer: z.string().optional().describe('Customer name'),
       project: z.string().optional().describe('Project name'),
       collection: z.string().optional().describe('Collection (default: this session\'s collection)'),
@@ -1109,13 +558,15 @@ export function registerTools(server: McpServer): void {
       claim_scope: z.array(z.string()).optional().describe('Soft scope: what the task touches (e.g. "repo:infra"); task_next ranks tasks near live claims last'),
       allow_duplicate: z.boolean().optional().describe('Create a separate task even when an open task looks like the same work (the default returns that task instead of creating a near-copy)'),
     },
-    async ({ title, priority, due, tags, notes, customer, project, collection, is_recurring, recurrence_pattern, recurrence_interval, lead_days, claim_scope, allow_duplicate }) => {
+    async ({ title, status, priority, due, tags, notes, value, acceptance, non_goals, size_hint, task_type, program, hypothesis, discard_criteria, customer, project, collection, is_recurring, recurrence_pattern, recurrence_interval, lead_days, claim_scope, allow_duplicate }) => {
       const due_date = due ? parseRelativeDate(due) ?? undefined : undefined;
       const target = await writeTarget(collection ?? await sessionCollection());
       let made;
       try {
         made = await createTaskWithMetadata(title, {
-          priority, due_date, tags, notes, customer, project, is_recurring, recurrence_pattern, recurrence_interval, lead_days, claim_scope,
+          status: status ?? 'proposed',
+          priority, due_date, tags, notes, value, acceptance, non_goals, size_hint, task_type, program, hypothesis, discard_criteria,
+          customer, project, is_recurring, recurrence_pattern, recurrence_interval, lead_days, claim_scope,
           created_by_actor: 'agent',
         }, target.collection, { allowDuplicate: allow_duplicate === true });
       } catch (e) {
@@ -1127,10 +578,11 @@ export function registerTools(server: McpServer): void {
       if (!created && existing) {
         return { content: [{ type: 'text' as const, text: `Task ${existing.id} already exists: "${existing.title}" (${existing.match} match). Use it instead of creating a duplicate; pass allow_duplicate: true only if this is genuinely separate work.` }] };
       }
-      let text = `Created task ${id}: "${title}"`;
+      let text = `Created task ${id}: "${title}" [${m.status}]`;
       if (m.due_date) text += ` (due: ${formatTaskDate(m.due_date)})`;
       if (recurrenceNote(m)) text += `\n${recurrenceLine(m)}`;
       if (target.redirectedFrom) text += `\n${redirectNote(target)}`;
+      if (m.status === 'proposed') text += '\nProposed intake: provide value, acceptance and size_hint, then accept it into ready (status pending) before working it.';
       return { content: [{ type: 'text' as const, text }] };
     },
   );
@@ -1140,7 +592,7 @@ export function registerTools(server: McpServer): void {
     'List tasks with optional filters (status, priority, collection, due) — or pass `id` to fetch one task with full detail (notes, dependencies)',
     {
       id: z.string().optional().describe('Fetch a single task by ID (e.g., user-1) with full detail instead of listing'),
-      status: z.enum(['pending', 'in_progress', 'blocked', 'complete']).optional(),
+      status: z.enum(['proposed', 'pending', 'in_progress', 'verifying', 'blocked', 'complete']).optional(),
       priority: z.enum(['critical', 'high', 'medium', 'low']).optional(),
       customer: z.string().optional(),
       project: z.string().optional(),
@@ -1160,6 +612,19 @@ export function registerTools(server: McpServer): void {
           `Collection: ${task.collection}`,
         ];
         if (task.metadata.due_date) lines.push(`Due: ${formatTaskDate(task.metadata.due_date)}`);
+        if (task.metadata.value) lines.push(`Value: ${task.metadata.value}`);
+        if (task.metadata.acceptance) lines.push(`Acceptance: ${task.metadata.acceptance}`);
+        if (task.metadata.non_goals) lines.push(`Non-goals: ${task.metadata.non_goals}`);
+        if (task.metadata.size_hint) lines.push(`Size hint: ${task.metadata.size_hint}`);
+        if (task.metadata.task_type === 'experiment') lines.push('Type: experiment');
+        if (task.metadata.program === true) lines.push('Program: yes (tracker, not pullable work)');
+        if (task.metadata.hypothesis) lines.push(`Hypothesis: ${task.metadata.hypothesis}`);
+        if (task.metadata.discard_criteria) lines.push(`Discard criteria: ${task.metadata.discard_criteria}`);
+        if (task.metadata.outcome) lines.push(`Outcome: ${task.metadata.outcome}`);
+        if (task.metadata.evidence) lines.push(`Evidence: ${task.metadata.evidence}`);
+        if (task.metadata.verifying_at) lines.push(`Verifying since: ${formatTaskDate(task.metadata.verifying_at)}`);
+        if (task.metadata.verified_at) lines.push(`Verified: ${formatTaskDate(task.metadata.verified_at)}`);
+        if (task.metadata.verified_by_actor) lines.push(`Verified by: ${task.metadata.verified_by_actor}`);
         if (task.metadata.closed_at) lines.push(`Closed: ${formatTaskDate(task.metadata.closed_at)}`);
         if (task.metadata.duplicate_of) lines.push(`Duplicate of: ${task.metadata.duplicate_of}`);
         if (task.metadata.superseded_by) lines.push(`Superseded by: ${task.metadata.superseded_by}`);
@@ -1201,6 +666,7 @@ export function registerTools(server: McpServer): void {
       const claims = await claimsByCollection(shown.filter(t => t.metadata.status !== 'complete').map(t => t.collection));
       const lines = shown.map(t => {
         let line = `- **${t.id}** [${taskStatusText(t.metadata.status, t.metadata.resolution)}] ${t.metadata.priority} | ${t.title}`;
+        if (t.metadata.task_type === 'experiment') line += ' (experiment)';
         const held = t.metadata.status === 'complete' ? '' : claimNote(t, claims.get(t.collection));
         if (held) line += ` (${held})`;
         const upcoming = upcomingNote(t.metadata);
@@ -1220,11 +686,11 @@ export function registerTools(server: McpServer): void {
 
   server.tool(
     'task_update',
-    'Update task fields (title, status, priority, notes, due, tags), or set, change or stop recurrence. status complete completes the task as task_complete does (a recurring one gets its next occurrence); setting status pending/in_progress/blocked on a closed task reopens it',
+    'Update task fields (title, status, priority, notes, definition-of-ready fields, due, tags), or set, change or stop recurrence. Accept a proposed task by setting status pending with value, acceptance and size_hint. Move finished work to status verifying (claims it and counts as WIP), then include evidence to complete. status complete completes the task as task_complete does (a recurring one gets its next occurrence); setting status pending/in_progress/blocked on a closed task reopens it',
     {
       id: z.string().describe('Task ID'),
       title: z.string().trim().min(1).optional().describe('New task title (rename)'),
-      status: z.enum(['pending', 'in_progress', 'blocked', 'complete']).optional(),
+      status: z.enum(['proposed', 'pending', 'in_progress', 'verifying', 'blocked', 'complete']).optional(),
       priority: z.enum(['critical', 'high', 'medium', 'low']).optional(),
       notes: z.string().optional().describe('Notes (on a recurring task, this occurrence only)'),
       due: z.string().optional().describe('Due date phrase, or "none"/"clear" to remove the due date (refused on a recurring task: stop the series first)'),
@@ -1233,6 +699,14 @@ export function registerTools(server: McpServer): void {
       lead_days: z.number().int().min(0).optional().describe('Days before its due day an occurrence opens'),
       series_notes: z.string().optional().describe('Replace the notes each new occurrence starts with'),
       tags: z.array(z.string()).optional(),
+      value: z.string().optional().describe('Definition of ready: the problem or why this is worth doing'),
+      acceptance: z.string().optional().describe('Definition of ready: the check that proves the work is done'),
+      non_goals: z.string().optional().describe('Definition of ready: explicit exclusions'),
+      size_hint: z.string().optional().describe('Definition of ready: a size hint, e.g. "<= 1 day"'),
+      task_type: z.enum(['task', 'experiment']).optional().describe('Ordinary delivery work (default) or a timeboxed experiment/spike'),
+      program: z.boolean().optional().describe('Mark/unmark this task as a program/flow parent tracker (not work; never offered by task_next)'),
+      hypothesis: z.string().optional().describe('Experiment: what the spike tests'),
+      discard_criteria: z.string().optional().describe('Experiment: when to stop or reject it'),
       blocked_reason: z.string().optional(),
       duration: z.string().optional().describe('Revise hands-on effort to complete, e.g. "90m", "2h", "1.5d"'),
       reclaim: z.boolean().optional().describe('With status in_progress: take over a claim held by another session of your own user (e.g. after --resume). Confirm with the user first.'),
@@ -1246,7 +720,7 @@ export function registerTools(server: McpServer): void {
       }).optional().describe('A choice only a person can make: records it as a decision that is needed, and the task waits on it (pending; task_next skips it until the decision is recorded with memory_update). Then take other work. Do not combine with a status other than pending.'),
       ...CLOSE_PARAMS,
     },
-    async ({ id, title, status, priority, notes, due, recurrence_pattern, recurrence_interval, lead_days, series_notes, tags, blocked_reason, duration, reclaim, claim_scope, decision_needed, learned, follow_ups }) => {
+    async ({ id, title, status, priority, notes, value, acceptance, non_goals, size_hint, task_type, program, hypothesis, discard_criteria, outcome, due, recurrence_pattern, recurrence_interval, lead_days, series_notes, tags, blocked_reason, duration, reclaim, claim_scope, decision_needed, evidence, learned, follow_ups }) => {
       const changesSeries = seriesChanged({ recurrence_pattern, recurrence_interval, lead_days, series_notes });
       if (decision_needed && status && status !== 'pending') {
         return { content: [{ type: 'text' as const, text: 'decision_needed sets the task to pending (waiting on the decision); leave status out or pass pending.' }], isError: true };
@@ -1258,6 +732,16 @@ export function registerTools(server: McpServer): void {
       if (status) updates.status = status;
       if (priority) updates.priority = priority;
       if (notes !== undefined) updates.notes = notes;
+      if (value !== undefined) updates.value = value;
+      if (acceptance !== undefined) updates.acceptance = acceptance;
+      if (non_goals !== undefined) updates.non_goals = non_goals;
+      if (size_hint !== undefined) updates.size_hint = size_hint;
+      if (task_type !== undefined) updates.task_type = task_type;
+      if (program !== undefined) updates.program = program;
+      if (hypothesis !== undefined) updates.hypothesis = hypothesis;
+      if (discard_criteria !== undefined) updates.discard_criteria = discard_criteria;
+      if (outcome !== undefined) updates.outcome = outcome;
+      if (evidence !== undefined) updates.evidence = evidence;
       if (tags) updates.tags = tags;
       if (blocked_reason) updates.blockedReason = blocked_reason;
       if (recurrence_pattern) updates.recurrence_pattern = recurrence_pattern;
@@ -1323,13 +807,13 @@ export function registerTools(server: McpServer): void {
 
   server.tool(
     'task_complete',
-    'Mark a task as done, and record what it produced in the same call: learned (findings, decisions made, limitations, questions, ideas, stored as typed memories linked to the task) and follow_ups (new tasks). Handles recurring task regeneration.',
+    'Mark a task as done, and record what it produced in the same call: learned (findings, decisions made, limitations, questions, ideas, stored as typed memories linked to the task) and follow_ups (new tasks). Move finished work through verifying (status verifying) and pass evidence for the definition of done; default warn mode warns without them and strict mode refuses. Handles recurring task regeneration.',
     {
       id: z.string().describe('Task ID to complete'),
       duration: z.string().optional().describe('Hands-on effort to complete, e.g. "90m", "2h", "1.5d"'),
       ...CLOSE_PARAMS,
     },
-    async ({ id, duration, learned, follow_ups }) => {
+    async ({ id, duration, evidence, outcome, learned, follow_ups }) => {
       await checkFollowUps(follow_ups);
       let durationMinutes: number | undefined;
       if (duration) {
@@ -1341,7 +825,10 @@ export function registerTools(server: McpServer): void {
       }
       let result;
       try {
-        result = await completeTask(id, durationMinutes, { actor: 'agent' }, { learned, follow_ups });
+        result = await completeTask(id, durationMinutes, { actor: 'agent' }, { learned, follow_ups }, {
+          ...(evidence !== undefined ? { evidence } : {}),
+          ...(outcome !== undefined ? { outcome } : {}),
+        });
         recordLastWrite(result.collection);
       } catch (e) {
         return typedError(e);
@@ -1352,7 +839,7 @@ export function registerTools(server: McpServer): void {
 
   server.tool(
     'task_close',
-    'Close a task without completing it: resolution cancelled, duplicate or superseded. The task stays in history (unlike task_delete) with its reason and, for duplicate/superseded, a link to the canonical task (duplicate_of/superseded_by). Closing releases the claim. Use this for redundant or abandoned work; use task_complete when the work was done.',
+    'Close a task without completing it: resolution cancelled, duplicate or superseded. The task stays in history (unlike task_delete) with its reason and, for duplicate/superseded, a link to the canonical task (duplicate_of/superseded_by). Closing releases the claim. Use this for redundant or abandoned work; use task_complete when the work was done. Refuse a proposed intake task by closing it as cancelled with a reason.',
     {
       id: z.string().describe('Task ID to close'),
       resolution: z.enum(['cancelled', 'duplicate', 'superseded']).describe('How the task closed; done is task_complete'),
@@ -1380,9 +867,10 @@ export function registerTools(server: McpServer): void {
 
   server.tool(
     'task_next',
-    'The ready queue for a collection: pending tasks whose dependencies are complete, that wait on no open decision, need no person (needs-human) and that nobody has claimed, best first (priority, due date, how many tasks each unblocks, age; tasks near live claims last), with the reason each other open task was skipped. claim: true also claims the first ready task (moves it to in_progress), trying the next one if someone else got it first.',
+    'The ready queue for a collection: pending tasks whose dependencies are complete, that wait on no open decision, need no person (needs-human) and that nobody has claimed, best first (priority, due date, how many tasks each unblocks, age; tasks near live claims last), with the reason each other open task was skipped. queue: "verification" reads the separate verification queue of unclaimed verifying tasks. claim: true also claims the first task, trying the next one if someone else got it first.',
     {
       collection: z.string().describe('Collection to pick from'),
+      queue: z.enum(['ready', 'verification']).optional().describe('Queue to read: ready (default) or verification'),
       tags: z.array(z.string()).optional().describe('Only tasks carrying all of these tags'),
       exclude_tags: z.array(z.string()).optional().describe('Skip tasks carrying any of these tags'),
       claim: z.boolean().optional().describe('Claim the first ready task (or, with none ready, the first cleanup item)'),
@@ -1390,18 +878,19 @@ export function registerTools(server: McpServer): void {
       include_cleanup: z.boolean().optional().describe('List cleanup items even when tasks are ready'),
       limit: z.number().int().min(1).max(50).optional().describe('Ready tasks to show (default 5)'),
     },
-    async ({ collection, tags, exclude_tags, claim, auto_only, include_cleanup, limit }) => {
-      const r = await nextTasks({ collection, tags, excludeTags: exclude_tags, claim, autoOnly: auto_only, includeCleanup: include_cleanup });
+    async ({ collection, queue, tags, exclude_tags, claim, auto_only, include_cleanup, limit }) => {
+      const r = await nextTasks({ collection, queue, tags, excludeTags: exclude_tags, claim, autoOnly: auto_only, includeCleanup: include_cleanup });
       if (r.claimed) recordLastWrite(collection);
       const lines: string[] = [];
+      const verification = r.queue === 'verification';
       if (!r.claimsKnown) lines.push('_Claims could not be read (offline or unavailable): teammates may already be on some of these._');
       if (claim) {
-        if (!r.claimed) lines.push('Nothing ready to claim.');
-        else lines.push(describeClaim(r.claimed) || `Started ${r.claimed.id} (local collection: no claim needed).`);
+        if (!r.claimed) lines.push(verification ? 'Nothing to verify.' : 'Nothing ready to claim.');
+        else lines.push(describeClaim(r.claimed) || `Claimed ${r.claimed.id} (local collection: no claim needed).`);
       }
       const shown = r.ready.slice(0, limit ?? 5);
       if (shown.length) {
-        lines.push('', '**Ready:**');
+        lines.push('', verification ? '**Verification queue:**' : '**Ready:**');
         for (const t of shown) {
           let line = `- **${t.id}** [${t.priority}] ${t.title}`;
           if (t.due_date) line += ` (due: ${formatTaskDate(t.due_date)})`;
@@ -1412,7 +901,7 @@ export function registerTools(server: McpServer): void {
         }
         if (r.ready.length > shown.length) lines.push(`- _…${r.ready.length - shown.length} more_`);
       } else if (!claim) {
-        lines.push('No ready tasks.');
+        lines.push(verification ? 'No verifying tasks.' : 'No ready tasks.');
       }
       if (r.cleanup.length) {
         lines.push('', `**Cleanup** (claimed as a lease on its key; when done: lease action release, key <key>, collection ${collection}):`);
@@ -1471,11 +960,20 @@ export function registerTools(server: McpServer): void {
       depends_on_id: z.string().describe('Task that must complete first'),
     },
     async ({ task_id, depends_on_id }) => {
-      await addDependency(task_id, depends_on_id);
-      recordLastWrite((await getTask(task_id))?.collection);
-      return {
-        content: [{ type: 'text' as const, text: `${task_id} now depends on ${depends_on_id}` }],
-      };
+      try {
+        const parent = await getTask(task_id).catch(() => null);
+        if (parent?.metadata.program === true && parent.metadata.flow_kind === 'workstream') {
+          await attachImplementationChild(task_id, depends_on_id);
+        } else {
+          await addDependency(task_id, depends_on_id);
+        }
+        recordLastWrite((await getTask(task_id))?.collection);
+        return {
+          content: [{ type: 'text' as const, text: `${task_id} now depends on ${depends_on_id}` }],
+        };
+      } catch (e) {
+        return typedError(e);
+      }
     },
   );
 
@@ -1504,7 +1002,7 @@ export function registerTools(server: McpServer): void {
       + 're-acquiring your own lease renews it, keeping its scope and ttl_seconds unless you pass new ones; '
       + 'the answer is immediate, not a queued push. YAPA\'s hooks renew this session\'s leases while it is active, so explicit heartbeats are rarely needed; '
       + 'a lease lapses ttl_seconds after the session goes quiet, and an expired lease can be taken over (recorded). '
-      + 'list doubles as presence (who is working on what). If the service is unreachable for a shared collection nothing is shared: say so and coordinate locally.',
+      + 'list doubles as presence (who is working on what). If the remote database is unreachable for a shared collection nothing is shared: say so and coordinate locally.',
     {
       action: z.enum(['acquire', 'heartbeat', 'release', 'list']),
       collection: z.string().optional().describe('Collection, e.g. project-acme or private-acme (this machine only); heartbeat without it renews the session\'s leases everywhere'),
@@ -1682,13 +1180,13 @@ export function registerTools(server: McpServer): void {
           return text(parts.join('\n'));
         }
         const r = await purgeDocuments(ids, { force });
-        // Purge on the service now rather than at the next timed sync.
+        // Purge on the remote database now rather than at the next timed sync.
         if (r.queued.length) await syncCycle().catch(() => undefined);
         const waiting = r.queued.length ? await stillQueuedForPurge(r.queued) : [];
         const sent = r.queued.filter(x => !waiting.includes(x));
         const keepsContent = sent.length ? (await remoteDataRules())?.erasure === 'none' : false;
         const parts = [
-          sent.length && keepsContent ? `Removed here and deleted on the remote database: ${sent.join(', ')}. That database can't erase, so the content stays on it, hidden from everyone; ask its administrators to remove it for good.` : '',
+          sent.length && keepsContent ? `Removed here and deleted on the remote database: ${sent.join(', ')}. That service can't erase, so the content stays on it, hidden from everyone; ask its administrators to remove it for good.` : '',
           sent.length && !keepsContent ? `Purged here and on the remote database: ${sent.join(', ')}. Teammates' copies are dropped on their next pull, and these ids can't be written again. (A remote database without purge deletes them instead, restorable there for its retention period.)` : '',
           waiting.length ? `Purged here; the remote database couldn't purge yet: ${waiting.join(', ')}. It stays queued and is retried on every sync.` : '',
           r.local.length ? `Removed for good (it never left this machine): ${r.local.join(', ')}.` : '',
@@ -1890,7 +1388,7 @@ export function registerTools(server: McpServer): void {
     'uninstall',
     'Uninstall YAPA. Returns steps for the agent to execute.',
     {
-      delete_collections: z.boolean().optional().describe('Also delete all ChromaDB collections? Default: false (preserve data)'),
+      delete_collections: z.boolean().optional().describe('Also delete all YAPA collections? Default: false (preserve data)'),
     },
     async ({ delete_collections }) => {
       const repoDir = new URL('..', import.meta.url).pathname.replace(/\/$/, '');
@@ -1915,7 +1413,7 @@ export function registerTools(server: McpServer): void {
       if (delete_collections) {
         steps.push(
           '',
-          `${step++}. Delete all YAPA collections from ChromaDB:`,
+          `${step++}. Delete all YAPA collections from the local store:`,
           '   Run `collection_list` to see all collections, then run `collection_delete` for each one, passing `confirm` set to that collection\'s name (the user already chose to delete everything).',
         );
       }
@@ -1928,7 +1426,7 @@ export function registerTools(server: McpServer): void {
       if (!delete_collections) {
         steps.push(
           '',
-          'Note: ChromaDB collections (memories and tasks) have been preserved. To also delete them, run `uninstall` again with `delete_collections: true`.',
+          'Note: YAPA collections (memories and tasks) have been preserved. To also delete them, run `uninstall` again with `delete_collections: true`.',
         );
       }
 
@@ -1937,4 +1435,6 @@ export function registerTools(server: McpServer): void {
       };
     },
   );
+
+  recordImpact({ kind: 'tools.available', tools: [...new Set(toolNames)].sort(), source: 'mcp' });
 }

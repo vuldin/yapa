@@ -11,7 +11,7 @@ describe('the MCP server', () => {
     try {
       const child = spawn(process.execPath, [join(__dirname, '..', 'dist', 'index.js')], {
         env: {
-          ...process.env, YAPA_STORAGE: 'local', YAPA_LOCAL_STORE_PATH: join(dir, 'store'), YAPA_SCOPE_FILE: join(dir, 'scope.json'),
+          ...process.env, YAPA_LOCAL_STORE_PATH: join(dir, 'store'), YAPA_SCOPE_FILE: join(dir, 'scope.json'),
           YAPA_SYNC_ENABLED: 'false', YAPA_UPDATE_CHECK: 'false', YAPA_SYNC_HEALTH_FILE: 'off',
         },
         stdio: ['pipe', 'pipe', 'ignore'],

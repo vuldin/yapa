@@ -2,7 +2,6 @@ import {
   getConfig,
   formatTaskDate,
   getDueTasks,
-  getEmbeddingModel,
   listCollectionsWithCounts,
   listTasks,
 } from '@yapa/core';
@@ -19,9 +18,7 @@ export function registerResources(server: McpServer): void {
         uri: 'yapa://config',
         mimeType: 'application/json',
         text: JSON.stringify({
-          chromaUrl: getConfig().CHROMA_URL,
-          embeddingProvider: getConfig().EMBEDDING_PROVIDER,
-          embeddingModel: getEmbeddingModel(),
+          storePath: getConfig().LOCAL_STORE_PATH,
           username: getConfig().USERNAME,
         }, null, 2),
       }],

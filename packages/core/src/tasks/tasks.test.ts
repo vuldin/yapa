@@ -83,20 +83,78 @@ describe('removeDependency', () => {
 });
 
 describe('claiming a task', () => {
-  it('claims its direct downstream dependents, not the rest of the chain', async () => {
-    const parent = await createTask('claim parent', {}, 'project-acme');
-    const child = await createTask('claim child', {}, 'project-acme');
-    const grandchild = await createTask('claim grandchild', {}, 'project-acme');
-    await addDependency(child, parent);
-    await addDependency(grandchild, child);
+  it('claims its direct blocking tasks, not the rest of the chain', async () => {
+    const C = 'project-claim-cascade';
+    const root = await createTask('claim root', {}, C);
+    const middle = await createTask('claim middle', {}, C);
+    const top = await createTask('claim top', {}, C);
+    await addDependency(middle, root);
+    await addDependency(top, middle);
 
-    await updateTask(parent, { status: 'in_progress' }, { session: 'sess-cascade' });
+    await updateTask(top, { status: 'in_progress' }, { session: 'sess-cascade' });
 
-    expect((await getTask(parent))?.metadata.status).toBe('in_progress');
-    expect((await getTask(child))?.metadata.status).toBe('in_progress');
-    expect((await getTask(grandchild))?.metadata.status).toBe('pending');
-    expect((await getTask(parent))?.metadata.claim?.session).toBe('sess-cascade');
-    expect((await getTask(child))?.metadata.claim?.session).toBe('sess-cascade');
+    expect((await getTask(top))?.metadata.status).toBe('in_progress');
+    expect((await getTask(middle))?.metadata.status).toBe('in_progress');
+    expect((await getTask(root))?.metadata.status).toBe('pending');
+    expect((await getTask(top))?.metadata.claim?.session).toBe('sess-cascade');
+    expect((await getTask(middle))?.metadata.claim?.session).toBe('sess-cascade');
+  });
+
+  it('does not claim the umbrella that depends on the task being claimed', async () => {
+    const C = 'project-claim-umbrella';
+    const umbrella = await createTask('program umbrella', {}, C);
+    const blocker = await createTask('program child', {}, C);
+    await addDependency(umbrella, blocker);
+
+    await updateTask(blocker, { status: 'in_progress' }, { session: 'sess-cascade' });
+
+    expect((await getTask(blocker))?.metadata.status).toBe('in_progress');
+    expect((await getTask(umbrella))?.metadata.status).toBe('pending');
+    expect((await getTask(umbrella))?.metadata.claim).toBeUndefined();
+  });
+
+  it('leaves a blocked prerequisite blocked when claiming its dependent', async () => {
+    const C = 'project-claim-blocked';
+    const root = await createTask('blocked prerequisite', {}, C);
+    await updateTask(root, { status: 'in_progress' });
+    await updateTask(root, { status: 'blocked', blockedReason: 'waiting on access' });
+    const top = await createTask('dependent top', {}, C);
+    await addDependency(top, root);
+
+    await updateTask(top, { status: 'in_progress' }, { session: 'sess-cascade' });
+
+    const prerequisite = (await getTask(root))?.metadata;
+    expect(prerequisite?.status).toBe('blocked');
+    expect(prerequisite?.blockedReason).toBe('waiting on access');
+    expect((await getTask(top))?.metadata.status).toBe('in_progress');
+  });
+
+  it('leaves a prerequisite claimed by another session alone', async () => {
+    const C = 'project-claim-other';
+    const blocker = await createTask('prerequisite held elsewhere', {}, C);
+    const top = await createTask('dependent with a held prerequisite', {}, C);
+    await addDependency(top, blocker);
+    await updateTask(blocker, { status: 'in_progress' }, { session: 'sess-other' });
+
+    const r = await updateTask(top, { status: 'in_progress' }, { session: 'sess-cascade' });
+
+    expect((await getTask(blocker))?.metadata.status).toBe('in_progress');
+    expect((await getTask(top))?.metadata.status).toBe('in_progress');
+    expect(r.claimedDependencies).toBeUndefined();
+  });
+
+  it('ignores a dangling dependency id when claiming', async () => {
+    const C = 'project-claim-dangling';
+    const top = await createTask(
+      'dependent with a dangling prerequisite',
+      { depends_on: ['tester-does-not-exist'] },
+      C,
+    );
+
+    const r = await updateTask(top, { status: 'in_progress' }, { session: 'sess-cascade' });
+
+    expect((await getTask(top))?.metadata.status).toBe('in_progress');
+    expect(r.claimedDependencies).toBeUndefined();
   });
 });
 
