@@ -52,7 +52,6 @@ async function runAll(mode: string, n = 0): Promise<string[]> {
     YAPA_USERNAME: 'tester',
     YAPA_SYNC_ENABLED: 'false',
     YAPA_SYNC_DATABASE_URL: 'postgres://u:p@127.0.0.1:9/db',
-    YAPA_STORAGE: 'local',
     YAPA_LOCAL_STORE_PATH: join(state, 'store'),
     YAPA_LOCAL_COORD_DIR: join(state, 'coord'),
     YAPA_LEASE_STATE_DIR: join(state, 'leases'),

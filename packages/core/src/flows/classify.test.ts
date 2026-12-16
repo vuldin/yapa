@@ -1,0 +1,114 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setHostLLMCaller } from '../curation/provider.js';
+import { classifyFlowRequest, parseFlowRoute } from './classify.js';
+import { createConfig, resetConfig, setConfig } from '../config.js';
+import { createLocalStore, resetStore, setStore } from '../store/index.js';
+import { ensureChangeFlow } from './change.js';
+import { listTasks } from '../tasks/list.js';
+import { createTask } from '../tasks/create.js';
+
+let root: string;
+
+beforeAll(() => {
+  root = mkdtempSync(join(tmpdir(), 'yapa-flow-classify-'));
+  setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_LOCAL_STORE_PATH: join(root, 'store') }));
+  setStore(createLocalStore(join(root, 'store')));
+});
+
+afterAll(() => {
+  setHostLLMCaller(undefined);
+  resetStore();
+  resetConfig();
+  rmSync(root, { recursive: true, force: true });
+});
+
+describe('flow classification', () => {
+  it('parses a route and strips fences/defaults', () => {
+    expect(parseFlowRoute('```json\n{"kind":"change","title":" Fix the bug ","value":"v","acceptance":"a","size_hint":"<= 1 day"}\n```')).toEqual({
+      kind: 'change', title: 'Fix the bug', value: 'v', acceptance: 'a', size_hint: '<= 1 day',
+    });
+    expect(parseFlowRoute('{"kind":"answer"}')).toEqual({ kind: 'answer' });
+    expect(parseFlowRoute('garbage {"kind":"change","title":"x"} trailing')).toEqual({ kind: 'change', title: 'x' });
+    expect(() => parseFlowRoute('{"a":{"b":1}')).toThrow();
+    expect(() => parseFlowRoute('{"kind":"bogus"}')).toThrow(/unknown kind/);
+    expect(() => parseFlowRoute('no json')).toThrow();
+  });
+
+  it('calls the auxiliary LLM with collection/active-flow context and returns the route', async () => {
+    let seen: any;
+    setHostLLMCaller(async (options) => {
+      seen = options;
+      return '{"kind":"workstream","title":"Simplify YAPA","value":"v","acceptance":"a","size_hint":"program tracker"}';
+    });
+    const route = await classifyFlowRequest({ prompt: 'please simplify YAPA', collection: 'project-yapa', activeFlow: 'change vuldin-1: prior' });
+    expect(route.kind).toBe('workstream');
+    expect(seen.purpose).toBe('flow_route');
+    expect(JSON.stringify(seen.messages)).toContain('project-yapa');
+    expect(JSON.stringify(seen.messages)).toContain('ACTIVE FLOW');
+    expect(JSON.stringify(seen.messages)).toContain('please simplify YAPA');
+  });
+
+  it('returns answer for an empty prompt without calling the LLM', async () => {
+    let called = false;
+    setHostLLMCaller(async () => { called = true; return '{"kind":"change"}'; });
+    expect(await classifyFlowRequest({ prompt: '   ' })).toEqual({ kind: 'answer' });
+    expect(called).toBe(false);
+  });
+});
+
+describe('change flows', () => {
+  it('creates a single ready task with flow metadata and reuses it by key', async () => {
+    const C = 'private-change-flow';
+    const first = await ensureChangeFlow({
+      collection: C, title: 'Fix the widget', key: 'sess-change-1', request: 'please fix the widget',
+      value: 'The widget is broken', acceptance: 'The widget works and tests pass', size_hint: '<= 1 day',
+      createdBySession: 'sess-change-1',
+    });
+    expect(first.created).toBe(true);
+    const task = (await listTasks({ collection: C, includeComplete: true })).find(t => t.id === first.taskId);
+    expect(task?.metadata).toMatchObject({
+      flow_kind: 'change', flow_key: 'sess-change-1', status: 'pending',
+      value: 'The widget is broken', acceptance: 'The widget works and tests pass', size_hint: '<= 1 day',
+    });
+    const again = await ensureChangeFlow({
+      collection: C, title: 'Other title is ignored', key: 'sess-change-1',
+      value: 'v', acceptance: 'a', size_hint: '<= 1 day',
+    });
+    expect(again.created).toBe(false);
+    expect(again.taskId).toBe(first.taskId);
+    expect((await listTasks({ collection: C, includeComplete: true })).length).toBe(1);
+  });
+
+  it('does not duplicate a completed change with the same key and rejects an empty title', async () => {
+    const C = 'private-change-closed';
+    const first = await ensureChangeFlow({
+      collection: C, title: 'Close me', key: 'sess-change-2', value: 'v', acceptance: 'a', size_hint: '<= 1 day',
+    });
+    await createTask('unrelated', { status: 'pending', value: 'v', acceptance: 'a', size_hint: '<= 1 day' }, C);
+    // Mark the change task complete directly; the key must still resolve to it.
+    const { updateTask } = await import('../tasks/update.js');
+    await updateTask(first.taskId, { status: 'complete' });
+    const again = await ensureChangeFlow({
+      collection: C, title: 'Close me', key: 'sess-change-2', value: 'v', acceptance: 'a', size_hint: '<= 1 day',
+    });
+    expect(again.taskId).toBe(first.taskId);
+    expect(again.created).toBe(false);
+    await expect(ensureChangeFlow({ collection: C, title: '   ', value: 'v', acceptance: 'a', size_hint: '<= 1 day' })).rejects.toThrow(/title/);
+  });
+
+  it('does not create a duplicate for a newly-keyed semantically identical open ask', async () => {
+    const C = 'private-change-dedupe';
+    const first = await ensureChangeFlow({
+      collection: C, title: 'Fix the duplicate widget', key: 'sess-change-3', value: 'v', acceptance: 'a', size_hint: '<= 1 day',
+    });
+    const second = await ensureChangeFlow({
+      collection: C, title: 'Fix the duplicate widget', key: 'sess-change-4', value: 'v', acceptance: 'a', size_hint: '<= 1 day',
+    });
+    expect(second.created).toBe(false);
+    expect(second.taskId).toBe(first.taskId);
+    expect((await listTasks({ collection: C, includeComplete: true })).length).toBe(1);
+  });
+});

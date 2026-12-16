@@ -51,7 +51,7 @@ export function syncTargetKey(config: YapaConfig = getConfig()): string {
       remote = 'postgres:unparsed';
     }
   }
-  const store = config.STORAGE === 'local' ? `local:${config.LOCAL_STORE_PATH}` : `chroma:${config.CHROMA_URL}`;
+  const store = `local:${config.LOCAL_STORE_PATH}`;
   return createHash('sha256').update(JSON.stringify([remote, store, config.USERNAME])).digest('hex').slice(0, 12);
 }
 

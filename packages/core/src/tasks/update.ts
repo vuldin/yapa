@@ -17,7 +17,15 @@ import {
   isRecurrencePattern, metaTime, opensAtOf, SERIES_PARAMS, seriesChanged, seriesZone, storedZone, todayDue, type RecurrencePattern, type RecurrenceUpdate,
 } from './recurrence.js';
 import { metadataList } from '../metadata-adapter.js';
-import { CLOSE_RESOLUTIONS, TASK_RESOLUTIONS, TaskResolutionError, isTaskClosed, taskResolution, type TaskResolution } from './status.js';
+import {
+  CLOSE_RESOLUTIONS, EXPERIMENT_OUTCOMES, TASK_RESOLUTIONS, TASK_TYPES, TaskDefinitionOfDoneError, TaskDefinitionOfReadyError,
+  TaskExperimentError, TaskIntakeError, TaskResolutionError, isExperimentTask, isTaskClosed, missingDefinitionOfReady,
+  missingExperimentDefinition, taskResolution, TASK_FLOW_KINDS, TASK_FLOW_PHASES, TASK_FLOW_ROLES, TaskFlowError,
+  isProgramTask,
+  TaskDependencyError,
+  type ExperimentOutcome, type TaskResolution,
+} from './status.js';
+import { recordImpact } from '../impact/ledger.js';
 
 export interface TaskResult {
   id: string;
@@ -61,24 +69,28 @@ export interface TaskUpdateResult {
   metadata?: Record<string, any>;
   /** The collection the task is in. */
   collection?: string;
-  /** Downstream tasks this claim also claimed (direct `blocks` edges). */
-  claimedDependents?: string[];
+  /** Direct blocking tasks this claim also claimed (direct `depends_on` edges). */
+  claimedDependencies?: string[];
+  /** Definition-of-done warning from a completion made without the full lane. */
+  verificationWarning?: string;
+  /** Dependency warning from a completion made with open dependencies in warn mode. */
+  dependencyWarning?: string;
 }
 
 /** Who is acting, recorded on a closure for the audit trail. */
-export type TaskActor = 'agent' | 'supervisor' | 'user' | 'script';
+export type TaskActor = 'agent' | 'supervisor' | 'user' | 'script' | 'flow';
 
 /** Caller context for an update: who is acting, and claim options for a move to in_progress. */
 export type TaskUpdateContext = ClaimOptions & {
   actor?: TaskActor;
-  /** Claim the task's direct dependents too (default true). Internal callers disable it while cascading. */
-  claimDependents?: boolean;
+  /** Claim the task's direct blocking tasks too (default true). Internal callers disable it while cascading. */
+  claimDependencies?: boolean;
 };
 
-const RELEASE_OUTCOME: Record<string, string> = { complete: 'done', blocked: 'blocked', pending: 'pending' };
+const RELEASE_OUTCOME: Record<string, string> = { complete: 'done', blocked: 'blocked', pending: 'pending', proposed: 'pending' };
 
 /** Closure metadata removed when a closed task is reopened. */
-const CLOSURE_FIELDS = ['resolution', 'closed_at', 'closed_by_session', 'closed_by_actor', 'close_reason', 'duplicate_of', 'superseded_by'];
+const CLOSURE_FIELDS = ['resolution', 'closed_at', 'closed_by_session', 'closed_by_actor', 'close_reason', 'duplicate_of', 'superseded_by', 'evidence', 'verifying_at', 'verified_at', 'verified_by_actor', 'verified_by_session', 'outcome'];
 
 /**
  * Update task fields. Setting status `in_progress` on a task in a shared
@@ -118,6 +130,21 @@ export async function updateTask(
   let task = await getTask(id);
   if (!task) throw new Error(`Task ${id} not found`);
   assertWritable(id, task.metadata);
+  if (updates.task_type !== undefined && !TASK_TYPES.includes(updates.task_type)) {
+    throw new TaskExperimentError(`task_type must be one of ${TASK_TYPES.join(', ')}`);
+  }
+  if (updates.flow_kind !== undefined && !TASK_FLOW_KINDS.includes(updates.flow_kind)) {
+    throw new TaskFlowError(`flow_kind must be one of ${TASK_FLOW_KINDS.join(', ')}`);
+  }
+  if (updates.flow_role !== undefined && !TASK_FLOW_ROLES.includes(updates.flow_role)) {
+    throw new TaskFlowError(`flow_role must be one of ${TASK_FLOW_ROLES.join(', ')}`);
+  }
+  if (updates.flow_phase !== undefined && !TASK_FLOW_PHASES.includes(updates.flow_phase)) {
+    throw new TaskFlowError(`flow_phase must be one of ${TASK_FLOW_PHASES.join(', ')}`);
+  }
+  if (updates.outcome !== undefined && !EXPERIMENT_OUTCOMES.includes(updates.outcome)) {
+    throw new TaskExperimentError(`outcome must be one of ${EXPERIMENT_OUTCOMES.join(', ')}`);
+  }
   const prevStatus = task.metadata.status;
   const result: TaskUpdateResult = { id, collection: task.collection };
   // is_recurring false stops the series, as recurrence_pattern "none" does; true sets the task's own pattern again.
@@ -127,7 +154,17 @@ export async function updateTask(
     updates = { ...updates, recurrence_pattern: task.metadata.recurrence_pattern };
   }
 
-  if (updates.status === 'in_progress') {
+  // Intake gate: proposed work neither starts nor completes as done until it
+  // is accepted into ready with its definition of ready.
+  if (task.metadata.status === 'proposed') {
+    if (updates.status === 'in_progress' || updates.status === 'verifying') throw new TaskIntakeError();
+    if (updates.status === 'pending') {
+      const missing = missingDefinitionOfReady({ ...task.metadata, ...updates });
+      if (missing.length) throw new TaskDefinitionOfReadyError(missing);
+    }
+  }
+
+  if (updates.status === 'in_progress' || updates.status === 'verifying') {
     // Refused before the claim is taken, so there is nothing to give back (checked again under the lock).
     recurrenceChanges(task.id, task.metadata, updates as RecurrenceUpdate);
     const claim = await claimTask(task.id, task.collection, task.metadata, ctx);
@@ -142,7 +179,7 @@ export async function updateTask(
   }
 
   // Structural fields that should trigger re-sync (not salience/accessed_at)
-  const structuralKeys = ['status', 'priority', 'title', 'notes', 'tags', 'due_date', 'reviewed_at', 'verified_commit', 'customer', 'project', 'depends_on', 'blocks', ...SERIES_PARAMS, 'completed_at', 'duration_minutes', 'claim_scope', 'blockedReason', 'waits_on', 'memory_ids', ...CLOSURE_FIELDS];
+  const structuralKeys = ['status', 'priority', 'title', 'notes', 'value', 'acceptance', 'non_goals', 'size_hint', 'task_type', 'program', 'flow_kind', 'flow_key', 'flow_role', 'flow_phase', 'flow_brief', 'hypothesis', 'discard_criteria', 'tags', 'due_date', 'reviewed_at', 'verified_commit', 'customer', 'project', 'depends_on', 'blocks', ...SERIES_PARAMS, 'completed_at', 'duration_minutes', 'claim_scope', 'blockedReason', 'waits_on', 'memory_ids', 'started_at', 'blocked_at', 'evidence', 'verifying_at', 'verified_at', 'verified_by_actor', 'verified_by_session', ...CLOSURE_FIELDS];
   const hasStructuralChange = getConfig().SYNC_ENABLED && Object.keys(updates).some(k => structuralKeys.includes(k));
 
   // The write itself, under the task's lock and over the task as it is now:
@@ -153,13 +190,14 @@ export async function updateTask(
   const prev = await withDocLock(t.collection, t.id, async () => {
     const cur = (await getDocumentsByIds(t.collection, [t.id]))[0];
     if (!cur) throw new Error(`Task ${t.id} not found`);
+    const writeAt = Math.floor(Date.now() / 1000);
     // Again on the task as it is now: a series change refused before the lock is refused here too.
     await checkSeriesUpdate({ id: t.id, collection: t.collection, metadata: cur.metadata }, updates);
     const updatedMetadata: Record<string, any> = {
       ...cur.metadata,
       ...fields,
       ...recurrenceChanges(t.id, cur.metadata, updates as RecurrenceUpdate),
-      updated_at: Math.floor(Date.now() / 1000),
+      updated_at: writeAt,
     };
     // First completion wins, judged on the task as it is now (two sessions
     // completing it at once keep the earlier close time).
@@ -190,8 +228,111 @@ export async function updateTask(
 
     if (hooks.beforeWrite) {
       const extra = await hooks.beforeWrite({ current: cur.metadata, content: updates.title ?? cur.content, metadata: updatedMetadata });
-      if (extra === null) return { status: cur.metadata.status as string | undefined, metadata: cur.metadata };
+      if (extra === null) {
+        return {
+          status: cur.metadata.status as string | undefined,
+          metadata: cur.metadata,
+          firstStart: false, enteredBlocked: false, leftBlocked: false, blockedSeconds: undefined as number | undefined,
+          verificationWarning: undefined as string | undefined,
+          dependencyWarning: undefined as string | undefined,
+        };
+      }
       Object.assign(updatedMetadata, extra);
+    }
+
+    // Stage-entry timestamps for the flow report. Creation/status edits alone
+    // never complete a task; these fields let the report age current WIP and
+    // measure cycle/blocked time without task content in the ledger.
+    const transitionFrom = cur.metadata.status as string | undefined;
+    const transitionTo = updatedMetadata.status as string | undefined;
+    if (transitionFrom === 'proposed') {
+      if (transitionTo === 'in_progress' || transitionTo === 'verifying') throw new TaskIntakeError();
+      if (transitionTo === 'pending') {
+        const missing = missingDefinitionOfReady(updatedMetadata);
+        if (missing.length) throw new TaskDefinitionOfReadyError(missing);
+      } else if (transitionTo === 'complete' && String(updatedMetadata.resolution ?? 'done') === 'done') {
+        throw new TaskIntakeError('A proposed task cannot be completed as done. Accept it into ready with value, acceptance and size_hint first, or refuse it by closing it as cancelled with a reason.');
+      }
+    }
+    const firstStart = transitionTo === 'in_progress' && transitionFrom !== 'in_progress' && updatedMetadata.started_at == null;
+    if (firstStart) updatedMetadata.started_at = writeAt;
+    const enteredVerifying = transitionTo === 'verifying' && transitionFrom !== 'verifying';
+    if (enteredVerifying) updatedMetadata.verifying_at = writeAt;
+    const enteredBlocked = transitionTo === 'blocked' && transitionFrom !== 'blocked';
+    if (enteredBlocked) updatedMetadata.blocked_at = writeAt;
+    const leftBlocked = transitionFrom === 'blocked' && transitionTo !== 'blocked';
+    const blockedAt = Number(updatedMetadata.blocked_at);
+    const blockedSeconds = leftBlocked && Number.isFinite(blockedAt) && blockedAt > 0 && writeAt >= blockedAt
+      ? writeAt - blockedAt
+      : undefined;
+    // The duration is returned for the event; the metadata only needs a
+    // timestamp while the task is actually blocked (0 because a store update
+    // merges keys).
+    if (leftBlocked) updatedMetadata.blocked_at = 0;
+
+    // Definition of done: the verifying lane and acceptance evidence. Warn by
+    // default; YAPA_TASK_VERIFICATION_STRICT turns the missing pieces into a
+    // refusal. Non-done closures are not completions and skip this gate.
+    const doneClose = transitionTo === 'complete' && transitionFrom !== 'complete'
+      && String(updatedMetadata.resolution ?? 'done') === 'done';
+    const nonDoneClose = transitionTo === 'complete' && String(updatedMetadata.resolution ?? 'done') !== 'done';
+    if (nonDoneClose) {
+      for (const k of ['evidence', 'verifying_at', 'verified_at', 'verified_by_actor', 'verified_by_session', 'outcome']) {
+        delete updatedMetadata[k];
+      }
+    }
+    const experiment = isExperimentTask(updatedMetadata);
+    if (experiment && transitionTo !== 'proposed' && !nonDoneClose) {
+      const missing = missingExperimentDefinition(updatedMetadata);
+      if (missing.length) {
+        throw new TaskExperimentError(`An experiment needs ${missing.join(' and ')} before it can be ready or worked.`);
+      }
+    }
+    if (doneClose && experiment) {
+      const outcome = updatedMetadata.outcome;
+      if (typeof outcome !== 'string' || !EXPERIMENT_OUTCOMES.includes(outcome as ExperimentOutcome)) {
+        throw new TaskExperimentError('An experiment must record its outcome (adopt, reject or learned) before completion.');
+      }
+    }
+    let verificationWarning: string | undefined;
+    let dependencyWarning: string | undefined;
+    if (doneClose) {
+      const evidence = typeof updatedMetadata.evidence === 'string' ? updatedMetadata.evidence.trim() : '';
+      const fromVerifying = transitionFrom === 'verifying';
+      if (getConfig().TASK_VERIFICATION_STRICT && (!fromVerifying || !evidence)) {
+        const missing = [
+          !fromVerifying ? 'the verification lane (status verifying)' : '',
+          !evidence ? 'acceptance evidence' : '',
+        ].filter(Boolean).join(' and ');
+        throw new TaskDefinitionOfDoneError(`The definition of done is missing ${missing}. Complete work through verifying with acceptance evidence, or set YAPA_TASK_VERIFICATION_STRICT=false to warn instead of refusing.`);
+      }
+      if (!fromVerifying || !evidence) {
+        const missing = [
+          !fromVerifying ? 'a verification pass (status verifying)' : '',
+          !evidence ? 'acceptance evidence' : '',
+        ].filter(Boolean).join(' or ');
+        verificationWarning = `Definition of done warning: completed without ${missing}. Record acceptance evidence and move the work through verifying before completing it.`;
+      }
+      if (evidence) {
+        updatedMetadata.verified_at = writeAt;
+        updatedMetadata.verified_by_actor = String(ctx.actor ?? 'unknown');
+        if (ctx.session) updatedMetadata.verified_by_session = ctx.session;
+      }
+    }
+    if (doneClose) {
+      const openDeps: string[] = [];
+      for (const depId of metadataList(updatedMetadata.depends_on)) {
+        if (!depId || depId === t.id) continue;
+        const dep = await getTask(depId).catch(() => null);
+        if (dep && !isTaskClosed(dep.metadata)) openDeps.push(depId);
+      }
+      if (openDeps.length) {
+        const message = `${updatedMetadata.program === true ? 'Program parent' : 'Task'} ${t.id} has open dependencies: ${openDeps.join(', ')}.`;
+        if (isProgramTask(updatedMetadata) || getConfig().TASK_DEPENDENCY_STRICT) {
+          throw new TaskDependencyError(`${message} Complete the required dependency task(s) first.`);
+        }
+        dependencyWarning = `Dependency warning: completed with open dependenc${openDeps.length === 1 ? 'y' : 'ies'} ${openDeps.join(', ')}.`;
+      }
     }
 
     // The title is the document content (what search embeds): rewrite the doc
@@ -203,7 +344,13 @@ export async function updateTask(
       // without this lock (a boost, a push marker) is kept too.
       await patchDocument(t.collection, t.id, metadataDelta(cur.metadata, updatedMetadata));
     }
-    return { status: cur.metadata.status as string | undefined, metadata: updatedMetadata };
+    return {
+      status: cur.metadata.status as string | undefined,
+      metadata: updatedMetadata,
+      firstStart, enteredBlocked, leftBlocked, blockedSeconds,
+      verificationWarning,
+      dependencyWarning,
+    };
   }).catch(async e => {
     // The task changed meanwhile and the update no longer applies: give back a claim just taken for it.
     if (result.claim?.kind === 'granted' && !result.claim.renewed) await releaseTaskClaim(t.id, t.collection, 'pending', ctx.session).catch(() => undefined);
@@ -211,6 +358,98 @@ export async function updateTask(
   });
   result.previousStatus = prev.status;
   result.metadata = prev.metadata;
+  if (prev.verificationWarning) result.verificationWarning = prev.verificationWarning;
+  if (prev.dependencyWarning) result.dependencyWarning = prev.dependencyWarning;
+
+  // Impact counters ride on the one write path: a status transition is
+  // recorded once, after the write succeeded, and never blocks it.
+  const beforeStatus = prev.status;
+  const afterStatus = prev.metadata?.status;
+  const eventSource = String(ctx.actor ?? 'unknown');
+  const programEvent = isProgramTask(prev.metadata) ? { program: true } : {};
+  if (beforeStatus === 'proposed' && afterStatus === 'pending') {
+    const acceptedAt = Number(prev.metadata?.updated_at);
+    const createdAt = Number(prev.metadata?.created_at);
+    recordImpact({
+      kind: 'task.accepted',
+      collection: task.collection,
+      source: eventSource,
+      ...programEvent,
+      ...(Number.isFinite(acceptedAt) && Number.isFinite(createdAt) && acceptedAt >= createdAt ? { age_seconds: acceptedAt - createdAt } : {}),
+    });
+  }
+  if (beforeStatus === 'proposed' && afterStatus === 'complete' && String(prev.metadata?.resolution ?? 'done') === 'cancelled') {
+    const refusedAt = Number(prev.metadata?.closed_at ?? prev.metadata?.updated_at);
+    const createdAt = Number(prev.metadata?.created_at);
+    recordImpact({
+      kind: 'task.refused',
+      collection: task.collection,
+      source: eventSource,
+      ...programEvent,
+      ...(Number.isFinite(refusedAt) && Number.isFinite(createdAt) && refusedAt >= createdAt ? { age_seconds: refusedAt - createdAt } : {}),
+    });
+  }
+  if (prev.firstStart) {
+    const startedAt = Number(prev.metadata?.started_at);
+    const createdAt = Number(prev.metadata?.created_at);
+    const waitSeconds = Number.isFinite(startedAt) && Number.isFinite(createdAt) && startedAt >= createdAt
+      ? startedAt - createdAt
+      : undefined;
+    recordImpact({
+      kind: 'task.started',
+      collection: task.collection,
+      source: eventSource,
+      ...programEvent,
+      ...(waitSeconds !== undefined ? { wait_seconds: waitSeconds } : {}),
+    });
+  }
+  if (prev.enteredBlocked) {
+    recordImpact({
+      kind: 'task.blocked',
+      collection: task.collection,
+      from: String(beforeStatus ?? 'unknown'),
+      source: eventSource,
+      ...programEvent,
+    });
+  }
+  if (prev.leftBlocked) {
+    recordImpact({
+      kind: 'task.unblocked',
+      collection: task.collection,
+      to: String(afterStatus ?? 'unknown'),
+      source: eventSource,
+      ...programEvent,
+      ...(prev.blockedSeconds !== undefined ? { blocked_seconds: prev.blockedSeconds } : {}),
+    });
+  }
+  if (beforeStatus !== 'complete' && afterStatus === 'complete') {
+    const closedAt = Number(prev.metadata.closed_at ?? prev.metadata.completed_at);
+    const createdAt = Number(prev.metadata.created_at);
+    const startedAt = Number(prev.metadata.started_at);
+    const cycleSeconds = Number.isFinite(closedAt) && Number.isFinite(startedAt) && closedAt >= startedAt
+      ? closedAt - startedAt
+      : undefined;
+    recordImpact({
+      kind: 'task.closed',
+      collection: task.collection,
+      resolution: String(prev.metadata.resolution ?? 'done'),
+      source: String(prev.metadata.closed_by_actor ?? ctx.actor ?? 'unknown'),
+      ...programEvent,
+      ...(Number.isFinite(closedAt) && Number.isFinite(createdAt) && closedAt >= createdAt
+        ? { age_seconds: closedAt - createdAt }
+        : {}),
+      ...(cycleSeconds !== undefined ? { cycle_seconds: cycleSeconds } : {}),
+      ...(prev.metadata?.task_type ? { task_type: String(prev.metadata.task_type) } : {}),
+    });
+  } else if (beforeStatus === 'complete' && afterStatus !== undefined && afterStatus !== 'complete') {
+    recordImpact({
+      kind: 'task.reopened',
+      collection: task.collection,
+      source: String(ctx.actor ?? 'unknown'),
+      ...programEvent,
+      ...(prev.metadata?.task_type ? { task_type: String(prev.metadata.task_type) } : {}),
+    });
+  }
 
   // A granted claim is visible to teammates at once, not after the debounce.
   if (result.claim?.kind === 'granted') {
@@ -218,32 +457,39 @@ export async function updateTask(
   }
 
   const outcome = updates.status !== undefined ? RELEASE_OUTCOME[updates.status] : undefined;
-  if (outcome && prevStatus === 'in_progress') {
+  if (outcome && (prevStatus === 'in_progress' || prevStatus === 'verifying')) {
     result.release = await releaseTaskClaim(task.id, task.collection, outcome, ctx.session).catch(() => undefined);
   }
-  if (updates.status === 'in_progress' && result.claim && ctx.claimDependents !== false) {
-    const claimed = await claimDirectDependents(result.id, metadataList(result.metadata?.blocks), ctx);
-    if (claimed.length) result.claimedDependents = claimed;
+  if (updates.status === 'in_progress' && result.claim && ctx.claimDependencies !== false) {
+    const claimed = await claimDirectDependencies(result.id, metadataList(result.metadata?.depends_on), ctx);
+    if (claimed.length) result.claimedDependencies = claimed;
   }
   return result;
 }
 
 /**
- * Claiming a task also claims the tasks that depend on it directly. The
- * dependents remain blocked/ordered by the dependency graph, but their claims
- * now show that this session owns the chain. A dependent that is closed,
- * already in progress (by anyone), missing, or claimed elsewhere is left for
- * its current owner; one refused edge does not undo the primary claim.
+ * Claiming a task also claims the tasks that block it directly, so the session
+ * owns the prerequisites it must finish. It never claims the tasks that depend
+ * on the task: working on a child must not claim its umbrella. The cascade is
+ * direct only. A prerequisite that is closed, already in progress (by anyone),
+ * missing, blocked, or claimed elsewhere is left for its current owner; one
+ * refused edge does not undo the primary claim.
  */
-async function claimDirectDependents(taskId: string, blocks: string[], ctx: TaskUpdateContext): Promise<string[]> {
+async function claimDirectDependencies(taskId: string, dependsOn: string[], ctx: TaskUpdateContext): Promise<string[]> {
   const claimed: string[] = [];
-  for (const dependentId of blocks) {
-    if (!dependentId || dependentId === taskId) continue;
-    const dependent = await getTask(dependentId).catch(() => null);
-    if (!dependent || isTaskClosed(dependent.metadata) || dependent.metadata.status === 'in_progress') continue;
+  for (const dependencyId of dependsOn) {
+    if (!dependencyId || dependencyId === taskId) continue;
+    const dependency = await getTask(dependencyId).catch(() => null);
+    if (
+      !dependency
+      || isTaskClosed(dependency.metadata)
+      || dependency.metadata.status === 'in_progress'
+      || dependency.metadata.status === 'blocked'
+      || dependency.metadata.status === 'proposed'
+    ) continue;
     try {
-      await updateTask(dependent.id, { status: 'in_progress' }, { ...ctx, claimDependents: false });
-      claimed.push(dependent.id);
+      await updateTask(dependency.id, { status: 'in_progress' }, { ...ctx, claimDependencies: false });
+      claimed.push(dependency.id);
     } catch {
       // Best effort: the primary claim succeeded and remains valid.
     }
@@ -260,6 +506,10 @@ export interface CompleteResult {
   release?: ReleaseResult;
   recorded?: Recorded;
   nudge?: string;
+  /** Non-fatal definition-of-done warning in the default warn mode. */
+  verificationWarning?: string;
+  /** Non-fatal dependency warning in the default warn mode. */
+  dependencyWarning?: string;
   /** The completed task's metadata as written. */
   metadata?: Record<string, any>;
   /** The collection the task is in. */
@@ -330,6 +580,8 @@ export async function completeTask(
   return {
     metadata: u.metadata, collection,
     ...(u.release ? { release: u.release } : {}), ...(recorded ? { recorded } : {}), ...(nudge ? { nudge } : {}),
+    ...(u.verificationWarning ? { verificationWarning: u.verificationWarning } : {}),
+    ...(u.dependencyWarning ? { dependencyWarning: u.dependencyWarning } : {}),
     ...(successor?.created ? { regeneratedId: successor.id, next: { due_date: successor.due_date, opens_at: successor.opens_at } } : {}),
     ...(successor && !successor.created && successor.status !== 'complete' ? { existingNext: successor.id } : {}),
   };
@@ -340,6 +592,8 @@ export interface CloseTaskOptions {
   resolution: TaskResolution;
   /** Free-form reason on the closure; required when cancelling. */
   reason?: string;
+  /** Acceptance evidence for a done closure. */
+  evidence?: string;
   /** The task that stays, when closing as a duplicate. */
   duplicate_of?: string;
   /** The task that replaces this one, when closing as superseded. */
@@ -368,7 +622,10 @@ export async function closeTask(
   validateLearned(record.learned);
   if (resolution === 'done') {
     const reason = options.reason?.trim();
-    const r = await completeTask(id, undefined, ctx, record, reason ? { close_reason: reason } : {});
+    const r = await completeTask(id, undefined, ctx, record, {
+      ...(reason ? { close_reason: reason } : {}),
+      ...(options.evidence !== undefined ? { evidence: options.evidence } : {}),
+    });
     return { ...r, resolution: 'done' };
   }
   if (!CLOSE_RESOLUTIONS.includes(resolution)) throw new TaskResolutionError(`unknown task resolution: ${resolution}`);

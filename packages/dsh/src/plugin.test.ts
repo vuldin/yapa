@@ -14,7 +14,7 @@ vi.mock('@yapa/core', async importOriginal => {
 });
 
 import { resolveConfig, PLUGIN_DEFAULTS } from './config.js';
-import { RULES_TEXT } from './rules.js';
+import { RULES_TEXT, rulesText } from './rules.js';
 
 describe('resolveConfig', () => {
   it('applies plugin defaults for unset knobs', () => {
@@ -22,11 +22,11 @@ describe('resolveConfig', () => {
     expect(r).toMatchObject(PLUGIN_DEFAULTS);
   });
 
-  it('maps the session-summary settings onto core config', () => {
+  it('maps the sync session-summary setting onto core config', () => {
     const d = resolveConfig({}).core;
     expect(d).toMatchObject({ SUMMARY_HARVEST_ENABLED: true, SUMMARY_HARVEST_BACKLOG: 'review', SYNC_SESSION_SUMMARIES: false });
-    const r = resolveConfig({ summaryHarvestEnabled: false, summaryHarvestBacklog: 'auto', syncSessionSummaries: true }).core;
-    expect(r).toMatchObject({ SUMMARY_HARVEST_ENABLED: false, SUMMARY_HARVEST_BACKLOG: 'auto', SYNC_SESSION_SUMMARIES: true });
+    const r = resolveConfig({ syncSessionSummaries: true }).core;
+    expect(r.SYNC_SESSION_SUMMARIES).toBe(true);
   });
 
   it('maps remoteName onto the core remote name shown in the Session panel', () => {
@@ -34,29 +34,97 @@ describe('resolveConfig', () => {
     expect(resolveConfig({ remoteName: '   ' }).core.REMOTE_NAME).toBe('');
   });
 
-  it('defaults storage to the embedded local store', () => {
-    delete process.env.YAPA_STORAGE;
-    expect(resolveConfig({}).core.STORAGE).toBe('local');
-  });
-
-  it('honors an explicit YAPA_STORAGE env override over the plugin default', () => {
-    process.env.YAPA_STORAGE = 'chroma';
-    try {
-      expect(resolveConfig({}).core.STORAGE).toBe('chroma');
-    } finally {
-      delete process.env.YAPA_STORAGE;
-    }
-  });
-
   it('gives cordis config precedence over env-derived core defaults', () => {
-    const r = resolveConfig({ chromaUrl: 'http://example:9999', username: 'ada' });
-    expect(r.core.CHROMA_URL).toBe('http://example:9999');
+    const r = resolveConfig({ username: 'ada', syncEnabled: true });
     expect(r.core.USERNAME).toBe('ada');
+    expect(r.core.SYNC_ENABLED).toBe(true);
   });
 
   it('gives the settings layer precedence over the cordis config', () => {
-    const r = resolveConfig({ chromaUrl: 'http://a:1' }, { chromaUrl: 'http://b:2' });
-    expect(r.core.CHROMA_URL).toBe('http://b:2');
+    const r = resolveConfig({ username: 'a' }, { username: 'b' });
+    expect(r.core.USERNAME).toBe('b');
+  });
+
+  it('ignores removed storage and embedding options with a warning', () => {
+    const err = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const r = resolveConfig({
+        storage: 'chroma',
+        chromaUrl: 'http://example:9999',
+        embeddingProvider: 'openai',
+        embeddingModel: 'text-embedding-3-small',
+        voyageApiKey: 'key',
+      } as any);
+      expect(r.core).not.toHaveProperty('STORAGE');
+      expect(r.core).not.toHaveProperty('CHROMA_URL');
+      expect(r.core).not.toHaveProperty('EMBEDDING_PROVIDER');
+      expect(r.core).not.toHaveProperty('EMBEDDING_MODEL');
+      expect(r.core).not.toHaveProperty('VOYAGE_API_KEY');
+      const logged = err.mock.calls.map(c => String(c[0])).join('');
+      expect(logged).toMatch(/ignoring removed storage\/embedding options/);
+      expect(logged).toMatch(/storage/);
+      expect(logged).toMatch(/chromaUrl/);
+    } finally {
+      err.mockRestore();
+    }
+  });
+
+  it('ignores removed always-on capture/recall/approval options with a warning', () => {
+    const err = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const r = resolveConfig({
+        captureResponses: false,
+        captureCompaction: false,
+        captureMaxSalience: 3,
+        captureDedupeDistance: 0.4,
+        injectRecall: false,
+        approvalGate: false,
+      } as any);
+      expect(r).not.toHaveProperty('captureResponses');
+      expect(r).not.toHaveProperty('captureCompaction');
+      expect(r).not.toHaveProperty('captureMaxSalience');
+      expect(r).not.toHaveProperty('captureDedupeDistance');
+      expect(r).not.toHaveProperty('injectRecall');
+      expect(r).not.toHaveProperty('approvalGate');
+      const logged = err.mock.calls.map(c => String(c[0])).join('');
+      expect(logged).toMatch(/ignoring removed always-on options/);
+      expect(logged).toMatch(/captureResponses/);
+      expect(logged).toMatch(/approvalGate/);
+    } finally {
+      err.mockRestore();
+    }
+  });
+
+  it('ignores removed maintenance and advanced options with warnings', () => {
+    const err = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const r = resolveConfig({
+        janitorEnabled: false,
+        janitorMaxPairs: 5,
+        findingsSweepEnabled: false,
+        autoCompaction: false,
+        autoJournalConsolidate: false,
+        decayOnStartup: false,
+        summaryHarvestEnabled: false,
+        summaryHarvestBacklog: 'auto',
+        auxProvider: 'prov',
+        auxModel: 'model',
+        auxReasoningEffort: 'high',
+        anthropicApiKey: 'secret',
+      } as any);
+      for (const key of [
+        'janitorEnabled', 'janitorMaxPairs', 'findingsSweepEnabled', 'autoCompaction',
+        'autoJournalConsolidate', 'decayOnStartup', 'summaryHarvestEnabled', 'summaryHarvestBacklog',
+        'auxProvider', 'auxModel', 'auxReasoningEffort', 'anthropicApiKey',
+      ]) expect(r).not.toHaveProperty(key);
+      const logged = err.mock.calls.map(c => String(c[0])).join('');
+      expect(logged).toMatch(/ignoring removed maintenance options/);
+      expect(logged).toMatch(/janitorEnabled/);
+      expect(logged).toMatch(/ignoring removed advanced options/);
+      expect(logged).toMatch(/auxProvider/);
+    } finally {
+      err.mockRestore();
+    }
   });
 
   it('moves the old folder settings into the scope file once, and leaves them out of the resolved config', async () => {
@@ -84,9 +152,57 @@ describe('resolveConfig', () => {
   });
 
   it('ignores undefined settings fields (inherits lower layers)', () => {
-    const r = resolveConfig({ username: 'ada' }, { username: undefined, chromaUrl: 'http://c:3' });
+    const r = resolveConfig({ username: 'ada' }, { username: undefined, remoteName: 'acme' });
     expect(r.core.USERNAME).toBe('ada');
-    expect(r.core.CHROMA_URL).toBe('http://c:3');
+    expect(r.core.REMOTE_NAME).toBe('acme');
+  });
+
+  it('ignores removed task sub-options and defaults tasksEnabled on', () => {
+    const err = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const r = resolveConfig({
+        injectTasks: false,
+        scheduleBridge: false,
+        captureTasksEnabled: false,
+        captureMaxTasks: 1,
+        taskSupervisor: false,
+        taskReconcileSchedule: false,
+        standupSkill: false,
+      } as any);
+      expect(r.tasksEnabled).toBe(true);
+      for (const key of [
+        'injectTasks', 'scheduleBridge', 'captureTasksEnabled', 'captureMaxTasks',
+        'taskSupervisor', 'taskReconcileSchedule', 'standupSkill',
+      ]) expect(r).not.toHaveProperty(key);
+      const logged = err.mock.calls.map(c => String(c[0])).join('');
+      expect(logged).toMatch(/ignoring removed task options/);
+      expect(logged).toMatch(/tasksEnabled is now the single switch/);
+    } finally {
+      err.mockRestore();
+    }
+  });
+
+  it('honors tasksEnabled false and removed task options do not override it', () => {
+    expect(resolveConfig({ tasksEnabled: false }).tasksEnabled).toBe(false);
+  });
+
+  it('ignores removed sync-over-MCP options with a warning', () => {
+    const err = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const r = resolveConfig({
+        syncMcpUrl: 'https://gw.example/mcp',
+        syncMcpTokenCmd: 'echo token',
+        syncMcpTool: 'remote__yapa_sync',
+      } as any);
+      expect(r.core).not.toHaveProperty('SYNC_MCP_URL');
+      expect(r.core).not.toHaveProperty('SYNC_MCP_TOKEN_CMD');
+      expect(r.core).not.toHaveProperty('SYNC_MCP_TOOL');
+      const logged = err.mock.calls.map(c => String(c[0])).join('');
+      expect(logged).toMatch(/ignoring removed sync-over-MCP options/);
+      expect(logged).toMatch(/syncMcpUrl/);
+    } finally {
+      err.mockRestore();
+    }
   });
 });
 
@@ -106,6 +222,17 @@ describe('rules prompt section', () => {
 
   it('disambiguates memory compaction from context compaction', () => {
     expect(RULES_TEXT).toMatch(/not context compaction/i);
+  });
+
+  it('omits task sections and task tools when tasks are disabled', () => {
+    const memoryOnly = rulesText(false);
+    expect(memoryOnly).not.toContain('yapa_task');
+    expect(memoryOnly).not.toContain('### Task lifecycle');
+    expect(memoryOnly).not.toContain('### Choosing the right tracking tool');
+    expect(memoryOnly).not.toContain('3. **Task check**');
+    expect(memoryOnly).not.toContain('4. **Ensure a task exists**');
+    expect(memoryOnly).toContain('yapa_memory_store');
+    expect(rulesText(true)).toContain('yapa_task_create');
   });
 });
 
@@ -127,7 +254,7 @@ describe('tool registration', () => {
     (await import('node:fs')).rmSync(storeDir, { recursive: true, force: true });
   });
 
-  it('registers the mission tool set by default (ML-ops gated off)', async () => {
+  it('registers the mission tool set', async () => {
     const registered: { name: string }[] = [];
     const fakeCtx = {
       tools: { register: (def: { name: string }) => { registered.push(def); return () => {}; } },
@@ -137,7 +264,7 @@ describe('tool registration', () => {
     const { registerMaintenanceTools } = await import('./tools-maintenance.js');
     registerTools(fakeCtx as any);
     registerMaintenanceTools(fakeCtx as any, () => resolveConfig({}));
-    registerAdvancedTools(fakeCtx as any, () => resolveConfig({}));
+    registerAdvancedTools(fakeCtx as any);
 
     const names = registered.map(d => d.name).sort();
     expect(names).toEqual([
@@ -150,36 +277,24 @@ describe('tool registration', () => {
       'yapa_task_delete', 'yapa_task_list', 'yapa_task_next', 'yapa_task_remove_dependency', 'yapa_task_search', 'yapa_task_update', 'yapa_trash',
       // maintenance + diagnosis: CLI parity for capture, expiry, harvest and janitor
       'yapa_capture_status', 'yapa_memory_expire', 'yapa_memory_harvest_summaries', 'yapa_janitor_status', 'yapa_memory_sweep_findings',
-      // advanced but mission-central: janitor, consolidated sync, storage import
-      'yapa_janitor_now', 'yapa_sync', 'yapa_storage_import',
+      // advanced but mission-central: janitor and consolidated sync
+      'yapa_janitor_now', 'yapa_sync',
     ].sort());
     expect(names.every(n => n.startsWith('yapa_'))).toBe(true);
-    expect(names.length).toBe(36);
+    expect(names.length).toBe(35);
   });
 
-  it('adds the 18 ML-ops tools when trainingPipeline is enabled', async () => {
+  it('does not advertise task tools when tasksEnabled is false', async () => {
     const registered: { name: string }[] = [];
     const fakeCtx = {
       tools: { register: (def: { name: string }) => { registered.push(def); return () => {}; } },
     };
-    const { registerAdvancedTools } = await import('./tools-advanced.js');
-    const dispose = registerAdvancedTools(fakeCtx as any, () => resolveConfig({ trainingPipeline: true }));
-
-    const names = registered.map(d => d.name).sort();
-    expect(names).toEqual([
-      'yapa_janitor_now', 'yapa_sync', 'yapa_storage_import',
-      'yapa_curation_now', 'yapa_curation_status', 'yapa_curation_preview',
-      'yapa_bucket_route_preview', 'yapa_bucket_route_now', 'yapa_bucket_status',
-      'yapa_system_prompt_activate', 'yapa_system_prompt_deactivate',
-      'yapa_training_dataset_preview', 'yapa_training_trigger', 'yapa_training_status',
-      'yapa_training_get', 'yapa_training_cancel',
-      'yapa_eval_run', 'yapa_eval_compare', 'yapa_eval_verify',
-      'yapa_adapter_promote', 'yapa_adapter_demote',
-    ].sort());
-    expect(names.length).toBe(21);
-
-    // The returned disposer unregisters the group.
-    dispose();
+    const { registerTools } = await import('./tools.js');
+    registerTools(fakeCtx as any, false);
+    const names = registered.map(d => d.name);
+    expect(names.filter(n => n.startsWith('yapa_task_'))).toEqual([]);
+    expect(names).toContain('yapa_waiting');
+    expect(names.length).toBe(18);
   });
 
   it('task_list folds in task_get: id param returns full detail', async () => {

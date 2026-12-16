@@ -163,7 +163,7 @@ describe('review fixes: delete paths, ownership, legacy neighbours', () => {
     expect(await exists('mem-s1')).toBe(true);
   });
 
-  it('ownership follows the local harvest_device marker, not the origin_device the service rewrites', async () => {
+  it('ownership follows the local harvest_device marker, not the origin_device the remote database rewrites', async () => {
     expect(harvestIsMine({ source: 'compaction', username: 'tester', origin_user: 'tester', origin_device: 'dev-B', harvest_device: 'dev-A' })).toBe(true);
     expect(harvestIsMine({ source: 'compaction', username: 'tester', harvest_device: 'dev-B' })).toBe(false);
     // No marker: written here (no origin_user: pull always sets one) is ours; a pulled copy only as our own device's echo.

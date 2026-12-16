@@ -1,25 +1,24 @@
 /**
  * @yapa/core — everything a host (MCP server, DSH plugin, CLI) needs:
- * memory, tasks, collections, journal, compaction, curation, buckets,
- * training/eval, sync, config.
+ * memory, tasks, collections, journal, compaction, capture/curation,
+ * sync, config.
  *
  * @module @yapa/core
  */
 
 // Config: YapaConfig, createConfig, getConfig/setConfig/resetConfig, helpers,
-// static lifecycle constants, provider types.
+// static lifecycle constants.
 export * from './config.js';
 
-// Document store port (ChromaDB adapter by default; embedded local store when
-// configured) + embeddings. Chroma-specific health detection stays explicit.
+// Document store port (embedded local store) + in-process embeddings.
 export * from './store/index.js';
-export { detectChromaVersion } from './chroma.js';
 export * from './embeddings.js';
 export * from './chunking.js';
 export * from './lifecycle.js';
 export * from './scope.js';
 export * from './scope-file.js';
 export * from './metadata-adapter.js';
+export * from './impact/index.js';
 
 // Memory subsystem.
 export * from './memory/store.js';
@@ -53,10 +52,8 @@ export * from './tasks/recurrence.js';
 export * from './collections/manage.js';
 export * from './collections/move.js';
 
-// Curation (LLM classifier) + response extractor (turn → memory candidates)
-// + conflict resolver (candidate/pair → skip/add/supersede) + janitor sweep.
-export * from './curation/index.js';
-export * from './curation/classifier.js';
+// Capture/curation: response extractor (turn → memory candidates) + conflict
+// resolver (candidate/pair → skip/add/supersede) + janitor sweep.
 export * from './curation/extractor.js';
 export * from './curation/resolver.js';
 export * from './curation/janitor.js';
@@ -69,16 +66,8 @@ export * from './curation/candidates.js';
 export * from './curation/harvest.js';
 export * from './curation/harvest-schedule.js';
 export * from './curation/provider.js';
-export * from './curation/prompts.js';
 
-// Bucket routing (system-prompt companion + training manifest).
-export * from './buckets/index.js';
-export * from './buckets/artifacts.js';
-export * from './buckets/router.js';
-export * from './buckets/system-prompt.js';
-export * from './buckets/training-manifest.js';
-
-// Remote sync (a direct Postgres+pgvector database).
+// Remote sync (the remote PostgreSQL database, or a direct Postgres+pgvector database).
 export * from './sync/index.js';
 export * from './sync/backend.js';
 export * from './sync/coordination.js';
@@ -95,18 +84,6 @@ export * from './sync/sentinel.js';
 export * from './sync/health.js';
 export * from './sync/device.js';
 
-// Training / eval / promotion.
-export * from './training/index.js';
-export * from './training/backend.js';
-export * from './training/eval.js';
-export * from './training/fireworks.js';
-export * from './training/holdout.js';
-export * from './training/inference.js';
-export * from './training/judge.js';
-export * from './training/promotion.js';
-export * from './training/registry.js';
-export * from './training/synthesis.js';
-export * from './training/verification.js';
 export * from './memory/kinds.js';
 export * from './memory/sweep.js';
 export * from './memory/summary-retention.js';
@@ -121,6 +98,10 @@ export * from './memory/records-elsewhere.js';
 export * from './memory/links.js';
 export * from './tasks/waiting.js';
 export * from './tasks/close.js';
+export * from './flows/workstream.js';
+export * from './flows/change.js';
+export * from './flows/classify.js';
+export * from './flows/brief.js';
 export * from './curation/follow-through.js';
 export * from './curation/health.js';
 export * from './update-check.js';

@@ -1,0 +1,65 @@
+---
+name: ready-done
+description: Check a task against YAPA's definition of ready and definition of done, including intake acceptance, verification evidence and the meaning of WIP caps. Use when accepting a proposed task, starting ready work, or completing work through verifying.
+---
+
+# YAPA definition of ready and done
+
+Check this when a task is accepted, when work starts, and when it is close to
+being marked done.
+
+## Definition of ready
+
+A task is ready when it has:
+
+- `value` — the problem or why the work is worth doing;
+- `acceptance` — the check that proves it is complete;
+- `size_hint` — small enough to deliver in about a day; split it otherwise;
+- `non_goals` — recommended, and required when refusing scope is part of the
+  specification.
+
+The task's collection or project gives it an owner. A task created or captured
+starts `proposed`; do not claim or complete a proposed task. Accept it with
+`task_update` to `pending` with the fields above, or refuse it by closing as
+`cancelled` with a reason. If the scope needs a person's choice, record a
+needed decision instead of guessing.
+
+## Definition of done
+
+Work is done when its acceptance check passes, the relevant tests pass, review
+has happened, and the repository's documentation/release rules are met. Record
+the acceptance check as **evidence** — a commit/PR, test output, review note,
+or another concrete check. Move the same task through `verifying`, then
+complete it:
+
+1. `task_update` with `status: "verifying"` (this claims the task and counts it
+   as WIP).
+2. `task_complete` with the acceptance check in `evidence`.
+
+The task itself carries verification; create a separate review task only when
+a different owner must do the verification. Default mode warns when the
+verifying lane or evidence is missing; `YAPA_TASK_VERIFICATION_STRICT=true`
+refuses completion in that case. A warning is not evidence of done.
+`reviewed_at` and `verified_commit` belong to backlog reconciliation, not this
+gate.
+
+## WIP caps
+
+No cap setting is implemented yet; per-collection/per-stage caps arrive with
+the WIP-cap work after the flow baseline. When they exist, they are opt-in per
+collection and per stage (`in_progress`, `verifying`), default off, and warn
+first. They count only the current user's live claims in that collection,
+never all users' claims; there is no cross-project in-progress cap. Do not
+treat a full cap as permission to skip verification or hide work.
+
+## Experiments and spikes
+
+A timeboxed spike uses `task_type: "experiment"` with a `hypothesis` and
+`discard_criteria`; it cannot be ready without them. Complete it with an
+`outcome` of `adopt`, `reject` or `learned`, and record that outcome as a
+decision or finding through `learned`. Experiments count as WIP capacity but
+are excluded from throughput, lead/cycle time and rework; they are not
+release commitments.
+
+For the weekly flow review, use the `standup` skill (`/yapa:standup` in Claude
+Code).

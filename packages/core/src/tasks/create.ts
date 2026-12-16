@@ -5,16 +5,53 @@ import { resolveWriteCollection } from '../sync/sentinel.js';
 import { coordinatedLocally, localCoordination } from '../sync/coordination.js';
 import { withDocLock } from '../doc-lock.js';
 import { checkInterval, checkLeadDays, DEFAULT_LEAD_DAYS, isRecurrencePattern, localZone, opensAt, RecurrenceError, RECURRENCE_PATTERNS, todayDue, type RecurrencePattern } from './recurrence.js';
-import { TASK_RESOLUTIONS, TaskResolutionError, type TaskResolution } from './status.js';
+import {
+  EXPERIMENT_OUTCOMES, TASK_RESOLUTIONS, TASK_TYPES, TaskDefinitionOfReadyError, TaskExperimentError, TaskResolutionError,
+  missingDefinitionOfReady, missingExperimentDefinition, isProgramTask, type ExperimentOutcome, type TaskResolution, type TaskType,
+  TASK_FLOW_KINDS, TASK_FLOW_PHASES, TASK_FLOW_ROLES, TaskFlowError,
+  type TaskFlowKind, type TaskFlowPhase, type TaskFlowRole,
+} from './status.js';
 import { findDuplicateTask } from './duplicates.js';
+import { recordImpact } from '../impact/ledger.js';
+import type { FlowBrief } from '../flows/brief.js';
+
+/** Who is creating the task, for the impact ledger (never used for behavior). */
+function taskSource(options: TaskOptions, opts: CreateTaskOptions): string {
+  if (options.created_by_actor) return options.created_by_actor;
+  if (opts.exactCollection || options.previous_occurrence) return 'recurrence';
+  const tags = Array.isArray(options.tags) ? options.tags : [];
+  if (tags.includes('capture')) return 'capture';
+  if (tags.includes('supervisor')) return 'supervisor';
+  return 'agent';
+}
 
 
-export type TaskStatus = 'pending' | 'in_progress' | 'blocked' | 'complete';
+export type TaskStatus = 'proposed' | 'pending' | 'in_progress' | 'verifying' | 'blocked' | 'complete';
 export type TaskPriority = 'critical' | 'high' | 'medium' | 'low';
 
 export interface TaskOptions {
   status?: TaskStatus;
   priority?: TaskPriority;
+  /** Ordinary delivery work (default) or a timeboxed experiment/spike. */
+  task_type?: TaskType;
+  /** A program/flow parent tracker (not work; never offered by the ready queue). */
+  program?: boolean;
+  /** The flow this task belongs to (a workstream parent, or a role child). */
+  flow_kind?: TaskFlowKind;
+  /** Idempotency key for a flow parent (one open flow per key). */
+  flow_key?: string;
+  /** This task's role in its flow: implementation, documentation, tests or verification. */
+  flow_role?: TaskFlowRole;
+  /** A flow parent's phase; final children wait while it is plan. */
+  flow_phase?: TaskFlowPhase;
+  /** The parent flow's collected brief (outcome, acceptance, scope, constraints, access, human-only actions). */
+  flow_brief?: FlowBrief;
+  /** Experiment: what the spike is testing. */
+  hypothesis?: string;
+  /** Experiment: the condition that ends the spike without adopting it. */
+  discard_criteria?: string;
+  /** Experiment: how it ended, recorded when it is completed. */
+  outcome?: ExperimentOutcome;
   due_date?: number;
   /** Epoch seconds when a session last verified this task still reflects reality (backlog reconciliation). */
   reviewed_at?: number;
@@ -22,6 +59,22 @@ export interface TaskOptions {
   verified_commit?: string;
   tags?: string[];
   notes?: string;
+  /** Definition of ready: the problem/why this is worth doing. */
+  value?: string;
+  /** Definition of ready: the check that proves the work is done. */
+  acceptance?: string;
+  /** Explicit exclusions; recommended, and important when scope is being refused. */
+  non_goals?: string;
+  /** Definition of ready: a size hint, e.g. "<= 1 day". */
+  size_hint?: string;
+  /** Definition of done: the evidence that proves the acceptance check. */
+  evidence?: string;
+  /** When the task entered the verification lane. */
+  verifying_at?: number;
+  /** When the acceptance evidence was verified. */
+  verified_at?: number;
+  verified_by_actor?: string;
+  verified_by_session?: string;
   customer?: string;
   project?: string;
   depends_on?: string[];
@@ -48,6 +101,10 @@ export interface TaskOptions {
   completed_at?: number;
   /** Soft scope: what the task touches. The ready queue ranks tasks near live claims last. */
   claim_scope?: string[];
+  /** Memories that informed this task, kept linked for later context. */
+  memory_ids?: string[];
+  /** Decisions or tasks this task waits on. */
+  waits_on?: string[];
   /** Who created it, for the audit trail (the DSH agent session, supervisor, capture, ...). */
   created_by_session?: string;
   created_by_actor?: string;
@@ -101,12 +158,12 @@ const PRIORITY_SALIENCE: Record<string, number> = {
 
 /**
  * Get next sequential task ID for user. Format: {username}-{n}. `localOnly`
- * skips the service lookups (a retry after a taken id: the service, if it
+ * skips the remote database lookups (a retry after a taken id: the remote database, if it
  * answered, would have skipped it already, and if it didn't, asking again
  * only costs another timeout).
  */
 export async function getNextTaskId(floor = 0, localOnly = false): Promise<string> {
-  // With the remote database, ids must carry the username
+  // With the remote database, ids must carry the server-assigned username
   // (from the Google account); learn it first, bounded like the remote max.
   if (isSyncConfigured() && !localOnly) {
     await Promise.race([
@@ -131,7 +188,7 @@ export async function getNextTaskId(floor = 0, localOnly = false): Promise<strin
     }
   }
 
-  // The service hands out task numbers from one atomic per-user counter,
+  // The remote database hands out task numbers from one atomic per-user counter,
   // floored by this store's max and its own, so two sessions (or machines)
   // of one user never mint the same id. Bounded like the lookups above.
   if (isSyncConfigured() && !localOnly) {
@@ -246,6 +303,35 @@ export async function createTaskWithMetadata(
     if (options.resolution !== 'superseded' && options.superseded_by) throw new TaskResolutionError('superseded_by goes with resolution superseded');
     if (options.resolution === 'cancelled' && !options.close_reason?.trim()) throw new TaskResolutionError('resolution cancelled needs close_reason');
   }
+  if (options.task_type !== undefined && !TASK_TYPES.includes(options.task_type)) {
+    throw new TaskExperimentError(`task_type must be one of ${TASK_TYPES.join(', ')}`);
+  }
+  if (options.flow_kind !== undefined && !TASK_FLOW_KINDS.includes(options.flow_kind)) {
+    throw new TaskFlowError(`flow_kind must be one of ${TASK_FLOW_KINDS.join(', ')}`);
+  }
+  if (options.flow_role !== undefined && !TASK_FLOW_ROLES.includes(options.flow_role)) {
+    throw new TaskFlowError(`flow_role must be one of ${TASK_FLOW_ROLES.join(', ')}`);
+  }
+  if (options.flow_phase !== undefined && !TASK_FLOW_PHASES.includes(options.flow_phase)) {
+    throw new TaskFlowError(`flow_phase must be one of ${TASK_FLOW_PHASES.join(', ')}`);
+  }
+  if (options.outcome !== undefined && !EXPERIMENT_OUTCOMES.includes(options.outcome)) {
+    throw new TaskExperimentError(`outcome must be one of ${EXPERIMENT_OUTCOMES.join(', ')}`);
+  }
+  // Creating a task ready is accepting it into the ready queue; that is only
+  // allowed with the definition-of-ready fields. The ordinary no-status
+  // create remains the legacy explicit-ready path for callers that predate
+  // the intake gate.
+  if (options.status === 'pending' || options.status === 'in_progress' || options.status === 'verifying') {
+    const missing = missingDefinitionOfReady(options as Record<string, any>);
+    if (missing.length) throw new TaskDefinitionOfReadyError(missing);
+  }
+  // Experiments carry their own specification once they leave intake.
+  const nonDoneClose = options.status === 'complete' && options.resolution !== undefined && options.resolution !== 'done';
+  if (options.task_type === 'experiment' && options.status !== 'proposed' && !nonDoneClose) {
+    const missing = missingExperimentDefinition(options as Record<string, any>);
+    if (missing.length) throw new TaskExperimentError(`An experiment needs ${missing.join(' and ')} before it can be ready or worked.`);
+  }
   if ((options.duplicate_of || options.superseded_by) && options.status !== 'complete') throw new TaskResolutionError('duplicate_of/superseded_by require a closed task');
   if ((options.duplicate_of || options.superseded_by) && !options.resolution) throw new TaskResolutionError('duplicate_of/superseded_by need a resolution');
   // A collection merged away here is followed, never recreated (exactCollection: written where asked, as a successor is).
@@ -287,7 +373,40 @@ export async function createTaskWithMetadata(
 
   // Duplicate check and creation are one step: two sessions creating the same
   // work cannot both pass the check. (Forced/successor creates skip this lock.)
-  return dedupe ? withDocLock(collection, TASK_CREATE_LOCK, create) : create();
+  const result = dedupe ? await withDocLock(collection, TASK_CREATE_LOCK, create) : await create();
+  if (!result.created) {
+    recordImpact({ kind: 'task.deduped', collection, source: taskSource(options, opts) });
+  } else {
+    recordImpact({
+      kind: 'task.created', collection, source: taskSource(options, opts),
+      priority: result.metadata.priority,
+      ...(result.metadata.task_type ? { task_type: String(result.metadata.task_type) } : {}),
+      ...(isProgramTask(result.metadata) ? { program: true } : {}),
+    });
+    if (options.status === 'in_progress') {
+      recordImpact({
+        kind: 'task.started', collection, source: taskSource(options, opts), wait_seconds: 0,
+        ...(isProgramTask(result.metadata) ? { program: true } : {}),
+      });
+    } else if (options.status === 'blocked') {
+      recordImpact({
+        kind: 'task.blocked', collection, source: taskSource(options, opts), from: 'new',
+        ...(isProgramTask(result.metadata) ? { program: true } : {}),
+      });
+    }
+    // A ledger entry created already closed (status complete) counts as a close too.
+    if (options.status === 'complete') {
+      recordImpact({
+        kind: 'task.closed', collection,
+        resolution: options.resolution ?? 'done',
+        source: options.closed_by_actor ?? options.created_by_actor ?? 'agent',
+        age_seconds: 0,
+        ...(result.metadata.task_type ? { task_type: String(result.metadata.task_type) } : {}),
+        ...(isProgramTask(result.metadata) ? { program: true } : {}),
+      });
+    }
+  }
+  return result;
 }
 
 /**
@@ -320,6 +439,26 @@ async function writeTask(collection: string, id: string, title: string, options:
     tags: options.tags ?? [],
     status: options.status ?? 'pending',
     priority: options.priority ?? 'medium',
+    ...(options.task_type !== undefined ? { task_type: options.task_type } : {}),
+    ...(options.program ? { program: true } : {}),
+    ...(options.flow_kind !== undefined ? { flow_kind: options.flow_kind } : {}),
+    ...(options.flow_key !== undefined ? { flow_key: options.flow_key } : {}),
+    ...(options.flow_role !== undefined ? { flow_role: options.flow_role } : {}),
+    ...(options.flow_phase !== undefined ? { flow_phase: options.flow_phase } : {}),
+    ...(options.flow_brief !== undefined ? { flow_brief: options.flow_brief } : {}),
+    ...(options.hypothesis !== undefined ? { hypothesis: options.hypothesis } : {}),
+    ...(options.discard_criteria !== undefined ? { discard_criteria: options.discard_criteria } : {}),
+    ...(options.outcome !== undefined ? { outcome: options.outcome } : {}),
+    ...(options.value !== undefined ? { value: options.value } : {}),
+    ...(options.acceptance !== undefined ? { acceptance: options.acceptance } : {}),
+    ...(options.non_goals !== undefined ? { non_goals: options.non_goals } : {}),
+    ...(options.size_hint !== undefined ? { size_hint: options.size_hint } : {}),
+    ...(options.evidence !== undefined ? { evidence: options.evidence } : {}),
+    ...(options.verifying_at !== undefined ? { verifying_at: options.verifying_at } : {}),
+    ...(options.status === 'verifying' && options.verifying_at === undefined ? { verifying_at: now } : {}),
+    ...(options.verified_at !== undefined ? { verified_at: options.verified_at } : {}),
+    ...(options.verified_by_actor ? { verified_by_actor: options.verified_by_actor } : {}),
+    ...(options.verified_by_session ? { verified_by_session: options.verified_by_session } : {}),
     due_date: options.due_date,
     ...(options.reviewed_at !== undefined ? { reviewed_at: options.reviewed_at } : {}),
     ...(options.verified_commit ? { verified_commit: options.verified_commit } : {}),
@@ -327,11 +466,15 @@ async function writeTask(collection: string, id: string, title: string, options:
     project: options.project,
     depends_on: options.depends_on ?? [],
     blocks: options.blocks ?? [],
+    ...(options.memory_ids?.length ? { memory_ids: options.memory_ids } : {}),
+    ...(options.waits_on?.length ? { waits_on: options.waits_on } : {}),
     ...(options.claim_scope?.length ? { claim_scope: options.claim_scope } : {}),
     is_recurring: recurring,
     created_at: now,
     updated_at: now,
     accessed_at: now,
+    ...(options.status === 'in_progress' ? { started_at: now } : {}),
+    ...(options.status === 'blocked' ? { blocked_at: now } : {}),
     // A non-done closure is not a completion.
     completed_at: options.resolution && options.resolution !== 'done' ? null : options.completed_at ?? null,
     duration_minutes: options.duration_minutes ?? null,

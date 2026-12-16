@@ -5,11 +5,12 @@ import { join } from 'node:path';
 import { setConfig, resetConfig, createConfig } from '../config.js';
 import { setStore, resetStore, createLocalStore } from '../store/index.js';
 import { createTask } from './create.js';
-import { getTask } from './update.js';
+import { getTask, updateTask } from './update.js';
 import { listTasks } from './list.js';
 import { claimsFor } from './claim.js';
 import { applyWorkItems } from './supervise.js';
 import type { ExtractedWork } from '../curation/extractor.js';
+import { ensureWorkstreamFlow, getWorkstreamFlow } from '../flows/workstream.js';
 
 let dir: string;
 const C = 'private-supervise';
@@ -35,6 +36,7 @@ const work = (title: string, over: Partial<ExtractedWork> = {}): ExtractedWork =
 });
 
 describe('applyWorkItems', () => {
+  const FLOW_BRIEF = { outcome: 'v', acceptance: 'a', non_goals: 'none', constraints: 'c', access: 'local', human_actions: 'none' };
   it('records certain completed work with no task as a closed ledger entry', async () => {
     const r = await applyWorkItems(C, S, [work('Deploy the unified feed', {
       state: 'done', certain: true, notes: 'The feed is live.', evidence: 'curl returned 200', priority: 'high', tags: ['podcast'],
@@ -53,18 +55,35 @@ describe('applyWorkItems', () => {
     expect((await listTasks({ collection: C, includeComplete: true })).map(x => x.id)).toContain(r.created[0]);
   });
 
-  it('creates and claims in-progress work, and creates planned work unclaimed', async () => {
+  it('attaches only flow_required work items to the active workstream flow', async () => {
+    const C2 = 'private-supervise-flow';
+    const flow = await ensureWorkstreamFlow({ brief: FLOW_BRIEF, collection: C2, title: 'Supervised flow', key: 'supervise-flow' });
+    const r = await applyWorkItems(C2, S, [
+      work('Required flow step', { flow_required: true }),
+      work('Optional improvement', { flow_required: false }),
+    ], { flowParentId: flow.parentId });
+    expect(r.created).toHaveLength(2);
+    const required = r.created.find(id => id === r.created[0])!;
+    const view = await getWorkstreamFlow(flow.parentId);
+    expect(view.implementation).toContain(required);
+    expect(view.implementation).toHaveLength(1);
+    const parent = await getTask(flow.parentId);
+    expect(parent?.metadata.depends_on).toContain(required);
+    expect(parent?.metadata.depends_on).not.toContain(r.created[1]);
+   });
+
+  it('creates planned and in-progress work in intake, unclaimed', async () => {
     const r = await applyWorkItems(C, S, [
       work('Bootstrap the runtime', { state: 'in_progress', evidence: 'install running' }),
       work('Write the Caddy config', { state: 'planned' }),
     ]);
     expect(r.created).toHaveLength(2);
-    expect(r.claimed).toEqual([r.created[0]]);
+    expect(r.claimed).toEqual([]);
     const active = await getTask(r.created[0]);
-    expect(active?.metadata.status).toBe('in_progress');
-    expect((await claimsFor(C))?.get(r.created[0])?.holder.session).toBe(S);
+    expect(active?.metadata.status).toBe('proposed');
+    expect((await claimsFor(C))?.get(r.created[0])).toBeUndefined();
     const planned = await getTask(r.created[1]);
-    expect(planned?.metadata.status).toBe('pending');
+    expect(planned?.metadata.status).toBe('proposed');
     expect((await claimsFor(C))?.get(r.created[1])).toBeUndefined();
   });
 
@@ -93,12 +112,12 @@ describe('applyWorkItems', () => {
     expect(t?.metadata.resolution ?? undefined).toBeUndefined();
   });
 
-  it('keeps doubtful completion open with a verification note', async () => {
+  it('keeps doubtful completion in intake with a verification note', async () => {
     const r = await applyWorkItems(C, S, [work('Remove the test episode', { state: 'done', certain: false, evidence: 'may still be cached' })]);
     expect(r.created).toHaveLength(1);
     expect(r.closed).toEqual([]);
     const t = await getTask(r.created[0]);
-    expect(t?.metadata.status).toBe('pending');
+    expect(t?.metadata.status).toBe('proposed');
     expect(String(t?.metadata.notes)).toContain('Completion was not certain');
   });
 
@@ -141,5 +160,38 @@ describe('applyWorkItems', () => {
     expect((await getTask(primary))?.metadata).toMatchObject({
       status: 'complete', resolution: 'done', close_reason: 'tests pass and the user confirmed',
     });
+  });
+
+  it('does not auto-close a task created this turn from a work item or primary verdict', async () => {
+    const byWork = await createTask('New program task', { created_by_session: S }, C);
+    const existing = await createTask('Existing finished task', { created_by_session: S }, C);
+    const item = await applyWorkItems(C, S, [
+      work('New program task', { state: 'done', certain: true, evidence: 'created the task', task_id: byWork }),
+      work('Existing finished task', { state: 'done', certain: true, evidence: 'tests passed', task_id: existing }),
+    ], { allowTaskIds: [byWork, existing], turn: 1, createdThisTurn: [byWork] });
+    expect(item.closed).toEqual([existing]);
+    expect((await getTask(byWork))?.metadata.status).toBe('pending');
+    expect((await getTask(existing))?.metadata.status).toBe('complete');
+
+    const byPrimary = await createTask('Another new program task', { created_by_session: S }, C);
+    const verdict = await applyWorkItems(C, S, [], {
+      allowTaskIds: [byPrimary], primaryTaskId: byPrimary,
+      primary: { done: true, certain: true, evidence: 'created the task' },
+      createdThisTurn: [byPrimary],
+    });
+    expect(verdict.closed).toEqual([]);
+    expect((await getTask(byPrimary))?.metadata.status).toBe('pending');
+  });
+
+  it('does not create a duplicate when a work item references an already closed task', async () => {
+    const closed = await createTask('Work already recorded by the agent', {}, C);
+    await updateTask(closed, { status: 'complete' });
+    const r = await applyWorkItems(C, S, [
+      work('Work already recorded by the agent', { state: 'done', certain: true, task_id: closed, evidence: 'done' }),
+    ], { allowTaskIds: [closed], turn: 2 });
+    expect(r.created).toEqual([]);
+    expect(r.closed).toEqual([]);
+    const all = await listTasks({ collection: C, includeComplete: true });
+    expect(all.filter(t => t.title === 'Work already recorded by the agent')).toHaveLength(1);
   });
 });

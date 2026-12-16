@@ -7,6 +7,7 @@ import { createLocalStore, getDocumentsByFilter, resetStore, setStore } from '..
 import { captureTurn, type CaptureDeps } from './capture.js';
 import { createTask } from '../tasks/create.js';
 import { getTask } from '../tasks/update.js';
+import { ensureWorkstreamFlow, getWorkstreamFlow } from '../flows/workstream.js';
 
 const C = 'private-capture-tasks';
 let dir: string;
@@ -32,7 +33,7 @@ const options = {
 };
 const input = { collection: C, sessionId: 's1', turn: 4, userText: 'look at the diff', assistantText: 'Found two issues.' };
 
-function deps(tasks: Array<{ title: string; requested: boolean; tags?: string[]; priority?: 'high' }>): Partial<CaptureDeps> {
+function deps(tasks: Array<{ title: string; requested: boolean; tags?: string[]; priority?: 'high'; notes?: string; flow_required?: boolean }>): Partial<CaptureDeps> {
   return {
     followThrough: vi.fn(async () => ({ judged: 0, changes: [] })) as any,
     extractTurn: vi.fn(async () => ({ memories: [], tasks })) as any,
@@ -43,6 +44,7 @@ function deps(tasks: Array<{ title: string; requested: boolean; tags?: string[];
 }
 
 describe('capture creates tasks from a multi-task turn', () => {
+  const FLOW_BRIEF = { outcome: 'v', acceptance: 'a', non_goals: 'none', constraints: 'c', access: 'local', human_actions: 'none' };
   it('creates requested and observed tasks with provenance, then dedupes a repeat', async () => {
     const d = deps([
       { title: 'Fix task_list wording when only completed tasks exist', requested: false, tags: ['ui'] },
@@ -63,6 +65,63 @@ describe('capture creates tasks from a multi-task turn', () => {
 
     const again = await captureTurn(input, options, d as CaptureDeps);
     expect(again.tasks).toBeUndefined();
+    expect(await getDocumentsByFilter(C, { type: 'task' }, 50)).toHaveLength(2);
+  });
+
+  it('attaches only captured tasks marked flow_required to the active workstream flow', async () => {
+    const flow = await ensureWorkstreamFlow({ brief: FLOW_BRIEF, collection: C, title: 'Capture flow', key: 'cap-flow' });
+    const d = deps([
+      { title: 'Add queue backpressure to the capture pipeline', requested: true, flow_required: true },
+      { title: 'Write a deployment runbook for the notification service', requested: true, flow_required: false },
+    ]);
+    const r = await captureTurn(
+      { ...input, workContext: { flow: { id: flow.parentId, title: flow.title } } },
+      options,
+      d as CaptureDeps,
+    );
+    expect(r.tasks).toHaveLength(2);
+    const required = r.tasks!.find(t => t.title === 'Add queue backpressure to the capture pipeline')!;
+    const optional = r.tasks!.find(t => t.title === 'Write a deployment runbook for the notification service')!;
+    const view = await getWorkstreamFlow(flow.parentId);
+    expect(view.implementation).toEqual([required.id]);
+    const parent = await getTask(flow.parentId);
+    expect(parent?.metadata.depends_on).toContain(required.id);
+    expect(parent?.metadata.depends_on).not.toContain(optional.id);
+  });
+
+  it('skips a follow-up whose text says an existing task tracks it', async () => {
+    const existing = await createTask('Add cross-month window and content-leakage tests for impact ledger', {}, C);
+    const d = deps([{
+      title: 'Add cross-month window and content-leakage tests for YAPA impact measurement',
+      notes: `Tracked as ${existing}; keep the work there.`,
+      requested: true,
+    }]);
+    const r = await captureTurn(input, options, d as CaptureDeps);
+    expect(r.tasks).toBeUndefined();
+    expect(await getDocumentsByFilter(C, { type: 'task' }, 50)).toHaveLength(1);
+  });
+
+  it('also treats a near-copy title that references an open task as the same work', async () => {
+    const existing = await createTask('Add cross-month window tests for impact ledger', {}, C);
+    const d = deps([{
+      title: 'Add cross-month window tests for impact measurement',
+      notes: `Related to ${existing}.`,
+      requested: true,
+    }]);
+    const r = await captureTurn(input, options, d as CaptureDeps);
+    expect(r.tasks).toBeUndefined();
+    expect(await getDocumentsByFilter(C, { type: 'task' }, 50)).toHaveLength(1);
+  });
+
+  it('still creates a distinct follow-up that only mentions an existing task as context', async () => {
+    const existing = await createTask('Fix the feed timeout', {}, C);
+    const d = deps([{
+      title: 'Write the deployment runbook',
+      notes: `Follow-up to ${existing}.`,
+      requested: true,
+    }]);
+    const r = await captureTurn(input, options, d as CaptureDeps);
+    expect(r.tasks).toHaveLength(1);
     expect(await getDocumentsByFilter(C, { type: 'task' }, 50)).toHaveLength(2);
   });
 

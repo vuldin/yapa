@@ -1,0 +1,1026 @@
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createUserMessage } from '@deepseek-ai/dsh-llm';
+
+const classify = vi.hoisted(() => vi.fn());
+const extractBrief = vi.hoisted(() => vi.fn());
+const flowMocks = vi.hoisted(() => ({ get: vi.fn(), real: undefined as undefined | ((id: string) => Promise<any>) }));
+vi.mock('@yapa/core', async importOriginal => {
+  const actual = await importOriginal<any>();
+  flowMocks.real = actual.getWorkstreamFlow;
+  flowMocks.get.mockImplementation(actual.getWorkstreamFlow);
+  return {
+    ...actual,
+    classifyFlowRequest: classify,
+    extractFlowBriefAnswers: extractBrief,
+    getWorkstreamFlow: flowMocks.get,
+  };
+});
+
+import {
+  briefQuestionsFor, createConfig, createLocalStore, getTask, listTasks, resetConfig, resetStore, setConfig, setStore, updateTask,
+} from '@yapa/core';
+import { FlowRouter } from './flow-router.js';
+import { resolveConfig } from './config.js';
+
+let dir: string;
+let preStep: (event: any, next: () => Promise<any>) => Promise<any>;
+let toolResult: (exec: any, result: any) => void;
+let router: FlowRouter;
+let tasksEnabled = true;
+let scopeFile: string;
+const goalState: { current?: any; created: any[] } = { created: [] };
+
+function agent(id: string, cwd: string, session?: any) {
+  return { id, session: session ?? { id, header: { cwd } } };
+}
+
+const TEST_CWD = () => join(dir, 'projects', 'acme');
+
+async function routePrompt(id: string, text: string, message?: any, session?: any) {
+  const prompt = message ?? createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } as any });
+  const cwd = TEST_CWD();
+  await preStep(
+    { agent: agent(id, cwd, session), messages: [prompt] },
+    async () => ({ kind: 'enter', messages: [prompt] }),
+  );
+  return prompt;
+}
+
+function fireQuestionCardResult(
+  id: string,
+  callId: string,
+  questions: unknown[],
+  answers: unknown[],
+  opts: { custom?: any; isError?: boolean; error?: unknown; value?: unknown } = {},
+) {
+  const cwd = TEST_CWD();
+  const result = opts.isError
+    ? { isError: true, error: opts.error ?? { message: 'failed' } }
+    : { isError: false, value: opts.value !== undefined ? opts.value : { answers } };
+  toolResult({
+    callId,
+    name: 'ask_user_question',
+    arguments: opts.custom !== undefined ? opts.custom : { questions },
+    agent: agent(id, cwd),
+  }, result);
+}
+
+function timedReplyMessage(
+  callId: string,
+  questions: unknown[],
+  answers: unknown[],
+  extra: { sourceOutcome?: string; callIdInPayload?: string | null } = {},
+) {
+  return createUserMessage({
+    content: [{
+      type: 'text',
+      text: JSON.stringify({
+        kind: 'answer_to_pending_question',
+        tool: 'ask_user_question',
+        callId: extra.callIdInPayload === null ? undefined : extra.callIdInPayload ?? callId,
+        questions,
+        answers,
+      }),
+    }],
+    source: { kind: 'user-question-reply', callId, outcome: extra.sourceOutcome ?? 'answered' } as any,
+  });
+}
+
+function historyCardEvents(
+  callId: string,
+  questions: unknown[],
+  answers: unknown[],
+  time: number,
+  seqBase = 1,
+) {
+  return [
+    {
+      type: 'tool/call', seq: seqBase, time,
+      data: {
+        turn: 1, step: 1, callId, name: 'ask_user_question',
+        arguments: JSON.stringify({ questions }),
+      },
+    },
+    {
+      type: 'tool/result', seq: seqBase + 1, time: time + 1,
+      data: {
+        turn: 1, step: 1,
+        message: {
+          id: `msg-${callId}`, role: 'tool', toolCallId: callId,
+          source: { kind: 'tool', callId },
+          content: [{ type: 'text', text: JSON.stringify({ answers }) }],
+        },
+      },
+    },
+  ];
+}
+
+const CLARIFY_QUESTIONS = [
+  { id: 'constraints', question: 'What constraints must hold?' },
+  { id: 'access', question: 'What access is available?' },
+  { id: 'human_actions', question: 'What may only a person do?' },
+];
+
+beforeAll(() => {
+  dir = mkdtempSync(join(tmpdir(), 'yapa-flow-router-'));
+  scopeFile = join(dir, 'scope.json');
+  writeFileSync(scopeFile, JSON.stringify({ project_roots: [join(dir, 'projects')] }));
+  setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SCOPE_FILE: scopeFile, YAPA_LOCAL_STORE_PATH: join(dir, 'store') }));
+  setStore(createLocalStore(join(dir, 'store')));
+  const ctx = {
+    on: (name: string, fn: any) => {
+      if (name === 'agent/pre-step') preStep = fn;
+      if (name === 'tools/result') toolResult = fn;
+    },
+    get: (name: string) => name === 'goals' ? {
+      get: () => goalState.current,
+      create: (_agent: any, req: any) => {
+        goalState.current = { id: 'goal-router', revision: 1, objective: req.objective, phase: 'active', activation: 'armed' };
+        goalState.created.push(goalState.current);
+        return goalState.current;
+      },
+      resume: vi.fn(() => goalState.current),
+    } : undefined,
+  };
+  router = new FlowRouter(ctx as any, () => resolveConfig({ tasksEnabled }));
+  router.register();
+});
+
+beforeEach(() => {
+  classify.mockReset();
+  extractBrief.mockReset();
+  flowMocks.get.mockReset();
+  flowMocks.get.mockImplementation(flowMocks.real!);
+  tasksEnabled = true;
+  goalState.current = undefined;
+  goalState.created.length = 0;
+});
+
+afterAll(() => {
+  resetStore();
+  resetConfig();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+describe('DSH flow router', () => {
+  it('does nothing for an answer', async () => {
+    classify.mockResolvedValue({ kind: 'answer' });
+    await routePrompt('agent-answer', 'why does this happen?');
+    expect(await listTasks({ collection: 'project-acme', includeComplete: true })).toHaveLength(0);
+    expect(router.flowForSession('agent-answer')).toBeUndefined();
+  });
+
+  it('creates one change task and reuses it for the same prompt message', async () => {
+    classify.mockResolvedValue({
+      kind: 'change', title: 'Fix widget', value: 'widget broken', acceptance: 'widget works', size_hint: '<= 1 day',
+    });
+    const message = await routePrompt('agent-change', 'please fix the widget');
+    await routePrompt('agent-change', 'please fix the widget', message);
+    expect(classify).toHaveBeenCalledTimes(1);
+    const tasks = await listTasks({ collection: 'project-acme', includeComplete: true });
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0].metadata).toMatchObject({ flow_kind: 'change', title: 'Fix widget', status: 'pending' });
+    expect(router.flowForSession('agent-change')).toMatchObject({ kind: 'change', id: tasks[0].id });
+  });
+
+  it('creates a workstream parent with required children and binds it to the session', async () => {
+    classify.mockResolvedValue({
+      kind: 'workstream', title: 'Simplify YAPA', value: 'too complex', acceptance: 'simpler', size_hint: 'program tracker',
+      non_goals: 'none', constraints: 'follow project rules', access: 'local repo', human_actions: 'none',
+    });
+    await routePrompt('agent-workstream', 'please simplify YAPA');
+    const tasks = await listTasks({ collection: 'project-acme', includeComplete: true });
+    const parent = tasks.find(t => t.metadata.program === true);
+    expect(parent?.metadata).toMatchObject({ flow_kind: 'workstream', status: 'in_progress' });
+    expect(tasks.filter(t => t.metadata.flow_kind === 'workstream' && t.metadata.flow_role)).toHaveLength(3);
+    expect(router.flowForSession('agent-workstream')).toMatchObject({ kind: 'workstream', id: parent!.id });
+  });
+
+  it('fails open when classification fails', async () => {
+    classify.mockRejectedValue(new Error('no aux route'));
+    const before = (await listTasks({ collection: 'project-acme', includeComplete: true })).length;
+    const message = await routePrompt('agent-fail', 'please do something big');
+    expect(message).toBeTruthy();
+    expect((await listTasks({ collection: 'project-acme', includeComplete: true })).length).toBe(before);
+    expect(router.flowForSession('agent-fail')).toBeUndefined();
+    expect(router.takeNotice('agent-fail')).toMatch(/failed/);
+    expect(router.takeNotice('agent-fail')).toBeUndefined();
+  });
+
+  it('does nothing when tasks are disabled', async () => {
+    tasksEnabled = false;
+    classify.mockResolvedValue({ kind: 'workstream', title: 'Should not run' });
+    await routePrompt('agent-off', 'please simplify everything');
+    expect(classify).not.toHaveBeenCalled();
+    expect(router.flowForSession('agent-off')).toBeUndefined();
+  });
+
+  it('restores the durable active flow after a restart and gives it to classification', async () => {
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'Restarted flow', value: 'v', acceptance: 'a', size_hint: 'program tracker',
+      non_goals: 'none', constraints: 'follow project rules', access: 'local repo', human_actions: 'none',
+    });
+    await routePrompt('agent-restart', 'please rework this project');
+    const first = router.flowForSession('agent-restart');
+    expect(first).toMatchObject({ kind: 'workstream' });
+
+    let listener: any;
+    const ctx = { on: (name: string, fn: any) => { if (name === 'agent/pre-step') listener = fn; } };
+    const fresh = new FlowRouter(ctx as any, () => resolveConfig({ tasksEnabled: true }));
+    fresh.register();
+    classify.mockResolvedValueOnce({ kind: 'answer' });
+    const prompt = createUserMessage({ content: [{ type: 'text', text: 'continue please' }], source: { kind: 'user' } as any });
+    await listener(
+      { agent: agent('agent-restart', join(dir, 'projects', 'acme')), messages: [prompt] },
+      async () => ({ kind: 'enter', messages: [prompt] }),
+    );
+    expect(fresh.flowForSession('agent-restart')).toMatchObject({ kind: 'workstream', id: first!.id });
+    const call = classify.mock.calls.at(-1)?.[0] as any;
+    expect(call.activeFlow).toContain(first!.id);
+  });
+
+  it('hydrates the active flow on a step with no direct human prompt (goal round/restart)', async () => {
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'Goal flow', value: 'v', acceptance: 'a', size_hint: 'program tracker',
+      non_goals: 'none', constraints: 'follow project rules', access: 'local repo', human_actions: 'none',
+    });
+    await routePrompt('agent-goal', 'please build a workstream');
+    const first = router.flowForSession('agent-goal');
+    expect(first).toMatchObject({ kind: 'workstream' });
+    classify.mockClear();
+
+    let listener: any;
+    const ctx = { on: (name: string, fn: any) => { if (name === 'agent/pre-step') listener = fn; } };
+    const fresh = new FlowRouter(ctx as any, () => resolveConfig({ tasksEnabled: true }));
+    fresh.register();
+    const goalMessage = createUserMessage({
+      content: [{ type: 'text', text: 'goal round' }],
+      source: { kind: 'goal' } as any,
+    });
+    await listener(
+      { agent: agent('agent-goal', join(dir, 'projects', 'acme')), messages: [goalMessage] },
+      async () => ({ kind: 'enter', messages: [goalMessage] }),
+    );
+    expect(fresh.flowForSession('agent-goal')).toMatchObject({ kind: 'workstream', id: first!.id });
+    expect(classify).not.toHaveBeenCalled();
+  });
+
+  it('clears a completed workstream from the active flow before the next context injection', async () => {
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'Completed flow', value: 'v', acceptance: 'a', size_hint: 'program tracker',
+      non_goals: 'none', constraints: 'follow project rules', access: 'local repo', human_actions: 'none',
+    });
+    await routePrompt('agent-completed', 'please rework this project');
+    const flow = router.flowForSession('agent-completed');
+    expect(flow).toMatchObject({ kind: 'workstream' });
+    const view = await flowMocks.real!(flow!.id);
+    for (const id of Object.values(view.final)) await updateTask(id!, { status: 'complete' });
+    await updateTask(flow!.id, { status: 'complete' });
+
+    await preStep(
+      { agent: agent('agent-completed', TEST_CWD()), messages: [] },
+      async () => ({ kind: 'enter', messages: [] }),
+    );
+    expect(router.flowForSession('agent-completed')).toBeUndefined();
+  });
+
+  it('does not pass a completed flow to classification as an active flow on the next prompt', async () => {
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'Completed prompt flow', value: 'v', acceptance: 'a', size_hint: 'program tracker',
+      non_goals: 'none', constraints: 'follow project rules', access: 'local repo', human_actions: 'none',
+    });
+    await routePrompt('agent-completed-prompt', 'please rework this project');
+    const flow = router.flowForSession('agent-completed-prompt');
+    const view = await flowMocks.real!(flow!.id);
+    for (const id of Object.values(view.final)) await updateTask(id!, { status: 'complete' });
+    await updateTask(flow!.id, { status: 'complete' });
+
+    classify.mockClear();
+    classify.mockResolvedValueOnce({ kind: 'answer' });
+    await routePrompt('agent-completed-prompt', 'what should I do next?');
+    expect(router.flowForSession('agent-completed-prompt')).toBeUndefined();
+    const call = classify.mock.calls.at(-1)?.[0] as any;
+    expect(call.activeFlow).toBeUndefined();
+  });
+
+  it('starts an incomplete workstream in clarify, then extracts brief answers instead of classifying a new flow', async () => {
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'Clarify me', value: 'v', acceptance: 'a', size_hint: 'program tracker', non_goals: 'none',
+    });
+    await routePrompt('agent-clarify', 'please rework this project');
+    const flow = router.flowForSession('agent-clarify');
+    expect(flow).toMatchObject({ kind: 'workstream' });
+    const parentBefore = (await listTasks({ collection: 'project-acme', includeComplete: true }))
+      .find(t => t.id === flow!.id);
+    expect(parentBefore?.metadata.flow_phase).toBe('clarify');
+    expect(goalState.created).toHaveLength(0);
+
+    classify.mockClear();
+    extractBrief.mockResolvedValueOnce({ constraints: 'no new deps', access: 'local repo', human_actions: 'no deploys' });
+    await routePrompt('agent-clarify', 'constraints: no new deps; access local repo; no deploys');
+    expect(classify).not.toHaveBeenCalled();
+    expect(extractBrief).toHaveBeenCalledTimes(1);
+    const parentAfter = (await listTasks({ collection: 'project-acme', includeComplete: true }))
+      .find(t => t.id === flow!.id);
+    expect(parentAfter?.metadata.flow_phase).toBe('plan');
+    expect(parentAfter?.metadata.flow_brief).toMatchObject({ constraints: 'no new deps', access: 'local repo' });
+    expect(goalState.created).toHaveLength(1);
+    expect(goalState.created[0].objective).toContain(flow!.id);
+    expect((await getTask(flow!.id))?.metadata).toMatchObject({ status: 'in_progress', claim: { session: 'agent-clarify' } });
+  });
+
+  it('selecting an existing flow parent with a continuation cue activates it and arms its goal without classification', async () => {
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'Selected flow', value: 'v', acceptance: 'a', size_hint: 'program tracker',
+      non_goals: 'none', constraints: 'follow project rules', access: 'local repo', human_actions: 'none',
+    });
+    await routePrompt('agent-select', 'please rework this');
+    const flow = router.flowForSession('agent-select');
+    expect(flow).toMatchObject({ kind: 'workstream' });
+    expect(goalState.created).toHaveLength(1);
+
+    goalState.current = undefined;
+    goalState.created.length = 0;
+    classify.mockClear();
+    await routePrompt('agent-select', `work on ${flow!.id}`);
+    expect(classify).not.toHaveBeenCalled();
+    expect(router.flowForSession('agent-select')).toMatchObject({ id: flow!.id });
+    expect(goalState.created).toHaveLength(1);
+    expect(goalState.created[0].objective).toContain(flow!.id);
+  });
+
+  it('does not hijack an unrelated new request that merely mentions an active flow parent', async () => {
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'Mentioned flow', value: 'v', acceptance: 'a', size_hint: 'program tracker',
+      non_goals: 'none', constraints: 'follow project rules', access: 'local repo', human_actions: 'none',
+    });
+    await routePrompt('agent-mention', 'please rework this');
+    const flow = router.flowForSession('agent-mention');
+    classify.mockClear();
+    classify.mockResolvedValueOnce({
+      kind: 'change', title: 'Fix settings leak', value: 'v', acceptance: 'a', size_hint: '<= 1 day',
+    });
+    await routePrompt('agent-mention', `continue with ${flow!.id} but also fix the settings route leak`);
+    expect(classify).toHaveBeenCalledTimes(1);
+    expect(router.flowForSession('agent-mention')).toMatchObject({ kind: 'change' });
+  });
+
+  it('does not spawn a second workstream parent when a continuation is classified as a workstream', async () => {
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'Canonical flow', value: 'v', acceptance: 'a', size_hint: 'program tracker',
+      non_goals: 'none', constraints: 'follow project rules', access: 'local repo', human_actions: 'none',
+    });
+    await routePrompt('agent-canonical', 'please rework this');
+    const flow = router.flowForSession('agent-canonical');
+    const before = (await listTasks({ collection: 'project-acme', includeComplete: true }))
+      .filter(t => t.metadata.program === true && t.metadata.flow_kind === 'workstream').length;
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'Another parent', value: 'v', acceptance: 'a', size_hint: 'program tracker',
+      non_goals: 'none', constraints: 'follow project rules', access: 'local repo', human_actions: 'none',
+    });
+    await routePrompt('agent-canonical', 'continue');
+    const after = (await listTasks({ collection: 'project-acme', includeComplete: true }))
+      .filter(t => t.metadata.program === true && t.metadata.flow_kind === 'workstream').length;
+    expect(after).toBe(before);
+    expect(router.flowForSession('agent-canonical')).toMatchObject({ id: flow!.id });
+  });
+
+  it('classifies an unrelated new request when a clarify turn yields no brief answers', async () => {
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'Old clarify', value: 'v', acceptance: 'a', size_hint: 'program tracker', non_goals: 'none',
+    });
+    await routePrompt('agent-offtopic', 'please rework this project');
+    classify.mockClear();
+    extractBrief.mockResolvedValueOnce({});
+    classify.mockResolvedValueOnce({
+      kind: 'change', title: 'Fix flaky test', value: 'v', acceptance: 'a', size_hint: '<= 1 day',
+    });
+    await routePrompt('agent-offtopic', 'actually fix the flaky test instead');
+    expect(extractBrief).toHaveBeenCalled();
+    expect(classify).toHaveBeenCalledTimes(1);
+    const tasks = await listTasks({ collection: 'project-acme', includeComplete: true });
+    expect(tasks.some(t => t.title === 'Fix flaky test' && t.metadata.flow_kind === 'change')).toBe(true);
+    expect(router.flowForSession('agent-offtopic')).toMatchObject({ kind: 'change' });
+  });
+
+  it('consumes a question-card answer for the active clarify flow without classifying it', async () => {
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'Card clarify', value: 'v', acceptance: 'a', size_hint: 'program tracker', non_goals: 'none',
+    });
+    await routePrompt('agent-card', 'please rework this project');
+    const flow = router.flowForSession('agent-card');
+    expect(flow).toMatchObject({ kind: 'workstream' });
+    const tasksBefore = await listTasks({ collection: 'project-acme', includeComplete: true });
+    expect(goalState.created).toHaveLength(0);
+
+    classify.mockClear();
+    extractBrief.mockClear();
+    extractBrief.mockResolvedValueOnce({ constraints: 'no new deps', access: 'local repo only', human_actions: 'Deploy' });
+    fireQuestionCardResult('agent-card', 'card-1', [
+      { id: 'constraints', header: 'Constraints', question: 'What constraints must hold?', options: [{ label: 'No new deps' }] },
+      { id: 'access', question: 'What access is available?', options: [{ label: 'Local repo' }] },
+      { id: 'human_actions', question: 'What may only a person do?', options: [{ label: 'Deploy' }] },
+    ], [
+      { id: 'constraints', selected: ['No new deps'] },
+      { id: 'access', selected: [], custom: 'Local repo only' },
+      { id: 'human_actions', selected: ['Deploy'] },
+    ]);
+    await router.whenIdle();
+
+    expect(extractBrief).toHaveBeenCalledTimes(1);
+    const prompt = (extractBrief.mock.calls[0][0] as any).prompt as string;
+    expect(prompt).toContain('What constraints must hold?');
+    expect(prompt).toContain('No new deps');
+    expect(prompt).toContain('Local repo only');
+    expect(classify).not.toHaveBeenCalled();
+    expect(router.flowForSession('agent-card')).toMatchObject({ kind: 'workstream', id: flow!.id });
+    const parent = (await getTask(flow!.id))!.metadata;
+    expect(parent.flow_phase).toBe('plan');
+    expect(parent.flow_brief).toMatchObject({ constraints: 'no new deps', access: 'local repo only', human_actions: 'Deploy' });
+    expect(parent).toMatchObject({ status: 'in_progress', claim: { session: 'agent-card' } });
+    expect(goalState.created).toHaveLength(1);
+    expect(goalState.created[0].objective).toContain(flow!.id);
+    const tasksAfter = await listTasks({ collection: 'project-acme', includeComplete: true });
+    expect(tasksAfter.map(t => t.id).sort()).toEqual(tasksBefore.map(t => t.id).sort());
+  });
+
+  it('applies a partial question-card answer and the rest from a later card', async () => {
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'Partial clarify', value: 'v', acceptance: 'a', size_hint: 'program tracker', non_goals: 'none',
+    });
+    await routePrompt('agent-partial', 'please rework this project');
+    const flow = router.flowForSession('agent-partial');
+    classify.mockClear();
+    extractBrief.mockClear();
+
+    extractBrief.mockResolvedValueOnce({ constraints: 'no new deps' });
+    fireQuestionCardResult('agent-partial', 'card-a', [
+      { id: 'constraints', question: 'What constraints must hold?' },
+    ], [{ id: 'constraints', selected: ['No new deps'] }]);
+    await router.whenIdle();
+    expect((await getTask(flow!.id))!.metadata.flow_phase).toBe('clarify');
+    expect(goalState.created).toHaveLength(0);
+
+    extractBrief.mockResolvedValueOnce({ access: 'local repo', human_actions: 'No deploys' });
+    const [accessQuestion, humanQuestion] = briefQuestionsFor(['access', 'human_actions']);
+    fireQuestionCardResult('agent-partial', 'card-b', [
+      { id: 'q-access', question: accessQuestion.question },
+      { id: 'q-human', question: humanQuestion.question },
+    ], [
+      { id: 'q-access', selected: ['Local repo'] },
+      { id: 'q-human', custom: 'No deploys' },
+    ]);
+    await router.whenIdle();
+
+    expect(extractBrief).toHaveBeenCalledTimes(2);
+    const parent = (await getTask(flow!.id))!.metadata;
+    expect(parent.flow_phase).toBe('plan');
+    expect(parent.flow_brief).toMatchObject({ constraints: 'no new deps', access: 'local repo', human_actions: 'No deploys' });
+    expect(goalState.created).toHaveLength(1);
+    // Re-delivery of an already-consumed card does not re-extract or duplicate anything.
+    const tasksBefore = await listTasks({ collection: 'project-acme', includeComplete: true });
+    fireQuestionCardResult('agent-partial', 'card-b', [
+      { id: 'access', question: 'What access is available?' },
+    ], [{ id: 'access', selected: ['Local repo'] }]);
+    await router.whenIdle();
+    expect(extractBrief).toHaveBeenCalledTimes(2);
+    expect((await listTasks({ collection: 'project-acme', includeComplete: true })).map(t => t.id).sort())
+      .toEqual(tasksBefore.map(t => t.id).sort());
+  });
+
+  it('recovers an already-given question-card answer from session history on the next pre-step', async () => {
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'History clarify', value: 'v', acceptance: 'a', size_hint: 'program tracker', non_goals: 'none',
+    });
+    await routePrompt('agent-history', 'please rework this project');
+    const flow = router.flowForSession('agent-history');
+    classify.mockClear();
+    extractBrief.mockClear();
+
+    const time = Date.now();
+    const events = [
+      {
+        type: 'tool/call', seq: 1, time,
+        data: {
+          turn: 1, step: 1, callId: 'hist-1', name: 'ask_user_question',
+          arguments: JSON.stringify({
+            questions: [
+              { id: 'constraints', question: 'What constraints must hold?' },
+              { id: 'access', question: 'What access is available?' },
+              { id: 'human_actions', question: 'What may only a person do?' },
+            ],
+          }),
+        },
+      },
+      {
+        type: 'tool/result', seq: 2, time: time + 1,
+        data: {
+          turn: 1, step: 1,
+          message: {
+            id: 'm-1', role: 'tool', toolCallId: 'hist-1',
+            source: { kind: 'tool', callId: 'hist-1' },
+            content: [{
+              type: 'text',
+              text: JSON.stringify({
+                answers: [
+                  { id: 'constraints', selected: [], custom: 'No new deps' },
+                  { id: 'access', selected: ['Local repo'] },
+                  { id: 'human_actions', selected: ['No deploys'] },
+                ],
+              }),
+            }],
+          },
+        },
+      },
+    ];
+    const session = { id: 'agent-history', header: { cwd: TEST_CWD() }, readEvents: vi.fn(async () => events) };
+    extractBrief.mockResolvedValueOnce({ constraints: 'No new deps', access: 'Local repo', human_actions: 'No deploys' });
+    await preStep(
+      { agent: agent('agent-history', TEST_CWD(), session), messages: [] },
+      async () => ({ kind: 'enter', messages: [] }),
+    );
+
+    expect(extractBrief).toHaveBeenCalledTimes(1);
+    const prompt = (extractBrief.mock.calls[0][0] as any).prompt as string;
+    expect(prompt).toContain('What constraints must hold?');
+    expect(prompt).toContain('No new deps');
+    expect(classify).not.toHaveBeenCalled();
+    const parent = (await getTask(flow!.id))!.metadata;
+    expect(parent.flow_phase).toBe('plan');
+    expect(parent.flow_brief).toMatchObject({ constraints: 'No new deps', access: 'Local repo', human_actions: 'No deploys' });
+    expect(goalState.created).toHaveLength(1);
+
+    // The recovered result is consumed once; another pre-step does not re-extract it.
+    await preStep(
+      { agent: agent('agent-history', TEST_CWD(), session), messages: [] },
+      async () => ({ kind: 'enter', messages: [] }),
+    );
+    expect(extractBrief).toHaveBeenCalledTimes(1);
+    expect(session.readEvents).toHaveBeenCalled();
+  });
+
+  it('ignores malformed, failed, unrelated, and non-active question-card results', async () => {
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'Ignored cards', value: 'v', acceptance: 'a', size_hint: 'program tracker', non_goals: 'none',
+    });
+    await routePrompt('agent-ignored', 'please rework this project');
+    const flow = router.flowForSession('agent-ignored');
+    const tasksBefore = await listTasks({ collection: 'project-acme', includeComplete: true });
+    classify.mockClear();
+    extractBrief.mockClear();
+
+    // A malformed payload, an empty answer batch, and a skipped answer are ignored safely.
+    fireQuestionCardResult('agent-ignored', 'bad-json', [{ id: 'constraints', question: 'q' }], [], { value: 'not json' });
+    fireQuestionCardResult('agent-ignored', 'empty', [{ id: 'constraints', question: 'q' }], []);
+    fireQuestionCardResult('agent-ignored', 'skipped', [{ id: 'constraints', question: 'q' }], [{ id: 'constraints', selected: [] }]);
+    fireQuestionCardResult('agent-ignored', 'failed', [{ id: 'constraints', question: 'q' }], [{ id: 'constraints', selected: ['x'] }], { isError: true });
+    await router.whenIdle();
+    expect(extractBrief).not.toHaveBeenCalled();
+
+    // An unrelated card (not a brief-field card) is ignored without extraction,
+    // does not advance the flow, and is never classified.
+    fireQuestionCardResult('agent-ignored', 'unrelated', [
+      { id: 'cleanup', header: 'Confirm', question: 'Proceed with the destructive cleanup?' },
+    ], [{ id: 'cleanup', selected: ['Yes, delete them'] }]);
+    await router.whenIdle();
+    expect(extractBrief).not.toHaveBeenCalled();
+    expect(classify).not.toHaveBeenCalled();
+    expect((await getTask(flow!.id))!.metadata.flow_phase).toBe('clarify');
+    expect(goalState.created).toHaveLength(0);
+
+    // A result for a session with no active flow is ignored and never classified.
+    extractBrief.mockClear();
+    fireQuestionCardResult('agent-no-flow', 'stray', [{ id: 'constraints', question: 'q' }], [{ id: 'constraints', selected: ['x'] }]);
+    await router.whenIdle();
+    expect(extractBrief).not.toHaveBeenCalled();
+    expect(classify).not.toHaveBeenCalled();
+
+    expect((await listTasks({ collection: 'project-acme', includeComplete: true })).map(t => t.id).sort())
+      .toEqual(tasksBefore.map(t => t.id).sort());
+  });
+
+  it('skips a newer unrelated card in history and still consumes an older clarify card', async () => {
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'Mixed history', value: 'v', acceptance: 'a', size_hint: 'program tracker', non_goals: 'none',
+    });
+    await routePrompt('agent-mixed-history', 'please rework this project');
+    const flow = router.flowForSession('agent-mixed-history');
+    classify.mockClear();
+    extractBrief.mockClear();
+
+    const time = Date.now();
+    const events = [
+      ...historyCardEvents('clarify-old', CLARIFY_QUESTIONS, [
+        { id: 'constraints', selected: ['No new deps'] },
+        { id: 'access', selected: ['Local repo'] },
+        { id: 'human_actions', selected: ['No deploys'] },
+      ], time, 1),
+      ...historyCardEvents('cleanup-new', [
+        { id: 'cleanup', header: 'Confirm', question: 'Proceed with the destructive cleanup?' },
+      ], [{ id: 'cleanup', selected: ['Yes, delete them'] }], time + 1000, 3),
+    ];
+    const session = { id: 'agent-mixed-history', header: { cwd: TEST_CWD() }, readEvents: vi.fn(async () => events) };
+    extractBrief.mockResolvedValueOnce({ constraints: 'No new deps', access: 'Local repo', human_actions: 'No deploys' });
+    await preStep(
+      { agent: agent('agent-mixed-history', TEST_CWD(), session), messages: [] },
+      async () => ({ kind: 'enter', messages: [] }),
+    );
+
+    expect(extractBrief).toHaveBeenCalledTimes(1);
+    const prompt = (extractBrief.mock.calls[0][0] as any).prompt as string;
+    expect(prompt).toContain('No new deps');
+    expect(prompt).not.toContain('destructive cleanup');
+    expect(classify).not.toHaveBeenCalled();
+    const parent = (await getTask(flow!.id))!.metadata;
+    expect(parent.flow_phase).toBe('plan');
+    expect(parent.flow_brief).toMatchObject({ constraints: 'No new deps', access: 'Local repo', human_actions: 'No deploys' });
+    expect(goalState.created).toHaveLength(1);
+  });
+
+  it('does not lose a historical clarify card on a transient flow read error', async () => {
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'Transient read', value: 'v', acceptance: 'a', size_hint: 'program tracker', non_goals: 'none',
+    });
+    await routePrompt('agent-transient', 'please rework this project');
+    const flow = router.flowForSession('agent-transient');
+    classify.mockClear();
+    extractBrief.mockClear();
+
+    const time = Date.now();
+    const events = historyCardEvents('hist-transient', CLARIFY_QUESTIONS, [
+      { id: 'constraints', selected: ['No new deps'] },
+      { id: 'access', selected: ['Local repo'] },
+      { id: 'human_actions', selected: ['No deploys'] },
+    ], time);
+    const session = { id: 'agent-transient', header: { cwd: TEST_CWD() }, readEvents: vi.fn(async () => events) };
+    flowMocks.get
+      .mockImplementationOnce(flowMocks.real!) // route's view
+      .mockRejectedValueOnce(new Error('transient store read'))
+      .mockImplementation(flowMocks.real!);
+    extractBrief.mockResolvedValueOnce({ constraints: 'No new deps', access: 'Local repo', human_actions: 'No deploys' });
+    await preStep(
+      { agent: agent('agent-transient', TEST_CWD(), session), messages: [] },
+      async () => ({ kind: 'enter', messages: [] }),
+    );
+    expect(extractBrief).not.toHaveBeenCalled();
+    expect((await getTask(flow!.id))!.metadata.flow_phase).toBe('clarify');
+
+    await preStep(
+      { agent: agent('agent-transient', TEST_CWD(), session), messages: [] },
+      async () => ({ kind: 'enter', messages: [] }),
+    );
+    expect(extractBrief).toHaveBeenCalledTimes(1);
+    const parent = (await getTask(flow!.id))!.metadata;
+    expect(parent.flow_phase).toBe('plan');
+    expect(parent.flow_brief).toMatchObject({ constraints: 'No new deps', access: 'Local repo', human_actions: 'No deploys' });
+    expect(goalState.created).toHaveLength(1);
+  });
+
+  it('supports timed-mode user-question-reply messages and never classifies them', async () => {
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'Timed clarify', value: 'v', acceptance: 'a', size_hint: 'program tracker', non_goals: 'none',
+    });
+    await routePrompt('agent-timed-live', 'please rework this project');
+    const flow = router.flowForSession('agent-timed-live');
+    const tasksBefore = await listTasks({ collection: 'project-acme', includeComplete: true });
+    classify.mockClear();
+    extractBrief.mockClear();
+
+    extractBrief.mockResolvedValueOnce({ constraints: 'No new deps', access: 'Local repo', human_actions: 'No deploys' });
+    const reply = timedReplyMessage('timed-live-1', CLARIFY_QUESTIONS, [
+      { id: 'constraints', selected: ['No new deps'] },
+      { id: 'access', selected: ['Local repo'] },
+      { id: 'human_actions', selected: ['No deploys'] },
+    ]);
+    await routePrompt('agent-timed-live', '', reply);
+
+    expect(extractBrief).toHaveBeenCalledTimes(1);
+    const prompt = (extractBrief.mock.calls[0][0] as any).prompt as string;
+    expect(prompt).toContain('No new deps');
+    expect(prompt).toContain('What constraints must hold?');
+    expect(classify).not.toHaveBeenCalled();
+    const parent = (await getTask(flow!.id))!.metadata;
+    expect(parent.flow_phase).toBe('plan');
+    expect(parent.flow_brief).toMatchObject({ constraints: 'No new deps', access: 'Local repo', human_actions: 'No deploys' });
+    expect(goalState.created).toHaveLength(1);
+    expect((await listTasks({ collection: 'project-acme', includeComplete: true })).map(t => t.id).sort())
+      .toEqual(tasksBefore.map(t => t.id).sort());
+
+    // A timed reply with no active flow is never treated as a new prompt.
+    classify.mockClear();
+    extractBrief.mockClear();
+    const beforeStray = await listTasks({ collection: 'project-acme', includeComplete: true });
+    const stray = timedReplyMessage('timed-stray', CLARIFY_QUESTIONS, [
+      { id: 'constraints', selected: ['x'] },
+    ]);
+    await routePrompt('agent-timed-stray', '', stray);
+    expect(classify).not.toHaveBeenCalled();
+    expect(extractBrief).not.toHaveBeenCalled();
+    expect(router.flowForSession('agent-timed-stray')).toBeUndefined();
+    expect((await listTasks({ collection: 'project-acme', includeComplete: true })).map(t => t.id).sort())
+      .toEqual(beforeStray.map(t => t.id).sort());
+  });
+
+  it('recovers a timed-mode question reply from session history', async () => {
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'Timed history', value: 'v', acceptance: 'a', size_hint: 'program tracker', non_goals: 'none',
+    });
+    await routePrompt('agent-timed-history', 'please rework this project');
+    const flow = router.flowForSession('agent-timed-history');
+    classify.mockClear();
+    extractBrief.mockClear();
+
+    const time = Date.now();
+    const reply = timedReplyMessage('timed-history-1', CLARIFY_QUESTIONS, [
+      { id: 'constraints', selected: ['No new deps'] },
+      { id: 'access', selected: ['Local repo'] },
+      { id: 'human_actions', selected: ['No deploys'] },
+    ]);
+    const events = [{
+      type: 'user/message', seq: 1, time,
+      data: { id: reply.id, role: 'user', source: reply.source, content: reply.content },
+    }];
+    const session = { id: 'agent-timed-history', header: { cwd: TEST_CWD() }, readEvents: vi.fn(async () => events) };
+    extractBrief.mockResolvedValueOnce({ constraints: 'No new deps', access: 'Local repo', human_actions: 'No deploys' });
+    await preStep(
+      { agent: agent('agent-timed-history', TEST_CWD(), session), messages: [] },
+      async () => ({ kind: 'enter', messages: [] }),
+    );
+
+    expect(extractBrief).toHaveBeenCalledTimes(1);
+    const prompt = (extractBrief.mock.calls[0][0] as any).prompt as string;
+    expect(prompt).toContain('No new deps');
+    expect(classify).not.toHaveBeenCalled();
+    const parent = (await getTask(flow!.id))!.metadata;
+    expect(parent.flow_phase).toBe('plan');
+    expect(parent.flow_brief).toMatchObject({ constraints: 'No new deps', access: 'Local repo', human_actions: 'No deploys' });
+    expect(goalState.created).toHaveLength(1);
+  });
+
+  it('ignores a historical card that predates the flow parent', async () => {
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'Predated card', value: 'v', acceptance: 'a', size_hint: 'program tracker', non_goals: 'none',
+    });
+    await routePrompt('agent-predated', 'please rework this project');
+    const flow = router.flowForSession('agent-predated');
+    const parent = (await getTask(flow!.id))!;
+    classify.mockClear();
+    extractBrief.mockClear();
+
+    const createdMs = Number(parent.metadata.created_at) * 1000;
+    const events = historyCardEvents('old-card', CLARIFY_QUESTIONS, [
+      { id: 'constraints', selected: ['Old constraint'] },
+    ], createdMs - 60_000);
+    const session = { id: 'agent-predated', header: { cwd: TEST_CWD() }, readEvents: vi.fn(async () => events) };
+    extractBrief.mockResolvedValue({ constraints: 'Old constraint' });
+    await preStep(
+      { agent: agent('agent-predated', TEST_CWD(), session), messages: [] },
+      async () => ({ kind: 'enter', messages: [] }),
+    );
+    expect(extractBrief).not.toHaveBeenCalled();
+    expect((await getTask(flow!.id))!.metadata.flow_phase).toBe('clarify');
+    expect(goalState.created).toHaveLength(0);
+  });
+
+  it('does not scan session history repeatedly for empty-text or repeated messages', async () => {
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'No repeat scans', value: 'v', acceptance: 'a', size_hint: 'program tracker', non_goals: 'none',
+    });
+    await routePrompt('agent-empty-scan', 'please rework this project');
+    classify.mockClear();
+    extractBrief.mockClear();
+
+    const readEvents = vi.fn(async () => []);
+    const session = { id: 'agent-empty-scan', header: { cwd: TEST_CWD() }, readEvents };
+    const empty = createUserMessage({ content: [{ type: 'text', text: '   ' }], source: { kind: 'user' } as any });
+    await routePrompt('agent-empty-scan', '', empty, session);
+    expect(readEvents).toHaveBeenCalledTimes(1);
+    await routePrompt('agent-empty-scan', '', empty, session);
+    expect(readEvents).toHaveBeenCalledTimes(1);
+
+    const anotherEmpty = createUserMessage({ content: [{ type: 'text', text: '' }], source: { kind: 'user' } as any });
+    await routePrompt('agent-empty-scan', '', anotherEmpty, session);
+    expect(readEvents).toHaveBeenCalledTimes(1);
+    expect(extractBrief).not.toHaveBeenCalled();
+    expect(classify).not.toHaveBeenCalled();
+  });
+
+  it('applies a queued tools/result answer before the next pre-step without whenIdle', async () => {
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'Queued before pre-step', value: 'v', acceptance: 'a', size_hint: 'program tracker', non_goals: 'none',
+    });
+    await routePrompt('agent-queued', 'please rework this project');
+    const flow = router.flowForSession('agent-queued');
+    classify.mockClear();
+    extractBrief.mockClear();
+    extractBrief.mockResolvedValueOnce({ constraints: 'No new deps', access: 'Local repo', human_actions: 'No deploys' });
+    fireQuestionCardResult('agent-queued', 'queued-card', CLARIFY_QUESTIONS, [
+      { id: 'constraints', selected: ['No new deps'] },
+      { id: 'access', selected: ['Local repo'] },
+      { id: 'human_actions', selected: ['No deploys'] },
+    ]);
+
+    await preStep(
+      { agent: agent('agent-queued', TEST_CWD()), messages: [] },
+      async () => ({ kind: 'enter', messages: [] }),
+    );
+    const parent = (await getTask(flow!.id))!.metadata;
+    expect(parent.flow_phase).toBe('plan');
+    expect(parent.flow_brief).toMatchObject({ constraints: 'No new deps', access: 'Local repo', human_actions: 'No deploys' });
+    expect(extractBrief).toHaveBeenCalledTimes(1);
+    expect(goalState.created).toHaveLength(1);
+  });
+
+  it('whenIdle waits for queued question-card handling', async () => {
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'When idle', value: 'v', acceptance: 'a', size_hint: 'program tracker', non_goals: 'none',
+    });
+    await routePrompt('agent-when-idle', 'please rework this project');
+    const flow = router.flowForSession('agent-when-idle');
+    classify.mockClear();
+    extractBrief.mockClear();
+    extractBrief.mockResolvedValueOnce({ constraints: 'No new deps', access: 'Local repo', human_actions: 'No deploys' });
+    fireQuestionCardResult('agent-when-idle', 'when-idle-card', CLARIFY_QUESTIONS, [
+      { id: 'constraints', selected: ['No new deps'] },
+      { id: 'access', selected: ['Local repo'] },
+      { id: 'human_actions', selected: ['No deploys'] },
+    ]);
+    await router.whenIdle();
+    const parent = (await getTask(flow!.id))!.metadata;
+    expect(parent.flow_phase).toBe('plan');
+    expect(parent.flow_brief).toMatchObject({ constraints: 'No new deps', access: 'Local repo', human_actions: 'No deploys' });
+    expect(extractBrief).toHaveBeenCalledTimes(1);
+    expect(goalState.created).toHaveLength(1);
+  });
+
+  it('matches a timed-mode reply that carries only answers using field-name ids', async () => {
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'Timed minimal', value: 'v', acceptance: 'a', size_hint: 'program tracker', non_goals: 'none',
+    });
+    await routePrompt('agent-timed-minimal', 'please rework this project');
+    const flow = router.flowForSession('agent-timed-minimal');
+    classify.mockClear();
+    extractBrief.mockClear();
+    const reply = createUserMessage({
+      content: [{
+        type: 'text',
+        text: JSON.stringify({
+          answers: [
+            { id: 'constraints', selected: ['No new deps'] },
+            { id: 'access', selected: ['Local repo'] },
+            { id: 'human_actions', selected: ['No deploys'] },
+          ],
+        }),
+      }],
+      source: { kind: 'user-question-reply', callId: 'timed-minimal-1', outcome: 'answered' } as any,
+    });
+    extractBrief.mockResolvedValueOnce({ constraints: 'No new deps', access: 'Local repo', human_actions: 'No deploys' });
+    await routePrompt('agent-timed-minimal', '', reply);
+    expect(extractBrief).toHaveBeenCalledTimes(1);
+    expect(classify).not.toHaveBeenCalled();
+    const parent = (await getTask(flow!.id))!.metadata;
+    expect(parent.flow_phase).toBe('plan');
+    expect(parent.flow_brief).toMatchObject({ constraints: 'No new deps', access: 'Local repo', human_actions: 'No deploys' });
+  });
+
+  it('consumes multiple historical cards in one scan until the brief is complete', async () => {
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'Multi-card history', value: 'v', acceptance: 'a', size_hint: 'program tracker', non_goals: 'none',
+    });
+    await routePrompt('agent-multi-card', 'please rework this project');
+    const flow = router.flowForSession('agent-multi-card');
+    classify.mockClear();
+    extractBrief.mockClear();
+    const parent = (await getTask(flow!.id))!;
+    const time = Math.max(Date.now(), Number(parent.metadata.created_at) * 1000 + 1000);
+
+    const events = [
+      ...historyCardEvents('card-constraints', [
+        { id: 'constraints', question: 'What constraints must hold?' },
+      ], [{ id: 'constraints', selected: ['No new deps'] }], time, 1),
+      ...historyCardEvents('card-rest', [
+        { id: 'access', question: 'What access is available?' },
+        { id: 'human_actions', question: 'What may only a person do?' },
+      ], [
+        { id: 'access', selected: ['Local repo'] },
+        { id: 'human_actions', selected: ['No deploys'] },
+      ], time + 1000, 3),
+    ];
+    const session = { id: 'agent-multi-card', header: { cwd: TEST_CWD() }, readEvents: vi.fn(async () => events) };
+    extractBrief
+      .mockResolvedValueOnce({ access: 'Local repo', human_actions: 'No deploys' })
+      .mockResolvedValueOnce({ constraints: 'No new deps' });
+    await preStep(
+      { agent: agent('agent-multi-card', TEST_CWD(), session), messages: [] },
+      async () => ({ kind: 'enter', messages: [] }),
+    );
+
+    expect(extractBrief).toHaveBeenCalledTimes(2);
+    expect(classify).not.toHaveBeenCalled();
+    const metadata = (await getTask(flow!.id))!.metadata;
+    expect(metadata.flow_phase).toBe('plan');
+    expect(metadata.flow_brief).toMatchObject({ constraints: 'No new deps', access: 'Local repo', human_actions: 'No deploys' });
+    expect(goalState.created).toHaveLength(1);
+  });
+
+  it('recovers a live tools/result answer from history after a transient flow read failure', async () => {
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'Live retry via history', value: 'v', acceptance: 'a', size_hint: 'program tracker', non_goals: 'none',
+    });
+    await routePrompt('agent-live-retry', 'please rework this project');
+    const flow = router.flowForSession('agent-live-retry');
+    classify.mockClear();
+    extractBrief.mockClear();
+    const parent = (await getTask(flow!.id))!;
+    const time = Math.max(Date.now(), Number(parent.metadata.created_at) * 1000 + 1000);
+    let events: any[] = [];
+    const session = { id: 'agent-live-retry', header: { cwd: TEST_CWD() }, readEvents: vi.fn(async () => events) };
+
+    // First scan (no cards yet) marks the clarify flow as scanned.
+    await preStep(
+      { agent: agent('agent-live-retry', TEST_CWD(), session), messages: [] },
+      async () => ({ kind: 'enter', messages: [] }),
+    );
+    expect(extractBrief).not.toHaveBeenCalled();
+
+    const answers = [
+      { id: 'constraints', selected: ['No new deps'] },
+      { id: 'access', selected: ['Local repo'] },
+      { id: 'human_actions', selected: ['No deploys'] },
+    ];
+    flowMocks.get.mockRejectedValueOnce(new Error('transient store read'));
+    fireQuestionCardResult('agent-live-retry', 'live-retry-card', CLARIFY_QUESTIONS, answers);
+    await router.whenIdle();
+    expect(extractBrief).not.toHaveBeenCalled();
+    expect((await getTask(flow!.id))!.metadata.flow_phase).toBe('clarify');
+
+    // The live failure cleared the scan marker, so the next pre-step recovers
+    // the same card result from session history.
+    events = historyCardEvents('live-retry-card', CLARIFY_QUESTIONS, answers, time);
+    extractBrief.mockReset();
+    extractBrief.mockResolvedValueOnce({ constraints: 'No new deps', access: 'Local repo', human_actions: 'No deploys' });
+    await preStep(
+      { agent: agent('agent-live-retry', TEST_CWD(), session), messages: [] },
+      async () => ({ kind: 'enter', messages: [] }),
+    );
+
+    expect(extractBrief).toHaveBeenCalledTimes(1);
+    expect(classify).not.toHaveBeenCalled();
+    const metadata = (await getTask(flow!.id))!.metadata;
+    expect(metadata.flow_phase).toBe('plan');
+    expect(metadata.flow_brief).toMatchObject({ constraints: 'No new deps', access: 'Local repo', human_actions: 'No deploys' });
+    expect(goalState.created).toHaveLength(1);
+  });
+
+  it('normalizes history event times provided in seconds', async () => {
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'Second-unit history', value: 'v', acceptance: 'a', size_hint: 'program tracker', non_goals: 'none',
+    });
+    await routePrompt('agent-second-time', 'please rework this project');
+    const flow = router.flowForSession('agent-second-time');
+    classify.mockClear();
+    extractBrief.mockClear();
+    const parent = (await getTask(flow!.id))!;
+    const timeSeconds = Number(parent.metadata.created_at) + 5;
+    const events = historyCardEvents('second-card', CLARIFY_QUESTIONS, [
+      { id: 'constraints', selected: ['No new deps'] },
+      { id: 'access', selected: ['Local repo'] },
+      { id: 'human_actions', selected: ['No deploys'] },
+    ], timeSeconds);
+    const session = { id: 'agent-second-time', header: { cwd: TEST_CWD() }, readEvents: vi.fn(async () => events) };
+    extractBrief.mockResolvedValueOnce({ constraints: 'No new deps', access: 'Local repo', human_actions: 'No deploys' });
+    await preStep(
+      { agent: agent('agent-second-time', TEST_CWD(), session), messages: [] },
+      async () => ({ kind: 'enter', messages: [] }),
+    );
+    expect(extractBrief).toHaveBeenCalledTimes(1);
+    const metadata = (await getTask(flow!.id))!.metadata;
+    expect(metadata.flow_phase).toBe('plan');
+    expect(metadata.flow_brief).toMatchObject({ constraints: 'No new deps', access: 'Local repo', human_actions: 'No deploys' });
+  });
+
+  it('falls back to message.source.callId when a timed reply omits the call id in content', async () => {
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'Source call id', value: 'v', acceptance: 'a', size_hint: 'program tracker', non_goals: 'none',
+    });
+    await routePrompt('agent-source-callid', 'please rework this project');
+    const flow = router.flowForSession('agent-source-callid');
+    classify.mockClear();
+    extractBrief.mockClear();
+    extractBrief.mockResolvedValueOnce({ constraints: 'No new deps', access: 'Local repo', human_actions: 'No deploys' });
+    const reply = timedReplyMessage('source-call-1', CLARIFY_QUESTIONS, [
+      { id: 'constraints', selected: ['No new deps'] },
+      { id: 'access', selected: ['Local repo'] },
+      { id: 'human_actions', selected: ['No deploys'] },
+    ], { callIdInPayload: null });
+    await routePrompt('agent-source-callid', '', reply);
+    expect(extractBrief).toHaveBeenCalledTimes(1);
+    expect(classify).not.toHaveBeenCalled();
+    const metadata = (await getTask(flow!.id))!.metadata;
+    expect(metadata.flow_phase).toBe('plan');
+    expect(metadata.flow_brief).toMatchObject({ constraints: 'No new deps', access: 'Local repo', human_actions: 'No deploys' });
+  });
+});

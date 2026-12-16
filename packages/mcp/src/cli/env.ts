@@ -4,6 +4,18 @@ import { join } from 'node:path';
 import { createConfig, importLegacyScope } from '@yapa/core';
 
 const PLUGIN_OPTION_PREFIX = 'CLAUDE_PLUGIN_OPTION_';
+const RETIRED_STORAGE_ENV = [
+  'YAPA_STORAGE', 'YAPA_CHROMA_URL', 'YAPA_EMBEDDING_PROVIDER', 'YAPA_EMBEDDING_MODEL',
+  'YAPA_VOYAGE_API_KEY',
+] as const;
+
+/** A warning for storage/embedding options removed when the local store became the only path. */
+export function retiredStorageEnvWarning(env: Record<string, string | undefined>): string | undefined {
+  const found = RETIRED_STORAGE_ENV.filter(key => env[key] !== undefined && env[key] !== '');
+  if (!found.length) return undefined;
+  return `[yapa] ignoring removed storage/embedding environment options (${found.join(', ')}): `
+    + 'the embedded local store and in-process MiniLM are the only path; data in an old ChromaDB store is not read.\n';
+}
 
 /**
  * Hook commands run as plain subprocesses of Claude Code, so they don't see
@@ -85,6 +97,8 @@ export function adoptCliEnv(cwd?: string): void {
     const add = pluginSettingsEnv(process.env, settings);
     if (Object.keys(add).length) {
       Object.assign(process.env, add);
+      const warning = retiredStorageEnvWarning(process.env);
+      if (warning) process.stderr.write(warning);
       adoptLegacyScope();
       return; // the plugin is the install; do not mix in a legacy mcp entry
     }
@@ -135,5 +149,7 @@ export function adoptHostEnv(cwd?: string): void {
     claudeConfig = undefined; // other harness, or Claude Code not installed
   }
   Object.assign(process.env, resolveHostEnv(process.env, claudeConfig, cwd));
+  const warning = retiredStorageEnvWarning(process.env);
+  if (warning) process.stderr.write(warning);
   adoptLegacyScope();
 }

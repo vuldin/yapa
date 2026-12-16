@@ -1,13 +1,11 @@
 /**
- * Active-store holder plus free-function delegates. Core modules import from
- * here (not `../chroma.js`) so the backend is swappable: the ChromaDB HTTP
- * adapter by default, the embedded local store when `YAPA_STORAGE=local` or a
- * host calls `setStore()` (the DSH plugin does, from its resolved config).
+ * Active-store holder plus free-function delegates. The embedded local store
+ * is the only backend; hosts call `setStore()` to install one at startup, and
+ * tests can do the same with a temporary directory.
  *
  * @module @yapa/core/store
  */
 import { getConfig } from '../config.js';
-import { chromaStore } from './chroma-adapter.js';
 import { createLocalStore } from './local-adapter.js';
 import type {
   Collection,
@@ -18,7 +16,6 @@ import type {
 } from './types.js';
 
 export * from './types.js';
-export { chromaStore } from './chroma-adapter.js';
 export { createLocalStore } from './local-adapter.js';
 
 let active: VectorStore | undefined;
@@ -30,11 +27,7 @@ export function setStore(store: VectorStore): void {
 
 /** Active store: an installed one, else resolved from config (lazy). */
 export function getStore(): VectorStore {
-  if (!active) {
-    active = getConfig().STORAGE === 'local'
-      ? createLocalStore(getConfig().LOCAL_STORE_PATH)
-      : chromaStore;
-  }
+  if (!active) active = createLocalStore(getConfig().LOCAL_STORE_PATH);
   return active;
 }
 

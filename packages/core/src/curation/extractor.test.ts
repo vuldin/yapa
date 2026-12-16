@@ -73,6 +73,24 @@ describe('parseExtractorResponse', () => {
   });
 });
 
+describe('flow-aware extraction', () => {
+  it('parses flow_required on tasks and work and includes active flow context', async () => {
+    const parsed = parseExtractorTurn(JSON.stringify({
+      memories: [],
+      tasks: [{ title: 'Required task', requested: true, flow_required: true, tags: [] }],
+      work: [{ title: 'Required work', state: 'planned', certain: false, flow_required: true, tags: [] }],
+    }));
+    expect(parsed.tasks[0].flow_required).toBe(true);
+    expect(parsed.work[0].flow_required).toBe(true);
+    const prompt = buildExtractorUserPrompt({
+      collection: 'project-x', userText: 'do it', assistantText: 'done',
+      workContext: { flow: { id: 'p-1', title: 'Active flow', phase: 'plan', value: 'outcome', acceptance: 'done check' } },
+    });
+    expect(prompt).toContain('ACTIVE WORKSTREAM FLOW: p-1');
+    expect(prompt).toContain('Flow acceptance: done check');
+  });
+});
+
 describe('buildExtractorUserPrompt', () => {
   it('includes collection, user text, and assistant text', () => {
     const prompt = buildExtractorUserPrompt({
@@ -213,7 +231,10 @@ describe('extractTurn work items', () => {
       workContext: {
         goal: { objective: 'Ship the new feed', status: 'active' },
         todos: [{ content: 'Verify the route', status: 'completed' }],
-        tasks: [{ id: 'acme-7', title: 'Deploy the feed', status: 'in_progress', primary: true }],
+        tasks: [
+          { id: 'acme-7', title: 'Deploy the feed', status: 'in_progress', primary: true },
+          { id: 'acme-8', title: 'Ship the docs', status: 'complete', closed: true },
+        ],
         tools: [{ name: 'apply_patch', summary: 'Caddyfile', ok: true }, { name: 'bash', summary: 'verify.sh', ok: false }],
       },
     });
@@ -222,8 +243,23 @@ describe('extractTurn work items', () => {
     expect(prompt).toContain('- [completed] Verify the route');
     expect(prompt).toContain('PRIMARY SESSION TASK: acme-7');
     expect(prompt).toContain('- acme-7 [in_progress] (PRIMARY) Deploy the feed');
+    expect(prompt).toContain('SESSION TASKS (open and recently closed');
+    expect(prompt).toContain('- acme-8 [complete] (CLOSED) Ship the docs');
     expect(prompt).toContain('- apply_patch: Caddyfile [ok]');
     expect(prompt).toContain('- bash: verify.sh [failed]');
+  });
+
+  it('marks tasks created this turn in the prompt', () => {
+    const prompt = buildExtractorUserPrompt({
+      collection: 'project-acme',
+      userText: 'follow up later',
+      assistantText: 'Filed it.',
+      workContext: {
+        tasks: [{ id: 'acme-9', title: 'Follow up on the feed', status: 'pending', primary: true, createdThisTurn: true }],
+      },
+    });
+    expect(prompt).toContain('PRIMARY SESSION TASK: acme-9 [pending] (CREATED THIS TURN) Follow up on the feed');
+    expect(prompt).toContain('- acme-9 [pending] (PRIMARY) (CREATED THIS TURN) Follow up on the feed');
   });
 
   it('returns work items from the same single LLM call and clamps them', async () => {

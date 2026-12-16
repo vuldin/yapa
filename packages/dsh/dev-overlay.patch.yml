@@ -9,5 +9,3 @@
       # NOTE: a patch row REPLACES the profile row's whole config — restate it.
       config:
         username: !!js process.env.USER ?? 'user'
-        storage: local
-        # localStorePath: /custom/path  # default ~/.local/share/yapa/store

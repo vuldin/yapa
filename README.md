@@ -11,7 +11,7 @@ YAPA gives your AI agent memory and tasks that last across sessions. It remember
 YAPA has two frontends over the same core:
 
 - **Claude Code plugin** — the MCP server, the always-on hooks, the status line and skills in one install. The same server also runs under other MCP hosts (Cursor, OpenCode, `claude mcp add`).
-- **DeepSeek Harness (DSH) bundle** — a native cordis plugin: the tools with a `yapa_` prefix (including capture status, age expiry, summary-harvest review, findings sweep, janitor status and sync repush; all but bare leases/counters and the CLI-only hook/status-line commands), context injected at the turn seam, capture of every turn, automatic findings sweep and compaction, and task creation from captured follow-ups, plus the daily contradiction janitor (which the Claude Code plugin runs too). Its client half adds a **YAPA** section to the DSH Session panel with version/sync/remote/collection/capture health and the session's claimed and open tasks. No hooks and no MCP subprocess.
+- **DeepSeek Harness (DSH) bundle** — a native cordis plugin: the tools with a `yapa_` prefix (including capture status, age expiry, summary-harvest review, findings sweep, janitor status and sync repush; all but bare leases/counters and the CLI-only hook/status-line commands), context injected at the turn seam, capture of every turn, automatic findings sweep and compaction, and task creation from captured follow-ups, plus the daily contradiction janitor (which the Claude Code plugin runs too). Its client half adds a Configuration section directly on the YAPA Plugins page and a **YAPA** section to the DSH Session panel with version, sync (when configured), collection, and the session's claimed and open tasks. No hooks and no MCP subprocess.
 
 ## Install
 
@@ -22,26 +22,30 @@ claude plugin marketplace add vuldin/yapa
 claude plugin install yapa@yapa
 ```
 
-That's all: Claude Code installs the runtime dependencies, and the plugin brings the MCP server (with YAPA's standing rules as its instructions), the hooks, the status line and the `/yapa:standup`, `/yapa:work` and `/yapa:statusline` skills. Storage is the embedded local store, so no database server is needed. Options can be set at install with `--config key=value` (for example `--config remote_name=acme`), or later with `/plugin` → Configure options. See [Configuration](docs/configuration.md).
+That's all: Claude Code installs the runtime dependencies, and the plugin brings the MCP server (with YAPA's standing rules as its instructions), the hooks, the status line and the `/yapa:standup`, `/yapa:work`, `/yapa:ready-done` and `/yapa:statusline` skills. Storage is the embedded local store, so no database server is needed. Options can be set at install with `--config key=value` (for example `--config remote_name=acme`), or later with `/plugin` → Configure options. See [Configuration](docs/configuration.md).
 
 For a whole team, add the marketplace and enable the plugin in managed or repo settings (`extraKnownMarketplaces` and `enabledPlugins: {"yapa@yapa": true}`).
 
 ### DeepSeek Harness
 
-`@vuldin/yapa` is a DSH bundle. Install it and it inserts its own `yapa` row; the embedded store is the default, so there's nothing else to run:
+`@vuldin/yapa` is a DSH bundle. The usual install is from DSH's **Plugin Market** (`dshmarket`): open **Plugins → Plugin Market**, search for **YAPA** (`yapa#dsh`), and choose **Install**. On DSH Desktop, choose **dsh-market** under **Plugin market** on the Plugins page first (only one market can be enabled at a time); on other DSH installs, add `dshmarket` from **Plugins → Add plugin** if the Plugin Market tab is missing. The confirmation shows the release pinned by the [awesome-dsh-plugin](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin) catalog. The installed bundle inserts its own `yapa` row; the embedded store is the default, so there's nothing else to run.
+
+If the listing offers an older release than you need, or you prefer a terminal, install manually (the release tarball needs no build scripts):
 
 ```sh
-# once the package is published:
+# published package:
 dsh plugin add @vuldin/yapa
-# no build scripts (release tarball):
-dsh plugin add /path/to/vuldin-yapa-1.23.0-dsh.tgz
+
+# prebuilt release tarball (no build scripts):
+dsh plugin add https://github.com/vuldin/yapa/releases/download/v1.24.0/vuldin-yapa-1.24.0-dsh.tgz
+
 # from this checkout instead:
 npm install && npm run build:all && dsh plugin add link:/absolute/path/to/yapa/packages/dsh
 ```
 
-In the Desktop app, **Plugins → Add plugin** accepts the same local directory. Configure the `yapa` row through **Plugins → YAPA → Configuration** (ordinary changes restart the plugin), or with `YAPA_*` environment variables. Steps and settings: [packages/dsh/install.md](packages/dsh/install.md). How it plugs into DSH: [packages/dsh/architecture.md](packages/dsh/architecture.md). Feature parity and known DSH issues: [docs/dsh-parity.md](docs/dsh-parity.md).
+On DSH Desktop, use the app's **Plugins → Add plugin** for the same package, tarball URL or local directory; installing with `--profile web` from a terminal goes into the separate `web` profile, not Desktop's. Reinstalling or switching the source preserves the `yapa` row configuration and your memories/tasks. Configure the `yapa` row in the **Configuration** section directly on **Plugins → YAPA** (ordinary changes restart the plugin), or with `YAPA_*` environment variables. Steps and settings: [packages/dsh/install.md](packages/dsh/install.md). How it plugs into DSH: [packages/dsh/architecture.md](packages/dsh/architecture.md). Feature parity and known DSH issues: [docs/dsh-parity.md](docs/dsh-parity.md).
 
-On a clean profile, approve the embedder's build scripts first (`onnxruntime-node` and `protobufjs` in the profile's `pnpm-workspace.yaml` `allowBuilds`) or the pnpm install exits with `ERR_PNPM_IGNORED_BUILDS`; the exact snippet is in [install.md](packages/dsh/install.md#clean-profile-build-approval-required-for-pnpm).
+On a clean profile, an install from npm or source needs the embedder's build scripts approved (`onnxruntime-node` and `protobufjs`, in the install prompt or in the profile's `pnpm-workspace.yaml` `allowBuilds`) or pnpm exits with `ERR_PNPM_IGNORED_BUILDS`; the release tarball needs none. The exact snippet is in [install.md](packages/dsh/install.md#clean-profile-build-approval-required-for-pnpm).
 
 ### Other MCP hosts (`claude mcp add`, Cursor, OpenCode)
 
@@ -49,13 +53,12 @@ Run the prebuilt server from a clone:
 
 ```
 git clone https://github.com/vuldin/yapa && cd yapa/plugin && npm install --omit=dev
-claude mcp add -s user -t stdio -e YAPA_USERNAME=you -e YAPA_STORAGE=local yapa -- node "$PWD/dist/yapa-mcp.mjs"
+claude mcp add -s user -t stdio -e YAPA_USERNAME=you yapa -- node "$PWD/dist/yapa-mcp.mjs"
 node dist/yapa.mjs hooks install      # Claude Code only: the always-on hooks, in ~/.claude/settings.json
 ```
 
-- Set `YAPA_STORAGE=local` as shown: outside the plugin, the default storage is a ChromaDB server at `localhost:8000`.
 - The hooks read the same `-e` settings from the `yapa` entry in `~/.claude.json`, so they always agree with the server. YAPA's standing rules come with the server, as its MCP instructions, so every host that loads them gets them. `hooks install` replaces YAPA hooks from an older install instead of adding a second set, and `hooks uninstall` removes only YAPA's.
-- **Cursor and OpenCode:** register the same command, `node <clone>/plugin/dist/yapa-mcp.mjs`, as a local (stdio) MCP server in their config, with `YAPA_STORAGE=local` and `YAPA_USERNAME` in its environment. These hosts have no hooks, so the per-prompt recall, the capture after each turn and the session-start context don't run there. The agent works from the standing rules (the server's instructions, where the host loads them) and the tools. YAPA takes the session's folder from the server's working directory; if the host starts the server somewhere else, scope and new-shared-collection checks use that folder instead of your project.
+- **Cursor and OpenCode:** register the same command, `node <clone>/plugin/dist/yapa-mcp.mjs`, as a local (stdio) MCP server in their config, with `YAPA_USERNAME` in its environment. These hosts have no hooks, so the per-prompt recall, the capture after each turn and the session-start context don't run there. The agent works from the standing rules (the server's instructions, where the host loads them) and the tools. YAPA takes the session's folder from the server's working directory; if the host starts the server somewhere else, scope and new-shared-collection checks use that folder instead of your project.
 
 ## Getting started
 
@@ -105,15 +108,19 @@ Every hook fails open: on error the session continues without YAPA's context.
 
 ### Memory
 
-Each memory has a salience score that rises when it's used and decays with time, and it weights recall ranking. Your ordinary notes that nobody has recalled or changed for 180 days and that have faded to low salience are archived, never deleted, and can be restored. Pin a memory to keep it as it is. Long content is split into overlapping chunks that are searched on their own. A write that comes close to an existing memory returns it as a possible conflict, and the agent supersedes it (the old one is archived, recoverable) or keeps both. When a collection grows large, YAPA suggests compacting groups of similar memories into rolling summaries. Embeddings run in-process (MiniLM by default, no API key), or through an HTTP provider. Details: [Memory](docs/memory.md).
+Each memory has a salience score that rises when it's used and decays with time, and it weights recall ranking. Your ordinary notes that nobody has recalled or changed for 180 days and that have faded to low salience are archived, never deleted, and can be restored. Pin a memory to keep it as it is. Long content is split into overlapping chunks that are searched on their own. A write that comes close to an existing memory returns it as a possible conflict, and the agent supersedes it (the old one is archived, recoverable) or keeps both. When a collection grows large, YAPA suggests compacting groups of similar memories into rolling summaries. Embeddings run in-process with MiniLM (no API key). Details: [Memory](docs/memory.md).
 
 ### Tasks and what waits on people
 
-- **Claims:** setting a task to `in_progress` claims it; claiming a task also claims its direct dependents (`blocks`), so the chain downstream shows as this session's. In a shared collection the claim is a lease on the remote database's coordination tables, so a teammate's session is refused with who holds it and since when. In a local-only collection, or with sync off, this machine coordinates, so your own sessions don't collide. A claim lapses two hours after its session goes quiet.
-- **The ready queue:** `task_next` offers what to start next: tasks that are pending, unblocked and unclaimed, ranked by priority, due date and how much each unblocks. `/yapa:work` runs the loop: take the next task, do it, record what it produced, complete it, repeat.
+- **Claims:** setting a task to `in_progress` claims it; claiming a task also claims its direct blocking tasks (`depends_on`), so the chain it needs shows as this session's, but claiming a child never claims the umbrella that depends on it. In a shared collection the claim is a lease in the remote PostgreSQL database's coordination tables, so a teammate's session is refused with who holds it and since when. In a local-only collection, or with sync off, this machine coordinates, so your own sessions don't collide. A claim lapses two hours after its session goes quiet.
+- **Intake gate:** capture, supervisor work items, follow-ups and `task_create` start tasks in `proposed`; they stay out of the ready queue until accepted with `value`, `acceptance` and `size_hint`. `non_goals` is recommended. Refusing a proposal closes it as cancelled with a reason.
+- **Verification and definition of done:** finished work moves to `verifying`, which claims the task and counts as WIP. Record the acceptance check as `evidence`, then complete; the default warns when either is missing and `YAPA_TASK_VERIFICATION_STRICT=true` refuses. `reviewed_at`/`verified_commit` stay for backlog reconciliation.
+- **Experiments and spikes:** set `task_type: experiment` with a `hypothesis` and `discard_criteria`; completing requires an `outcome` (`adopt`/`reject`/`learned`). They count as WIP capacity but are excluded from throughput, lead/cycle time and rework, and are not release commitments.
+- **The ready queue:** `task_next` offers what to start next: accepted tasks that are pending, unblocked and unclaimed, ranked by priority, due date and how much each unblocks. Proposed and verifying tasks are not offered; `queue: "verification"` reads the separate verification queue of unclaimed verifying tasks. `/yapa:work` runs the loop: take the next task, do it, record what it produced, complete it, repeat.
 - **No silent duplicates:** creating a task returns an existing open task when its normalized title matches or the wording is near-identical; pass `allow_duplicate` for genuinely separate work. Closing (cancelled/duplicate/superseded) keeps history instead of deleting.
+- **Request flows:** in DSH the system classifies each direct prompt as answer/change/workstream before the model step. A change is one durable task; a workstream is a program parent with required documentation, tests and verification children, kept in a `clarify` phase until a structured brief (outcome, acceptance, scope, constraints, access, human-only actions) is complete. Choosing or working a parent claims it (the normal claim cascades to direct children) and arms a goal pointing at the parent; tasks discovered during the work can attach as required children, reopening completed final passes. DSH gates plan-phase mutations, goal completion and turn ending on flow obligations. See [Workstream flows](docs/tasks.md#workstream-flows).
 - **Closing work records it:** `task_complete` takes `learned` (typed memories linked to the task) and `follow_ups` (new tasks). A choice only a person can make is recorded with `decision_needed`, and the task waits on it. Work that ends without being done is closed in place with `task_close` — cancelled, duplicate (linked to the task that stays) or superseded — so it stays in history instead of being deleted.
-- **The DSH session supervises its own tasks:** it matches the prompt to an existing open task or adopts/creates the session task, claims it when work starts, turns the turn's work items into claimed/closed/open tasks (completed work becomes ledger history, doubtful work stays open, unknown ownership is left alone), and releases unfinished claims at session end. See [Automatic task supervision](docs/tasks.md#automatic-task-supervision-dsh).
+- **The DSH session supervises its own tasks:** it matches the prompt to an existing open task or adopts/creates the session task, claims it when work starts, adopts/claims an active flow parent instead of creating a duplicate session umbrella, turns the turn's work items into proposed intake tasks or closed ledger entries (completed work becomes ledger history, doubtful work stays open, unknown ownership is left alone), and releases unfinished claims at session end. See [Automatic task supervision](docs/tasks.md#automatic-task-supervision-dsh).
 - **Task-backlog reconciliation:** `task_next` offers a bounded `cleanup:reconcile` batch for open tasks not reviewed recently; the `yapa-reconcile` skill verifies them against the actual code, tests and git history, closes only with evidence, and marks each reviewed. DSH ensures a weekly unattended audit schedule per project workspace. See [Task-backlog reconciliation](docs/tasks.md#task-backlog-reconciliation).
 - **`waiting`** lists everything waiting on a person, and session start shows what waits on you.
 - **Recurring tasks** (daily, weekly, monthly, quarterly, yearly, or every N of those) come back in their calendar slot when completed, start from the series' notes, and stay out of task lists until a few days before they are due.
@@ -166,7 +173,6 @@ The settings most people touch:
 
 | Plugin option (env var) | Default | Meaning |
 |---|---|---|
-| `storage` (`YAPA_STORAGE`) | `local` in the plugins; `chroma` for a server registered by hand | The embedded store, or `chroma` for a ChromaDB server |
 | `sync_enabled`, `sync_database_url` | off | Team sync with a shared PostgreSQL database (see [Sync](#sync)) |
 | `remote_name` | empty | Your remote's name on the status line |
 | `response_capture` | on | Capture and record after each turn |
@@ -183,19 +189,22 @@ Folder rules aren't options: they're in the scope file above. Everything else, i
 ## Documentation
 
 - [Collections and folder rules](docs/collections.md): folder rules, private collections, the recall fence, merging and redirects
-- [Memory](docs/memory.md): salience, chunking, contradictions, journals, compaction, embedding providers
+- [Memory](docs/memory.md): salience, chunking, contradictions, journals, compaction, embeddings
 - [Tasks, claims, and what waits on people](docs/tasks.md): claims, the ready queue, recurring tasks, local coordination, typed memories
 - [Sync](docs/sync.md): connecting, the status line, how a cycle works, deletes and purges, a direct database, testing
 - [Connecting to a remote database](docs/connecting-to-a-remote.md)
 - [Tools and hooks](docs/tools.md): every tool and hook
 - [Configuration](docs/configuration.md): every option and variable
 - [Token cost](docs/cost.md): what YAPA adds to a session's tokens, and what it can save
-- [Training pipeline](docs/training-pipeline.md): the optional ML-ops tools
+- [Impact measurement](docs/impact.md): the local ledger and `yapa impact` report of tokens, memories and tasks over time
+- [Flow measurement](docs/flow.md): `yapa flow`, WIP, aging, throughput, lead/cycle time and rework from task events
+- [Lean flow](docs/lean-flow.md): pull, intake, WIP limits, verification and flow metrics (design note)
+- [Weekly flow-review checklist](docs/flow-review-checklist.md): the five metrics, the weekly review and one countermeasure
 - DSH: [install](packages/dsh/install.md), [architecture](packages/dsh/architecture.md), [session flow](docs/dsh-session-flow.md), [future work](docs/future-work.md)
 
 ## Repository layout
 
-- `packages/core` (`@yapa/core`): all the logic (memory, tasks, collections, folder rules, capture, sync, curation), behind a storage port with a ChromaDB adapter and the embedded local store.
+- `packages/core` (`@yapa/core`): all the logic (memory, tasks, collections, folder rules, capture, sync, curation), backed by the embedded local store and in-process MiniLM embeddings.
 - `packages/mcp` (`yapa-mcp`): the MCP server and the `yapa` CLI, which also runs the Claude Code hooks.
 - `packages/dsh` (`@vuldin/yapa`): the DeepSeek Harness bundle.
 - `plugin/`: the Claude Code plugin, a prebuilt bundle of `packages/mcp` (`plugin/dist`), its manifest, hooks and skills, built by `npm run build:all`.

@@ -95,8 +95,7 @@ describe('syncTargetKey', () => {
     const base = syncTargetKey(createConfig(env()));
     expect(syncTargetKey(createConfig(env({ YAPA_USERNAME: 'bob' })))).not.toBe(base);
     expect(syncTargetKey(createConfig(env({ YAPA_SYNC_DATABASE_URL: 'postgres://other@db:5432/other' })))).not.toBe(base);
-    expect(syncTargetKey(createConfig(env({ YAPA_CHROMA_URL: 'http://localhost:9000' })))).not.toBe(base);
-    expect(syncTargetKey(createConfig(env({ YAPA_STORAGE: 'local', YAPA_LOCAL_STORE_PATH: '/other/store' })))).not.toBe(base);
+    expect(syncTargetKey(createConfig(env({ YAPA_LOCAL_STORE_PATH: '/other/store' })))).not.toBe(base);
     const pg = (pw: string) => syncTargetKey(createConfig(env({ YAPA_SYNC_DATABASE_URL: `postgres://u:${pw}@db:5432/yapa` })));
     expect(pg('one')).toBe(pg('two'));
     expect(pg('one')).toMatch(/^[0-9a-f]{12}$/);

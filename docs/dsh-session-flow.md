@@ -1,6 +1,6 @@
 # YAPA × DSH — Session Flow
 
-How every default-visible `yapa_*` tool (36) and every automatic plugin hook
+How every default-visible `yapa_*` tool (35) and every automatic plugin hook
 fits into a normal agent–human session inside the DeepSeek Harness. Source of
 truth: `packages/dsh/src/{index,tools,tools-advanced,injector,lifecycle,
 response-capture,compaction-capture,schedule-bridge,approval-gate}.ts`.
@@ -77,7 +77,6 @@ flowchart LR
     subgraph MAINT["⑧ Occasional maintenance"]
         direction TB
         H1["Candidate flagged in ① (manual fallback)"] --> H2["yapa_compaction_suggest"] --> H3["yapa_compaction_apply<br/><i>summary + members archived</i>"]
-        H4["yapa_storage_import ⛨<br/><i>ChromaDB → local store</i>"]
     end
 
     START ==> TURN
@@ -90,12 +89,11 @@ flowchart LR
     END ~~~ BG
 
     classDef gated fill:#fee,stroke:#c00
-    class C7,C11,C14,H4 gated
+    class C7,C11,C14 gated
 ```
 
 ⛨ = approval-gated (`tools/pre-execute` → `ask`) when the session policy is
-`ask`; headless without an answerer fails closed. `yapa_storage_import` also
-requires `confirm: true`.
+`ask`; headless without an answerer fails closed.
 
 ## Tool-by-tool placement
 
@@ -111,7 +109,7 @@ requires `confirm: true`.
 | 8 | `yapa_journal_append` | ③ | agent | A meaningful step completes (decision, finding, task closed) |
 | 9 | `yapa_journal_consolidate` | ⑥ | agent (optional) | Natural close before session end; otherwise runs automatically on `session/disposed` |
 | 10 | `yapa_task_create` | ③ | agent | Before starting multi-step/long-lived work; follow-up identified; can't finish this turn |
-| 11 | `yapa_task_list` | ③ | agent | Suspected drift; `id` param fetches full detail (notes, dependencies) |
+| 11 | `yapa_task_list` | ③ | agent | Suspected drift; `id` param fetches full detail (notes, dependencies, definition-of-ready fields) |
 | 12 | `yapa_task_update` | ③ | agent | Status change, `blocked` + reason, scope amendment, due-date change |
 | 13 | `yapa_task_complete` | ③ | agent | Work done; recurring tasks regenerate automatically |
 | 14 | `yapa_task_close` | ③ | agent | Redundant or abandoned work: `cancelled` (reason), `duplicate` (`duplicate_of`) or `superseded` (`superseded_by`); keeps history and releases the claim |
@@ -126,18 +124,22 @@ requires `confirm: true`.
 | 23 | `yapa_decay_sweep` | ⑦ | agent (rare) | Manual salience decay; normally the hourly timer handles it |
 | 24 | `yapa_janitor_now` | ⑦ | agent/user | Manual contradiction sweep; daily timer runs it otherwise |
 | 25 | `yapa_sync` | ⑦ | agent/user | `status` / `now` / `collections` / `subscribe` / `unsubscribe` against the remote pgvector DB |
-| 26 | `yapa_storage_import` ⛨ | ⑧ | user-driven | One-off ChromaDB → embedded-local migration (`confirm: true` required) |
-| 27 | `yapa_capture_status` | ⑦ | agent/user | Capture looks wrong, or the injected context warns it is failing; also lists summaries not harvested yet (Claude Code: `yapa capture status`) |
-| 28 | `yapa_memory_expire` | ⑦ | agent/user | Preview or apply age-based archiving of old, low-salience notes (Claude Code: `yapa memory expire`) |
-| 29 | `yapa_memory_harvest_summaries` | ⑧ | agent/user | Review/apply the session-summary harvest; `save` → review → `from` maps the CLI's `--save`/`--apply --from` flow (Claude Code: `yapa memory harvest-summaries`) |
-| 30 | `yapa_janitor_status` | ⑦ | agent/user | Last janitor run, next due, and the enabled/interval/max-pairs settings (Claude Code: `yapa janitor status`) |
-| 31 | `yapa_memory_sweep_findings` | ⑦ | agent/user | The `cleanup:findings` step: judge open findings for progress-note/superseded verdicts; `save` → review → `from` (Claude Code: `yapa memory sweep-findings`) |
+| 26 | `yapa_capture_status` | ⑦ | agent/user | Capture looks wrong, or the injected context warns it is failing; also lists summaries not harvested yet (Claude Code: `yapa capture status`) |
+| 27 | `yapa_memory_expire` | ⑦ | agent/user | Preview or apply age-based archiving of old, low-salience notes (Claude Code: `yapa memory expire`) |
+| 28 | `yapa_memory_harvest_summaries` | ⑧ | agent/user | Review/apply the session-summary harvest; `save` → review → `from` maps the CLI's `--save`/`--apply --from` flow (Claude Code: `yapa memory harvest-summaries`) |
+| 29 | `yapa_janitor_status` | ⑦ | agent/user | Last janitor run, next due, and the enabled/interval/max-pairs settings (Claude Code: `yapa janitor status`) |
+| 30 | `yapa_memory_sweep_findings` | ⑦ | agent/user | The `cleanup:findings` step: judge open findings for progress-note/superseded verdicts; `save` → review → `from` (Claude Code: `yapa memory sweep-findings`) |
 
 ## Automatic hooks that never appear as tool calls
 
 | Hook (DSH event) | What it does | Surfacing |
 |---|---|---|
+| `agent/pre-step` (flow-router) | Runs before the injector/model step: clears a completed active flow, classifies the direct human prompt as answer/change/workstream, creates or reuses the durable task/flow (`change` one task, `workstream` parent + required children), restores the session's active flow, claims the flow parent, arms/keeps the pointer goal; while a workstream is in `clarify` it extracts brief answers from the user's message, consumes timed-mode `user-question-reply` answers, and once per clarify flow recovers an already-given question-card answer from session history (ignoring cards that predate the flow). Classification failure fails open. | `## Active flow` in the `# YAPA Context` injection; tasks appear in the task tools/panel |
+| `tools/result` (flow-router) | On a successful `ask_user_question` result for the active session, maps selected labels and custom text to the missing brief fields of the active `clarify` workstream (immediate, without a second direct message) and activates the flow once the brief is complete. Only questions matching a missing brief field (field-name id or canonical question text) are applied; malformed/failed/unrelated results and results without a matching active clarify flow are ignored. | `## Active flow` advances/arms its goal; no extra flow is created |
 | `agent/pre-step` (injector) | Scope detection, auto-recall per human prompt (a hit already shown in the session is named with a short preview instead of repeated), open tasks once per scope per session, capture notices, compaction candidates | `# YAPA Context` plugin message spliced after the prompt |
+| `tools/pre-execute` (flow-enforcement) | While a workstream flow is in `plan`, denies file-mutating tools and shell/command tools; read-only and YAPA task tools stay available | Tool call refused with the plan/attach next action |
+| `tools/pre-execute` (flow-goal-gate) | Denies `update_goal` action `complete` while the goal objective names a flow parent/child that is still open | Tool call refused; goal stays active |
+| `agent/turn-stopping` (flow-enforcement) | Steers an otherwise finished turn back to a ready or still-open workstream flow obligation; a closed parent stops steering; bounded to two steers per session turn | Model-facing YAPA flow steering message |
 | `session/event` → `user/message` + `assistant/message` + `turn/end` (response-capture) | Buffers the turn, aux-LLM extractor, resolver decides skip/add/supersede | Auto-stored memories; one-line notice on the next injection |
 | `session/event` → `compaction/summary` (compaction-capture) | Stores the harness's context-compaction summary as an episodic memory (local only) and harvests its durable facts into memories that sync | Recalled by future sessions |
 | `session/event` → `compaction/summary` or `compaction/prune` (injector) | Forgets which recall hits this session was shown, so they appear in full again | Next injection |
@@ -148,15 +150,7 @@ requires `confirm: true`.
 | `ctx.interval` daily (lifecycle) | Contradiction janitor (bounded, conservative); `yapa_janitor_status` reports it | — |
 | `ctx.interval` daily (lifecycle) | Findings sweep (progress notes/superseded only) and automatic compaction; `yapa_capture_status` reports both | — |
 | core `startSync` interval (lifecycle) | Push/pull against remote PostgreSQL+pgvector when enabled | — |
-| `systemPrompt.section` order 50 (promoted-section) | Promoted memories pinned in the system prompt (cache refreshed on activate / 5 min / after bucket calls) | Always in system prompt |
 | `systemPrompt.section` order 190 (rules) | Standing behavioral rules (replaces the CLAUDE.md install block) | Always in system prompt |
-
-## Not shown (gated off by default)
-
-The 18 ML-ops tools (`yapa_curation_*`, `yapa_bucket_*`,
-`yapa_system_prompt_*`, `yapa_training_*`, `yapa_eval_*`, `yapa_adapter_*`)
-register only when `trainingPipeline: true` (flipping the row's config restarts
-the plugin, which re-registers the group).
 
 ## DSH ↔ Claude Code parity
 

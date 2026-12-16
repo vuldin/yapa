@@ -1,9 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { registerApprovalGate } from './approval-gate.js';
-import type { ResolvedConfig } from './config.js';
-import { PLUGIN_DEFAULTS } from './config.js';
 
-function setup(policy: 'ask' | 'never', gate = true) {
+function setup(policy: 'ask' | 'never') {
   let listener: any;
   const ctx = {
     on: (name: string, fn: any) => { if (name === 'tools/pre-execute') listener = fn; },
@@ -15,8 +13,7 @@ function setup(policy: 'ask' | 'never', gate = true) {
       },
     },
   };
-  const resolved = { ...PLUGIN_DEFAULTS, approvalGate: gate } as unknown as ResolvedConfig;
-  registerApprovalGate(ctx as any, () => resolved);
+  registerApprovalGate(ctx as any);
 
   const next = async () => ({ kind: 'allow' as const });
   const execFor = (toolName: string) => ({
@@ -54,12 +51,7 @@ describe('approval gate', () => {
 
   it('never prompts under never policy (user opted out)', async () => {
     const { listener, next, execFor } = setup('never');
-    expect((await listener(execFor('yapa_training_trigger'), next)).kind).toBe('allow');
-  });
-
-  it('is disabled by approvalGate: false', async () => {
-    const { listener, next, execFor } = setup('ask', false);
-    expect((await listener(execFor('yapa_collection_delete'), next)).kind).toBe('allow');
+    expect((await listener(execFor('yapa_task_delete'), next)).kind).toBe('allow');
   });
 
   it('agent-less executions follow the deployment default (ask unless danger-full-access)', async () => {

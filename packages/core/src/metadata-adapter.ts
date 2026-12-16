@@ -1,13 +1,13 @@
 /**
- * ChromaDB v2 only accepts primitive types (string, number, boolean).
- * Arrays and objects must be converted to strings.
+ * Stored metadata only accepts primitive types (string, number, boolean).
+ * Arrays and objects are converted to strings.
  */
 export interface RawMetadata {
   [key: string]: string | number | boolean;
 }
 
 /**
- * Convert JavaScript objects to ChromaDB-compatible format.
+ * Convert JavaScript objects to the stored metadata format.
  * Arrays -> comma-separated strings, Objects -> JSON strings.
  */
 export function toChroma(metadata: Record<string, any>): RawMetadata {
@@ -46,7 +46,7 @@ export const metadataList = (v: unknown): string[] =>
   (Array.isArray(v) ? v : typeof v === 'string' && v ? v.split(',') : []).map(String).map(s => s.trim()).filter(Boolean);
 
 /**
- * Convert ChromaDB format back to JavaScript objects: JSON-looking strings
+ * Convert stored metadata back to JavaScript objects: JSON-looking strings
  * are decoded (objects, lists with commas in their items), except free-text
  * fields; known list fields that aren't JSON are comma-separated.
  */

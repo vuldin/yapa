@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setConfig, resetConfig, createConfig } from '../config.js';
-import { setStore, resetStore, createLocalStore, getDocumentsByIds } from '../store/index.js';
+import { setStore, resetStore, createLocalStore, getDocumentsByIds, getStore } from '../store/index.js';
 import { createTask } from './create.js';
 import { completeTask, getTask, updateTask } from './update.js';
 import { requestDecision, openWaits } from './close.js';
@@ -46,6 +46,7 @@ describe('completeTask with what was learned', () => {
     const [m] = await getDocumentsByIds(C, [r.recorded!.memories[0]]);
     expect(m.metadata).toMatchObject({ kind: 'finding', status: 'open', task_ids: [id] });
     const follow = await getTask(r.recorded!.follow_ups[0]);
+    expect(follow?.metadata.status).toBe('proposed');
     expect(follow?.metadata.notes).toBe(`From ${id}.`);
     expect(follow?.metadata.priority).toBe('high');
   });
@@ -155,5 +156,28 @@ describe('triage and cleanup in the ready queue', () => {
     const done = await createTask('just reviewed', { reviewed_at: now }, reviewed);
     expect(await nextTasks({ collection: reviewed, cleanupKey: 'cleanup:reconcile' })).toMatchObject({ cleanup: [] });
     expect((await nextTasks({ collection: reviewed })).ready.map(t => t.id)).toEqual([done]);
+  });
+
+  it('offers lapsed in-progress tasks for reconciliation and skips live-claimed ones', async () => {
+    const R = 'private-reconcile-lapsed';
+    const lapsed = await createTask('lapsed in progress', {}, R);
+    const doc = (await getTask(lapsed))!;
+    const now = Math.floor(Date.now() / 1000);
+    await getStore().updateDocument(R, lapsed, { ...doc.metadata, status: 'in_progress', updated_at: now - 3 * 3600 });
+    const live = await createTask('live in progress', {}, R);
+    await updateTask(live, { status: 'in_progress' }, { session: 'sess-live' });
+
+    const next = await nextTasks({ collection: R, cleanupKey: 'cleanup:reconcile' });
+    expect(next.cleanup.map(c => c.key)).toEqual(['cleanup:reconcile']);
+    expect(next.cleanup[0].task_ids).toContain(lapsed);
+    expect(next.cleanup[0].task_ids).not.toContain(live);
+  });
+
+  it('renews the same session cleanup:reconcile lease so a run can drain batches', async () => {
+    const R = 'private-reconcile-drain';
+    await createTask('stale task for draining', {}, R);
+    const opts = { collection: R, cleanupKey: 'cleanup:reconcile', claim: true, session: 'sess-drain' } as const;
+    expect((await nextTasks(opts)).claimed).toMatchObject({ kind: 'granted', id: 'cleanup:reconcile' });
+    expect((await nextTasks(opts)).claimed).toMatchObject({ kind: 'granted', id: 'cleanup:reconcile' });
   });
 });

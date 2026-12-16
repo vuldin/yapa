@@ -1,10 +1,9 @@
 /**
- * Storage backend port for yapa: the operations every store must provide.
- * Two implementations exist — the ChromaDB HTTP server (`chroma-adapter`)
- * and the embedded, serverless store (`local-adapter`).
+ * Storage backend port for yapa: the operations the embedded local store
+ * (`local-adapter`) provides.
  *
  * Embedding is the store's job: document/query text goes in, the store embeds
- * internally via the configured embedder (see embeddings.ts). Local stores
+ * internally with the in-process MiniLM embedder (see embeddings.ts). Stores
  * record `embedding_model` per document and refuse mixed-model scans.
  *
  * @module @yapa/core/store/types
@@ -32,7 +31,7 @@ export interface CrossCollectionResult extends QueryResult {
 }
 
 export interface VectorStore {
-  /** Human-readable backend name ('chroma' | 'local'). */
+  /** Human-readable backend name ('local'). */
   readonly kind: string;
 
   listCollections(): Promise<Collection[]>;
@@ -67,9 +66,9 @@ export interface VectorStore {
   /** Replace a document's metadata wholesale (callers merge first). */
   updateDocument(collection: string, id: string, metadata: Record<string, any>): Promise<void>;
   /**
-   * Batch metadata replacement. Chroma sends one request; the local store
-   * flushes once per collection. Sweep-style maintenance (decay) must use
-   * this instead of per-document `updateDocument` loops.
+   * Batch metadata replacement. The local store flushes once per collection;
+   * sweep-style maintenance (decay) must use this instead of per-document
+   * `updateDocument` loops.
    */
   updateDocumentsBatch(
     collection: string,
@@ -81,7 +80,7 @@ export interface VectorStore {
    * that don't exist are skipped. For writers that change a few fields
    * (salience boosts, archiving, tags): unlike `updateDocument` with a copy
    * read earlier, it can't revert another session's change to other fields.
-   * One request (Chroma) or one flush (local store).
+   * One flush for the local store.
    */
   patchDocuments(collection: string, entries: Array<{ id: string; patch: Record<string, any> }>): Promise<void>;
   deleteDocument(collection: string, id: string): Promise<void>;

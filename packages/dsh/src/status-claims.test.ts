@@ -176,6 +176,9 @@ describe('local-first claim display', () => {
     expect(snapshot.claimed.tasks).toHaveLength(14);
     expect(snapshot.open.total).toBe(15);
     expect(snapshot.open.tasks).toHaveLength(OPEN_TASK_LIMIT);
+    expect(snapshot.open.openedBySession).toEqual({ total: 0, tasks: [] });
+    expect(snapshot.open.other.total).toBe(15);
+    expect(snapshot.open.other.tasks).toHaveLength(OPEN_TASK_LIMIT);
     expect(mocks.claimsFor).not.toHaveBeenCalled();
   });
 });

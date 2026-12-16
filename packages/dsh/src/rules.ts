@@ -19,8 +19,8 @@ export const RULES_TEXT = `## YAPA — Memory & Task Assistant
 
 You have access to YAPA persistent memory and durable task tools (the \`yapa_*\` tools). YAPA context (recalled memories, open tasks) is injected automatically at prompt assembly — you do not need to re-run recall for the current prompt unless you need a more specific query.
 
-### Storage prerequisite
-YAPA stores data either in an embedded local store (no server, the default) or in ChromaDB, depending on the plugin's \`storage\` setting. If a \`yapa_*\` tool errors with a storage failure, do NOT silently swallow it — call \`yapa_status\` to check health and report what it says. Only ChromaDB mode can go down independently; local-store errors usually mean a disk/permissions problem.
+### Storage
+YAPA stores data in the embedded local store (no server or external database). If a \`yapa_*\` tool errors with a storage failure, do NOT silently swallow it — call \`yapa_status\` to check health and report what it says; local-store errors usually mean a disk/permissions problem.
 
 ### Choosing the right tracking tool
 - \`todo_write\` — this session's working checklist (ephemeral, gone at session end)
@@ -34,7 +34,7 @@ When in doubt: if the work outlives this conversation, it is a yapa task (possib
 1. **Scope** — the injected context names the active collection (e.g. \`customer-{name}\`, \`project-{name}\`, \`global\`). If the injected scope is flagged AMBIGUOUS (both a \`customer-\` and a \`project-\` collection exist for the folder), ask the user which one to use BEFORE storing anything, then pass that collection explicitly for the rest of the session. If scope is otherwise genuinely ambiguous, ask the user once and remember the answer for the session.
 2. **Recall** — already injected for each new human prompt. Call \`yapa_memory_recall\` yourself only for a different/more specific query.
 3. **Task check** — open tasks for the active scope are injected at first use per session. Call \`yapa_task_list\` again only if you suspect drift.
-4. **Ensure a task exists** — call \`yapa_task_create\` in the detected collection BEFORE starting multi-step or long-lived work. Skip for one-shot questions.
+4. **Ensure a task exists** — call \`yapa_task_create\` in the detected collection BEFORE starting multi-step or long-lived work. New tasks start \`proposed\`; when the user explicitly asked for this work and you can state \`value\`, \`acceptance\` and \`size_hint\`, pass \`status: pending\` (with those fields) so it is ready to claim; otherwise leave it proposed for acceptance. Skip for one-shot questions.
 
 ### Auto-capture during work
 Capture as soon as the trigger fires — do NOT batch to the end of the session.
@@ -43,7 +43,9 @@ Capture as soon as the trigger fires — do NOT batch to the end of the session.
 
 **Store a memory (\`yapa_memory_store\`, salience >= 2.0) when:** a bug's root cause is identified; a config value, env var, endpoint, or credential location is learned; the user states a preference, decision, or correction; a non-obvious technical fact about the codebase/customer/cluster is discovered; a solution took non-trivial effort to find; a decision or commitment surfaces.
 
-**Create a task (\`yapa_task_create\`) when:** a follow-up action is identified; the user asks for something that can't finish this turn; a blocker is discovered (also \`yapa_task_update\` the parent to \`blocked\`).
+**Create a task (\`yapa_task_create\`) when:** a follow-up action is identified; the user asks for something that can't finish this turn; a blocker is discovered (also \`yapa_task_update\` the parent to \`blocked\`). Follow-ups start proposed; pass \`status: pending\` only with \`value\`, \`acceptance\` and \`size_hint\` for explicit work you are ready to do.
+
+**Write task notes for whoever picks it up later:** state why the task is needed, the context or source that prompted it, and what done looks like. Do not merely restate the title; a title alone does not tell a future reader why the work exists.
 
 **Contradiction check:** \`yapa_memory_store\` returns \`potential_conflicts\` — near-duplicate memories in the same collection. If a conflict exists, decide supersede (re-store with \`supersedes: "<old ID>"\` — archives the old memory, recoverable) or coexist BEFORE moving on. Reserve \`yapa_memory_forget\` for memories that should never have existed. A daily background janitor also resolves duplicate/contradictory pairs on its own (conservative: when unsure it keeps both), so do not bulk-store restatements "just in case".
 
@@ -61,7 +63,9 @@ Give a memory a \`kind\` when it is one of these, so it can be listed and waited
 - On completion: \`yapa_task_complete\`, with \`learned\` (typed memories linked to the task) and \`follow_ups\` (new tasks) in the same call. On blocker: \`yapa_task_update\` with status \`blocked\` and a reason, or \`decision_needed\` when the blocker is a person's choice. On scope change: amend the task rather than duplicating it.
 - To set aside or replace work: \`yapa_task_close\` with resolution \`cancelled\`, \`duplicate\` or \`superseded\`; cancelling needs a \`reason\`, duplicate and superseded need \`duplicate_of\` or \`superseded_by\` naming the task that stays. Closing keeps the task in history and releases its claim. Never use \`yapa_task_delete\` to resolve a duplicate: deletion is confirmation-gated and erases history.
 - Triage tags: \`auto\` (an unattended session may do all of it), \`needs-human\` (a step only a person takes), \`needs:<user>\`. \`yapa_task_next\` never offers \`needs-human\` tasks.
-- Claims: setting a task to \`in_progress\` claims it (a lease on its id: on the remote database in a shared collection, on this machine in a local-only one) and leaving \`in_progress\` releases it. If the update is refused, nothing changed: tell the user who holds the task and offer other work. If the claim is NOT shared (offline), tell the user others may start it too. Pass on any "**YAPA claim:**" line in the context.
+- Claims: setting a task to \`in_progress\` or \`verifying\` claims it (a lease on its id: on the remote database in a shared collection, on this machine in a local-only one) and leaving either releases it. If the update is refused, nothing changed: tell the user who holds the task and offer other work. If the claim is NOT shared (offline), tell the user others may start it too. Pass on any "**YAPA claim:**" line in the context.
+- Verification: when implementation is done, move the task to \`verifying\` (it claims the task and counts as WIP), record the acceptance check as \`evidence\`, then complete. Default mode warns when either is missing; \`YAPA_TASK_VERIFICATION_STRICT=true\` refuses completion unless the task came through \`verifying\` with evidence. The ready queue never offers \`verifying\` tasks; \`yapa_task_next\` with \`queue: "verification"\` pulls an unclaimed verifying task and claims it without leaving \`verifying\`. Keep \`reviewed_at\`/\`verified_commit\` for backlog reconciliation, not this gate.
+- Experiments: a timeboxed spike uses \`task_type: "experiment"\` with \`hypothesis\` and \`discard_criteria\`; completing it requires \`outcome\` (\`adopt\`, \`reject\` or \`learned\`). Record the outcome as a decision/finding. Experiments count as WIP capacity but not throughput, lead/cycle time or rework.
 
 ### Memory compaction (not context compaction)
 When injected context flags a "compaction candidate" collection, call \`yapa_compaction_suggest\`, write a rolling summary per group, and submit via \`yapa_compaction_apply\`. This consolidates LONG-TERM memories — unrelated to harness context-window compaction.
@@ -77,3 +81,37 @@ When injected context flags a "compaction candidate" collection, call \`yapa_com
 ### Removal
 To remove YAPA from this harness, the user removes the \`@vuldin/yapa\` bundle (\`dsh plugin remove @vuldin/yapa\`, or Plugins → YAPA → Remove) and restarts. The bundle owns its \`yapa\` row, so there is no row to delete by hand. Collections (memories/tasks) are preserved unless the user explicitly deletes them.
 `;
+
+/** The standing rules for this activation; task sections are omitted when tasks are disabled. */
+export function rulesText(tasksEnabled: boolean): string {
+  if (tasksEnabled) return RULES_TEXT;
+  const taskOnlySections = new Set([
+    '### Choosing the right tracking tool',
+    '### Task lifecycle',
+  ]);
+  const out: string[] = [];
+  let skipping = false;
+  for (const line of RULES_TEXT.split('\n')) {
+    if (line.startsWith('### ')) {
+      skipping = taskOnlySections.has(line);
+      if (skipping) continue;
+    } else if (skipping) {
+      continue;
+    }
+    if (line.startsWith('3. **Task check**') || line.startsWith('4. **Ensure a task exists**')) continue;
+    if (line.startsWith('**Create a task') || line.startsWith('**Write task notes')) continue;
+    out.push(line);
+  }
+  return out.join('\n')
+    .replace('## YAPA — Memory & Task Assistant', '## YAPA — Memory Assistant')
+    .replace(
+      'You have access to YAPA persistent memory and durable task tools (the `yapa_*` tools). YAPA context (recalled memories, open tasks) is injected automatically at prompt assembly — you do not need to re-run recall for the current prompt unless you need a more specific query.',
+      'You have access to YAPA persistent memory tools (the `yapa_*` tools). YAPA context (recalled memories) is injected automatically at prompt assembly — you do not need to re-run recall for the current prompt unless you need a more specific query.',
+    )
+    .replace(
+      ' (never leave it only in chat; for the task you are on, use `yapa_task_update` with `decision_needed` and take other work)',
+      ' (never leave it only in chat)',
+    )
+    .replace('; follow-up work is a task.', '.')
+    .replace(/\n{3,}/g, '\n\n');
+}

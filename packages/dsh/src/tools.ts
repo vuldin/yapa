@@ -14,14 +14,15 @@ import { defineTool } from '@deepseek-ai/dsh-tools';
 import { detectCollection, ensureSessionScope } from './scope.js';
 import {
   addDependency,
+  attachImplementationChild,
   applyCompaction,
   collectionSize,
   completeTask,
   createNewCollection,
   createTaskWithMetadata,
   deleteTask,
-  detectChromaVersion,
   forgetMemory,
+  getStore,
   formatTaskDate,
   type RecurrencePattern,
   isRecurring,
@@ -107,6 +108,15 @@ const TYPED_KEYS = Object.keys(typedParams);
 
 /** Capture-at-close parameters (core tasks/close.ts). */
 const closeParams = {
+  evidence: {
+    type: 'string',
+    description: 'Definition of done: the acceptance evidence (commit/PR, test output, review note). Required for strict completion; in warn mode missing it warns.',
+  },
+  outcome: {
+    type: 'string',
+    enum: ['adopt', 'reject', 'learned'],
+    description: 'Experiment/spike outcome; required when completing an experiment task.',
+  },
   learned: {
     type: 'array',
     description:
@@ -171,6 +181,20 @@ const taskItem = {
     due_date: { type: 'number' },
     collection: { type: 'string', required: true },
     notes: { type: 'string' },
+    value: { type: 'string' },
+    acceptance: { type: 'string' },
+    non_goals: { type: 'string' },
+    size_hint: { type: 'string' },
+    task_type: { type: 'string' },
+    program: { type: 'boolean' },
+    hypothesis: { type: 'string' },
+    discard_criteria: { type: 'string' },
+    outcome: { type: 'string' },
+    evidence: { type: 'string' },
+    verifying_at: { type: 'number' },
+    verified_at: { type: 'number' },
+    verified_by_actor: { type: 'string' },
+    verified_by_session: { type: 'string' },
     tags: { type: 'array', items: { type: 'string' } },
     depends_on: { type: 'array', items: { type: 'string' } },
     blocks: { type: 'array', items: { type: 'string' } },
@@ -217,6 +241,20 @@ function toTaskItem(t: { id: string; title: string; collection: string; metadata
     ...(t.metadata.priority !== undefined && { priority: t.metadata.priority }),
     ...(t.metadata.due_date !== undefined && { due_date: t.metadata.due_date }),
     collection: t.collection,
+    ...(t.metadata.value !== undefined && { value: t.metadata.value }),
+    ...(t.metadata.acceptance !== undefined && { acceptance: t.metadata.acceptance }),
+    ...(t.metadata.non_goals !== undefined && { non_goals: t.metadata.non_goals }),
+    ...(t.metadata.size_hint !== undefined && { size_hint: t.metadata.size_hint }),
+    ...(t.metadata.task_type !== undefined && { task_type: t.metadata.task_type }),
+    ...(t.metadata.program === true && { program: true }),
+    ...(t.metadata.hypothesis !== undefined && { hypothesis: t.metadata.hypothesis }),
+    ...(t.metadata.discard_criteria !== undefined && { discard_criteria: t.metadata.discard_criteria }),
+    ...(t.metadata.outcome !== undefined && { outcome: t.metadata.outcome }),
+    ...(t.metadata.evidence !== undefined && { evidence: t.metadata.evidence }),
+    ...(typeof t.metadata.verifying_at === 'number' && t.metadata.verifying_at > 0 && { verifying_at: t.metadata.verifying_at }),
+    ...(typeof t.metadata.verified_at === 'number' && t.metadata.verified_at > 0 && { verified_at: t.metadata.verified_at }),
+    ...(t.metadata.verified_by_actor && { verified_by_actor: t.metadata.verified_by_actor }),
+    ...(t.metadata.verified_by_session && { verified_by_session: t.metadata.verified_by_session }),
     ...(isRecurring(t.metadata) && { repeats: recurrenceNote(t.metadata) }),
     ...upcomingFields(t.metadata),
     ...(t.metadata.resolution !== undefined && { resolution: t.metadata.resolution }),
@@ -253,14 +291,19 @@ function completion(id: string, result: CompleteResult, seriesChanged = false) {
   };
 }
 
-export function registerTools(ctx: Context): void {
+export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (name: string) => void): void {
+  const registerTool = (def: any) => {
+    if (!tasksEnabled && String(def?.name ?? '').startsWith('yapa_task_')) return;
+    if (typeof def?.name === 'string') onRegister?.(def.name);
+    ctx.tools.register(def);
+  };
   // --- Status -------------------------------------------------------------
 
-  ctx.tools.register(defineTool({
+  registerTool(defineTool({
     name: 'yapa_status',
     description:
-      'Check YAPA health and configuration: ChromaDB connectivity/version, embedding provider, '
-      + 'username, sync state. Use this first when any yapa_* tool fails with a connection error.',
+      'Check YAPA health and configuration: embedded store path, username, sync state. '
+      + 'Use this first when any yapa_* tool fails with a storage error.',
     parameters: {},
     output: {
       schema: {
@@ -268,59 +311,36 @@ export function registerTools(ctx: Context): void {
         additionalProperties: false,
         properties: {
           healthy: { type: 'boolean', required: true },
-          storage: { type: 'string', required: true },
-          chromaUrl: { type: 'string' },
           storePath: { type: 'string' },
-          version: { type: 'string' },
-          error: { type: 'string' },
-          embeddingProvider: { type: 'string', required: true },
           username: { type: 'string', required: true },
           syncEnabled: { type: 'boolean', required: true },
         },
       },
       render: (_args, v) => {
-        if (v.storage === 'local') {
-          return text(
-            `✅ YAPA using the embedded local store at ${v.storePath} — no ChromaDB server needed `
-            + `(embeddings: ${v.embeddingProvider}, user: ${v.username}, sync: ${v.syncEnabled ? 'enabled' : 'disabled'})`,
-          );
-        }
         if (!v.healthy) {
           return text(
-            `❌ YAPA cannot reach ChromaDB at ${v.chromaUrl}: ${v.error ?? 'unknown error'}\n`
-            + 'Offer the user: Docker (`docker run -d --name chromadb --restart unless-stopped '
-            + '-p 8000:8000 -v chromadb_data:/data chromadb/chroma`), pip (`pip install chromadb '
-            + '&& chroma run`), a NixOS service — or switch to the embedded store '
-            + '(`storage: local` in the plugin config / settings).',
+            `⚠ YAPA could not read the embedded local store at ${v.storePath} — check disk permissions, space, and the store files. `
+            + `(user: ${v.username}, sync: ${v.syncEnabled ? 'enabled' : 'disabled'})`,
           );
         }
         return text(
-          `✅ ChromaDB v${v.version} at ${v.chromaUrl} (embeddings: ${v.embeddingProvider}, `
-          + `user: ${v.username}, sync: ${v.syncEnabled ? 'enabled' : 'disabled'})`,
+          `✅ YAPA using the embedded local store at ${v.storePath} `
+          + `(embeddings: in-process MiniLM, user: ${v.username}, sync: ${v.syncEnabled ? 'enabled' : 'disabled'})`,
         );
       },
     },
     isConcurrencySafe: () => true,
     async execute() {
       const cfg = getConfig();
-      if (cfg.STORAGE === 'local') {
-        return {
-          healthy: true,
-          storage: 'local',
-          storePath: cfg.LOCAL_STORE_PATH,
-          embeddingProvider: cfg.EMBEDDING_PROVIDER,
-          username: cfg.USERNAME,
-          syncEnabled: cfg.SYNC_ENABLED,
-        };
+      let healthy = true;
+      try {
+        await getStore().listCollections();
+      } catch {
+        healthy = false;
       }
-      const check = await detectChromaVersion();
       return {
-        healthy: check.isV2 && !check.error,
-        storage: 'chroma',
-        chromaUrl: cfg.CHROMA_URL,
-        ...(check.version !== undefined && { version: check.version }),
-        ...(check.error !== undefined && { error: check.error }),
-        embeddingProvider: cfg.EMBEDDING_PROVIDER,
+        healthy,
+        storePath: cfg.LOCAL_STORE_PATH,
         username: cfg.USERNAME,
         syncEnabled: cfg.SYNC_ENABLED,
       };
@@ -330,7 +350,7 @@ export function registerTools(ctx: Context): void {
 
   // --- Memory -------------------------------------------------------------
 
-  ctx.tools.register(defineTool({
+  registerTool(defineTool({
     name: 'yapa_memory_store',
     description:
       'Store a durable memory with content, tags, salience, sector, and collection. Runs a '
@@ -416,7 +436,7 @@ export function registerTools(ctx: Context): void {
     }),
   }));
 
-  ctx.tools.register(defineTool({
+  registerTool(defineTool({
     name: 'yapa_memory_update',
     description:
       'Change a memory in place: status, owner, links or other typed fields, and optionally a dated note '
@@ -460,11 +480,12 @@ export function registerTools(ctx: Context): void {
     presentCall: args => ({ card: 'generic', title: `Update memory ${args.id}`, kind: 'edit' }),
   }));
 
-  ctx.tools.register(defineTool({
+  registerTool(defineTool({
     name: 'yapa_waiting',
-    description:
-      'Everything waiting on a person: decisions to make, questions to answer, task steps only a person '
-      + 'can take (tags needs-human, needs:<user>), and blocked tasks. Defaults to what waits on you (or anyone).',
+    description: tasksEnabled
+      ? 'Everything waiting on a person: decisions to make, questions to answer, task steps only a person '
+        + 'can take (tags needs-human, needs:<user>), and blocked tasks. Defaults to what waits on you (or anyone).'
+      : 'Everything waiting on a person: decisions to make and questions to answer. Defaults to what waits on you (or anyone).',
     parameters: {
       collection: { type: 'string', description: 'One collection (default: all)' },
       user: { type: 'string', description: 'Whose items (default: you); "*" for everyone' },
@@ -482,17 +503,17 @@ export function registerTools(ctx: Context): void {
     },
     async execute(args) {
       const who = args.user === '*' ? undefined : args.user ?? getConfig().USERNAME;
-      const w = await waitingOn({ collection: args.collection, user: who });
+      const w = await waitingOn({ collection: args.collection, user: who, includeTasks: tasksEnabled });
       return { count: waitingCount(w), summary: formatWaiting(w, { collection: !args.collection }) };
     },
     presentCall: () => ({ card: 'generic', title: 'Waiting on people', kind: 'read' }),
   }));
 
-  ctx.tools.register(defineTool({
+  registerTool(defineTool({
     name: 'yapa_memory_recall',
     description:
       'Semantic search over durable memories with optional collection/tag filters, ranked by '
-      + 'vector distance and salience. Promoted memories are excluded by default. NOTE: the '
+      + 'vector distance and salience. NOTE: the '
       + 'current prompt already ran an automatic recall (see injected YAPA context) — call this '
       + 'only for a different or more specific query.',
     parameters: {
@@ -502,7 +523,6 @@ export function registerTools(ctx: Context): void {
       tags: { type: 'array', items: { type: 'string' }, description: 'Filter by tags' },
       kind: { type: 'string', enum: [...MEMORY_KINDS], description: 'Only typed memories of this kind' },
       status: { type: 'string', description: 'Only typed memories with this status' },
-      include_promoted: { type: 'boolean', description: 'Include promoted memories (default false)' },
       include_sessions: { type: 'boolean', description: 'Include compaction summaries of past sessions (default false)' },
     },
     output: {
@@ -529,7 +549,6 @@ export function registerTools(ctx: Context): void {
         tags: args.tags,
         kind: args.kind,
         status: args.status,
-        include_promoted: args.include_promoted,
         include_sessions: args.include_sessions,
       });
       return {
@@ -546,7 +565,7 @@ export function registerTools(ctx: Context): void {
     presentCall: args => ({ card: 'generic', title: `Recall: ${args.query}`, kind: 'search' }),
   }));
 
-  ctx.tools.register(defineTool({
+  registerTool(defineTool({
     name: 'yapa_memory_forget',
     description: 'Delete a memory by ID (searches across all collections). One of yours in a shared collection is deleted for teammates too, restorable (`yapa_trash` restore) for the retention period; to remove a leaked secret for good, use `yapa_trash` purge.',
     parameters: {
@@ -571,7 +590,7 @@ export function registerTools(ctx: Context): void {
     presentCall: args => ({ card: 'generic', title: `Forget memory ${args.id}`, kind: 'delete' }),
   }));
 
-  ctx.tools.register(defineTool({
+  registerTool(defineTool({
     name: 'yapa_trash',
     description: 'Deleted documents. list: copies kept here after their owner deleted them on the remote database, and your own deleted documents there (restorable). '
       + 'restore (ids): bring your own back on the remote database. keep (id, collection): keep a copy someone else deleted as your own. '
@@ -610,16 +629,15 @@ export function registerTools(ctx: Context): void {
         return { report: results.map(r => `${r.id}: ${r.status}`).join('\n') };
       }
       const r = await purgeDocuments(ids, { force: args.force === true });
-      return { report: [`queued for purge on the next sync (retried until the service purges them): ${r.queued.join(', ') || 'none'}`, `removed (local only): ${r.local.join(', ') || 'none'}`, `not yours: ${r.refused.map(x => x.id).join(', ') || 'none'}`, ...(r.unharvested.length ? [`not purged, session summaries not harvested yet (pass force): ${r.unharvested.map(x => x.id).join(', ')}`] : [])].join('\n') };
+      return { report: [`queued for purge on the next sync (retried until the remote database purges them): ${r.queued.join(', ') || 'none'}`, `removed (local only): ${r.local.join(', ') || 'none'}`, `not yours: ${r.refused.map(x => x.id).join(', ') || 'none'}`, ...(r.unharvested.length ? [`not purged, session summaries not harvested yet (pass force): ${r.unharvested.map(x => x.id).join(', ')}`] : [])].join('\n') };
     },
     presentCall: args => ({ card: 'generic', title: `Trash ${args.action}${args.ids ? ` ${args.ids.join(', ')}` : ''}`, kind: args.action === 'purge' ? 'delete' : 'read' }),
   }));
 
-  ctx.tools.register(defineTool({
+  registerTool(defineTool({
     name: 'yapa_memory_list',
     description:
-      'List memories with optional metadata filters (collection, tags, sector). Promoted '
-      + 'memories are excluded by default.',
+      'List memories with optional metadata filters (collection, tags, sector).',
     parameters: {
       collection: { type: 'string', description: 'Filter by collection' },
       tags: { type: 'array', items: { type: 'string' }, description: 'Filter by tags' },
@@ -628,7 +646,6 @@ export function registerTools(ctx: Context): void {
       status: { type: 'string', description: 'Only typed memories with this status' },
       owner: { type: 'string', description: 'Only typed memories for this owner' },
       limit: { type: 'number', description: 'Max results (default 50)' },
-      include_promoted: { type: 'boolean', description: 'Include promoted memories (default false)' },
     },
     output: {
       schema: {
@@ -656,7 +673,6 @@ export function registerTools(ctx: Context): void {
         status: args.status,
         owner: args.owner,
         limit: args.limit,
-        include_promoted: args.include_promoted,
       });
       return {
         results: results.map(r => ({
@@ -677,7 +693,7 @@ export function registerTools(ctx: Context): void {
 
   // --- Memory compaction (long-term store — NOT context-window compaction) --
 
-  ctx.tools.register(defineTool({
+  registerTool(defineTool({
     name: 'yapa_compaction_suggest',
     description:
       'Suggest groups of similar non-archived MEMORIES that could be consolidated into rolling '
@@ -732,7 +748,7 @@ export function registerTools(ctx: Context): void {
     presentCall: args => ({ card: 'generic', title: `Suggest memory compaction in ${args.collection}`, kind: 'search' }),
   }));
 
-  ctx.tools.register(defineTool({
+  registerTool(defineTool({
     name: 'yapa_compaction_apply',
     description:
       'Apply a memory compaction: writes the rolling summary as a new memory at salience 2.0 '
@@ -770,7 +786,7 @@ export function registerTools(ctx: Context): void {
 
   // --- Journal --------------------------------------------------------------
 
-  ctx.tools.register(defineTool({
+  registerTool(defineTool({
     name: 'yapa_journal_append',
     description:
       'Append a one-line draft entry to the current session\'s journal. Call when a meaningful '
@@ -796,7 +812,7 @@ export function registerTools(ctx: Context): void {
     presentCall: () => ({ card: 'generic', title: 'Append journal entry', kind: 'other' }),
   }));
 
-  ctx.tools.register(defineTool({
+  registerTool(defineTool({
     name: 'yapa_journal_consolidate',
     description:
       'Consolidate the current session\'s journal drafts into a single memory tagged `journal` '
@@ -838,20 +854,31 @@ export function registerTools(ctx: Context): void {
   //     section: todo_write is session-scoped, goals drive continuation,
   //     schedule wakes; yapa tasks persist and sync) -------------------------
 
-  ctx.tools.register(defineTool({
+  registerTool(defineTool({
     name: 'yapa_task_create',
     description:
       'Create a DURABLE task with title, priority, due date, tags, and collection. Survives '
       + 'sessions and syncs across machines — use for commitments that outlive this '
       + 'conversation (vs. todo_write, which is this session\'s ephemeral checklist). '
+      + 'New tasks start proposed (intake); to make one ready now, pass status pending with value, acceptance and size_hint. '
+      + 'Write notes so someone picking it up later understands why it exists and what done looks like. '
       + 'If an open task already covers the same work (normalized title or very close wording), returns that task with created: false '
       + 'instead of making a duplicate; pass allow_duplicate for genuinely separate work.',
     parameters: {
       title: { type: 'string', required: true, description: 'Task title' },
+      status: { type: 'string', enum: ['proposed', 'pending'], description: 'proposed (default) is intake awaiting acceptance; pending is ready and requires value, acceptance and size_hint' },
       priority: { type: 'string', enum: ['critical', 'high', 'medium', 'low'], description: 'Priority (default: medium)' },
       due: { type: 'string', description: 'Due date: "today", "tomorrow", "next Monday", "in 3 days", "May 27"' },
       tags: { type: 'array', items: { type: 'string' } },
-      notes: { type: 'string' },
+      notes: { type: 'string', description: 'Why the task matters, the context that prompted it, and what done looks like. Do not merely restate the title.' },
+      value: { type: 'string', description: 'Definition of ready: the problem or why this is worth doing' },
+      acceptance: { type: 'string', description: 'Definition of ready: the check that proves the work is done' },
+      non_goals: { type: 'string', description: 'Definition of ready: explicit exclusions; recommended, especially when refusing scope' },
+      size_hint: { type: 'string', description: 'Definition of ready: a size hint, e.g. "<= 1 day"; split work that is larger' },
+      task_type: { type: 'string', enum: ['task', 'experiment'], description: 'Ordinary delivery work (default) or a timeboxed experiment/spike; experiments need hypothesis and discard_criteria and record an outcome' },
+      program: { type: 'boolean', description: 'Mark this as a program/flow parent tracker (not work; never offered by task_next). Flow tools create these automatically.' },
+      hypothesis: { type: 'string', description: 'Experiment: what the spike tests' },
+      discard_criteria: { type: 'string', description: 'Experiment: when to stop or reject it' },
       customer: { type: 'string' },
       project: { type: 'string' },
       collection: { type: 'string', description: 'Collection (default: this session\'s collection)' },
@@ -868,6 +895,7 @@ export function registerTools(ctx: Context): void {
         properties: {
           id: { type: 'string', required: true },
           title: { type: 'string', required: true },
+          status: { type: 'string' },
           due_date: { type: 'number' },
           recurrence: { type: 'string' },
           redirect: { type: 'string' },
@@ -885,16 +913,26 @@ export function registerTools(ctx: Context): void {
       },
       render: (_args, v) => text(v.created === false && v.existing
         ? `Task ${v.existing.id} already exists: "${v.existing.title}" (${v.existing.match} match). Use it instead of creating a duplicate; pass allow_duplicate: true only if this is genuinely separate work.`
-        : `Created task ${v.id}: "${v.title}"${v.due_date ? ` (due: ${formatTaskDate(v.due_date)})` : ''}${v.recurrence ? `\n${v.recurrence}` : ''}${v.redirect ? `\n${v.redirect}` : ''}`),
+        : `Created task ${v.id}: "${v.title}"${v.status ? ` [${v.status}]` : ''}${v.due_date ? ` (due: ${formatTaskDate(v.due_date)})` : ''}${v.recurrence ? `\n${v.recurrence}` : ''}${v.redirect ? `\n${v.redirect}` : ''}`
+          + (v.status === 'proposed' ? '\nProposed intake: provide value, acceptance and size_hint, then accept it into ready (status pending) before working it.' : '')),
     },
     async execute(args, exec) {
       const due_date = args.due ? parseRelativeDate(args.due) ?? undefined : undefined;
       const target = await writeTarget(args.collection ?? await sessionCollection(exec), exec);
       const { id, metadata: m, created, existing } = await createTaskWithMetadata(args.title, {
+        status: args.status ?? 'proposed',
         priority: args.priority,
         due_date,
         tags: args.tags,
         notes: args.notes,
+        value: args.value,
+        acceptance: args.acceptance,
+        non_goals: args.non_goals,
+        size_hint: args.size_hint,
+        task_type: args.task_type as 'task' | 'experiment' | undefined,
+        program: args.program === true ? true : undefined,
+        hypothesis: args.hypothesis,
+        discard_criteria: args.discard_criteria,
         customer: args.customer,
         project: args.project,
         is_recurring: args.is_recurring,
@@ -906,7 +944,7 @@ export function registerTools(ctx: Context): void {
       }, target.collection, { allowDuplicate: args.allow_duplicate === true });
       const due = m.due_date ?? due_date;
       return {
-        id, title: existing?.title ?? args.title, created,
+        id, title: existing?.title ?? args.title, created, status: m.status,
         ...(existing && { existing: { id: existing.id, title: existing.title, match: existing.match } }),
         ...(due !== undefined && { due_date: due }), ...(isRecurring(m) && { recurrence: recurrenceLine(m) }),
         ...(target.redirectedFrom ? { redirect: redirectNote(target) } : {}),
@@ -915,12 +953,12 @@ export function registerTools(ctx: Context): void {
     presentCall: args => ({ card: 'generic', title: `Create task: ${args.title}`, kind: 'other' }),
   }));
 
-  ctx.tools.register(defineTool({
+  registerTool(defineTool({
     name: 'yapa_task_list',
-    description: 'List durable tasks with optional filters (status, priority, collection, customer, project) — or pass `id` to fetch one task with full detail (notes, dependencies).',
+    description: 'List durable tasks with optional filters (status, priority, collection, customer, project) — or pass `id` to fetch one task with full detail (notes, dependencies, definition-of-ready fields).',
     parameters: {
       id: { type: 'string', description: 'Fetch a single task by ID (e.g., user-1) with full detail instead of listing' },
-      status: { type: 'string', enum: ['pending', 'in_progress', 'blocked', 'complete'] },
+      status: { type: 'string', enum: ['proposed', 'pending', 'in_progress', 'verifying', 'blocked', 'complete'] },
       priority: { type: 'string', enum: ['critical', 'high', 'medium', 'low'] },
       customer: { type: 'string' },
       project: { type: 'string' },
@@ -943,6 +981,15 @@ export function registerTools(ctx: Context): void {
             `Status: ${taskStatusText(t.status, t.resolution)} | Priority: ${t.priority ?? 'medium'}`,
             `Collection: ${t.collection}`,
           ];
+          if (t.value) lines.push(`Value: ${t.value}`);
+          if (t.acceptance) lines.push(`Acceptance: ${t.acceptance}`);
+          if (t.non_goals) lines.push(`Non-goals: ${t.non_goals}`);
+          if (t.size_hint) lines.push(`Size hint: ${t.size_hint}`);
+          if (t.task_type === 'experiment') lines.push('Type: experiment');
+          if (t.program) lines.push('Program: yes (tracker, not pullable work)');
+          if (t.hypothesis) lines.push(`Hypothesis: ${t.hypothesis}`);
+          if (t.discard_criteria) lines.push(`Discard criteria: ${t.discard_criteria}`);
+          if (t.outcome) lines.push(`Outcome: ${t.outcome}`);
           if (t.due_date) lines.push(`Due: ${formatTaskDate(t.due_date)}`);
           if (t.closed_at) lines.push(`Closed: ${formatTaskDate(t.closed_at)}`);
           if (t.duplicate_of) lines.push(`Duplicate of: ${t.duplicate_of}`);
@@ -961,6 +1008,7 @@ export function registerTools(ctx: Context): void {
         if (v.tasks.length === 0) return text(hidden ? `No open tasks found.\n${hidden}` : 'No tasks found.');
         return text([...v.tasks.map(t => {
           let line = `- **${t.id}** [${taskStatusText(t.status, t.resolution)}] ${t.priority ?? 'medium'} | ${t.title}`;
+          if (t.task_type === 'experiment') line += ' (experiment)';
           if (t.upcoming) line += ` (${t.upcoming})`;
           else if (t.due_date) line += ` (due: ${formatTaskDate(t.due_date)})`;
           return `${line} [${t.collection}]`;
@@ -992,16 +1040,24 @@ export function registerTools(ctx: Context): void {
   }));
 
 
-  ctx.tools.register(defineTool({
+  registerTool(defineTool({
     name: 'yapa_task_update',
-    description: 'Update durable task fields (title, status, priority, notes, due, tags, blocked reason), or set, change or stop recurrence. '
-      + 'status complete completes the task as yapa_task_complete does (a recurring one gets its next occurrence); setting status pending/in_progress/blocked on a closed task reopens it and clears its closure.',
+    description: 'Update durable task fields (title, status, priority, notes, definition-of-ready fields, due, tags, blocked reason), or set, change or stop recurrence. '
+      + 'Accept a proposed task by setting status pending with value, acceptance and size_hint. status complete completes the task as yapa_task_complete does (a recurring one gets its next occurrence); setting status pending/in_progress/blocked on a closed task reopens it and clears its closure.',
     parameters: {
       id: { type: 'string', required: true },
       title: { type: 'string', description: 'New task title (rename)' },
-      status: { type: 'string', enum: ['pending', 'in_progress', 'blocked', 'complete'] },
+      status: { type: 'string', enum: ['proposed', 'pending', 'in_progress', 'verifying', 'blocked', 'complete'] },
       priority: { type: 'string', enum: ['critical', 'high', 'medium', 'low'] },
       notes: { type: 'string', description: 'Notes (on a recurring task, this occurrence only)' },
+      value: { type: 'string', description: 'Definition of ready: the problem or why this is worth doing' },
+      acceptance: { type: 'string', description: 'Definition of ready: the check that proves the work is done' },
+      non_goals: { type: 'string', description: 'Definition of ready: explicit exclusions' },
+      size_hint: { type: 'string', description: 'Definition of ready: a size hint, e.g. "<= 1 day"' },
+      task_type: { type: 'string', enum: ['task', 'experiment'], description: 'Ordinary delivery work (default) or a timeboxed experiment/spike' },
+      program: { type: 'boolean', description: 'Mark/unmark this task as a program/flow parent tracker (not work; never offered by task_next)' },
+      hypothesis: { type: 'string', description: 'Experiment: what the spike tests' },
+      discard_criteria: { type: 'string', description: 'Experiment: when to stop or reject it' },
       due: { type: 'string', description: 'Due date phrase; on a recurring task it moves this occurrence, not its slot' },
       tags: { type: 'array', items: { type: 'string' } },
       blocked_reason: { type: 'string' },
@@ -1045,6 +1101,16 @@ export function registerTools(ctx: Context): void {
       if (args.status) updates.status = args.status;
       if (args.priority) updates.priority = args.priority;
       if (args.notes !== undefined) updates.notes = args.notes;
+      if (args.value !== undefined) updates.value = args.value;
+      if (args.acceptance !== undefined) updates.acceptance = args.acceptance;
+      if (args.non_goals !== undefined) updates.non_goals = args.non_goals;
+      if (args.size_hint !== undefined) updates.size_hint = args.size_hint;
+      if (args.task_type !== undefined) updates.task_type = args.task_type;
+      if (args.program !== undefined) updates.program = args.program === true;
+      if (args.hypothesis !== undefined) updates.hypothesis = args.hypothesis;
+      if (args.discard_criteria !== undefined) updates.discard_criteria = args.discard_criteria;
+      if (args.outcome !== undefined) updates.outcome = args.outcome;
+      if (args.evidence !== undefined) updates.evidence = args.evidence;
       if (args.tags) updates.tags = args.tags;
       if (args.blocked_reason) updates.blockedReason = args.blocked_reason;
       if (args.recurrence_pattern) updates.recurrence_pattern = args.recurrence_pattern;
@@ -1095,8 +1161,8 @@ export function registerTools(ctx: Context): void {
         ? await recordForTask({ id: r.id, collection: r.collection! }, { learned: args.learned, follow_ups: args.follow_ups })
         : undefined;
       const baseClaim = r.claim ? describeClaim(r.claim) : '';
-      const claim = r.claimedDependents?.length
-        ? `${baseClaim}${baseClaim ? ' ' : ''}Also claimed direct dependent task(s): ${r.claimedDependents.join(', ')}.`
+      const claim = r.claimedDependencies?.length
+        ? `${baseClaim}${baseClaim ? ' ' : ''}Also claimed direct blocking task(s): ${r.claimedDependencies.join(', ')}.`
         : baseClaim;
       const rec = closeText({ recorded });
       const recurrence = changesSeries && r.metadata ? recurrenceLine(r.metadata) : '';
@@ -1105,7 +1171,7 @@ export function registerTools(ctx: Context): void {
     presentCall: args => ({ card: 'generic', title: `Update task ${args.id}`, kind: 'edit' }),
   }));
 
-  ctx.tools.register(defineTool({
+  registerTool(defineTool({
     name: 'yapa_task_complete',
     description: 'Mark a durable task done, and record what it produced in the same call: learned (typed memories linked to the task) and follow_ups (new tasks). Handles recurring task regeneration.',
     parameters: {
@@ -1129,18 +1195,22 @@ export function registerTools(ctx: Context): void {
         undefined,
         { session: exec.agent?.id, actor: 'agent' as const },
         { learned: args.learned, follow_ups: args.follow_ups },
+        {
+          ...(args.evidence !== undefined ? { evidence: args.evidence } : {}),
+          ...(args.outcome !== undefined ? { outcome: args.outcome } : {}),
+        },
       );
       return { id: args.id, ...completion(args.id, result) };
     },
     presentCall: args => ({ card: 'generic', title: `Complete task ${args.id}`, kind: 'edit' }),
   }));
 
-  ctx.tools.register(defineTool({
+  registerTool(defineTool({
     name: 'yapa_task_close',
     description:
       'Close a task without completing it: resolution cancelled, duplicate or superseded. The task stays in history (unlike yapa_task_delete) '
       + 'with its reason and, for duplicate/superseded, a link to the canonical task (duplicate_of/superseded_by). Closing releases the claim. '
-      + 'Use this for redundant or abandoned work; use yapa_task_complete when the work was done.',
+      + 'Use this for redundant or abandoned work; use yapa_task_complete when the work was done. Refuse a proposed intake task by closing it as cancelled with a reason.',
     parameters: {
       id: { type: 'string', required: true },
       resolution: { type: 'string', enum: ['cancelled', 'duplicate', 'superseded'], required: true, description: 'How the task closed; done is yapa_task_complete' },
@@ -1179,14 +1249,16 @@ export function registerTools(ctx: Context): void {
     presentCall: args => ({ card: 'generic', title: `Close task ${args.id} as ${args.resolution}`, kind: 'edit' }),
   }));
 
-  ctx.tools.register(defineTool({
+  registerTool(defineTool({
     name: 'yapa_task_next',
     description:
       'The ready queue for a collection: pending tasks whose dependencies are complete, that wait on no open decision, '
       + 'need no person (needs-human) and that nobody has claimed, best first, with why others were skipped and cleanup '
-      + 'items when nothing is ready. claim: true claims the first ready task (or cleanup item).',
+      + 'items when nothing is ready. queue: "verification" reads the separate verification queue of unclaimed verifying tasks. '
+      + 'claim: true claims the first task (or cleanup item).',
     parameters: {
       collection: { type: 'string', required: true },
+      queue: { type: 'string', enum: ['ready', 'verification'], description: 'Queue to read: ready (default) or verification' },
       tags: { type: 'array', items: { type: 'string' }, description: 'Only tasks carrying all of these tags' },
       exclude_tags: { type: 'array', items: { type: 'string' }, description: 'Skip tasks carrying any of these tags' },
       auto_only: { type: 'boolean', description: 'Only tasks tagged auto (for unattended work)' },
@@ -1206,6 +1278,7 @@ export function registerTools(ctx: Context): void {
     async execute(args, exec) {
       const r = await nextTasks({
         collection: args.collection,
+        queue: args.queue as 'ready' | 'verification' | undefined,
         tags: args.tags,
         excludeTags: args.exclude_tags,
         autoOnly: args.auto_only,
@@ -1215,13 +1288,18 @@ export function registerTools(ctx: Context): void {
         cleanupKey: args.cleanup_key,
       });
       const lines: string[] = [];
-      if (args.claim) lines.push(r.claimed ? (describeClaim(r.claimed) || `Started ${r.claimed.id}.`) : 'Nothing ready to claim.');
+      const verification = r.queue === 'verification';
+      if (args.claim) {
+        lines.push(r.claimed
+          ? (describeClaim(r.claimed) || `Claimed ${r.claimed.id}.`)
+          : (verification ? 'Nothing to verify.' : 'Nothing ready to claim.'));
+      }
       if (!args.cleanup_key) {
         if (r.ready.length) {
           const shown = r.ready.slice(0, args.limit ?? 5);
-          lines.push('', '**Ready:**', ...shown.map(t => `- **${t.id}** [${t.priority}] ${t.title}${t.unblocks ? ` (unblocks ${t.unblocks})` : ''}`));
+          lines.push('', verification ? '**Verification queue:**' : '**Ready:**', ...shown.map(t => `- **${t.id}** [${t.priority}] ${t.title}${t.unblocks ? ` (unblocks ${t.unblocks})` : ''}`));
           if (r.ready.length > shown.length) lines.push(`- _…${r.ready.length - shown.length} more_`);
-        } else if (!args.claim) lines.push('No ready tasks.');
+        } else if (!args.claim) lines.push(verification ? 'No verifying tasks.' : 'No ready tasks.');
       }
       if (r.cleanup.length) {
         lines.push('', '**Cleanup:**', ...r.cleanup.flatMap(c => [
@@ -1235,7 +1313,7 @@ export function registerTools(ctx: Context): void {
     presentCall: args => ({ card: 'generic', title: `Next task in ${args.collection}`, kind: 'read' }),
   }));
 
-  ctx.tools.register(defineTool({
+  registerTool(defineTool({
     name: 'yapa_task_delete',
     description: 'Remove a durable task permanently. Prefer yapa_task_close for redundant or abandoned work: deletion erases history. Confirmation-gated in DSH.',
     parameters: {
@@ -1259,7 +1337,7 @@ export function registerTools(ctx: Context): void {
     presentCall: args => ({ card: 'generic', title: `Delete task ${args.id}`, kind: 'delete' }),
   }));
 
-  ctx.tools.register(defineTool({
+  registerTool(defineTool({
     name: 'yapa_task_search',
     description: 'Semantic search across durable tasks.',
     parameters: {
@@ -1319,7 +1397,7 @@ export function registerTools(ctx: Context): void {
     presentCall: args => ({ card: 'generic', title: `Search tasks: ${args.query}`, kind: 'search' }),
   }));
 
-  ctx.tools.register(defineTool({
+  registerTool(defineTool({
     name: 'yapa_task_add_dependency',
     description: 'Add a depends-on/blocks relationship between durable tasks.',
     parameters: {
@@ -1338,13 +1416,18 @@ export function registerTools(ctx: Context): void {
       render: (_args, v) => text(`${v.task_id} now depends on ${v.depends_on_id}`),
     },
     async execute(args) {
-      await addDependency(args.task_id, args.depends_on_id);
+      const parent = await getTask(args.task_id).catch(() => null);
+      if (parent?.metadata.program === true && parent.metadata.flow_kind === 'workstream') {
+        await attachImplementationChild(args.task_id, args.depends_on_id);
+      } else {
+        await addDependency(args.task_id, args.depends_on_id);
+      }
       return { task_id: args.task_id, depends_on_id: args.depends_on_id };
     },
     presentCall: args => ({ card: 'generic', title: `${args.task_id} depends on ${args.depends_on_id}`, kind: 'edit' }),
   }));
 
-  ctx.tools.register(defineTool({
+  registerTool(defineTool({
     name: 'yapa_task_remove_dependency',
     description: 'Remove a depends-on/blocks relationship between durable tasks (both sides; also clears a dangling edge to a deleted task).',
     parameters: {
@@ -1371,7 +1454,7 @@ export function registerTools(ctx: Context): void {
 
   // --- Collections ----------------------------------------------------------
 
-  ctx.tools.register(defineTool({
+  registerTool(defineTool({
     name: 'yapa_collection_list',
     description: 'List all YAPA collections with document counts.',
     parameters: {},
@@ -1409,7 +1492,7 @@ export function registerTools(ctx: Context): void {
     presentCall: () => ({ card: 'generic', title: 'List collections', kind: 'search' }),
   }));
 
-  ctx.tools.register(defineTool({
+  registerTool(defineTool({
     name: 'yapa_scope',
     description:
       'This machine\'s folder rules, kept in one file in YAPA\'s state folder: project roots (folders whose subfolders are '
@@ -1440,7 +1523,7 @@ export function registerTools(ctx: Context): void {
     presentCall: args => ({ card: 'generic', title: `Folder rules: ${args.action}`, kind: 'other' }),
   }));
 
-  ctx.tools.register(defineTool({
+  registerTool(defineTool({
     name: 'yapa_collection_create',
     description:
       'Create a new collection. Confirm the name with the user first; remember that '
@@ -1464,7 +1547,7 @@ export function registerTools(ctx: Context): void {
     presentCall: args => ({ card: 'generic', title: `Create collection ${args.name}`, kind: 'other' }),
   }));
 
-  ctx.tools.register(defineTool({
+  registerTool(defineTool({
     name: 'yapa_collection_merge',
     description:
       'Merge collection `from` into existing collection `into`: moves EVERY document (memories, tasks, journals) '
@@ -1504,7 +1587,7 @@ export function registerTools(ctx: Context): void {
     presentCall: args => ({ card: 'generic', title: `Merge collection ${args.from} into ${args.into}`, kind: 'edit' }),
   }));
 
-  ctx.tools.register(defineTool({
+  registerTool(defineTool({
     name: 'yapa_collection_delete',
     description:
       'Delete a collection. Not a merge; to combine or rename collections use yapa_collection_merge. '
@@ -1534,7 +1617,7 @@ export function registerTools(ctx: Context): void {
 
   // --- Maintenance ------------------------------------------------------------
 
-  ctx.tools.register(defineTool({
+  registerTool(defineTool({
     name: 'yapa_decay_sweep',
     description: 'Manually trigger salience decay across all memories (normally runs automatically).',
     parameters: {},

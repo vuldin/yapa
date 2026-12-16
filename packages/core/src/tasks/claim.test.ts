@@ -255,7 +255,7 @@ describe('task claims', () => {
     expect(notices[0]).toMatch(new RegExp(`alex .* claimed ${b}`));
   });
 
-  it('local-only collections are claimed on this machine: a second session is refused, the service never asked', async () => {
+  it('local-only collections are claimed on this machine: a second session is refused, the remote database never asked', async () => {
     const id = await createTask('personal errand', {}, 'private-me');
     const r = await updateTask(id, { status: 'in_progress' });
     expect(r.claim).toMatchObject({ kind: 'granted', id, collection: 'private-me', session: 'sess-a' });
@@ -404,5 +404,25 @@ describe('nextTasks (ready queue)', () => {
     await updateTask(id, { status: 'in_progress' }, { session: 'sess-other' });
     reachable = true;
     await expect(updateTask(id, { status: 'in_progress' })).rejects.toThrow(/another session, sess-other/);
+  });
+
+  it('does not offer verifying tasks in the verification queue when claims are unknown', async () => {
+    const { nextTasks } = await import('./next.js');
+    const C = 'project-offline-verify';
+    const id = await createTask('offline verification', {
+      status: 'verifying',
+      value: 'The verification queue can read claims',
+      acceptance: 'Offline claims unknown is not offered',
+      size_hint: 'small',
+    }, C);
+    reachable = false;
+    try {
+      const r = await nextTasks({ collection: C, queue: 'verification' });
+      expect(r.claimsKnown).toBe(false);
+      expect(r.ready.map(t => t.id)).not.toContain(id);
+      expect(r.skipped.find(s => s.id === id)?.reason).toBe('verifying (claims unknown: offline)');
+    } finally {
+      reachable = true;
+    }
   });
 });

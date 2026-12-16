@@ -41,7 +41,7 @@ export type ScopeEdit =
   | { op: 'unmap'; dir: string }
   | { op: 'add_records_elsewhere' | 'remove_records_elsewhere'; collection: string };
 
-/** Chroma's collection name rule. */
+/** Collection name rule. */
 const COLLECTION_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{1,61}[A-Za-z0-9]$/;
 
 const empty = (): ScopeSettings => ({ project_roots: [], customers: [], collection_map: {}, records_elsewhere: [] });

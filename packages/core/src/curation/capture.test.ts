@@ -153,9 +153,30 @@ describe('captureTurn tasks', () => {
       { id: 't2', title: 'Add a regression test for task_list' },
     ]);
     const calls = vi.mocked(d.createTask!).mock.calls;
-    expect(calls[0][1]).toMatchObject({ tags: ['capture', 'needs-human', 'ui'] });
-    expect(calls[1][1]).toMatchObject({ tags: ['capture', 'auto'] });
+    expect(calls[0][1]).toMatchObject({ status: 'proposed', tags: ['capture', 'needs-human', 'ui'] });
+    expect(calls[1][1]).toMatchObject({ status: 'proposed', tags: ['capture', 'auto'] });
     expect(r.notice).toContain('Created 2 tasks');
+  });
+
+  it('links a captured task to the memories from the turn that produced it', async () => {
+    const d = deps({
+      extractTurn: vi.fn(async () => ({
+        memories: [{
+          content: 'The backlog had duplicate and stale tasks.',
+          tags: ['backlog'],
+          salience: 2,
+          sector: 'episodic',
+          rationale: 'context for reconciliation',
+        }],
+        tasks: [{ title: 'Reconcile the backlog', tags: [], requested: true }],
+      })) as any,
+      createTask: vi.fn(async () => 't1') as any,
+    });
+    const r = await captureTurn(input, taskOptions, d);
+    expect(r.stored).toBe(1);
+    expect(vi.mocked(d.createTask!).mock.calls[0][1]).toMatchObject({
+      memory_ids: ['m1'],
+    });
   });
 
   it('dedupes an existing open task and skips completed matches', async () => {

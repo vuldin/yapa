@@ -9,7 +9,7 @@
  * `allowDuplicate` at creation.
  */
 import { getConfig } from '../config.js';
-import { getDocumentsByFilter, queryDocuments } from '../store/index.js';
+import { getDocumentsByFilter, getDocumentsByIds, queryDocuments } from '../store/index.js';
 import { isTaskClosed } from './status.js';
 
 export interface DuplicateTaskNeighbor {
@@ -32,6 +32,13 @@ export interface PromptTaskMatch {
   title: string;
   metadata: Record<string, any>;
   distance: number;
+}
+
+export interface TaskReferenceMatch {
+  id: string;
+  title: string;
+  metadata: Record<string, any>;
+  match: 'reference';
 }
 
 export const normalizeTaskTitle = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
@@ -119,6 +126,44 @@ export async function findDuplicateTask(
   }
 }
 
+/** Task ids mentioned in text (e.g. `vuldin-318`); existing tasks are verified by the caller. */
+export function taskIdsInText(text: string): string[] {
+  const ids = new Set<string>();
+  const re = /(?<![A-Za-z0-9_-])([A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*-\d+)(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])/g;
+  for (const match of text.matchAll(re)) ids.add(match[1]);
+  return [...ids];
+}
+
+/**
+ * A follow-up candidate that says the work is already tracked by an open
+ * task (e.g. "Tracked as vuldin-318") is the same work, not a new ticket.
+ * It is also a reference when the candidate title is a near-copy of the
+ * referenced task, so wording drift does not recreate it. A plain mention
+ * of another task as context is not enough to suppress a distinct follow-up.
+ */
+export async function findReferencedTask(
+  collection: string,
+  task: { title?: string; notes?: string },
+): Promise<TaskReferenceMatch | undefined> {
+  const text = [task.title, task.notes].filter(Boolean).join('\n');
+  const ids = taskIdsInText(text);
+  if (!ids.length) return undefined;
+  let docs;
+  try {
+    docs = await getDocumentsByIds(collection, ids);
+  } catch (e) {
+    process.stderr.write(`[yapa] Task reference check could not read ${collection}: ${e}\n`);
+    return undefined;
+  }
+  const open = docs.filter(d => d.metadata?.archived !== true && !isTaskClosed(d.metadata));
+  if (!open.length) return undefined;
+  const tracksExisting = /\b(?:already\s+)?(?:tracked|tracking|recorded|filed|logged|covered|duplicated?|dupe)\s+(?:as|in|by|under|of)\b|\b(?:duplicate|same\s+(?:work|task))\s+(?:of|as)\b|\bsame\s+as\b|\bexisting\s+(?:task|ticket|issue)\b/i.test(text);
+  const candidateTokens = titleTokens(task.title ?? '');
+  const match = open.find(d => tracksExisting || tokenOverlap(candidateTokens, titleTokens(d.content)) >= 0.6);
+  if (!match) return undefined;
+  return { id: match.id, title: match.content, metadata: match.metadata, match: 'reference' };
+}
+
 /**
  * Match a human prompt to the one open task it is most likely continuing.
  * Stricter than duplicate detection: the best candidate must be close and
@@ -132,7 +177,7 @@ export async function matchOpenTask(
 ): Promise<PromptTaskMatch | undefined> {
   const prompt = text.replace(/\s+/g, ' ').trim().slice(0, 2000);
   if (!normalizeTaskTitle(prompt)) return undefined;
-  const maxDistance = opts.maxDistance ?? 0.45;
+  const maxDistance = opts.maxDistance ?? 0.50;
   const margin = opts.margin ?? 0.15;
   let near: DuplicateTaskNeighbor[] = [];
   try {

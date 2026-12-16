@@ -67,6 +67,7 @@ export async function summarizeCompactionGroup(group: CompactionGroup, call: Hos
     ],
     temperature: 0,
     max_tokens: 800,
+    purpose: 'compaction',
   });
   const summary = raw.replace(/```(?:text|markdown)?/gi, '').replace(/```/g, '').trim();
   if (summary.length < 20) throw new Error('compaction summary was empty');

@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
-import { createConfig, createLocalStore, createTask, editScopeSettings, resetConfig, resetStore, setConfig, setStore, updateTask } from '@yapa/core';
+import { createConfig, createLocalStore, createTask, editScopeSettings, ensureWorkstreamFlow, resetConfig, resetStore, setConfig, setStore, storeMemory, updateTask } from '@yapa/core';
 import { registerInjector } from './injector.js';
 import { isDshDefaultWorkspace } from './scope.js';
 import { resolveConfig } from './config.js';
@@ -15,6 +15,7 @@ let dir: string;
 let preStep: (event: any, next: () => Promise<any>) => Promise<any>;
 let injectTasks = false;
 let activeTaskId: string | undefined;
+let activeFlow: any;
 
 beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), 'yapa-dsh-injector-'));
@@ -22,7 +23,12 @@ beforeAll(() => {
   setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SCOPE_FILE: join(dir, 'scope.json') }));
   setStore(createLocalStore(join(dir, 'store')));
   const ctx = { on: (name: string, fn: any) => { if (name === 'agent/pre-step') preStep = fn; } };
-  registerInjector(ctx as any, () => resolveConfig({ injectTasks }), { activeTaskId: () => activeTaskId } as any);
+  registerInjector(
+    ctx as any,
+    () => resolveConfig({ tasksEnabled: injectTasks }),
+    { activeTaskId: () => activeTaskId } as any,
+    { flowForSession: () => activeFlow },
+  );
 });
 afterAll(() => {
   resetStore();
@@ -101,6 +107,7 @@ describe('the DSH injector', () => {
   });
 
   it('injects the supervisor-tracked active task and its claim', async () => {
+    injectTasks = true;
     const cwd = join(dir, 'projects', 'active-task');
     const id = await createTask('Tracked active task', {}, 'project-active-task');
     await updateTask(id, { status: 'in_progress' }, { session: 'agent-active' });
@@ -118,6 +125,117 @@ describe('the DSH injector', () => {
       expect(body).toContain('claimed by you (this session)');
     } finally {
       activeTaskId = undefined;
+      injectTasks = false;
+    }
+  });
+
+  it('injects active workstream flow state and the next required action', async () => {
+    injectTasks = true;
+    const cwd = join(dir, 'projects', 'flow-inject');
+    const flow = await ensureWorkstreamFlow({
+      collection: 'project-flow-inject', title: 'Injected flow', key: 'inject-1',
+      brief: { outcome: 'v', acceptance: 'a', non_goals: 'none', constraints: 'follow project rules', access: 'local repo', human_actions: 'none' },
+    });
+    activeFlow = { kind: 'workstream', id: flow.parentId, title: flow.title };
+    try {
+      const prompt = createUserMessage({ content: [{ type: 'text', text: 'what flow am I in?' }], source: { kind: 'user' } as any });
+      const decision = await preStep(
+        { agent: { id: 'agent-flow', session: { id: 's-flow', header: { cwd } } }, messages: [prompt], signal: new AbortController().signal },
+        async () => ({ kind: 'enter', messages: [prompt] }),
+      );
+      const injected = decision.messages.find((m: any) => m.source?.kind === 'yapa');
+      const body = injected?.content.map((c: any) => c.text).join('') ?? '';
+      expect(body).toContain('## Active flow');
+      expect(body).toContain(`Workstream **${flow.parentId}**`);
+      expect(body).toContain('phase: plan');
+      expect(body).toContain('Mutations and shell commands are blocked');
+    } finally {
+      activeFlow = undefined;
+      injectTasks = false;
+    }
+  });
+
+  it('injects clarification questions while a workstream brief is incomplete', async () => {
+    injectTasks = true;
+    const cwd = join(dir, 'projects', 'flow-clarify');
+    const flow = await ensureWorkstreamFlow({
+      collection: 'project-flow-clarify', title: 'Clarify injected', key: 'inject-2',
+      brief: { outcome: 'v', acceptance: 'a', non_goals: 'none' },
+    });
+    activeFlow = { kind: 'workstream', id: flow.parentId, title: flow.title };
+    try {
+      const prompt = createUserMessage({ content: [{ type: 'text', text: 'what is missing?' }], source: { kind: 'user' } as any });
+      const decision = await preStep(
+        { agent: { id: 'agent-flow-clarify', session: { id: 's-flow-clarify', header: { cwd } } }, messages: [prompt], signal: new AbortController().signal },
+        async () => ({ kind: 'enter', messages: [prompt] }),
+      );
+      const injected = decision.messages.find((m: any) => m.source?.kind === 'yapa');
+      const body = injected?.content.map((c: any) => c.text).join('') ?? '';
+      expect(body).toContain('phase: clarify');
+      expect(body).toContain('Clarification needed');
+      expect(body).toContain('What constraints or invariants must hold');
+    } finally {
+      activeFlow = undefined;
+      injectTasks = false;
+    }
+  });
+
+  it('keeps memory-based waiting when task injection is off and hides task actions/blockers', async () => {
+    injectTasks = false;
+    const cwd = join(dir, 'projects', 'waiting-off');
+    const collection = 'project-waiting-off';
+    const { ids: [decisionId] } = await storeMemory('Decide the memory waiting path', {
+      collection,
+      typed: { kind: 'decision', status: 'needed', owner: 'tester', options: ['keep', 'drop'] },
+    });
+    const actionId = await createTask('Person-only waiting step', { tags: ['needs-human'] }, collection);
+    const blockedId = await createTask('Blocked waiting step', {
+      status: 'pending', value: 'test', acceptance: 'test', size_hint: '<= 1 day',
+    }, collection);
+    await updateTask(blockedId, { status: 'blocked', blockedReason: 'vendor' });
+
+    const prompt = createUserMessage({ content: [{ type: 'text', text: 'what is waiting?' }], source: { kind: 'user' } as any });
+    const decision = await preStep(
+      { agent: { id: 'agent-waiting-off', session: { id: 's-waiting-off', header: { cwd } } }, messages: [prompt], signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [prompt] }),
+    );
+    const injected = decision.messages.find((m: any) => m.source?.kind === 'yapa');
+    const body = injected?.content.map((c: any) => c.text).join('') ?? '';
+    expect(body).toContain('## Waiting on you');
+    expect(body).toContain('**' + decisionId + '**');
+    expect(body).not.toContain('## Open tasks');
+    expect(body).not.toContain(actionId);
+    expect(body).not.toContain(blockedId);
+  });
+
+  it('includes task actions and blocked tasks in waiting when tasks are injected', async () => {
+    injectTasks = true;
+    try {
+      const cwd = join(dir, 'projects', 'waiting-on');
+      const collection = 'project-waiting-on';
+      const { ids: [decisionId] } = await storeMemory('Decide the task waiting path', {
+        collection,
+        typed: { kind: 'decision', status: 'needed', owner: 'tester', options: ['keep', 'drop'] },
+      });
+      const actionId = await createTask('Person-only task waiting step', { tags: ['needs-human'] }, collection);
+      const blockedId = await createTask('Blocked task waiting step', {
+        status: 'pending', value: 'test', acceptance: 'test', size_hint: '<= 1 day',
+      }, collection);
+      await updateTask(blockedId, { status: 'blocked', blockedReason: 'vendor' });
+
+      const prompt = createUserMessage({ content: [{ type: 'text', text: 'what is waiting on us?' }], source: { kind: 'user' } as any });
+      const decision = await preStep(
+        { agent: { id: 'agent-waiting-on', session: { id: 's-waiting-on', header: { cwd } } }, messages: [prompt], signal: new AbortController().signal },
+        async () => ({ kind: 'enter', messages: [prompt] }),
+      );
+      const injected = decision.messages.find((m: any) => m.source?.kind === 'yapa');
+      const body = injected?.content.map((c: any) => c.text).join('') ?? '';
+      expect(body).toContain('## Waiting on you');
+      expect(body).toContain('**' + decisionId + '**');
+      expect(body).toContain('**' + actionId + '**');
+      expect(body).toContain('**' + blockedId + '**');
+    } finally {
+      injectTasks = false;
     }
   });
 });

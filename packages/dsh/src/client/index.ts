@@ -1,17 +1,50 @@
 /** Browser half: the YAPA section in the DSH Session panel. */
-import type { YapaStatusSnapshot } from '../status-types.js';
+import type { YapaStatusSnapshot, YapaTaskView } from '../status-types.js';
 import {
-  captureView,
   collectionView,
+  flowProjectView,
+  flowRows,
   formatSince,
-  remoteView,
+  priorityGlyph,
+  showSyncRow,
   syncView,
+  openGroupMore,
   taskMeta,
+  taskIdColumnChars,
+  taskUiEnabled,
+  visibleOpenGroups,
+  visibleOpenStates,
   versionView,
   type Tone,
   type Translate,
 } from './format.js';
 import { en, NS, zh } from './locales.js';
+import { YapaSettings } from './settings.js';
+import {
+  approvedTaskDetailLines,
+  taskDetailLines,
+  taskReviewPrompt,
+  taskStartPrompt,
+} from './task-details.js';
+import {
+  createTaskStartActions,
+  taskCardAction,
+  taskStartErrorMessage,
+  taskReviewErrorMessage,
+  workspaceForSession,
+  type TaskStartActions,
+  type TaskStartRequest,
+} from './task-start.js';
+import {
+  clearTaskCard,
+  getTaskCard,
+  getTaskStatusRevision,
+  notifyTaskStatusChanged,
+  subscribeTaskStatus,
+  subscribeTaskCard,
+  type TaskCardState,
+} from './task-card-store.js';
+import { getTasksEnabled, setTasksEnabled, subscribeTasksEnabled } from './task-ui-state.js';
 
 // The module loader provides the baseline React through this factory require.
 // Keeping it as a runtime require avoids a Harness Client package import.
@@ -44,13 +77,41 @@ const CSS = `
 .yapa-muted { color: var(--dsw-alias-label-secondary); }
 .yapa-empty { display: flex; align-items: center; gap: 8px; min-height: 28px; color: var(--dsw-alias-label-secondary); font: var(--dsw-font-xs-13); }
 .yapa-group { font-size: 12px; font-weight: 500; line-height: 17px; color: var(--dsw-alias-label-secondary); padding: 8px 0 2px; }
+.yapa-subgroup { padding-top: 4px; }
 .yapa-task { display: flex; flex-direction: column; gap: 0; min-width: 0; min-height: 28px; padding: 4px 0; }
 .yapa-task-title { font: var(--dsw-font-xs-13); line-height: 17px; color: var(--dsw-alias-label-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.yapa-task-meta { font-size: 12px; line-height: 17px; color: var(--dsw-alias-label-secondary); white-space: normal; overflow-wrap: anywhere; }
+.yapa-task-meta-line { display: grid; grid-template-columns: 16px auto minmax(0, 1fr); align-items: center; gap: 4px 8px; min-width: 0; min-height: 17px; }
+.yapa-task-priority { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 17px; font-size: 12px; line-height: 17px; font-weight: 600; color: var(--dsw-alias-label-secondary); }
+.yapa-task-id { display: inline-block; min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 17px; color: var(--dsw-alias-label-secondary); white-space: nowrap; }
+.yapa-task-claim { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; line-height: 17px; color: var(--dsw-alias-label-secondary); }
+.yapa-task-actions { display: inline-flex; align-items: center; justify-self: stretch; gap: 4px; width: 100%; min-width: 0; padding: 0; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 17px; white-space: nowrap; }
+.yapa-task-actions .yapa-task-claim { flex: 1 1 auto; }
+.yapa-task-actions .yapa-task-action { flex: none; }
+.yapa-task-action { padding: 0; border: 0; background: transparent; color: inherit; font: inherit; font-size: 12px; line-height: 17px; cursor: pointer; text-decoration: underline; }
+.yapa-task-action:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; border-radius: 2px; }
+.yapa-task-action:disabled { opacity: .5; cursor: default; }
+.yapa-task-approval { display: flex; flex-direction: column; gap: 6px; margin: 2px 0 8px; padding: 10px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; background: var(--dsw-alias-bg-layer-2); }
+.yapa-task-approval-dock { margin: 8px 0; max-height: min(60vh, 560px); overflow-y: auto; }
+.yapa-task-approval-dock .yapa-task-approval-details { grid-template-columns: minmax(120px, 180px) 1fr; }
+.yapa-task-approval-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 8px; font-size: 12px; line-height: 17px; }
+.yapa-task-approval-question { color: var(--dsw-alias-label-primary); font-weight: 600; }
+.yapa-task-approval-task { font: var(--dsw-font-xs-13); line-height: 17px; color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }
+.yapa-task-approval-details { display: grid; grid-template-columns: minmax(80px, auto) 1fr; gap: 2px 8px; margin: 0; font-size: 12px; line-height: 17px; }
+.yapa-task-approval-details dt { color: var(--dsw-alias-label-secondary); }
+.yapa-task-approval-details dd { margin: 0; color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; white-space: pre-wrap; }
+.yapa-task-approval-note { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 17px; }
+.yapa-task-approval-blocker { color: var(--dsw-alias-state-warn-primary); }
+.yapa-task-approval-error { margin: 0; color: var(--dsw-alias-state-error-primary); font-size: 12px; line-height: 17px; overflow-wrap: anywhere; }
+.yapa-task-approval-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.yapa-task-approval-begin, .yapa-task-approval-cancel { min-height: 28px; padding: 4px 9px; border-radius: var(--dsw-radius-sm); font: inherit; font-size: 12px; cursor: pointer; }
+.yapa-task-approval-begin { border: 0; background: var(--dsw-alias-button-primary-fill); color: var(--dsw-alias-label-primary-foreground); }
+.yapa-task-approval-cancel { border: 1px solid var(--dsw-alias-border-l2); background: transparent; color: var(--dsw-alias-label-secondary); }
+.yapa-task-approval-begin:disabled, .yapa-task-approval-cancel:disabled { opacity: .5; cursor: default; }
 .yapa-more { font-size: 12px; line-height: 17px; color: var(--dsw-alias-label-secondary); padding: 2px 0; }
 .yapa-toggle { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 28px; padding: 0; margin: 0; border: 0; border-radius: var(--dsw-radius-sm); background: transparent; color: var(--dsw-alias-label-secondary); font: var(--dsw-font-xs-13); line-height: 17px; cursor: pointer; text-align: start; }
 .yapa-toggle:hover { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }
 .yapa-toggle:focus-visible { outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-brand-primary)); outline-offset: -2px; }
+.yapa-state-toggle { padding: 8px 0 2px; font-size: 12px; font-weight: 600; color: var(--dsw-alias-label-primary); }
 .yapa-chevron { flex: none; width: 16px; height: 16px; display: block; }
 .yapa-notice { display: flex; align-items: center; gap: 8px; min-height: 28px; font-size: 12px; line-height: 17px; color: var(--dsw-alias-state-warn-primary); }
 .yapa-link { display: inline-flex; align-items: center; min-height: 28px; padding: 0; border: 0; background: transparent; color: var(--dsw-alias-brand-primary); font: inherit; cursor: pointer; text-decoration: underline; }
@@ -61,8 +122,49 @@ interface YapaSectionProps {
   sessionId?: string;
   t?: Translate;
   useLocale?: (selector: (snapshot: { active?: string }) => string) => string;
+  /** DSH slot standard props, mirrored from the Environment section. */
+  useProjection?: (name: string) => any;
+  useSessions?: (selector: (snapshot: any) => any) => any;
+  useWorkspaces?: (selector: (snapshot: any) => any) => any;
   presentation?: 'docked' | 'overlay';
   dismissOverlay?: () => void;
+  taskActions?: TaskStartActions;
+}
+
+function useYapaTranslation(props: any): { translate: Translate; locale: string } {
+  const translate: Translate = typeof props.t === 'function'
+    ? props.t
+    : (key: string) => key;
+  const useActiveLocale = typeof props.useLocale === 'function'
+    ? props.useLocale
+    : (_selector: (snapshot: { active?: string }) => string) => 'en';
+  const locale = useActiveLocale((snapshot: { active?: string }) => snapshot?.active ?? 'en');
+  return { translate, locale };
+}
+
+function useTaskCard(sessionId: string | undefined): TaskCardState | undefined {
+  const [card, setCard] = React.useState(() => getTaskCard(sessionId));
+  React.useEffect(() => {
+    if (!sessionId) {
+      setCard(undefined);
+      return undefined;
+    }
+    setCard(getTaskCard(sessionId));
+    return subscribeTaskCard(sessionId, () => setCard(getTaskCard(sessionId)));
+  }, [sessionId]);
+  return card;
+}
+
+function useTaskStatusRevision(): number {
+  const [revision, setRevision] = React.useState(getTaskStatusRevision);
+  React.useEffect(() => subscribeTaskStatus(() => setRevision(getTaskStatusRevision())), []);
+  return revision;
+}
+
+function useTasksEnabled(): boolean {
+  const [enabled, setEnabled] = React.useState(getTasksEnabled);
+  React.useEffect(() => subscribeTasksEnabled(() => setEnabled(getTasksEnabled())), []);
+  return enabled;
 }
 
 function readOpenPreference(): boolean {
@@ -83,22 +185,63 @@ function writeOpenPreference(open: boolean): void {
 
 /** The YAPA section registered in `conversation.session.panel.section`. */
 export function YapaSection(props: YapaSectionProps): any {
-  const translate: Translate = typeof props.t === 'function'
-    ? props.t
-    : (key: string) => key;
-  const useActiveLocale = typeof props.useLocale === 'function'
-    ? props.useLocale
-    : (_selector: (snapshot: { active?: string }) => string) => 'en';
-  const locale = useActiveLocale((snapshot: { active?: string }) => snapshot?.active ?? 'en');
+  const { translate, locale } = useYapaTranslation(props);
   const sessionId = props.sessionId;
+  const useProjection = typeof props.useProjection === 'function'
+    ? props.useProjection
+    : (_name: string) => undefined;
+  const useSessions = typeof props.useSessions === 'function'
+    ? props.useSessions
+    : (_selector: (snapshot: any) => any) => undefined;
+  const useWorkspaces = typeof props.useWorkspaces === 'function'
+    ? props.useWorkspaces
+    : (_selector: (snapshot: any) => any) => undefined;
+  // The Environment section reads the workspace from these same sources. Use
+  // them so the first status request can resolve the collection before a new
+  // Session is live in the Host's sessions registry.
+  const projectedCwd = useProjection('workingDirectory');
+  const sessionCwd = useSessions((snapshot: any) =>
+    sessionId ? snapshot?.byId?.[sessionId]?.cwd : undefined);
+  const workspace = workspaceForSession(
+    useWorkspaces((snapshot: any) => snapshot),
+    sessionId,
+  );
+  const workspaceCwd = workspace?.path;
+  const workspaceId = workspace?.workspaceId;
+  const cwd: string | undefined = [projectedCwd, sessionCwd, workspaceCwd].find(
+    (value): value is string => typeof value === 'string' && value.length > 0,
+  );
 
   const [snapshot, setSnapshot]: [YapaStatusSnapshot | null, any] = React.useState(null);
   const [failed, setFailed] = React.useState(false);
   const [showOpen, setShowOpen] = React.useState(readOpenPreference);
+  const [collapsedTaskStates, setCollapsedTaskStates] = React.useState({ proposed: true } as Record<string, boolean>);
+  const [showFlow, setShowFlow] = React.useState(false);
+  const [showProjects, setShowProjects] = React.useState(false);
+  const [opening, setOpening] = React.useState(false);
+  const [taskError, setTaskError] = React.useState(null as string | null);
   const loadRef = React.useRef(null);
+  const statusRevision = useTaskStatusRevision();
+  const seenStatusRevision = React.useRef(statusRevision);
   React.useEffect(() => {
     writeOpenPreference(showOpen);
   }, [showOpen]);
+  const toggleTaskState = (state: string): void => {
+    setCollapsedTaskStates((current: Record<string, boolean>) => ({
+      ...current,
+      [state]: !current[state],
+    }));
+  };
+  React.useEffect(() => {
+    setOpening(false);
+    setTaskError(null);
+  }, [sessionId]);
+  React.useEffect(() => {
+    if (statusRevision === seenStatusRevision.current) return;
+    seenStatusRevision.current = statusRevision;
+    const load = loadRef.current;
+    if (typeof load === 'function') load();
+  }, [statusRevision]);
 
   React.useEffect(() => {
     if (!sessionId) return undefined;
@@ -112,7 +255,9 @@ export function YapaSection(props: YapaSectionProps): any {
       try { abort?.abort(); } catch { /* already settled */ }
       const controller = new AbortController();
       abort = controller;
-      fetch(`api/yapa.status?session=${encodeURIComponent(sessionId)}`, {
+      const query = new URLSearchParams({ session: sessionId });
+      if (cwd) query.set('cwd', cwd);
+      fetch(`api/yapa.status?${query.toString()}`, {
         headers: { accept: 'application/json' },
         cache: 'no-store',
         signal: controller.signal,
@@ -127,7 +272,6 @@ export function YapaSection(props: YapaSectionProps): any {
             !body
             || typeof body.version !== 'string'
             || !body.sync
-            || !body.capture
             || !body.claimed
             || !Array.isArray(body.claimed.tasks)
             || !body.open
@@ -137,6 +281,7 @@ export function YapaSection(props: YapaSectionProps): any {
             throw new Error('invalid status');
           }
           setSnapshot(body as YapaStatusSnapshot);
+          setTasksEnabled(body.tasksEnabled !== false);
           setFailed(false);
         })
         .catch(() => {
@@ -163,7 +308,7 @@ export function YapaSection(props: YapaSectionProps): any {
       document.removeEventListener('visibilitychange', onVisibility);
       try { abort?.abort(); } catch { /* already settled */ }
     };
-  }, [sessionId]);
+  }, [sessionId, cwd]);
 
   const retry = (): void => {
     const load = loadRef.current;
@@ -187,8 +332,8 @@ export function YapaSection(props: YapaSectionProps): any {
   }
 
   const now = Date.now();
+  const tasksEnabled = taskUiEnabled(snapshot);
   const sync = syncView(snapshot.sync, now, locale, translate);
-  const capture = captureView(snapshot.capture, translate);
   const version = versionView(snapshot, translate);
   const toneColor = (tone: Tone): string => TONE_COLOR[tone] ?? TONE_COLOR.idle;
   const line = (text: string) => h('span', { className: 'yapa-line', title: text }, text);
@@ -200,90 +345,298 @@ export function YapaSection(props: YapaSectionProps): any {
         detail ? h('div', { className: 'yapa-detail', title: detail }, detail) : null,
       ),
     );
-  const taskNodes = (group: 'claimed' | 'open', tasks: YapaStatusSnapshot['claimed']['tasks']) =>
-    tasks.map(task => {
-      const meta = taskMeta(task, group, now, locale, translate);
-      return h('div', { className: 'yapa-task', key: task.id, title: task.title }, [
+  const canExpand = typeof props.taskActions?.open === 'function';
+  const showTask = (task: YapaTaskView): void => {
+    if (opening) return;
+    const collection = snapshot.scope?.collection;
+    if (!canExpand || !collection) {
+      setTaskError(translate('tasks.start.unavailable'));
+      return;
+    }
+    setTaskError(null);
+    setOpening(true);
+    props.taskActions!.open({
+      task,
+      collection,
+      currentSessionId: sessionId!,
+      workspaceId,
+    }).catch(() => {
+      setTaskError(translate('tasks.start.openFailed'));
+    }).finally(() => {
+      setOpening(false);
+    });
+  };
+  const taskIdChars = taskIdColumnChars([
+    ...snapshot.claimed.tasks,
+    ...snapshot.open.tasks,
+    ...(snapshot.open.openedBySession?.tasks ?? []),
+    ...(snapshot.open.other?.tasks ?? []),
+  ]);
+  const taskNodes = (group: 'claimed' | 'open', tasks: YapaStatusSnapshot['claimed']['tasks']): any[] =>
+    tasks.flatMap(task => {
+      const claimMeta = group === 'claimed'
+        ? taskMeta(task, group, now, locale, translate, { includePriority: false, includeId: false })
+        : '';
+      const priorityLabel = task.priority
+        ? translate('tasks.priorityAria', { label: translate(`priority.${task.priority}`) })
+        : '';
+      const priorityNode = task.priority
+        ? h('span', {
+          className: 'yapa-task-priority',
+          key: 'priority',
+          role: 'img',
+          'aria-label': priorityLabel,
+          title: priorityLabel,
+        }, priorityGlyph(task.priority))
+        : h('span', { className: 'yapa-task-priority', key: 'priority', 'aria-hidden': true });
+      const tail = group === 'claimed' || canExpand
+        ? h('span', { className: 'yapa-task-actions', key: 'actions' }, [
+          group === 'claimed'
+            ? h('span', { className: 'yapa-task-claim', key: 'claim', title: claimMeta }, claimMeta)
+            : null,
+          canExpand
+            ? h('button', {
+              type: 'button',
+              key: 'expand',
+              className: 'yapa-task-action',
+              disabled: opening,
+              title: translate('tasks.start.expandTitle'),
+              'aria-label': translate('tasks.start.expandTitle'),
+              onClick: () => showTask(task),
+            }, translate('tasks.start.expand'))
+            : null,
+        ])
+        : null;
+      const row = h('div', { className: 'yapa-task', key: task.id, title: task.title }, [
         h('div', { className: 'yapa-task-title', key: 'title' }, task.title),
-        h('div', { className: 'yapa-task-meta', key: 'meta', title: meta }, meta),
+        h('div', { className: 'yapa-task-meta-line', key: 'meta-line' }, [
+          priorityNode,
+          h('span', {
+            className: 'yapa-task-id',
+            key: 'id',
+            style: { width: `${taskIdChars}ch` },
+            title: task.id,
+          }, task.id),
+          tail,
+        ]),
       ]);
+      return [row];
     });
 
   const syncNode = h('div', { className: 'yapa-state', style: { color: toneColor(sync.tone) } }, [
     h('span', { className: 'yapa-dot', 'aria-hidden': true, key: 'dot' }),
     h('span', { className: 'yapa-line', title: sync.text, key: 'text' }, sync.text),
   ]);
-  const captureNode = h('span', {
-    className: 'yapa-line',
-    style: { color: toneColor(capture.tone) },
-    title: capture.text,
-  }, capture.text);
-
   const nodes: any[] = [
     row('version', translate('status.version'), line(version)),
-    row('sync', translate('status.sync'), syncNode, sync.detail),
-    row('remote', translate('status.remote'), line(remoteView(snapshot.sync, translate))),
+  ];
+  if (showSyncRow(snapshot.sync)) nodes.push(row('sync', translate('status.sync'), syncNode, sync.detail));
+  nodes.push(
     row('collection', translate('status.collection'), line(
       snapshot.scopeKnown === false
         ? translate('scope.unavailable')
         : collectionView(snapshot.scope, translate),
     )),
-    row('capture', translate('status.capture'), captureNode),
-  ];
+  );
 
-  // Defensive filter: a stale Host may still include claims held by other
-  // Sessions. The panel only ever shows the claims held by this Session.
-  const claimedTasks = snapshot.claimed.tasks.filter(task =>
-    task.claim?.mine === true || task.claim?.kind === 'mine');
-  const claimedCount = claimedTasks.length;
-  const openCount = snapshot.open.total;
-  if (!snapshot.tasksKnown) {
-    nodes.push(h('div', { className: 'yapa-group yapa-muted', key: 'tasks-unavailable' }, translate('tasks.unavailable')));
-  } else if (claimedCount === 0 && openCount === 0) {
-    nodes.push(h('div', { className: 'yapa-group yapa-muted', key: 'no-open' }, translate('tasks.noOpen')));
-  } else {
-    if (claimedCount > 0) {
-      nodes.push(h('div', { className: 'yapa-group', key: 'claimed-heading' },
-        translate('tasks.claimedCount', { count: claimedCount })));
-      nodes.push(...taskNodes('claimed', claimedTasks));
-    }
-
-    if (openCount > 0) {
-      nodes.push(h('button', {
-        type: 'button',
-        className: 'yapa-toggle',
-        key: 'open-toggle',
-        'aria-expanded': String(showOpen),
-        onClick: () => setShowOpen((open: boolean) => !open),
-      }, [
-        h('svg', {
-          className: 'yapa-chevron',
-          width: 16,
-          height: 16,
-          viewBox: '0 0 16 16',
-          fill: 'none',
-          'aria-hidden': true,
-          key: 'chevron',
-        }, h('path', {
-          d: showOpen ? 'M4 6l4 4 4-4' : 'M6 4l4 4-4 4',
-          stroke: 'currentColor',
-          strokeWidth: 1.5,
-          strokeLinecap: 'round',
-          strokeLinejoin: 'round',
-        })),
-        h('span', { key: 'label' }, translate('tasks.openCount', { count: openCount })),
-      ]));
-      if (showOpen) {
-        nodes.push(...taskNodes('open', snapshot.open.tasks));
-        const more = openCount - snapshot.open.tasks.length;
-        if (more > 0) {
-          nodes.push(h('div', { className: 'yapa-more', key: 'open-more' },
-            translate('tasks.moreOpen', { count: more })));
-        }
+  if (tasksEnabled && snapshot.flow) {
+    nodes.push(h('button', {
+      type: 'button',
+      className: 'yapa-toggle',
+      key: 'flow-toggle',
+      'aria-expanded': String(showFlow),
+      onClick: () => setShowFlow((open: boolean) => !open),
+    }, [
+      h('svg', {
+        className: 'yapa-chevron',
+        width: 16,
+        height: 16,
+        viewBox: '0 0 16 16',
+        fill: 'none',
+        'aria-hidden': true,
+        key: 'chevron',
+      }, h('path', {
+        d: showFlow ? 'M4 6l4 4 4-4' : 'M6 4l4 4-4 4',
+        stroke: 'currentColor',
+        strokeWidth: 1.5,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+      })),
+      h('span', { key: 'label' }, translate('flow.heading', { days: snapshot.flow.windowDays })),
+    ]));
+    if (showFlow) {
+      for (const item of flowRows(snapshot.flow, translate)) {
+        nodes.push(row(`flow-${item.key}`, item.label, line(item.value), item.detail));
       }
-    } else {
-      nodes.push(h('div', { className: 'yapa-group yapa-muted', key: 'no-open' }, translate('tasks.noOpen')));
     }
+  }
+
+  const portfolioEntries = tasksEnabled ? snapshot.portfolio?.collections ?? [] : [];
+  if (portfolioEntries.length) {
+    const portfolioTotal = snapshot.portfolio?.total ?? portfolioEntries.length;
+    nodes.push(h('button', {
+      type: 'button',
+      className: 'yapa-toggle',
+      key: 'projects-toggle',
+      'aria-expanded': String(showProjects),
+      onClick: () => setShowProjects((open: boolean) => !open),
+    }, [
+      h('svg', {
+        className: 'yapa-chevron',
+        width: 16,
+        height: 16,
+        viewBox: '0 0 16 16',
+        fill: 'none',
+        'aria-hidden': true,
+        key: 'chevron',
+      }, h('path', {
+        d: showProjects ? 'M4 6l4 4 4-4' : 'M6 4l4 4-4 4',
+        stroke: 'currentColor',
+        strokeWidth: 1.5,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+      })),
+      h('span', { key: 'label' }, translate('flow.projectsCount', { count: portfolioTotal })),
+    ]));
+    if (showProjects) {
+      for (const entry of portfolioEntries) {
+        const view = flowProjectView(entry, translate);
+        nodes.push(row(`project-${entry.collection}`, entry.collection, line(view.value), view.detail));
+      }
+    }
+    const more = portfolioTotal - portfolioEntries.length;
+    if (more > 0) {
+      nodes.push(h('div', { className: 'yapa-more', key: 'projects-more' },
+        translate('flow.projectsMore', { count: more })));
+    }
+  }
+
+  if (tasksEnabled) {
+    // Defensive filter: a stale Host may still include claims held by other
+    // Sessions. The panel only ever shows the claims held by this Session.
+    const claimedTasks = snapshot.claimed.tasks.filter(task =>
+      task.claim?.mine === true || task.claim?.kind === 'mine');
+    const claimedCount = claimedTasks.length;
+    const openCount = snapshot.open.total;
+    if (!snapshot.tasksKnown) {
+      nodes.push(h('div', { className: 'yapa-group yapa-muted', key: 'tasks-unavailable' }, translate('tasks.unavailable')));
+    } else if (claimedCount === 0 && openCount === 0) {
+      nodes.push(h('div', { className: 'yapa-group yapa-muted', key: 'no-open' }, translate('tasks.noOpen')));
+    } else {
+      if (claimedCount > 0) {
+        nodes.push(h('div', { className: 'yapa-group', key: 'claimed-heading' },
+          translate('tasks.claimedCount', { count: claimedCount })));
+        nodes.push(...taskNodes('claimed', claimedTasks));
+      }
+
+      if (openCount > 0) {
+        nodes.push(h('button', {
+          type: 'button',
+          className: 'yapa-toggle',
+          key: 'open-toggle',
+          'aria-expanded': String(showOpen),
+          onClick: () => setShowOpen((open: boolean) => !open),
+        }, [
+          h('svg', {
+            className: 'yapa-chevron',
+            width: 16,
+            height: 16,
+            viewBox: '0 0 16 16',
+            fill: 'none',
+            'aria-hidden': true,
+            key: 'chevron',
+          }, h('path', {
+            d: showOpen ? 'M4 6l4 4 4-4' : 'M6 4l4 4-4 4',
+            stroke: 'currentColor',
+            strokeWidth: 1.5,
+            strokeLinecap: 'round',
+            strokeLinejoin: 'round',
+          })),
+          h('span', { key: 'label' }, translate('tasks.openCount', { count: openCount })),
+        ]));
+        if (showOpen) {
+          const states = visibleOpenStates(snapshot.open);
+          if (states) {
+            for (const state of states.states) {
+              const heading = state.headingKey
+                ? translate(state.headingKey, { count: state.total })
+                : `${state.key} (${state.total})`;
+              const collapsed = collapsedTaskStates[state.key] === true;
+              nodes.push(h('button', {
+                type: 'button',
+                className: 'yapa-toggle yapa-state-toggle',
+                key: `${state.key}-state-heading`,
+                'aria-expanded': String(!collapsed),
+                onClick: () => toggleTaskState(state.key),
+              }, [
+                h('svg', {
+                  className: 'yapa-chevron',
+                  width: 16,
+                  height: 16,
+                  viewBox: '0 0 16 16',
+                  fill: 'none',
+                  'aria-hidden': true,
+                  key: 'chevron',
+                }, h('path', {
+                  d: collapsed ? 'M6 4l4 4-4 4' : 'M4 6l4 4 4-4',
+                  stroke: 'currentColor',
+                  strokeWidth: 1.5,
+                  strokeLinecap: 'round',
+                  strokeLinejoin: 'round',
+                })),
+                h('span', { key: 'label' }, heading),
+              ]));
+              if (collapsed) continue;
+              const groups = [
+                { key: 'opened', heading: 'tasks.openedBySessionCount', moreKey: 'tasks.moreOpened', group: state.openedBySession },
+                { key: 'other', heading: 'tasks.otherOpenCount', moreKey: 'tasks.moreOtherOpen', group: state.other },
+              ].filter(({ group }) => group.total > 0);
+              for (const { key, heading: groupHeading, moreKey, group } of groups) {
+                if (state.headings) {
+                  nodes.push(h('div', {
+                    className: 'yapa-group yapa-subgroup',
+                    key: `${state.key}-${key}-heading`,
+                  }, translate(groupHeading, { count: group.total })));
+                }
+                nodes.push(...taskNodes('open', group.tasks));
+                const more = openGroupMore(group);
+                if (more > 0) {
+                  nodes.push(h('div', { className: 'yapa-more', key: `${state.key}-${key}-more` },
+                    translate(moreKey, { count: more })));
+                }
+              }
+            }
+          } else {
+            const visible = visibleOpenGroups(snapshot.open);
+            if (visible) {
+              for (const { key, heading, moreKey, group } of visible.groups) {
+                if (visible.headings) {
+                  nodes.push(h('div', { className: 'yapa-group', key: `${key}-heading` },
+                    translate(heading, { count: group.total })));
+                }
+                nodes.push(...taskNodes('open', group.tasks));
+                const more = openGroupMore(group);
+                if (more > 0) {
+                  nodes.push(h('div', { className: 'yapa-more', key: `${key}-more` },
+                    translate(moreKey, { count: more })));
+                }
+              }
+            } else {
+              // Older Host: no creator or state split available; keep the flat list.
+              nodes.push(...taskNodes('open', snapshot.open.tasks));
+              const more = openGroupMore({ total: openCount, tasks: snapshot.open.tasks });
+              if (more > 0) {
+                nodes.push(h('div', { className: 'yapa-more', key: 'open-more' },
+                  translate('tasks.moreOpen', { count: more })));
+              }
+            }
+          }
+        }
+      } else {
+        nodes.push(h('div', { className: 'yapa-group yapa-muted', key: 'no-open' }, translate('tasks.noOpen')));
+      }
+    }
+
   }
 
   if (failed) {
@@ -292,19 +645,200 @@ export function YapaSection(props: YapaSectionProps): any {
       h('button', { type: 'button', className: 'yapa-link', onClick: retry }, translate('retry')),
     ));
   }
+  if (taskError && tasksEnabled) {
+    nodes.unshift(h('div', { className: 'yapa-notice', key: 'task-error' },
+      h('span', null, taskError),
+    ));
+  }
 
   return panel(nodes);
+}
+
+/** The selected task's details, rendered above the composer in that Session. */
+export function YapaTaskDock(props: any): any {
+  const { translate, locale } = useYapaTranslation(props);
+  const sessionId = typeof props.sessionId === 'string' ? props.sessionId : undefined;
+  const card = useTaskCard(sessionId);
+  const tasksEnabled = useTasksEnabled();
+  const useSessions = typeof props.useSessions === 'function'
+    ? props.useSessions
+    : (_selector: (snapshot: any) => any) => undefined;
+  const originSessionTitle = useSessions((snapshot: any) => {
+    const originId = card?.task.createdBySession;
+    const title = originId ? snapshot?.projectionsBySession?.[originId]?.values?.title : undefined;
+    return typeof title === 'string' && title ? title : undefined;
+  });
+  const [busy, setBusy] = React.useState(null as string | null);
+  const [error, setError] = React.useState(null as string | null);
+
+  React.useEffect(() => {
+    setError(null);
+  }, [sessionId, card?.task.id]);
+
+  if (!sessionId || !card || !tasksEnabled) return null;
+
+  const now = Date.now();
+  const lines = taskDetailLines(card.task, card.collection, now, locale, translate, {
+    originSessionTitle,
+  });
+  const action = taskCardAction(card.task);
+  const runAction = (kind: 'start' | 'review', target: 'current' | 'new'): void => {
+    if (busy) return;
+    const actions = props.taskActions;
+    if (!actions || typeof actions[kind] !== 'function') {
+      setError(translate('tasks.start.unavailable'));
+      return;
+    }
+    const prompt = kind === 'review'
+      ? taskReviewPrompt(card.task.id)
+      : taskStartPrompt(card.task, card.collection, approvedTaskDetailLines(lines, translate));
+    const request: TaskStartRequest = {
+      taskId: card.task.id,
+      collection: card.collection,
+      currentSessionId: sessionId,
+      ...(card.workspaceId ? { workspaceId: card.workspaceId } : {}),
+      target,
+      prompt,
+    };
+    setBusy(`${kind}-${target}`);
+    setError(null);
+    const operation = kind === 'review' ? actions.review(request) : actions.start(request);
+    operation.then(() => {
+      clearTaskCard(sessionId);
+      if (kind === 'start') notifyTaskStatusChanged();
+    }).catch((actionError: unknown) => {
+      setError(kind === 'review'
+        ? taskReviewErrorMessage(actionError, translate)
+        : taskStartErrorMessage(actionError, translate));
+    }).finally(() => {
+      setBusy(null);
+    });
+  };
+  const dismiss = (): void => {
+    if (busy) return;
+    clearTaskCard(sessionId);
+  };
+
+  const headingKey = action === 'review'
+    ? 'tasks.review.question'
+    : action === 'start'
+      ? 'tasks.start.question'
+      : card.task.status === 'verifying'
+        ? 'tasks.start.notStartable'
+        : 'tasks.card.heading';
+  const noteKey = action === 'review'
+    ? 'tasks.review.note'
+    : action === 'start'
+      ? 'tasks.start.actionNote'
+      : card.task.status === 'verifying'
+        ? 'tasks.start.verifying'
+        : undefined;
+  const actionButtons: any[] = [];
+  if (action === 'review') {
+    actionButtons.push(
+      h('button', {
+        type: 'button',
+        key: 'review-here',
+        className: 'yapa-task-approval-begin',
+        disabled: busy !== null,
+        onClick: () => runAction('review', 'current'),
+      }, translate(busy === 'review-current' ? 'tasks.review.starting' : 'tasks.review.here')),
+      h('button', {
+        type: 'button',
+        key: 'review-new',
+        className: 'yapa-task-approval-cancel',
+        disabled: busy !== null,
+        onClick: () => runAction('review', 'new'),
+      }, translate(busy === 'review-new' ? 'tasks.review.starting' : 'tasks.review.new')),
+    );
+  } else if (action === 'start') {
+    actionButtons.push(
+      h('button', {
+        type: 'button',
+        key: 'start-here',
+        className: 'yapa-task-approval-begin',
+        disabled: busy !== null,
+        onClick: () => runAction('start', 'current'),
+      }, translate(busy === 'start-current' ? 'tasks.start.starting' : 'tasks.start.hereAction')),
+      h('button', {
+        type: 'button',
+        key: 'start-new',
+        className: 'yapa-task-approval-cancel',
+        disabled: busy !== null,
+        onClick: () => runAction('start', 'new'),
+      }, translate(busy === 'start-new' ? 'tasks.start.starting' : 'tasks.start.newAction')),
+    );
+  }
+  actionButtons.push(h('button', {
+    type: 'button',
+    key: 'dismiss',
+    className: 'yapa-task-approval-cancel',
+    disabled: busy !== null,
+    onClick: dismiss,
+  }, translate('tasks.start.cancel')));
+
+  const style = h('style', { key: 'style' }, CSS);
+  const cardNode = h('section', {
+    className: 'yapa-task-approval yapa-task-approval-dock',
+    key: 'card',
+    role: 'region',
+    'aria-label': translate('tasks.card.aria'),
+  }, [
+    h('div', { className: 'yapa-task-approval-head', key: 'head' }, [
+      h('span', { className: 'yapa-task-approval-question', key: 'question' },
+        translate(headingKey)),
+    ]),
+    h('div', { className: 'yapa-task-approval-task', key: 'task' }, card.task.title),
+    h('dl', { className: 'yapa-task-approval-details', key: 'details' },
+      lines.flatMap(line => [
+        h('dt', { key: `${line.key}-label` }, line.label),
+        h('dd', { key: `${line.key}-value` }, line.value),
+      ])),
+    noteKey
+      ? h('p', {
+        className: action === 'none' && card.task.status === 'verifying'
+          ? 'yapa-task-approval-note yapa-task-approval-blocker'
+          : 'yapa-task-approval-note',
+        key: 'note',
+      }, translate(noteKey))
+      : null,
+    error
+      ? h('p', { className: 'yapa-task-approval-error', key: 'error', role: 'alert' }, error)
+      : null,
+    h('div', { className: 'yapa-task-approval-actions', key: 'actions' }, actionButtons),
+  ]);
+  return h(React.Fragment, null, style, cardNode);
 }
 
 /** Register the section and its dictionaries. */
 export function apply(ctx: any): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'yapa: dictionaries');
+  const taskActions = createTaskStartActions({
+    get sessions() {
+      return (typeof ctx.get === 'function' ? ctx.get('sessions') : undefined) ?? ctx.sessions;
+    },
+    get uiWorkspace() {
+      return (typeof ctx.get === 'function' ? ctx.get('uiWorkspace') : undefined) ?? ctx.uiWorkspace;
+    },
+  });
   ctx.slots.inject('conversation.session.panel.section', () => ctx.slots.register({
     name: 'conversation.session.panel.section',
     id: 'yapa',
     order: 150,
     label: () => ctx.locale.bind(NS)('section.title'),
     locale: NS,
-    inject: () => ({ hooks: { locale: ctx.locale } }),
+    inject: () => ({ hooks: { locale: ctx.locale }, taskActions }),
   }, YapaSection));
+  ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
+    name: 'conversation.input.dock',
+    id: 'yapa-task-card',
+    order: 30,
+    locale: NS,
+    inject: () => ({ taskActions }),
+  }, YapaTaskDock));
+  ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
+    name: 'plugins.bundle.config',
+    key: '@vuldin/yapa',
+    locale: NS,
+  }, YapaSettings));
 }
