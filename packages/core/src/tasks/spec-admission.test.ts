@@ -20,6 +20,7 @@ import { setHostLLMCaller } from '../curation/provider.js';
 import { createTaskWithMetadata } from './create.js';
 import { getTask, updateTask } from './update.js';
 import { nextTasks } from './next.js';
+import { applyWorkItems } from './supervise.js';
 import { TaskDefinitionOfReadyError } from './status.js';
 
 let root: string;
@@ -169,6 +170,23 @@ describe('task spec admission enforcement', () => {
     const after = (await getTask(task.id))!.metadata;
     expect(after).toMatchObject({ status: 'pending', spec_check: { revision: revision.id, outcome: 'conforms' } });
     expect(String(after.waits_on ?? '')).not.toContain(decision);
+  });
+
+  it('does not let the turn supervisor claim a spec-gated proposed task it saw work on (vuldin-766)', async () => {
+    // Replays 2026-12-17 19:25:24Z: the agent rewrote vuldin-780's notes, the
+    // extractor called that work in progress, and the supervisor claimed a
+    // proposed task behind a human-decision gate.
+    const project = 'private-spec-gate-supervisor';
+    await install(project);
+    setHostLLMCaller(model('conflict'));
+    const task = await propose(project, 'Deny tools without a claim by default', { created_by_session: 'sess-sup' });
+    setHostLLMCaller(async () => { throw new Error('the model must not be called while the decision is open'); });
+    const r = await applyWorkItems(project, 'sess-sup', [
+      { title: 'Deny tools without a claim by default', state: 'in_progress', certain: false, tags: [], task_id: task.id },
+    ] as any);
+    expect(r.claimed).toEqual([]);
+    expect((await getTask(task.id))?.metadata).toMatchObject({ status: 'proposed' });
+    expect((await getTask(task.id))?.metadata.claim).toBeUndefined();
   });
 
   it('does not treat a missing decision record as settled', async () => {

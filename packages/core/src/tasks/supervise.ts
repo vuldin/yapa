@@ -73,9 +73,36 @@ export async function applyWorkItems(
   const fresh = new Set(opts.createdThisTurn ?? []);
   const mayMutate = (task: TaskResult) => ownedBy(task, sessionId) || allowed.has(task.id);
 
+  /**
+   * Accept a proposed task through the normal intake path (definition of ready
+   * and spec admission) before starting or completing it. Returns the task as
+   * it is now, or null when admission refused (it stays proposed with its gate).
+   */
+  const acceptIfProposed = async (task: TaskResult): Promise<TaskResult | null> => {
+    if (task.metadata.status !== 'proposed') return task;
+    try {
+      await updateTask(task.id, { status: 'pending' }, ctx);
+      return (await getTask(task.id)) ?? task;
+    } catch (e) {
+      out.skipped++;
+      log(`Task supervisor left ${task.id} proposed: ${e instanceof Error ? e.message : e}`);
+      return null;
+    }
+  };
+
   const applyToTask = async (task: TaskResult, item: ExtractedWork): Promise<void> => {
     if (isTaskClosed(task.metadata)) return;
-    if (item.state === 'done' && item.certain) {
+    const unfinishedWork = item.state === 'in_progress' || (item.state === 'done' && !item.certain);
+    const finishedWork = item.state === 'done' && item.certain;
+    // A proposed task is accepted through the normal intake path (definition
+    // of ready and spec admission) before the supervisor starts or completes
+    // it; when admission refuses, the task stays proposed with its gate.
+    if (task.metadata.status === 'proposed' && (unfinishedWork || finishedWork) && !(finishedWork && fresh.has(task.id))) {
+      const accepted = await acceptIfProposed(task);
+      if (!accepted) return;
+      task = accepted;
+    }
+    if (finishedWork) {
       if (fresh.has(task.id)) {
         out.skipped++;
         log(`Task supervisor: not auto-closing ${task.id} from a same-turn work item (created this turn).`);
@@ -89,18 +116,19 @@ export async function applyWorkItems(
       return;
     }
     // In-progress and doubtful-done work is already part of this session:
-    // claim it (including an owned proposed task) instead of leaving it in
-    // intake. Certain completion was closed above; planned work stays in
-    // intake until it actually starts.
-    const unfinishedWork = item.state === 'in_progress' || (item.state === 'done' && !item.certain);
-    if (unfinishedWork && (task.metadata.status === 'pending' || task.metadata.status === 'proposed')) {
+    // claim it once it is admitted (accepted above when it was proposed).
+    // Certain completion was closed above; planned work stays in intake until
+    // it actually starts.
+    if (unfinishedWork && task.metadata.status === 'pending') {
       try {
         await updateTask(task.id, { status: 'in_progress' }, ctx);
         out.claimed.push(task.id);
         out.written.push({ collection, id: task.id });
       } catch (e) {
-        if (!(e instanceof TaskClaimedError)) throw e;
-        log(`Task supervisor could not claim ${task.id}: ${e.message}`);
+        // A refused claim (held elsewhere, or a claim-time spec check that
+        // cannot admit it) leaves the task as it is, never silently.
+        out.skipped++;
+        log(`Task supervisor could not claim ${task.id}: ${e instanceof Error ? e.message : e}`);
       }
     }
   };
@@ -196,8 +224,11 @@ export async function applyWorkItems(
   }
   if (opts.primary?.done && opts.primary.certain && opts.primaryTaskId && !fresh.has(opts.primaryTaskId)) {
     try {
-      const task = await getTask(opts.primaryTaskId);
-      if (task && task.collection === collection && mayMutate(task) && !isTaskClosed(task.metadata) && !out.closed.includes(task.id)) {
+      const found = await getTask(opts.primaryTaskId);
+      const task = found && found.collection === collection && mayMutate(found) && !isTaskClosed(found.metadata) && !out.closed.includes(found.id)
+        ? await acceptIfProposed(found)
+        : null;
+      if (task) {
         const reason = opts.primary.evidence?.trim() || 'The session supervisor marked the primary task complete.';
         await closeTask(task.id, { resolution: 'done', reason }, ctx);
         out.closed.push(task.id);

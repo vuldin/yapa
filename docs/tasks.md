@@ -41,14 +41,17 @@ To refuse a proposed task, close it as
 accepting or abandoning it. `yapa flow` reports accepted and refused intake
 outcomes.
 
-The session supervisor is the intake gate's exception when the current session
-is already working on or has already worked on a proposed task: it may claim
-the task when the work is underway, or close it as done when the turn's
-evidence confirms it finished, and it records the intake outcome. Planned work
-still starts and stays in intake. The supervisor does not invent missing
-definition-of-ready fields when it records completed or active session work;
-when it creates a new proposed task, the normal creation-time suggestions fill
-them, and these stay human-reviewable rather than accepted specifications.
+The session supervisor goes through the same intake gate as every other actor.
+When the current session is working on, or has finished, a proposed task it
+owns, the supervisor first accepts it into ready through the normal path
+(definition of ready and spec admission); only then does it claim it, or close
+it as done when the turn's evidence confirms it finished. When admission
+refuses (incomplete definition of ready, a spec gate, a human decision), the
+task stays proposed with its gate and the supervisor logs why; it never starts
+or completes work the spec did not admit. Planned work still starts and stays
+in intake. When the supervisor creates a new proposed task, the normal
+creation-time suggestions fill its definition of ready, and these stay
+reviewable rather than accepted specifications.
 
 Other paths that can produce ready work keep the same rule: flow tasks carry
 their route's value/acceptance/size; a recurring successor copies the
@@ -500,10 +503,8 @@ Both hosts run a task supervisor for each session: the DSH plugin when tasks are
 - **A session task exists.** The supervisor adopts the first task the agent creates in the session and claims it when real work starts (a mutating file tool, shell tool, todo or goal). After a process restart it first resumes the session's existing live claim: if exactly one in-progress task is still claimed by this session, that task becomes the session task again — no prompt wording needs to match it. Otherwise it adopts an existing open task from a direct human prompt only when either (a) the prompt names a task id together with a continuation cue such as continue/resume/work on, or (b) without an id, one task is a very strong semantic match — embedding distance under 0.35 and at least 0.20 ahead of the runner-up. A bare mention of a task id (for example, a question about it) is not adoption, and a prompt that names task ids is never matched semantically to some other task. If an active workstream flow parent exists (the flow router's active flow, a goal naming it, or the primary task's parent) it is adopted and claimed instead of creating a session umbrella (see [Workstream flows](#workstream-flows)). Otherwise, if there is no adopted or agent-created task, a todo list with at least one active (`in_progress`/`pending`) item or a created goal creates an umbrella/session task — titled from the goal or the first human prompt — and claims it. A fully completed todo list never starts a new umbrella after the agent's own task has closed. It never creates an umbrella merely from a mutating tool; a session with no plan still gets work-item tasks from turn capture.
 - **Real work is claimed.** The session's primary task is claimed for the session when work begins; a mutating tool, todo list, goal or agent task update is the signal, and a prompt-matched task is claimed as soon as the match is made. When the primary task is explicitly moved to a non-active status (pending/proposed/blocked/complete) or completed/closed/deleted through the task tools, the supervisor drops its in-memory primary, so a later work signal does not re-claim it. The current active task and its claim are injected into the next prompt's YAPA context.
 - **The ledger is filled from the turn.** The same per-turn auxiliary call that extracts memories and follow-ups now also returns work items: done, in progress or planned, with a certainty flag and a short evidence note. It receives the session's goal (in DSH), latest todo list, this turn's tool activity, session-relevant tasks (ones it created plus the adopted primary), recently closed session tasks, and all open tasks in the collection (including other sessions' tasks) so it can avoid duplicate follow-ups across sessions. Closed tasks are marked `(CLOSED)` so the extractor treats them as already-recorded history and does not create a duplicate ledger task for the same work. The supervisor applies these in core:
-  - in-progress work on an owned pending or proposed task is claimed by the
-    session; new in-progress work is created and claimed immediately, while
-    planned work stays proposed in intake;
-  - work marked done **and certain** is closed as done, with the evidence recorded as the close reason; an owned proposed task can be closed this way when the session confirms it already happened, and completed work with no task becomes a closed ledger task (tagged `supervisor` and `ledger`);
+  - in-progress work on an owned pending task is claimed by the session; an owned proposed task is first accepted through intake and spec admission and claimed only if admitted (otherwise it stays proposed with its gate); new in-progress work is created, accepted the same way and claimed, while planned work stays proposed in intake;
+  - work marked done **and certain** is closed as done, with the evidence recorded as the close reason; an owned proposed task is closed this way only after it is admitted, and completed work with no task becomes a closed ledger task (tagged `supervisor` and `ledger`);
   - work marked done without certainty stays open and claimed for verification, with a verification note;
   - planned work becomes a proposed intake task and is not claimed.
   It mutates tasks this session owns (`created_by_session`) and an existing task it explicitly adopted from the prompt (the matched primary), which is presented to the extractor as a session task; a matching task that was not adopted is left alone. It never deletes.

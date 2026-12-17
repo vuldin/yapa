@@ -291,7 +291,9 @@ describe('capture creates tasks from a multi-task turn', () => {
 
   it('closes the marked primary task from a certain primary verdict even with no work items', async () => {
     const W = 'private-capture-primary';
-    const primary = await createTask('Restart DSH and verify the task supervisor live', {}, W);
+    const primary = await createTask('Restart DSH and verify the task supervisor live', {
+      status: 'pending', value: 'Live verification', acceptance: 'The supervisor works live', size_hint: '<= 1 day',
+    }, W);
     const d = deps([]);
     d.extractTurn = vi.fn(async () => ({
       memories: [], tasks: [], work: [],
