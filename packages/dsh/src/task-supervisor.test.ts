@@ -10,7 +10,7 @@ vi.mock('@yapa/core', async importOriginal => {
 });
 import {
   captureTurn, claimsFor, closeTask, createConfig, createLocalStore, createTaskWithMetadata as createTaskWithMetadataRaw, getTask, listTasks,
-  ensureWorkstreamFlow, resetConfig, resetStore, setConfig, setStore, updateTask,
+  editScopeSettings, ensureWorkstreamFlow, resetConfig, resetStore, setConfig, setStore, updateTask,
 } from '@yapa/core';
 import { TaskSupervisor } from './task-supervisor.js';
 import { taskReviewPrompt } from './client/task-details.js';
@@ -85,6 +85,51 @@ describe('DSH task supervisor', () => {
     await supervisor.whenIdle();
     expect(supervisor.activeTaskId('sess-tasks-off')).toBeUndefined();
     expect(await listTasks({ collection: 'project-tasks-off', includeComplete: true })).toEqual([]);
+  });
+
+  it('follows a folder remap made mid-session instead of the collection it saw first', async () => {
+    // vuldin-781: the first prompt resolved the folder to one collection and the
+    // supervisor cached it; after the person remapped the folder, the umbrella
+    // still went to the old (local-only, later deleted) collection.
+    const { supervisor, send, session, cwdOf } = setup();
+    const cwd = cwdOf('remap-before');
+    const s = session('sess-remap', cwd);
+    send(s, 'turn/start', { turn: 1 });
+    send(s, 'user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'Look around the project first' }] });
+    await supervisor.whenIdle();
+
+    await editScopeSettings({ op: 'map', dir: cwd, collection: 'private-remap-after' }, { file: scopeFile });
+    send(s, 'turn/start', { turn: 2 });
+    send(s, 'user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'Ship the remapped work' }] });
+    send(s, 'todo/write', { todos: [{ content: 'Do the remapped work', status: 'in_progress' }] });
+    await supervisor.whenIdle();
+
+    const id = supervisor.activeTaskId('sess-remap');
+    expect(id).toBeDefined();
+    expect((await getTask(id!))?.collection).toBe('private-remap-after');
+    expect(await listTasks({ collection: 'project-remap-before', includeComplete: true })).toEqual([]);
+  });
+
+  it('logs instead of silently skipping when its primary task cannot be claimed', async () => {
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const { supervisor, send, session, toolResult, cwdOf } = setup();
+      const cwd = cwdOf('primary-proposed');
+      const made = await createTaskWithMetadata('Gated work', {
+        status: 'proposed', created_by_session: 'sess-gated',
+        spec_gate: { kind: 'human-decision', reason: 'a person decides', next_actor: 'human' } as any,
+      }, 'project-primary-proposed');
+      const s = session('sess-gated', cwd);
+      send(s, 'turn/start', { turn: 1 });
+      send(s, 'user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'Work on the gated task' }] });
+      toolResult('sess-gated', cwd, 'yapa_task_update', { id: made.id, status: 'in_progress' }, { id: made.id });
+      send(s, 'tool/call', { name: 'edit', arguments: '{}' });
+      await supervisor.whenIdle();
+      expect((await getTask(made.id))?.metadata.status).toBe('proposed');
+      expect(stderr).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`not claiming ${made.id}: it is proposed behind a human-decision gate`)));
+    } finally {
+      stderr.mockRestore();
+    }
   });
 
   it('creates and claims an umbrella from a non-empty todo list', async () => {

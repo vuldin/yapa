@@ -602,7 +602,11 @@ export class TaskSupervisor {
   }
 
   private async collectionFor(state: SessionState): Promise<{ collection: string }> {
-    if (state.collection) return { collection: state.collection };
+    // A task bound to the session decides its collection. Otherwise resolve the
+    // folder's scope each time: caching the first answer kept writing to a
+    // collection the person had since remapped (and even deleted), so the
+    // supervisor's tasks landed somewhere nobody looks.
+    if (state.collection && state.primaryTaskId) return { collection: state.collection };
     const cwd = state.cwd;
     if (cwd) await ensureSessionScope(cwd).catch(e => log(`could not ensure scope for ${cwd}: ${e}`));
     const detection = await detectCollection(cwd);
@@ -658,7 +662,19 @@ export class TaskSupervisor {
       return;
     }
     state.collection = task.collection;
-    if (task.metadata.status !== 'pending') return;
+    if (task.metadata.status !== 'pending') {
+      // An in-progress primary is normally already this session's; any other
+      // status means the session works without a claim, which must not pass
+      // silently.
+      if (task.metadata.status !== 'in_progress' && task.metadata.status !== 'verifying') {
+        type Gate = { kind?: string; next_actor?: string };
+        const raw = task.metadata.spec_gate as Gate | string | undefined;
+        let gate: Gate | undefined;
+        try { gate = typeof raw === 'string' ? JSON.parse(raw) as Gate : raw; } catch { gate = undefined; }
+        log(`not claiming ${id}: it is ${String(task.metadata.status)}${gate?.kind ? ` behind a ${gate.kind} gate (next: ${gate.next_actor ?? 'unknown'})` : ''}; this session's work is unclaimed.`);
+      }
+      return;
+    }
     try {
       await updateTask(id, { status: 'in_progress' }, { session: state.sessionId, actor: 'supervisor' });
     } catch (e) {
