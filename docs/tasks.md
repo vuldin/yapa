@@ -156,10 +156,14 @@ longer grandfathered. The first claim attempt checks them; if no claim is
 attempted they stay unchecked. Their pre-spec creation history is informational
 only and does not admit them.
 
-This claim-time refresh applies only to tasks being claimed from pending. A
-proposed task whose `spec-check` or `spec-clarity` gate is unresolved still has
-no general task-tool operation to record a fresh check; leave it unadmitted and
-report its gate.
+Accepting a proposed task (`status: pending`) runs the same check when the
+task has no check for the active revision, its check is stale, or the same call
+changes its title, notes, value, acceptance, non-goals, priority, type or tags.
+A `spec-check` gate left by an unavailable assessment is therefore retried by
+accepting the task again; a `spec-clarity` gate clears when the task's content
+is refined in the accepting call. A current, valid check stands as recorded:
+a non-conforming one refuses with its own gate without calling the model. A
+check supplied by the caller is validated, not re-run.
 
 ### Spec-change requests
 

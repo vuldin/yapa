@@ -41,8 +41,12 @@ export interface ReadyFieldsOptions {
   timeoutMs?: number;
 }
 
-/** Upper bound on one suggestion call so task creation never waits indefinitely. */
-export const READY_FIELDS_TIMEOUT_MS = 5000;
+/**
+ * Upper bound on one suggestion call so task creation never waits
+ * indefinitely. Sized for large gateway models, not fast local ones; on
+ * timeout the deterministic fallback is used.
+ */
+export const READY_FIELDS_TIMEOUT_MS = 30_000;
 
 export const READY_FIELDS_SYSTEM_PROMPT = `You fill in the definition of ready for a newly proposed YAPA task so a person can verify it in the task card. Return valid JSON only, no commentary or markdown fences.
 

@@ -6,19 +6,64 @@
  * of separate `YAPA_*_API_KEY` config.
  *
  * Route selection: the harness's `agent-default-model` settings value → a
- * clear, actionable error. Reasoning effort defaults to `off` (JSON aux work).
+ * clear, actionable error. Reasoning: `off` when the exact model offers it,
+ * else its lowest effort, else none (JSON aux work). The harness rejects an
+ * explicit effort the model does not declare before any provider I/O, so the
+ * effort is chosen from the model's own metadata through `prepareCall`.
  *
  * @module yapa/llm-bridge
  */
 import type { Context } from '@deepseek-ai/cordis';
-import type { Message } from '@deepseek-ai/dsh-llm';
+import type { LlmCallControls, LlmResolvedModelInfo, Message } from '@deepseek-ai/dsh-llm';
 import { ReasoningEffortId, createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm';
 // Loads the Context `settings` augmentation used by the default-route lookup.
 import type {} from '@deepseek-ai/dsh-settings';
 import { recordImpact, setHostLLMCaller, type LLMRequestOptions } from '@yapa/core';
 
-/** Auxiliary calls produce JSON; keep reasoning off. */
+/** Auxiliary calls produce JSON; keep reasoning off where the model allows it. */
 const AUX_REASONING_EFFORT = 'off';
+
+/**
+ * Minimum output cap for an auxiliary call. Core sizes `max_tokens` for the
+ * visible JSON (700-1024 for most purposes), but a model that thinks by
+ * default (adaptive thinking on Anthropic gateways, where `off` cannot be
+ * requested) spends part of the same cap on thinking and truncates the JSON:
+ * a spec check on adp/claude-opus-5-5 used exactly its 800-token cap. The
+ * floor costs nothing unless the model uses it.
+ */
+export const AUX_MIN_OUTPUT_TOKENS = 4096;
+
+/**
+ * Concrete controls for one auxiliary call on an exact model. `off` when the
+ * model declares it; otherwise the lowest declared effort (efforts are listed
+ * least to greatest); and no effort at all for a model that declares none (a
+ * hand-declared gateway model), which the harness would otherwise reject
+ * before dispatch. `temperature` is never sent: the harness route owns
+ * sampling, as it does for the main agent, and newer models reject the
+ * parameter outright ("`temperature` is deprecated for this model").
+ */
+export function auxCallControls(
+  controls: Readonly<LlmCallControls>,
+  model: Readonly<Pick<LlmResolvedModelInfo, 'reasoning'>>,
+): LlmCallControls {
+  const efforts = (model.reasoning?.efforts ?? []).map(e => String(e.id));
+  const { reasoningEffort: _requested, temperature: _temperature, ...rest } = controls;
+  if (!efforts.length) return rest;
+  if (efforts.includes(AUX_REASONING_EFFORT)) return { ...rest, reasoningEffort: ReasoningEffortId(AUX_REASONING_EFFORT) };
+  return { ...rest, reasoningEffort: ReasoningEffortId(efforts[0]) };
+}
+
+/** Short, secret-free description of a harness LLM failure (code, HTTP status, message). */
+export function describeLlmFailure(failure: unknown): string {
+  const f = (failure ?? {}) as { code?: unknown; status?: unknown; message?: unknown };
+  const parts: string[] = [];
+  if (typeof f.code === 'string' && f.code) parts.push(f.code);
+  if (typeof f.status === 'number') parts.push(`HTTP ${f.status}`);
+  const message = typeof f.message === 'string' ? f.message.replace(/\s+/g, ' ').trim() : '';
+  const head = parts.join(', ');
+  const text = head && message ? `${head}: ${message}` : head || message || 'no failure details';
+  return text.length > 300 ? `${text.slice(0, 297)}...` : text;
+}
 
 /** A non-negative token count, whatever a malformed stream chunk carries. */
 const count = (v: unknown): number => {
@@ -80,28 +125,47 @@ export function installLlmBridge(ctx: Context): void {
     }
 
     // Aux calls produce JSON for extraction, follow-through and maintenance. A
-    // reasoning pass can spend the whole output cap and return no text (the
-    // "finished without content" failure), so keep reasoning off.
+    // reasoning pass can spend the whole output cap and return no text, so keep
+    // reasoning as low as the exact model allows (see auxCallControls).
+    const where = `${route.provider}/${route.model}`;
     let text = '';
     let usage: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number; reasoningTokens?: number } | undefined;
     let ok = true;
     const started = Date.now();
-    const stream = ctx.llm.stream({
-      provider: route.provider,
-      model: route.model,
-      messages,
-      ...(systemParts.length && { system: systemParts.join('\n\n') }),
-      temperature: options.temperature ?? 0,
-      maxTokens: options.max_tokens ?? 8192,
-      reasoningEffort: ReasoningEffortId(AUX_REASONING_EFFORT),
-    });
     try {
+      let prepared;
+      try {
+        prepared = await ctx.llm.prepareCall(
+          {
+            provider: route.provider,
+            model: route.model,
+            maxTokens: Math.max(options.max_tokens ?? 8192, AUX_MIN_OUTPUT_TOKENS),
+          },
+          undefined,
+          auxCallControls,
+        );
+      } catch (e) {
+        throw new Error(`YAPA auxiliary LLM call to ${where} could not be prepared (${describeLlmFailure(e)})`);
+      }
+      const { reasoningEffort, temperature, maxTokens, stop } = prepared.config;
+      const stream = prepared.stream({
+        provider: route.provider,
+        model: route.model,
+        messages,
+        ...(systemParts.length && { system: systemParts.join('\n\n') }),
+        ...(reasoningEffort !== undefined && { reasoningEffort }),
+        ...(temperature !== undefined && { temperature }),
+        ...(maxTokens !== undefined && { maxTokens }),
+        ...(stop !== undefined && { stop: [...stop] }),
+      });
       for await (const chunk of stream) {
         if (chunk.type === 'text-delta') text += chunk.text;
         if (chunk.type === 'usage') usage = chunk.usage;
         if (chunk.type === 'finish' && !text) {
-          const reason = (chunk.reason as { kind?: string } | undefined)?.kind ?? JSON.stringify(chunk.reason);
-          throw new Error(`YAPA auxiliary LLM call finished without content (finish reason: ${reason})`);
+          const reason = chunk.reason as { kind?: string; failure?: unknown } | undefined;
+          const kind = reason?.kind ?? JSON.stringify(chunk.reason);
+          const detail = reason?.failure !== undefined ? `; ${describeLlmFailure(reason.failure)}` : '';
+          throw new Error(`YAPA auxiliary LLM call to ${where} finished without content (finish reason: ${kind}${detail})`);
         }
       }
     } catch (e) {

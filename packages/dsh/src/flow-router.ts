@@ -374,7 +374,8 @@ export class FlowRouter implements FlowStateViewer {
       } catch (e) {
         // Fail open: classification or a task write must never block the step.
         log(`could not route the prompt flow (non-fatal): ${e}`);
-        this.notices.set(agent.id, 'Flow classification/task creation failed for this prompt; continuing without a flow. Check the auxiliary model route if this repeats.');
+        const cause = String(e instanceof Error ? e.message : e).replace(/\s+/g, ' ').trim().slice(0, 300);
+        this.notices.set(agent.id, `Flow classification/task creation failed for this prompt; continuing without a flow. Cause: ${cause || 'unknown'}. \`yapa_capture_status\` shows whether other auxiliary-model work (capture, spec checks, maintenance) is failing too.`);
       }
       return next();
     });

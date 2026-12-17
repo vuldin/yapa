@@ -32,9 +32,9 @@ the check conforms and the definition of ready is complete, and otherwise the
 task stays or returns to proposed with its gate. `task_next` surfaces pending
 tasks that need a check; a current conforming check is not re-run. `task_list`
 shows the check, gate and any spec-change request. A `spec-check` or
-`spec-clarity` gate on a pending task is retried by claiming it; a proposed
-task with such a gate must be accepted only after a conforming check, and the
-task tools cannot record that check for a proposed task. A
+`spec-clarity` gate on a pending task is retried by claiming it; on a proposed
+task, accepting it (`status: pending`) re-runs a missing or stale check, and
+refining the task's content in that call re-runs an unclear one. A
 `human-decision` gate waits on its named decision; a spec-change gate waits on
 its spec-change request. Do not bypass a gate by moving its task to ready. Do
 not mark a spec-change request done to clear it; a human-approved revision

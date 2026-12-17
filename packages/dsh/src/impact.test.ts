@@ -143,11 +143,14 @@ describe('DSH impact measurement', () => {
     const ctx = {
       settings: { describe: () => [{ ns: 'agent-default-model', value: { provider: 'prov', model: 'aux-model' } }] },
       llm: {
-        stream: () => (async function* () {
-          yield { type: 'text-delta', text: '{"action":"add"}' };
-          yield { type: 'usage', usage: { inputTokens: 11, outputTokens: 3, cacheReadTokens: 2, cacheWriteTokens: 1 } };
-          yield { type: 'finish', reason: { kind: 'stop' } };
-        })(),
+        prepareCall: async (config: any, _signal: unknown, configure?: (c: any, m: any) => any) => ({
+          config: configure ? configure(config, { provider: config.provider, id: config.model, name: config.model }) : config,
+          stream: () => (async function* () {
+            yield { type: 'text-delta', text: '{"action":"add"}' };
+            yield { type: 'usage', usage: { inputTokens: 11, outputTokens: 3, cacheReadTokens: 2, cacheWriteTokens: 1 } };
+            yield { type: 'finish', reason: { kind: 'stop' } };
+          })(),
+        }),
       },
       effect: (fn: () => unknown) => {
         const d = fn();

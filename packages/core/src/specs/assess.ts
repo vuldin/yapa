@@ -8,7 +8,12 @@ import {
 } from './admission.js';
 import { getActiveProjectSpec, type ProjectSpecRevision } from './store.js';
 
-export const SPEC_ASSESSMENT_TIMEOUT_MS = 8000;
+/**
+ * A safety net against a hung call, not a latency target: a large gateway
+ * model writing the JSON rationale took ~10 s (2026-12-17, adp/claude-opus-5-5),
+ * and a timeout records an unavailable check that blocks the task.
+ */
+export const SPEC_ASSESSMENT_TIMEOUT_MS = 45_000;
 
 export const SPEC_ASSESSMENT_SYSTEM_PROMPT = `You perform YAPA's spec check for one proposed task. You do not approve the work or edit the spec; you report whether it fits the project's active specification revision. Return valid JSON only, no commentary or markdown fences.
 

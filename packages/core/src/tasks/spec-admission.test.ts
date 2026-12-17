@@ -116,6 +116,48 @@ describe('task spec admission enforcement', () => {
     });
   });
 
+  it('runs a fresh spec assessment when accepting a proposed task with no current check', async () => {
+    const project = 'private-spec-gate-accept-assesses';
+    const revision = await install(project);
+    const task = await propose(project, 'Accept a task made while the model was down');
+    expect((await getTask(task.id))?.metadata.spec_check).toBeUndefined();
+
+    setHostLLMCaller(model('conforms'));
+    await updateTask(task.id, { status: 'pending' });
+    expect((await getTask(task.id))?.metadata).toMatchObject({
+      status: 'pending',
+      spec_check: { revision: revision.id, outcome: 'conforms' },
+    });
+  });
+
+  it('keeps a current non-conforming check on acceptance: refuses with its gate and does not call the model', async () => {
+    const project = 'private-spec-gate-accept-current';
+    const revision = await install(project);
+    const task = await propose(project, 'Accept a task already judged to need a spec change', {
+      spec_check: check(revision, 'needs-spec-change'),
+    });
+    setHostLLMCaller(async () => { throw new Error('the model must not be called'); });
+    await expect(updateTask(task.id, { status: 'pending' })).rejects.toMatchObject({
+      code: 'task_spec_admission', gate: 'spec-change',
+    });
+    expect((await getTask(task.id))?.metadata.status).toBe('proposed');
+  });
+
+  it('records the gate and keeps a proposed task out of ready when acceptance assessment does not conform', async () => {
+    const project = 'private-spec-gate-accept-gated';
+    await install(project);
+    const task = await propose(project, 'Accept a task that needs a spec change');
+
+    setHostLLMCaller(model('needs-spec-change'));
+    await expect(updateTask(task.id, { status: 'pending' })).rejects.toMatchObject({
+      code: 'task_spec_admission', gate: 'spec-change',
+    });
+    expect((await getTask(task.id))?.metadata).toMatchObject({
+      status: 'proposed',
+      spec_gate: { kind: 'spec-change' },
+    });
+  });
+
   it('refuses each non-conforming outcome with its blocking gate', async () => {
     const project = 'private-spec-gate-outcomes';
     const revision = await install(project);

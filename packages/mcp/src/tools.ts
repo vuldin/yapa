@@ -848,7 +848,7 @@ export function registerTools(server: McpServer): void {
 
   server.tool(
     'task_update',
-    'Update task fields (title, status, priority, notes, definition-of-ready fields, due, tags), or set, change or stop recurrence. Accept a proposed task by setting status pending with value, acceptance and size_hint. On a project with an active spec, claiming a pending task whose check is missing, stale or non-conforming runs a fresh check first; the claim is refused when it cannot admit the task. Move finished work to status verifying (claims it and counts as WIP), then include evidence to complete. status complete completes the task as task_complete does (a recurring one gets its next occurrence); setting status pending/in_progress/blocked on a closed task reopens it',
+    'Update task fields (title, status, priority, notes, definition-of-ready fields, due, tags), or set, change or stop recurrence. Accept a proposed task by setting status pending with value, acceptance and size_hint. On a project with an active spec, accepting a proposed task whose check is missing or stale (or whose content the call changes), and claiming a pending task whose check is missing, stale or non-conforming, run a fresh check first; the update is refused when it cannot admit the task. Move finished work to status verifying (claims it and counts as WIP), then include evidence to complete. status complete completes the task as task_complete does (a recurring one gets its next occurrence); setting status pending/in_progress/blocked on a closed task reopens it',
     {
       id: z.string().describe('Task ID'),
       title: z.string().trim().min(1).optional().describe('New task title (rename)'),

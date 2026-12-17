@@ -28,7 +28,7 @@ import {
 import { recordImpact } from '../impact/ledger.js';
 import {
   assertTaskSpecAdmission, assertTaskSpecAdmissionForWork, evaluateTaskSpecAdmission, isSpecExemptTask,
-  TaskSpecAdmissionError, type TaskAdmissionGate,
+  TaskSpecAdmissionError, validateTaskSpecCheck, type TaskAdmissionGate,
 } from '../specs/admission.js';
 import { getActiveProjectSpec } from '../specs/store.js';
 import { taskSpecSurfaceView } from '../specs/surface.js';
@@ -214,6 +214,22 @@ async function preparePendingTaskForClaim(task: TaskResult, updates: TaskUpdates
   return fresh;
 }
 
+/**
+ * Whether accepting a proposed task must assess it: under an active spec, when
+ * its recorded check is missing, malformed or for an older revision, or when
+ * this call changes the content the check described.
+ */
+async function needsAcceptanceAssessment(task: TaskResult, updates: TaskUpdates): Promise<boolean> {
+  if (isSpecExemptTask(task.metadata)) return false;
+  const active = await getActiveProjectSpec(task.collection);
+  if (!active) return false;
+  const specChanged = updates.title !== undefined
+    || SPEC_ASSESSMENT_UPDATE_FIELDS.some(key => updates[key] !== undefined);
+  if (specChanged) return true;
+  const check = task.metadata.spec_check;
+  return check == null || !validateTaskSpecCheck(check, active).valid;
+}
+
 /** Keep both sides of the spec-change request dependency in sync after a claim-time refresh. */
 async function syncSpecChangeLink(
   taskId: string,
@@ -285,7 +301,17 @@ export async function updateTask(
     if (updates.status === 'pending') {
       const missing = missingDefinitionOfReady({ ...task.metadata, ...updates });
       if (missing.length) throw new TaskDefinitionOfReadyError(missing);
-      await assertTaskSpecAdmission(task.collection, { ...task.metadata, ...updates });
+      // Accepting a proposed task whose check is missing or stale (made while
+      // the assessment was unavailable, or before the spec changed), or whose
+      // content this call changes, runs the same spec check the claim path
+      // runs, instead of leaving the task stuck. A current, valid check stands
+      // as recorded (a non-conforming one refuses with its own gate), and a
+      // check supplied with this call is validated as before.
+      if (updates.spec_check === undefined && await needsAcceptanceAssessment(task, updates)) {
+        task = await preparePendingTaskForClaim(task, updates);
+      } else {
+        await assertTaskSpecAdmission(task.collection, { ...task.metadata, ...updates });
+      }
     }
   }
 
