@@ -12,7 +12,7 @@ import {
   captureTurn, claimsFor, closeTask, createConfig, createLocalStore, createTaskWithMetadata as createTaskWithMetadataRaw, getTask, listTasks,
   editScopeSettings, ensureWorkstreamFlow, resetConfig, resetStore, setConfig, setStore, updateTask,
 } from '@yapa/core';
-import { TaskSupervisor } from './task-supervisor.js';
+import { TaskSupervisor, looksLikeRequest } from './task-supervisor.js';
 import { taskReviewPrompt } from './client/task-details.js';
 
 let dir: string;
@@ -85,6 +85,31 @@ describe('DSH task supervisor', () => {
     await supervisor.whenIdle();
     expect(supervisor.activeTaskId('sess-tasks-off')).toBeUndefined();
     expect(await listTasks({ collection: 'project-tasks-off', includeComplete: true })).toEqual([]);
+  });
+
+  it('titles an umbrella from the active todo, not a short status message (vuldin-803)', async () => {
+    const { supervisor, send, session, cwdOf } = setup();
+    const cwd = cwdOf('umbrella-title');
+    const s = session('sess-title', cwd);
+    send(s, 'turn/start', { turn: 1 });
+    send(s, 'user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'restarted DSH' }] });
+    send(s, 'todo/write', { todos: [
+      { content: 'Verify the supervisor umbrella lands in the right collection', status: 'in_progress' },
+      { content: 'Record the evidence', status: 'pending' },
+    ] });
+    await supervisor.whenIdle();
+    const id = supervisor.activeTaskId('sess-title');
+    expect((await getTask(id!))?.title).toBe('Verify the supervisor umbrella lands in the right collection');
+  });
+
+  it('tells requests from status updates when naming tasks', () => {
+    expect(looksLikeRequest('restarted DSH')).toBe(false);
+    expect(looksLikeRequest('proceed')).toBe(false);
+    expect(looksLikeRequest('yes, go ahead with that')).toBe(false);
+    expect(looksLikeRequest('I restarted DSH just now')).toBe(false);
+    expect(looksLikeRequest('Deploy the podcast service')).toBe(true);
+    expect(looksLikeRequest('work on vuldin-783, vuldin-766, and vuldin-780')).toBe(true);
+    expect(looksLikeRequest('restart DSH and then verify that the umbrella lands in project-yapa with a claim')).toBe(true);
   });
 
   it('follows a folder remap made mid-session instead of the collection it saw first', async () => {

@@ -127,6 +127,22 @@ function summarizeTool(name: string, args: unknown): string | undefined {
   return clean || undefined;
 }
 
+/**
+ * Whether a human message reads like a request worth naming a task after,
+ * rather than a short status update or acknowledgement ("restarted DSH",
+ * "proceed", "yes, go ahead"). Deterministic: no model call.
+ */
+export function looksLikeRequest(text: string): boolean {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  const words = clean.split(' ').filter(Boolean);
+  if (words.length < 4) return false;
+  const lower = clean.toLowerCase().replace(/[.!?]+$/, '');
+  const ack = /^(ok(ay)?|yes|yep|sure|thanks?|thank you|done|go( ahead)?|proceed|continue|resume|sounds good|lgtm|agreed)\b/;
+  const status = /^(i('ve| have)?\s+)?(re)?(started|restarted|installed|updated|ran|rebuilt|reloaded|approved|merged|pushed|fixed|deployed)\b/;
+  if (words.length < 8 && (ack.test(lower) || status.test(lower))) return false;
+  return true;
+}
+
 function clipTitle(s: string): string {
   const clean = s.replace(/\s+/g, ' ').trim();
   return clean.length > 140 ? `${clean.slice(0, 139)}…` : clean;
@@ -615,7 +631,14 @@ export class TaskSupervisor {
   }
 
   private umbrellaTitle(state: SessionState, objective?: string): string {
-    const base = objective?.trim() || state.firstUserText?.trim() || state.userText?.trim() || `Session work in ${state.collection ?? 'this collection'}`;
+    const activeTodo = state.todos.find(t => t.status === 'in_progress')?.content
+      ?? state.todos.find(t => t.status === 'pending')?.content;
+    const request = [state.firstUserText, state.userText].find(t => t && looksLikeRequest(t));
+    // The goal, else the person's request (it names the whole session's work),
+    // else the active todo; a short status message ("restarted DSH") never
+    // names the task.
+    const base = objective?.trim() || request?.trim() || activeTodo?.trim()
+      || `Session work in ${state.collection ?? 'this collection'}`;
     return clipTitle(base);
   }
 
