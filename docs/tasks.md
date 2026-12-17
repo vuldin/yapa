@@ -8,6 +8,17 @@ create `proposed` tasks by default; the DSH session umbrella tracks the user's
 explicit session work and starts ready. Ordinary task tools cannot claim or
 complete a proposed task as done.
 
+Newly created proposed tasks arrive with a reviewable definition of ready:
+missing `value`, `acceptance` and `size_hint` (and `hypothesis` /
+`discard_criteria` for experiments) are filled at creation from auxiliary-LLM
+suggestions when that route is available, with a deterministic fallback that
+never blocks creation. Fields supplied by the caller or the turn extractor
+(prompt v11) are preserved. The task stays `proposed`; the person reviews the
+filled details in the task card (or `task_list`) and accepts it in one step.
+Proposals that already exist without these fields (legacy or manually written
+rows) keep showing them as missing and still require the definition of ready
+before they can become ready.
+
 To accept a proposed task, update it to `status: pending` with the definition
 of ready:
 
@@ -18,7 +29,8 @@ of ready:
   scope).
 
 Creating a task explicitly as ready (status `pending` in the task API or
-`task_create`) requires the same fields. To refuse a proposed task, close it as
+`task_create`) requires the same fields; a proposed task created without them
+gets suggestions filled in automatically as described above. To refuse a proposed task, close it as
 `cancelled` with a reason; that is how the refusal is recorded instead of
 accepting or abandoning it. `yapa flow` reports accepted and refused intake
 outcomes.
@@ -28,8 +40,9 @@ is already working on or has already worked on a proposed task: it may claim
 the task when the work is underway, or close it as done when the turn's
 evidence confirms it finished, and it records the intake outcome. Planned work
 still starts and stays in intake. The supervisor does not invent missing
-definition-of-ready fields; these are session work records, not normal
-accepted specifications.
+definition-of-ready fields when it records completed or active session work;
+when it creates a new proposed task, the normal creation-time suggestions fill
+them, and these stay human-reviewable rather than accepted specifications.
 
 The `yapa-ready-done` skill (`/yapa:ready-done` in Claude Code) walks through
 these readiness and done checks. The weekly review is the [Weekly flow-review

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setConfig, resetConfig, createConfig } from '../config.js';
 import { setStore, resetStore, createLocalStore } from '../store/index.js';
-import { createTask } from './create.js';
+import { createTask as createTaskRaw } from './create.js';
 import { completeTask, getTask, updateTask } from './update.js';
 import { listTasks } from './list.js';
 import { nextTasks } from './next.js';
@@ -18,6 +18,16 @@ import {
 } from './recurrence.js';
 
 const at = (y: number, m: number, d: number, h = 23, mi = 59, s = 59) => Math.floor(new Date(y, m - 1, d, h, mi, s).getTime() / 1000);
+
+// Most fixtures exercise recurrence mechanics, not the intake gate; keep
+// their starting occurrences ready with a minimal definition of ready.
+const createTask = (
+  title: string,
+  options: Parameters<typeof createTaskRaw>[1] = {},
+  requested?: string,
+) => createTaskRaw(title, {
+  status: 'pending', value: 'test value', acceptance: 'test acceptance', non_goals: 'test non-goal', size_hint: 'small', ...options,
+}, requested);
 const day = (t: number) => { const d = new Date(t * 1000); return [d.getFullYear(), d.getMonth() + 1, d.getDate()]; };
 const slots = (anchor: number, p: RecurrencePattern, interval: number, n: number) => Array.from({ length: n }, (_, i) => day(recurrenceSlot(anchor, p, interval, i + 1)));
 
@@ -215,11 +225,23 @@ describe('recurring tasks over the store', () => {
         notes: 'checklist: totals, sign-off', recurrence_notes: 'checklist: totals, sign-off',
         recurrence_series: first, previous_occurrence: first, lead_days: 5, recurrence_interval: 2,
         recurrence_anchor: at(2027, 1, 15), due_date: at(2027, 1, 29), status: 'pending', tags: ['reports'],
+        value: 'test value', acceptance: 'test acceptance', non_goals: 'test non-goal', size_hint: 'small',
       });
 
       now(at(2027, 1, 28, 9));
       const r2 = await completeTask(r1.regeneratedId!);
       expect((await getTask(r2.regeneratedId!))!.metadata).toMatchObject({ recurrence_series: first, previous_occurrence: r1.regeneratedId, due_date: at(2027, 2, 12) });
+    });
+
+    it('starts the next occurrence in intake when a legacy series has no definition of ready', async () => {
+      now(at(2027, 1, 13, 9));
+      const id = await createTaskRaw('legacy recurring chore', { recurrence_pattern: 'weekly', due_date: at(2027, 1, 15) }, C);
+      const r = await completeTask(id);
+      const next = (await getTask(r.regeneratedId!))!.metadata;
+      expect(next).toMatchObject({ status: 'proposed' });
+      expect(String(next.value)).toContain('legacy recurring chore');
+      expect(String(next.acceptance)).toContain('legacy recurring chore');
+      expect(next.size_hint).toBe('<= 1 day');
     });
 
     it('keeps the slot when completed late, skipping missed periods', async () => {

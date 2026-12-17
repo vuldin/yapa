@@ -21,7 +21,10 @@ beforeAll(async () => {
   await s.addDocument('project-acme', 'mate-1', 'deploy uses blue/green', { type: 'memory', ...gone(NOW - 86400) });
   await s.addDocument('project-acme', 'mate-2', 'rotate the staging token', { type: 'task', status: 'pending', priority: 'high', ...gone(NOW - 40 * 86400) });
   await s.addDocument('project-acme', 'live-1', 'a live note', { type: 'memory', origin_user: 'mate' });
-  await s.addDocument('project-acme', 'mate-3', 'an archived task still listed?', { type: 'task', status: 'pending', ...gone(NOW - 3600) });
+  await s.addDocument('project-acme', 'mate-3', 'an archived task still listed?', {
+    type: 'task', status: 'pending', value: 'keep the archived task', acceptance: 'the kept task is ready', size_hint: '<= 1 day',
+    ...gone(NOW - 3600),
+  });
 });
 afterAll(async () => {
   await rm(dir, { recursive: true, force: true });
@@ -53,9 +56,24 @@ describe('copies deleted upstream', () => {
     expect(await getDocumentsByIds('project-acme', ['mate-3'])).toEqual([]);
     const [mine] = await getDocumentsByIds('project-acme', [r.id]);
     expect(mine.content).toBe('an archived task still listed?');
-    expect(mine.metadata).toMatchObject({ status: 'pending', is_synced: false });
+    expect(mine.metadata).toMatchObject({
+      status: 'pending', is_synced: false, value: 'keep the archived task',
+      acceptance: 'the kept task is ready', size_hint: '<= 1 day',
+    });
     expect(mine.metadata.archived).not.toBe(true);
     await expect(keepDeletedUpstream('live-1', 'project-acme')).rejects.toThrow(/not a deleted copy/);
+  });
+
+  it('keeps a legacy task without a definition of ready in intake with generated ready fields', async () => {
+    await getStore().addDocument('project-acme', 'mate-legacy', 'a legacy pending task', {
+      type: 'task', status: 'pending', ...gone(NOW - 100),
+    });
+    const r = await keepDeletedUpstream('mate-legacy', 'project-acme');
+    const [mine] = await getDocumentsByIds('project-acme', [r.id]);
+    expect(mine.metadata).toMatchObject({ status: 'proposed' });
+    expect(String(mine.metadata.value)).toContain('a legacy pending task');
+    expect(String(mine.metadata.acceptance)).toContain('a legacy pending task');
+    expect(mine.metadata.size_hint).toBe('<= 1 day');
   });
 
   it('go after the retention period; live docs never do', async () => {

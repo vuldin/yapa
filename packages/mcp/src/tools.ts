@@ -536,7 +536,7 @@ export function registerTools(server: McpServer): void {
   // --- Tasks ---
   server.tool(
     'task_create',
-    'Create a task with title, priority, due date, tags, and collection. New tasks start proposed (intake); to make one ready now, pass status pending with value, acceptance and size_hint. If an open task already covers the same work (normalized title or very close wording), returns that task instead of making a duplicate; pass allow_duplicate for genuinely separate work.',
+    'Create a task with title, priority, due date, tags, and collection. New tasks start proposed (intake) with suggested value, acceptance and size_hint filled when omitted; review them in the task card and accept the task before working it. If an open task already covers the same work (normalized title or very close wording), returns that task instead of making a duplicate; pass allow_duplicate for genuinely separate work.',
     {
       title: z.string().describe('Task title'),
       status: z.enum(['proposed', 'pending']).optional().describe('proposed (default) is intake awaiting acceptance; pending is ready and requires value, acceptance and size_hint'),
@@ -586,7 +586,7 @@ export function registerTools(server: McpServer): void {
       if (m.due_date) text += ` (due: ${formatTaskDate(m.due_date)})`;
       if (recurrenceNote(m)) text += `\n${recurrenceLine(m)}`;
       if (target.redirectedFrom) text += `\n${redirectNote(target)}`;
-      if (m.status === 'proposed') text += '\nProposed intake: provide value, acceptance and size_hint, then accept it into ready (status pending) before working it.';
+      if (m.status === 'proposed') text += '\nProposed intake: review the suggested value, acceptance and size_hint, then accept it into ready (status pending) before working it.';
       return { content: [{ type: 'text' as const, text }] };
     },
   );

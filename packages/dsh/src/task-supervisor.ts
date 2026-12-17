@@ -623,8 +623,13 @@ export class TaskSupervisor {
       ? `\n\nStarted from:\n${request.length > 1200 ? `${request.slice(0, 1199)}…` : request}`
       : '';
     const made = await createTaskWithMetadata(title, {
+      status: 'pending',
       priority: 'medium',
       tags: ['supervisor', 'auto'],
+      value: objective?.trim() || request || title,
+      acceptance: 'The session work recorded under this umbrella is complete with evidence, and its open tasks are closed.',
+      non_goals: 'The umbrella is a tracker; its child tasks carry the concrete deliverables.',
+      size_hint: 'session-scale umbrella (child work <= 1 day)',
       notes: `Session work tracked by the YAPA task supervisor for session ${state.sessionId}.${objective ? `\n\nGoal: ${objective}` : ''}${requestContext}${plan}`,
       created_by_session: state.sessionId,
       created_by_actor: 'supervisor',

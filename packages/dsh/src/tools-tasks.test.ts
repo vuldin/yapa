@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { addDependency, createConfig, createLocalStore, createTask, ensureWorkstreamFlow, getTask, resetConfig, resetStore, setConfig, setStore, storeMemory, updateTask } from '@yapa/core';
+import { addDependency, createConfig, createLocalStore, createTask, ensureWorkstreamFlow, getTask, patchDocument, resetConfig, resetStore, setConfig, setStore, storeMemory, updateTask } from '@yapa/core';
 import { registerTools } from './tools.js';
 
 let dir: string;
@@ -319,12 +319,21 @@ describe('DSH task intake', () => {
     expect(made.value.status).toBe('proposed');
     expect(made.text).toContain('[proposed]');
     expect(made.text).toContain('Proposed intake');
-    await expect(run('yapa_task_update', { id: made.value.id, status: 'pending' })).rejects.toThrow(/definition of ready/);
-    const accepted = await run('yapa_task_update', {
-      id: made.value.id, status: 'pending', value: 'worth doing', acceptance: 'the check passes', size_hint: 'small',
-    });
+    const created = await getTask(made.value.id);
+    expect(created?.metadata).toMatchObject({ status: 'proposed' });
+    for (const key of ['value', 'acceptance', 'size_hint']) expect(String(created?.metadata[key])).toBeTruthy();
+    const accepted = await run('yapa_task_update', { id: made.value.id, status: 'pending' });
     expect(accepted.text).toContain('Updated task');
-    expect((await getTask(made.value.id))?.metadata).toMatchObject({ status: 'pending', value: 'worth doing', size_hint: 'small' });
+    expect((await getTask(made.value.id))?.metadata.status).toBe('pending');
+
+    const legacy = await run('yapa_task_create', { title: 'legacy unready idea', collection: C });
+    await patchDocument(C, legacy.value.id, { value: null, acceptance: null, size_hint: null });
+    await expect(run('yapa_task_update', { id: legacy.value.id, status: 'pending' })).rejects.toThrow(/definition of ready/);
+    const acceptedLegacy = await run('yapa_task_update', {
+      id: legacy.value.id, status: 'pending', value: 'worth doing', acceptance: 'the check passes', size_hint: 'small',
+    });
+    expect(acceptedLegacy.text).toContain('Updated task');
+    expect((await getTask(legacy.value.id))?.metadata).toMatchObject({ status: 'pending', value: 'worth doing', size_hint: 'small' });
   });
 
   it('prints the definition-of-ready fields when fetching one task', async () => {

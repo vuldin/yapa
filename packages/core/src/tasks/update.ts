@@ -707,11 +707,17 @@ async function createSuccessor(collection: string, id: string, title: string, m:
   const nextDue = nextRecurrenceDue(anchor, pattern, interval, Math.max(slot, Math.floor(Date.now() / 1000)), tz);
   // Series created before templates start from their last notes.
   const template = m.recurrence_notes !== undefined ? String(m.recurrence_notes) : String(m.notes ?? '');
+  const ready = missingDefinitionOfReady(m).length === 0;
   // Intentionally omit completed_at/duration_minutes — the new occurrence starts fresh.
   const made = await createTaskWithMetadata(title, {
+    status: ready ? 'pending' : 'proposed',
     priority: m.priority,
     tags: metadataList(m.tags),
     notes: template,
+    ...(m.value !== undefined ? { value: String(m.value) } : {}),
+    ...(m.acceptance !== undefined ? { acceptance: String(m.acceptance) } : {}),
+    ...(m.non_goals !== undefined ? { non_goals: String(m.non_goals) } : {}),
+    ...(m.size_hint !== undefined ? { size_hint: String(m.size_hint) } : {}),
     customer: m.customer,
     project: m.project,
     due_date: nextDue,
@@ -726,7 +732,10 @@ async function createSuccessor(collection: string, id: string, title: string, m:
     recurrence_series: m.recurrence_series || id,
     previous_occurrence: id,
   }, collection, { id: newId, exactCollection: true });
-  return { id: made.id, due_date: nextDue, opens_at: opensAt(nextDue, lead, tz), status: 'pending', created: true };
+  return {
+    id: made.id, due_date: nextDue, opens_at: opensAt(nextDue, lead, tz),
+    status: String(made.metadata.status ?? (ready ? 'pending' : 'proposed')), created: true,
+  };
 }
 
 /**

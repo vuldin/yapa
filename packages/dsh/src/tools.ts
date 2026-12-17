@@ -864,7 +864,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
       'Create a DURABLE task with title, priority, due date, tags, and collection. Survives '
       + 'sessions and syncs across machines — use for commitments that outlive this '
       + 'conversation (vs. todo_write, which is this session\'s ephemeral checklist). '
-      + 'New tasks start proposed (intake); to make one ready now, pass status pending with value, acceptance and size_hint. '
+      + 'New tasks start proposed (intake) with suggested value, acceptance and size_hint filled when omitted; review them in the task card and accept the task before working it. '
       + 'Write notes so someone picking it up later understands why it exists and what done looks like. '
       + 'If an open task already covers the same work (normalized title or very close wording), returns that task with created: false '
       + 'instead of making a duplicate; pass allow_duplicate for genuinely separate work.',
@@ -918,7 +918,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
       render: (_args, v) => text(v.created === false && v.existing
         ? `Task ${v.existing.id} already exists: "${v.existing.title}" (${v.existing.match} match). Use it instead of creating a duplicate; pass allow_duplicate: true only if this is genuinely separate work.`
         : `Created task ${v.id}: "${v.title}"${v.status ? ` [${v.status}]` : ''}${v.due_date ? ` (due: ${formatTaskDate(v.due_date)})` : ''}${v.recurrence ? `\n${v.recurrence}` : ''}${v.redirect ? `\n${v.redirect}` : ''}`
-          + (v.status === 'proposed' ? '\nProposed intake: provide value, acceptance and size_hint, then accept it into ready (status pending) before working it.' : '')),
+          + (v.status === 'proposed' ? '\nProposed intake: review the suggested value, acceptance and size_hint, then accept it into ready (status pending) before working it.' : '')),
     },
     async execute(args, exec) {
       const due_date = args.due ? parseRelativeDate(args.due) ?? undefined : undefined;

@@ -22,6 +22,7 @@ import { awaitingIds, awaitsHarvest, harvestState } from './summary-state.js';
 import { normalizeSummaries } from './summaries.js';
 import { storeMemory } from './store.js';
 import { createTask } from '../tasks/create.js';
+import { missingDefinitionOfReady } from '../tasks/status.js';
 
 export interface TrashedCopy {
   id: string;
@@ -95,7 +96,17 @@ export async function keepDeletedUpstream(id: string, collection: string): Promi
     const tags = Array.isArray(m.tags) ? m.tags : String(m.tags ?? '').split(',').filter(Boolean);
     let newId: string;
     if (m.type === 'task') {
-      newId = await createTask(d.content, { priority: m.priority, tags, notes: m.notes ? `${m.notes}\n(kept from ${id}, deleted by ${m.deleted_upstream_by})` : `(kept from ${id}, deleted by ${m.deleted_upstream_by})` }, collection, { allowDuplicate: true });
+      const ready = missingDefinitionOfReady(m).length === 0;
+      newId = await createTask(d.content, {
+        status: m.status === 'proposed' || !ready ? 'proposed' : 'pending',
+        priority: m.priority,
+        tags,
+        notes: m.notes ? `${m.notes}\n(kept from ${id}, deleted by ${m.deleted_upstream_by})` : `(kept from ${id}, deleted by ${m.deleted_upstream_by})`,
+        ...(m.value !== undefined ? { value: String(m.value) } : {}),
+        ...(m.acceptance !== undefined ? { acceptance: String(m.acceptance) } : {}),
+        ...(m.non_goals !== undefined ? { non_goals: String(m.non_goals) } : {}),
+        ...(m.size_hint !== undefined ? { size_hint: String(m.size_hint) } : {}),
+      }, collection, { allowDuplicate: true });
     } else {
       // A memory stored in chunks: all of them, in order.
       const base = m.parent_id ?? d.id;

@@ -6,7 +6,7 @@ import { createConfig, resetConfig, setConfig } from '../config.js';
 import { createLocalStore, getDocumentsByFilter, resetStore, setStore } from '../store/index.js';
 import { captureTurn, type CaptureDeps } from './capture.js';
 import { createTask } from '../tasks/create.js';
-import { getTask } from '../tasks/update.js';
+import { getTask, updateTask } from '../tasks/update.js';
 import { ensureWorkstreamFlow, getWorkstreamFlow } from '../flows/workstream.js';
 
 const C = 'private-capture-tasks';
@@ -33,7 +33,11 @@ const options = {
 };
 const input = { collection: C, sessionId: 's1', turn: 4, userText: 'look at the diff', assistantText: 'Found two issues.' };
 
-function deps(tasks: Array<{ title: string; requested: boolean; tags?: string[]; priority?: 'high'; notes?: string; flow_required?: boolean }>): Partial<CaptureDeps> {
+function deps(tasks: Array<{
+  title: string; requested: boolean; tags?: string[]; priority?: 'high'; notes?: string; flow_required?: boolean;
+  value?: string; acceptance?: string; size_hint?: string; non_goals?: string;
+  task_type?: 'task' | 'experiment'; hypothesis?: string; discard_criteria?: string;
+}>): Partial<CaptureDeps> {
   return {
     followThrough: vi.fn(async () => ({ judged: 0, changes: [] })) as any,
     extractTurn: vi.fn(async () => ({ memories: [], tasks })) as any,
@@ -66,6 +70,42 @@ describe('capture creates tasks from a multi-task turn', () => {
     const again = await captureTurn(input, options, d as CaptureDeps);
     expect(again.tasks).toBeUndefined();
     expect(await getDocumentsByFilter(C, { type: 'task' }, 50)).toHaveLength(2);
+  });
+
+  it('stores extractor definition-of-ready fields and fills any missing ones at creation', async () => {
+    const d = deps([
+      {
+        title: 'Fix the importer retry', requested: true, tags: [],
+        value: 'The retry drops the last page', acceptance: 'A retry test keeps the last page',
+        size_hint: '<= 0.5 day', non_goals: 'Do not rewrite the queue',
+      },
+      { title: 'Add retry metrics', requested: false, tags: [] },
+    ]);
+    const r = await captureTurn(input, options, d as CaptureDeps);
+    expect(r.tasks).toHaveLength(2);
+    const docs = await getDocumentsByFilter(C, { type: 'task' }, 50);
+    const explicit = docs.find(t => t.metadata.title === 'Fix the importer retry')!;
+    expect(explicit.metadata).toMatchObject({
+      status: 'proposed',
+      value: 'The retry drops the last page',
+      acceptance: 'A retry test keeps the last page',
+      size_hint: '<= 0.5 day',
+      non_goals: 'Do not rewrite the queue',
+    });
+    const fallback = docs.find(t => t.metadata.title === 'Add retry metrics')!;
+    expect(fallback.metadata).toMatchObject({ status: 'proposed' });
+    expect(String(fallback.metadata.value)).toContain('Add retry metrics');
+    expect(String(fallback.metadata.acceptance)).toContain('Add retry metrics');
+    expect(fallback.metadata.size_hint).toBe('<= 1 day');
+
+    // The filled proposal is ready-verifiable: a person can accept it in one step.
+    const accepted = await updateTask(fallback.id, { status: 'pending' }, { actor: 'user' });
+    expect(accepted.metadata).toMatchObject({
+      status: 'pending',
+      value: fallback.metadata.value,
+      acceptance: fallback.metadata.acceptance,
+      size_hint: fallback.metadata.size_hint,
+    });
   });
 
   it('shows tasks owned by another session and avoids creating a duplicate', async () => {

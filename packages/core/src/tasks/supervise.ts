@@ -13,6 +13,7 @@ import { createTaskWithMetadata } from './create.js';
 import { TaskClaimedError } from './claim.js';
 import { closeTask, getTask, updateTask, type TaskResult } from './update.js';
 import { isTaskClosed } from './status.js';
+import { fillReadyFieldsDeterministic } from './ready-fields.js';
 import { attachImplementationChild } from '../flows/workstream.js';
 
 const log = (msg: string) => process.stderr.write(`[yapa] ${msg}\n`);
@@ -130,11 +131,35 @@ export async function applyWorkItems(
         await applyToTask(task, item);
         continue;
       }
+      const plannedReady = item.state === 'done' && item.certain
+        ? undefined
+        : fillReadyFieldsDeterministic({
+            title,
+            notes: item.notes ?? item.evidence,
+            value: item.value,
+            acceptance: item.acceptance,
+            size_hint: item.size_hint,
+            non_goals: item.non_goals,
+          });
       const made = await createTaskWithMetadata(title, {
         // Completed-and-certain work with no task is a ledger entry, not a
-        // proposal; it is created ready and closed below. Planned or
-        // in-progress work starts in intake.
-        ...(item.state === 'done' && item.certain ? {} : { status: 'proposed' as const }),
+        // proposal; it still carries a minimal definition of ready and is
+        // closed below. Planned or in-progress work starts in intake.
+        ...(item.state === 'done' && item.certain
+          ? {
+              status: 'pending' as const,
+              value: item.notes?.trim() || title,
+              acceptance: item.evidence?.trim() || 'The session supervisor recorded this work as complete.',
+              non_goals: 'No further work; this is a completed ledger entry.',
+              size_hint: 'completed in this session',
+            }
+          : {
+              status: 'proposed' as const,
+              value: plannedReady!.value,
+              acceptance: plannedReady!.acceptance,
+              size_hint: plannedReady!.size_hint,
+              ...(plannedReady!.non_goals ? { non_goals: plannedReady!.non_goals } : {}),
+            }),
         ...(item.priority ? { priority: item.priority } : {}),
         tags: workTags(item),
         notes: workNotes(item, sessionId, opts.turn),

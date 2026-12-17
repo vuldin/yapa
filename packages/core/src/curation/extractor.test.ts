@@ -171,6 +171,45 @@ describe('extractTurn tasks', () => {
     expect(r.tasks[1]).toMatchObject({ title: 'Add a regression test', requested: false });
   });
 
+  it('parses definition-of-ready fields on tasks and work items', () => {
+    const r = parseExtractorTurn(JSON.stringify({
+      memories: [],
+      tasks: [{
+        title: 'Fix the retry', requested: true, tags: [],
+        value: 'The retry drops a page', acceptance: 'The retry keeps the last page',
+        size_hint: '<= 0.5 day', non_goals: 'No queue rewrite',
+      }, {
+        title: 'Probe the cache', requested: false, tags: [],
+        task_type: 'experiment', hypothesis: 'A local cache halves latency',
+        discard_criteria: 'Stop if latency does not improve',
+      }],
+      work: [{
+        title: 'Plan the importer fix', state: 'planned', certain: false, tags: [],
+        value: 'The importer rejects empty headers', acceptance: 'Empty headers return a clear error',
+        size_hint: '<= 1 day',
+      }],
+    }));
+    expect(r.tasks[0]).toMatchObject({
+      value: 'The retry drops a page',
+      acceptance: 'The retry keeps the last page',
+      size_hint: '<= 0.5 day',
+      non_goals: 'No queue rewrite',
+    });
+    expect(r.tasks[1]).toMatchObject({
+      task_type: 'experiment',
+      hypothesis: 'A local cache halves latency',
+      discard_criteria: 'Stop if latency does not improve',
+    });
+    expect(r.work[0]).toMatchObject({
+      value: 'The importer rejects empty headers',
+      acceptance: 'Empty headers return a clear error',
+      size_hint: '<= 1 day',
+    });
+    expect(EXTRACTOR_SYSTEM_PROMPT).toContain('value: the concrete problem');
+    expect(EXTRACTOR_SYSTEM_PROMPT).toContain('acceptance: the check that proves the work is done');
+    expect(EXTRACTOR_SYSTEM_PROMPT).toContain('size_hint: a small estimate');
+  });
+
   it('returns tasks from one LLM call and clamps them', async () => {
     let calls = 0;
     const r = await extractTurn(
@@ -282,8 +321,9 @@ describe('extractTurn work items', () => {
     expect(EXTRACTOR_SYSTEM_PROMPT).toContain('ALL OPEN TASKS IN THIS COLLECTION');
   });
 
-  it('pins the v10 prompt change', () => {
-    expect(EXTRACTOR_PROMPT_VERSION).toBe('v10');
+  it('pins the v11 prompt change', () => {
+    expect(EXTRACTOR_PROMPT_VERSION).toBe('v11');
+    expect(EXTRACTOR_SYSTEM_PROMPT).toContain('definition-of-ready fields for planned or in-progress work');
     expect(EXTRACTOR_SYSTEM_PROMPT).not.toContain('The caller dedupes against existing open tasks; do not repeat a task already visible in the turn.');
   });
 

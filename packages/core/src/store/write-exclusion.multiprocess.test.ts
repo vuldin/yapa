@@ -32,7 +32,10 @@ beforeAll(async () => {
       const blocker = await y.createTask('one blocker for all', {}, C);
       const waiters = [];
       for (let k = 0; k < ${PROCS}; k++) waiters.push(await y.createTask('waiter ' + k, {}, C));
-      const recurring = await y.createTask('weekly report', { is_recurring: true, recurrence_pattern: 'weekly', due_date: 1900000000 }, C);
+      const recurring = await y.createTask('weekly report', {
+        is_recurring: true, recurrence_pattern: 'weekly', due_date: 1900000000,
+        status: 'pending', value: 'test value', acceptance: 'test acceptance', size_hint: 'small',
+      }, C);
       writeFileSync(state, JSON.stringify({ task, deps, mem, blocker, waiters, recurring }));
       process.exit(0);
     }

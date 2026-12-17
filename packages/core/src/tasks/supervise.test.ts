@@ -47,12 +47,40 @@ describe('applyWorkItems', () => {
     expect(t?.metadata).toMatchObject({
       status: 'complete', resolution: 'done', close_reason: 'curl returned 200',
       created_by_session: S, created_by_actor: 'supervisor',
+      value: 'The feed is live.', acceptance: 'curl returned 200',
+      size_hint: 'completed in this session',
     });
     expect(String(t?.metadata.tags)).toContain('ledger');
     expect(String(t?.metadata.tags)).toContain('supervisor');
     expect(String(t?.metadata.notes)).toContain('Evidence: curl returned 200');
     expect((await listTasks({ collection: C })).map(x => x.id)).not.toContain(r.created[0]);
     expect((await listTasks({ collection: C, includeComplete: true })).map(x => x.id)).toContain(r.created[0]);
+  });
+
+  it('fills planned proposed tasks from item fields or a deterministic fallback', async () => {
+    const C4 = 'private-supervise-ready';
+    const r = await applyWorkItems(C4, S, [
+      work('Plan the importer fix', {
+        notes: 'The importer rejects empty headers.',
+        value: 'Reject empty headers clearly',
+        acceptance: 'Empty headers return a clear error',
+        size_hint: '<= 0.5 day',
+      }),
+      work('Unspecified planned work'),
+    ]);
+    expect(r.created).toHaveLength(2);
+    const explicit = await getTask(r.created[0]);
+    expect(explicit?.metadata).toMatchObject({
+      status: 'proposed',
+      value: 'Reject empty headers clearly',
+      acceptance: 'Empty headers return a clear error',
+      size_hint: '<= 0.5 day',
+    });
+    const fallback = await getTask(r.created[1]);
+    expect(fallback?.metadata).toMatchObject({ status: 'proposed' });
+    expect(String(fallback?.metadata.value)).toContain('Unspecified planned work');
+    expect(String(fallback?.metadata.acceptance)).toContain('Unspecified planned work');
+    expect(fallback?.metadata.size_hint).toBe('<= 1 day');
   });
 
   it('attaches only flow_required work items to the active workstream flow', async () => {

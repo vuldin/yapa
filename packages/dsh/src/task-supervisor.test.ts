@@ -83,7 +83,12 @@ describe('DSH task supervisor', () => {
     const id = supervisor.activeTaskId('sess-todo');
     expect(id).toBeDefined();
     const task = await getTask(id!);
-    expect(task?.metadata).toMatchObject({ status: 'in_progress', created_by_session: 'sess-todo', created_by_actor: 'supervisor' });
+    expect(task?.metadata).toMatchObject({
+      status: 'in_progress', created_by_session: 'sess-todo', created_by_actor: 'supervisor',
+      value: 'Deploy the podcast service',
+      acceptance: 'The session work recorded under this umbrella is complete with evidence, and its open tasks are closed.',
+      size_hint: 'session-scale umbrella (child work <= 1 day)',
+    });
     expect(String(task?.metadata.tags)).toContain('supervisor');
     expect(String(task?.metadata.notes)).toContain('- [in_progress] Bootstrap the runtime');
     expect((await claimsFor(task!.collection))?.get(id!)?.holder.session).toBe('sess-todo');
