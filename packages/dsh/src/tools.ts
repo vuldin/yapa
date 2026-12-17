@@ -1828,6 +1828,8 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
           sourceRemoved: { type: 'boolean', required: true },
           teammateRowsKept: { type: 'integer', required: true },
           ownRowsRetracted: { type: 'integer', required: true },
+          remoteKeepsContent: { type: 'boolean' },
+          remoteRulesUnknown: { type: 'boolean' },
         },
       },
       render: (_args, v) => text(mergeReportLines(v as MergeResult).join('\n')),

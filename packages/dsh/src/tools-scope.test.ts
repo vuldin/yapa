@@ -69,4 +69,25 @@ describe('DSH tools judge the session\'s folder (its header cwd)', () => {
     expect((await getDocumentsByFilter('global', {}, 1000)).some(d => d.content === 'default workspace note')).toBe(true);
     expect(await getActiveProjectSpec('global')).toBeNull();
   });
+
+  it('declares every field yapa_collection_merge returns, including the remote warnings (vuldin-813)', async () => {
+    const def = tools.get('yapa_collection_merge');
+    const declared = Object.keys(def.output.schema.properties);
+    expect(declared).toEqual(expect.arrayContaining(['remoteKeepsContent', 'remoteRulesUnknown']));
+    const inside = execIn(join(dir, 'projects', 'mergeco'));
+    await tools.get('yapa_memory_store').execute({ content: 'the mergeco build runs nightly', collection: 'project-mergeco' }, inside);
+    await tools.get('yapa_collection_create').execute({ name: 'private-mergeco' }, inside);
+    // A shared -> private merge with sync configured reports remoteRulesUnknown.
+    setConfig(createConfig({
+      YAPA_USERNAME: 'tester', YAPA_SCOPE_FILE: join(dir, 'scope.json'),
+      YAPA_SYNC_ENABLED: 'true', YAPA_SYNC_DATABASE_URL: 'postgres://u@127.0.0.1:1/x',
+    }));
+    try {
+      const r = await def.execute({ from: 'project-mergeco', into: 'private-mergeco', dry_run: true }, inside);
+      expect(r.remoteRulesUnknown).toBe(true);
+      expect(Object.keys(r).filter(k => !declared.includes(k))).toEqual([]);
+    } finally {
+      setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SCOPE_FILE: join(dir, 'scope.json') }));
+    }
+  });
 });
