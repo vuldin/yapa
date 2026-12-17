@@ -85,6 +85,8 @@ async function runHook(name: string): Promise<void> {
       return hooks.sessionStart(input);
     case 'user-prompt-submit':
       return hooks.userPromptSubmit(input);
+    case 'pre-tool-use':
+      return hooks.preToolUse(input);
     case 'post-tool-use':
       return hooks.postToolUse(input);
     case 'stop':

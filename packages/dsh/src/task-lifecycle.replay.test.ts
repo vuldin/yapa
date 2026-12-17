@@ -103,9 +103,8 @@ describe('session-1cc9ea30 task-lifecycle replay (redacted, scripted extractor)'
     }, COLLECTION);
     toolResult('yapa_task_create', { id: umbrella.id, title: umbrella.metadata.title, created: true });
     await supervisor.whenIdle();
-    expect(supervisor.activeTaskId(SID)).toBe(umbrella.id);
-    expect((await getTask(umbrella.id))?.metadata.status).toBe('in_progress');
-    expect((await claimsFor(COLLECTION))?.get(umbrella.id)?.holder.session).toBe(SID);
+    // Creating a task is not starting it (vuldin-780): nothing is claimed yet.
+    expect((await getTask(umbrella.id))?.metadata.status).toBe('pending');
 
     const t1 = await capture(1, {
       work: [
@@ -114,6 +113,9 @@ describe('session-1cc9ea30 task-lifecycle replay (redacted, scripted extractor)'
         { title: 'Verify the feed in Podcast Addict', state: 'planned', tags: ['verification'] },
       ],
     });
+    // The turn's work on it is what claims it, through admission.
+    expect((await getTask(umbrella.id))?.metadata.status).toBe('in_progress');
+    expect((await claimsFor(COLLECTION))?.get(umbrella.id)?.holder.session).toBe(SID);
     expect(t1.work?.created).toHaveLength(2);
     expect(t1.work?.closed).toHaveLength(1);
     const ledgerPlan = t1.work!.closed[0];

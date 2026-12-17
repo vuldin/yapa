@@ -10,7 +10,7 @@ vi.mock('@yapa/core', async importOriginal => {
 });
 import {
   captureTurn, claimsFor, closeTask, createConfig, createLocalStore, createTaskWithMetadata as createTaskWithMetadataRaw, getTask, listTasks,
-  editScopeSettings, ensureWorkstreamFlow, resetConfig, resetStore, setConfig, setStore, updateTask,
+  editScopeSettings, ensureWorkstreamFlow, getConfig, installBaselineProjectSpec, resetConfig, resetStore, setConfig, setStore, updateTask,
 } from '@yapa/core';
 import { TaskSupervisor, looksLikeRequest } from './task-supervisor.js';
 import { taskReviewPrompt } from './client/task-details.js';
@@ -69,7 +69,16 @@ function setup(tasksEnabled = true, flowRouter?: { flowForSession: (sessionId: s
       agent: { id: sessionId, session: { header: { cwd } } },
     }, { isError: false, value });
   };
-  return { supervisor, fire, send, session, toolResult, cwdOf };
+  /** Run the tools/pre-execute waterfall for one call, then its post-execute (returns both decisions). */
+  const runTool = async (sessionId: string, cwd: string, name: string) => {
+    const exec = { name, token: Symbol(name), agent: { id: sessionId, session: { header: { cwd } } } };
+    let pre: any = { kind: 'allow' };
+    for (const fn of listeners.get('tools/pre-execute') ?? []) pre = await fn(exec, async () => ({ kind: 'allow' }));
+    let post: any = { kind: 'accept' };
+    if (pre.kind === 'allow') for (const fn of listeners.get('tools/post-execute') ?? []) post = await fn(exec, {}, async () => ({ kind: 'accept' }));
+    return { pre, post };
+  };
+  return { supervisor, fire, send, session, toolResult, cwdOf, runTool };
 }
 
 describe('DSH task supervisor', () => {
@@ -379,21 +388,78 @@ describe('DSH task supervisor', () => {
     expect((await getTask(closeFlow.parentId))?.metadata.status).toBe('complete');
   });
 
-  it('adopts an agent-created task and claims it on the next real work tool', async () => {
-    const { supervisor, toolResult, send, session, cwdOf } = setup();
+  it('claims an agent-created task when a file-changing tool starts work on it, not on creation (vuldin-780)', async () => {
+    const { supervisor, toolResult, send, session, cwdOf, runTool } = setup();
     const cwd = cwdOf('adopt-one');
     const sid = 'sess-adopt';
     const s = session(sid, cwd);
+    send(s, 'turn/start', { turn: 1 });
     const made = await createTaskWithMetadata('Fix the feed timeouts', { created_by_session: sid }, 'project-adopt-one');
     toolResult(sid, cwd, 'yapa_task_create', { title: 'Fix the feed timeouts' }, { id: made.id, created: true });
     await supervisor.whenIdle();
-    expect(supervisor.activeTaskId(sid)).toBe(made.id);
+    expect(supervisor.activeTaskId(sid)).toBeUndefined();
     expect((await getTask(made.id))?.metadata.status).toBe('pending');
 
-    send(s, 'tool/call', { name: 'apply_patch', callId: 'c1', arguments: '{"input":"*** Begin Patch"}' });
+    // A read-only shell call is not work on it.
+    send(s, 'tool/call', { name: 'bash', callId: 'c0', arguments: '{"command":"ls"}' });
+    await supervisor.whenIdle();
+    expect((await getTask(made.id))?.metadata.status).toBe('pending');
+
+    expect((await runTool(sid, cwd, 'apply_patch')).pre.kind).toBe('allow');
     await supervisor.whenIdle();
     expect((await getTask(made.id))?.metadata.status).toBe('in_progress');
+    expect(supervisor.activeTaskId(sid)).toBe(made.id);
     expect(String((await getTask(made.id))?.metadata.tags)).not.toContain('supervisor');
+  });
+
+  it('does not claim follow-up tasks created after the work, in that turn or later ones (vuldin-780)', async () => {
+    const { supervisor, toolResult, send, session, cwdOf } = setup();
+    const cwd = cwdOf('followups');
+    const sid = 'sess-followups';
+    const s = session(sid, cwd);
+    send(s, 'turn/start', { turn: 1 });
+    send(s, 'tool/call', { name: 'edit', callId: 'e1', arguments: '{}' });
+    const a = await createTaskWithMetadata('Follow-up one', { created_by_session: sid }, 'project-followups');
+    toolResult(sid, cwd, 'yapa_task_create', { title: 'Follow-up one' }, { id: a.id, created: true });
+    const b = await createTaskWithMetadata('Follow-up two', { created_by_session: sid }, 'project-followups');
+    toolResult(sid, cwd, 'yapa_task_create', { title: 'Follow-up two' }, { id: b.id, created: true });
+    send(s, 'tool/call', { name: 'bash', callId: 'b1', arguments: '{"command":"git status"}' });
+    await supervisor.whenIdle();
+    expect((await getTask(a.id))?.metadata.status).toBe('pending');
+    expect((await getTask(b.id))?.metadata.status).toBe('pending');
+
+    // A later turn's plan for other work does not pick up the old backlog.
+    send(s, 'turn/start', { turn: 2 });
+    send(s, 'todo/write', { todos: [{ content: 'Unrelated next piece of work', status: 'in_progress' }] });
+    await supervisor.whenIdle();
+    expect((await getTask(a.id))?.metadata.status).toBe('pending');
+    expect((await getTask(b.id))?.metadata.status).toBe('pending');
+  });
+
+  it('warns with the tool result when a spec-governed project has no claimable task, and denies only where opted in', async () => {
+    const { supervisor, send, session, cwdOf, runTool } = setup();
+    const cwd = cwdOf('gate-spec');
+    const sid = 'sess-gate';
+    await installBaselineProjectSpec('project-gate-spec');
+    send(session(sid, cwd), 'turn/start', { turn: 1 });
+    const first = await runTool(sid, cwd, 'edit');
+    expect(first.pre.kind).toBe('allow');
+    const warning = first.post.additionalContexts?.[0]?.content?.[0]?.text as string;
+    expect(warning).toMatch(/not covered by a task claim/);
+    // One warning per turn, not one per edit.
+    expect((await runTool(sid, cwd, 'write')).post.additionalContexts).toBeUndefined();
+    // Read tools are never gated.
+    expect((await runTool(sid, cwd, 'read')).post.additionalContexts).toBeUndefined();
+
+    const previous = getConfig();
+    setConfig({ ...previous, CLAIM_GATE_DENY: ['project-gate-spec'] });
+    try {
+      const denied = await runTool(sid, cwd, 'edit');
+      expect(denied.pre).toMatchObject({ kind: 'deny', reason: expect.stringMatching(/not covered by a task claim/) });
+    } finally {
+      setConfig(previous);
+    }
+    await supervisor.whenIdle();
   });
 
   it('keeps an agent-created task as primary instead of adopting an active flow parent on a later signal', async () => {
@@ -404,12 +470,12 @@ describe('DSH task supervisor', () => {
     const { supervisor, toolResult, send, session } = setup(true, {
       flowForSession: id => id === sid ? { kind: 'workstream', id: flow.parentId, title: flow.title } : undefined,
     });
+    send(session(sid, cwd), 'turn/start', { turn: 1 });
     const made = await createTaskWithMetadata('Agent-created child', { created_by_session: sid }, 'project-flow-agent');
     toolResult(sid, cwd, 'yapa_task_create', { title: 'Agent-created child' }, { id: made.id, created: true, status: 'pending' });
     await supervisor.whenIdle();
-    expect(supervisor.activeTaskId(sid)).toBe(made.id);
+    expect(supervisor.activeTaskId(sid)).toBeUndefined();
 
-    send(session(sid, cwd), 'turn/start', { turn: 1 });
     send(session(sid, cwd), 'todo/write', { todos: [{ content: 'work the child', status: 'in_progress' }] });
     await supervisor.whenIdle();
     expect(supervisor.activeTaskId(sid)).toBe(made.id);
@@ -671,9 +737,10 @@ describe('DSH task supervisor', () => {
     const made = await createTaskWithMetadata('Fix the feed timeouts', { created_by_session: sid }, collection);
     toolResult(sid, cwd, 'yapa_task_create', { title: 'Fix the feed timeouts' }, { id: made.id, created: true });
     await supervisor.whenIdle();
-    expect(supervisor.activeTaskId(sid)).toBe(made.id);
+    // Created this turn, not yet worked: not the session's primary.
+    expect(supervisor.activeTaskId(sid)).toBeUndefined();
     const workContext = await supervisor.workContext(sid);
-    expect(workContext?.tasks?.find(t => t.id === made.id)).toMatchObject({ primary: true, createdThisTurn: true });
+    expect(workContext?.tasks?.find(t => t.id === made.id)).toMatchObject({ createdThisTurn: true });
 
     const r = await captureTurn(
       {
@@ -728,7 +795,6 @@ describe('DSH task supervisor', () => {
     send(s, 'turn/start', { turn: 8 });
     toolResult(sid, cwd, 'yapa_task_create', { title: 'Agent finished task' }, { id: task.id, created: true });
     await supervisor.whenIdle();
-    expect(supervisor.activeTaskId(sid)).toBe(task.id);
     toolResult(sid, cwd, 'yapa_task_complete', { id: task.id }, { id: task.id });
     await supervisor.whenIdle();
     expect(supervisor.activeTaskId(sid)).toBeUndefined();

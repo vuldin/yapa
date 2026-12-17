@@ -13,10 +13,12 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
+  claimBeforeWork,
   createTaskWithMetadata,
   detectCollection,
   getTask,
   getWorkstreamFlow,
+  isFileChangingTool,
   isTaskClosed,
   isWorkstreamFlowParent,
   listCollections,
@@ -59,6 +61,12 @@ export interface SupervisorState {
   primarySource?: 'agent' | 'supervisor' | 'prompt' | 'resume';
   workSignalSeen: boolean;
   pendingAgentTaskId?: string;
+  /** The task the claim gate last found this session holding (vuldin-780). */
+  gateHolding?: string;
+  /** Turn whose claim warning was already shown (one per turn). */
+  gateWarnedTurn?: number;
+  /** A claim warning waiting for the PostToolUse of the call that triggered it. */
+  gateWarning?: string;
 }
 
 /** Tools whose use means the session is doing work (not just reading or bookkeeping). */
@@ -392,6 +400,9 @@ export async function recordHookPrompt(
   if (!state.firstUserText) state.firstUserText = prompt;
   state.turn = turn;
   state.tools = [];
+  // A task created in an earlier turn but never worked is backlog, not this
+  // turn's work (vuldin-780).
+  state.pendingAgentTaskId = undefined;
   const turns = Object.keys(state.createdByTurn).map(Number).filter(Number.isFinite).sort((a, b) => a - b);
   while (turns.length > 20) {
     const old = turns.shift();
@@ -460,11 +471,11 @@ export async function recordHookToolUse(
       }
       const task = await getTask(made.id).catch(() => null);
       const status = task?.metadata.status ?? made.status ?? 'pending';
-      if (!state.primaryTaskId && status !== 'proposed' && (!task || task.collection === state.collection)) {
-        state.primaryTaskId = made.id;
-        state.primarySource = 'agent';
-        state.pendingAgentTaskId = undefined;
-        if (state.workSignalSeen) await claimPrimary(state);
+      // Creating a task is not starting it (vuldin-780): the first ready task
+      // created this turn is only the session's candidate, claimed when work
+      // starts (a todo list, or a file-changing tool through the claim gate).
+      if (!state.primaryTaskId && !state.pendingAgentTaskId && status !== 'proposed' && (!task || task.collection === state.collection)) {
+        state.pendingAgentTaskId = made.id;
       }
     }
   }
@@ -507,6 +518,73 @@ export async function recordHookToolUse(
   }
 }
 
+/**
+ * PreToolUse claim gate (vuldin-780): before a file-changing tool, claim the
+ * session's admissible task. Returns a deny reason only where the project
+ * opted in (CLAIM_GATE_DENY); a warning is queued for the call's PostToolUse.
+ */
+export async function hookClaimGate(
+  sessionId: string,
+  cwd: string | undefined,
+  collection: string,
+  toolName: string,
+): Promise<{ deny?: string }> {
+  if (!isFileChangingTool(toolName)) return {};
+  const state = readSupervisorState(sessionId);
+  state.cwd = cwd ?? state.cwd;
+  state.collection = collection;
+
+  if (state.gateHolding) {
+    const held = await getTask(state.gateHolding).catch(() => null);
+    let claim = held?.metadata.claim as { session?: string } | string | undefined;
+    if (typeof claim === 'string') { try { claim = JSON.parse(claim) as { session?: string }; } catch { claim = undefined; } }
+    if (held && !isTaskClosed(held.metadata)
+      && (held.metadata.status === 'in_progress' || held.metadata.status === 'verifying')
+      && ((claim as { session?: string } | undefined)?.session === sessionId || held.metadata.claim_unshared === sessionId)) return {};
+    state.gateHolding = undefined;
+  }
+
+  const candidates = [
+    state.primaryTaskId,
+    ...taskIdsInText(state.userText ?? ''),
+    state.pendingAgentTaskId,
+  ].filter((id): id is string => typeof id === 'string' && id.length > 0);
+  const createdIds = Object.values(state.createdByTurn).flat();
+  const result = await claimBeforeWork({ collection, sessionId, candidateIds: candidates, createdIds });
+  if (result.action === 'allow') {
+    if ('holding' in result) {
+      state.gateHolding = result.holding;
+      if (!state.primaryTaskId) {
+        state.primaryTaskId = result.holding;
+        state.primarySource = 'agent';
+      }
+      if (state.pendingAgentTaskId === result.holding) state.pendingAgentTaskId = undefined;
+    }
+    saveSupervisorState(state);
+    return {};
+  }
+  if (result.action === 'deny') {
+    saveSupervisorState(state);
+    return { deny: result.reason };
+  }
+  log(result.reason);
+  if (state.gateWarnedTurn !== state.turn || state.turn === undefined) {
+    state.gateWarnedTurn = state.turn;
+    state.gateWarning = result.reason;
+  }
+  saveSupervisorState(state);
+  return {};
+}
+
+/** The queued claim warning for this session, cleared once taken. */
+export function takeGateWarning(sessionId: string): string | undefined {
+  const state = readSupervisorState(sessionId);
+  const warning = state.gateWarning;
+  if (warning === undefined) return undefined;
+  state.gateWarning = undefined;
+  saveSupervisorState(state);
+  return warning;
+}
 async function findFlowParent(state: SupervisorState, collection: string): Promise<TaskResult | null> {
   const acceptable = (t: TaskResult | null): t is TaskResult =>
     !!t && t.collection === collection && !isTaskClosed(t.metadata) && isWorkstreamFlowParent(t.metadata);

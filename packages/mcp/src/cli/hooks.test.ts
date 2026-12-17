@@ -12,8 +12,8 @@ const { pullCollection, captureTurn, heartbeatIfDue, pushDocsNow, harvestSummary
 }));
 vi.mock('@yapa/core', async importOriginal => ({ ...(await importOriginal<any>()), pullCollection, captureTurn, heartbeatIfDue, pushDocsNow, harvestSummary }));
 
-import { addDocument, setConfig, createConfig, resetConfig, setStore, resetStore, createLocalStore, storeMemory, listMemories, createTask, deleteCollection, updateMemory, createTaskWithMetadata as createTaskWithMetadataRaw, getTask, listTasks, claimsFor, updateTask, readImpactEvents, setImpactContext, getActiveProjectSpec, projectSpecHeadDocumentId } from '@yapa/core';
-import { userPromptSubmit, userText, sessionStart, stop, postToolUse, postCompact, sessionEnd, freshenFromRemote, attribution, presenceLines, syncDownLine, prepareStatusLine, waitingLines, pushWritten, fitContext, harvestPendingLine, syncTranscriptUsage } from './hooks.js';
+import { addDocument, setConfig, createConfig, resetConfig, setStore, resetStore, createLocalStore, storeMemory, listMemories, createTask, deleteCollection, updateMemory, createTaskWithMetadata as createTaskWithMetadataRaw, getTask, listTasks, claimsFor, updateTask, readImpactEvents, setImpactContext, getActiveProjectSpec, projectSpecHeadDocumentId, installBaselineProjectSpec } from '@yapa/core';
+import { userPromptSubmit, userText, sessionStart, stop, preToolUse, postToolUse, postCompact, sessionEnd, freshenFromRemote, attribution, presenceLines, syncDownLine, prepareStatusLine, waitingLines, pushWritten, fitContext, harvestPendingLine, syncTranscriptUsage } from './hooks.js';
 import { noteClosedWork, readSupervisorState } from './hooks-supervisor.js';
 
 let dir: string;
@@ -1125,7 +1125,7 @@ describe('task supervisor in Claude Code hooks', () => {
     expect(readSupervisorState(sid).primaryTaskId).toBeUndefined();
   });
 
-  it('adopts a task created by an MCP tool and claims it on the next work tool', async () => {
+  it('claims a task created by an MCP tool when a file-changing tool starts work, not on creation (vuldin-780)', async () => {
     configure({ YAPA_SYNC_ENABLED: 'false' });
     const cwd = cwdFor('sup-adopt');
     const sid = 'sup-adopt';
@@ -1145,12 +1145,71 @@ describe('task supervisor in Claude Code hooks', () => {
     restore();
     expect((await getTask(made.id))?.metadata.status).toBe('pending');
 
+    // A read-only shell command is not work on it.
+    capture();
+    await preToolUse({ session_id: sid, cwd, tool_name: 'Bash', tool_input: { command: 'ls' } });
+    restore();
+    capture();
+    await postToolUse({ session_id: sid, cwd, tool_name: 'Bash', tool_input: { command: 'ls' }, tool_response: {} });
+    restore();
+    expect((await getTask(made.id))?.metadata.status).toBe('pending');
+
+    capture();
+    await preToolUse({ session_id: sid, cwd, tool_name: 'Write', tool_input: { file_path: '/repo/feed.ts' } });
+    restore();
     capture();
     await postToolUse({ session_id: sid, cwd, tool_name: 'Write', tool_input: { file_path: '/repo/feed.ts' }, tool_response: {} });
     restore();
     expect((await getTask(made.id))?.metadata.status).toBe('in_progress');
     expect((await claimsFor('project-sup-adopt'))?.get(made.id)?.holder.session).toBe(sid);
     expect(String((await getTask(made.id))?.metadata.tags)).not.toContain('supervisor');
+  });
+
+  it('does not claim a follow-up created in an earlier turn when later edits are unrelated (vuldin-780)', async () => {
+    configure({ YAPA_SYNC_ENABLED: 'false' });
+    const cwd = cwdFor('sup-followups');
+    const sid = 'sup-followups';
+    capture();
+    await userPromptSubmit({ session_id: sid, cwd, prompt: 'file the follow-ups from the review' });
+    restore();
+    const made = await createTaskWithMetadata('A follow-up', {
+      status: 'pending', value: 'v', acceptance: 'a', size_hint: 'small', created_by_session: sid,
+    }, 'project-sup-followups');
+    capture();
+    await postToolUse({
+      session_id: sid, cwd, tool_name: 'mcp__yapa__task_create', tool_input: { title: 'A follow-up' },
+      tool_response: { content: [{ type: 'text', text: `Created task ${made.id}: "A follow-up" [pending]` }] },
+    });
+    restore();
+    capture();
+    await userPromptSubmit({ session_id: sid, cwd, prompt: 'now fix the unrelated typo in the readme' });
+    restore();
+    capture();
+    await preToolUse({ session_id: sid, cwd, tool_name: 'Edit', tool_input: { file_path: '/repo/README.md' } });
+    restore();
+    expect((await getTask(made.id))?.metadata.status).toBe('pending');
+  });
+
+  it('warns through PostToolUse in a spec-governed project with no claimable task, and denies only where opted in (vuldin-780)', async () => {
+    configure({ YAPA_SYNC_ENABLED: 'false' });
+    const cwd = cwdFor('sup-gate');
+    const sid = 'sup-gate';
+    await installBaselineProjectSpec('project-sup-gate');
+    capture();
+    await userPromptSubmit({ session_id: sid, cwd, prompt: 'tidy up the config loader code' });
+    restore();
+    capture();
+    await preToolUse({ session_id: sid, cwd, tool_name: 'Edit', tool_input: { file_path: '/repo/a.ts' } });
+    expect(restore()).toEqual({});
+    capture();
+    await postToolUse({ session_id: sid, cwd, tool_name: 'Edit', tool_input: { file_path: '/repo/a.ts' }, tool_response: {} });
+    const post = restore();
+    expect(post.hookSpecificOutput).toMatchObject({ hookEventName: 'PostToolUse', additionalContext: expect.stringMatching(/not covered by a task claim/) });
+
+    configure({ YAPA_SYNC_ENABLED: 'false', YAPA_CLAIM_GATE_DENY: 'project-sup-gate' });
+    capture();
+    await preToolUse({ session_id: sid, cwd, tool_name: 'Edit', tool_input: { file_path: '/repo/b.ts' } });
+    expect(restore().hookSpecificOutput).toMatchObject({ hookEventName: 'PreToolUse', permissionDecision: 'deny' });
   });
 
   it('adopts and claims a task named in a continuation prompt', async () => {
@@ -1182,6 +1241,10 @@ describe('task supervisor in Claude Code hooks', () => {
         session_id: sid, cwd, tool_name: 'mcp__yapa__task_create', tool_input: { title: 'x' },
         tool_response: { content: [{ type: 'text', text: `Created task ${task.id}: "x" [pending]` }] },
       });
+      restore();
+      // Work starting on it is what makes it the session's task (vuldin-780).
+      capture();
+      await preToolUse({ session_id: sid, cwd, tool_name: 'Write', tool_input: { file_path: '/repo/x.ts' } });
       restore();
       expect(readSupervisorState(sid).primaryTaskId).toBe(task.id);
 

@@ -85,12 +85,14 @@ import { copyScript, defaultSettingsPath, hasStatusLine, installStatusLine, REMO
 import { YAPA_VERSION } from '../version.js';
 import {
   clearSupervisorState,
+  hookClaimGate,
   noteClosedWork,
   recordHookPrompt,
   recordHookToolUse,
   releaseSessionWork,
   supervisorActiveTask,
   supervisorWorkContext,
+  takeGateWarning,
 } from './hooks-supervisor.js';
 
 interface BaseHookInput {
@@ -1151,8 +1153,10 @@ export async function stop(input: StopInput): Promise<void> {
  * context and the SessionEnd claim release.
  */
 export async function postToolUse(input: PostToolUseInput): Promise<void> {
-  emit({});
-  if (!input.session_id || !input.tool_name) return;
+  if (!input.session_id || !input.tool_name) {
+    emit({});
+    return;
+  }
   try {
     const folder = hookFolder(input);
     const { collection } = await detectCollection(folder);
@@ -1168,6 +1172,37 @@ export async function postToolUse(input: PostToolUseInput): Promise<void> {
   } catch (e) {
     process.stderr.write(`[yapa-hook] task supervisor tool observation failed (non-fatal): ${e}\n`);
   }
+  // A claim-gate warning queued by this call's PreToolUse reaches the agent
+  // with the tool result (vuldin-780).
+  let warning: string | undefined;
+  try { warning = takeGateWarning(input.session_id); } catch { warning = undefined; }
+  if (warning) context('PostToolUse', [warning]);
+  else emit({});
+}
+
+/**
+ * Claim before work (vuldin-780): before a file-changing tool, claim the
+ * session's admissible task. Denies only where the project opted in
+ * (CLAIM_GATE_DENY); otherwise the tool runs and a warning follows its result.
+ * Never blocks on its own failure.
+ */
+export async function preToolUse(input: PostToolUseInput): Promise<void> {
+  if (!input.session_id || !input.tool_name) {
+    emit({});
+    return;
+  }
+  try {
+    const folder = hookFolder(input);
+    const { collection } = await detectCollection(folder);
+    const { deny } = await hookClaimGate(input.session_id, folder, collection, input.tool_name);
+    if (deny) {
+      emit({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: deny } });
+      return;
+    }
+  } catch (e) {
+    process.stderr.write(`[yapa-hook] claim gate failed (non-fatal): ${e}\n`);
+  }
+  emit({});
 }
 
 /**

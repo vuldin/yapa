@@ -39,6 +39,7 @@ export * from './tasks/ready-fields.js';
 export * from './tasks/status.js';
 export * from './tasks/duplicates.js';
 export * from './tasks/supervise.js';
+export * from './tasks/claim-gate.js';
 export * from './tasks/list.js';
 export * from './tasks/audit.js';
 export * from './tasks/update.js';

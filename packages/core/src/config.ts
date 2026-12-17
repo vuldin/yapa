@@ -97,6 +97,15 @@ export interface YapaConfig {
   TASK_VERIFICATION_STRICT: boolean;
   /** Refuse completing an ordinary task while its dependencies are open; false warns instead. Program parents always refuse. */
   TASK_DEPENDENCY_STRICT: boolean;
+  /**
+   * Claim before work (vuldin-780): in a project with an active spec, a
+   * file-changing tool first claims the session's admissible task. `warn`
+   * (default) lets the tool run with a visible warning when no task can be
+   * claimed; `off` disables the gate.
+   */
+  CLAIM_GATE: 'warn' | 'off';
+  /** Collections that opted into denying file changes without a claim (`*` for all); others warn. */
+  CLAIM_GATE_DENY: string[];
   /** Opt-in WIP caps by collection and stage (in_progress, verifying); absent means no cap. */
   WIP_CAPS: WipCaps;
   /** What an explicit claim over a configured WIP cap does: warn (default) or refuse. task_next always omits work. */
@@ -304,6 +313,8 @@ export function createConfig(env: Record<string, string | undefined> = process.e
     TASK_RECONCILE_BATCH: Math.max(1, parseInt(get(env, 'TASK_RECONCILE_BATCH', '10'), 10) || 10),
     TASK_VERIFICATION_STRICT: get(env, 'TASK_VERIFICATION_STRICT', 'false') === 'true',
     TASK_DEPENDENCY_STRICT: get(env, 'TASK_DEPENDENCY_STRICT', 'false') === 'true',
+    CLAIM_GATE: get(env, 'CLAIM_GATE', 'warn').trim().toLowerCase() === 'off' ? 'off' : 'warn',
+    CLAIM_GATE_DENY: get(env, 'CLAIM_GATE_DENY', '').split(',').map(s => s.trim()).filter(Boolean),
     WIP_CAPS: wipCaps(get(env, 'WIP_CAPS', '')),
     WIP_CAP_MODE: get(env, 'WIP_CAP_MODE', 'warn').trim().toLowerCase() === 'hard' ? 'hard' : 'warn',
     COMPACTION_MIN_GROUP_SIZE: parseInt(get(env, 'COMPACTION_MIN_GROUP_SIZE', '3'), 10),

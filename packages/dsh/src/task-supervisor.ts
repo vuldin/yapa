@@ -14,11 +14,14 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-session';
 import type {} from '@deepseek-ai/dsh-tools';
+import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import {
+  claimBeforeWork,
   closeTask,
   createTaskWithMetadata,
   getTask,
   getWorkstreamFlow,
+  isFileChangingTool,
   isTaskClosed,
   isWorkstreamFlowParent,
   listTasks,
@@ -60,6 +63,10 @@ interface SessionState {
   primaryTaskId?: string;
   primarySource?: 'agent' | 'supervisor' | 'prompt' | 'resume' | 'flow';
   workSignalSeen: boolean;
+  /** The task the claim gate last found this session holding, re-checked cheaply before each file change. */
+  gateHolding?: string;
+  /** Turn whose claim warning was already shown, so one turn gets one warning, not one per edit. */
+  gateWarnedTurn?: number;
   primaryBusy?: Promise<void>;
   /** A prompt-to-task match in flight; work signals wait for it. */
   promptMatch?: Promise<void>;
@@ -151,6 +158,8 @@ function clipTitle(s: string): string {
 export class TaskSupervisor {
   private states = new Map<string, SessionState>();
   private pending = new Set<Promise<unknown>>();
+  /** Claim-gate warnings waiting for their tool call's result, keyed by the execution token. */
+  private gateWarnings = new Map<unknown, string>();
 
   constructor(
     private ctx: Context,
@@ -185,6 +194,89 @@ export class TaskSupervisor {
       if (!this.getResolved().tasksEnabled) return;
       this.track(this.disposeSession(session.id));
     });
+
+    // Claim before work (vuldin-780): claim the session's admissible task
+    // before a file-changing tool runs; warn (or deny where a project opted in)
+    // when none can be claimed. The warning reaches the agent with that tool's
+    // result, not a turn later.
+    this.ctx.on('tools/pre-execute', async (exec, next) => {
+      try {
+        const decision = await this.claimGate(exec as any);
+        if (decision) return decision;
+      } catch (e) {
+        log(`claim gate failed (non-fatal): ${e}`);
+      }
+      return next();
+    });
+    this.ctx.on('tools/post-execute', async (exec, _result, next) => {
+      const key = (exec as any).token ?? (exec as any).callId;
+      const warning = key !== undefined ? this.gateWarnings.get(key) : undefined;
+      if (warning === undefined) return next();
+      this.gateWarnings.delete(key);
+      const decision = await next();
+      if (decision.kind !== 'accept') return decision;
+      const note = createUserMessage({ content: [{ type: 'text', text: warning }], source: { kind: 'yapa', form: 'recall' } as any });
+      return { ...decision, additionalContexts: [...(decision.additionalContexts ?? []), note] };
+    });
+  }
+
+  /**
+   * Before a file-changing tool: make sure the session holds a claim. Returns a
+   * deny decision when the project opted into denying, otherwise undefined
+   * (the tool proceeds; a warning may be queued for its result).
+   */
+  private async claimGate(exec: { name?: string; agent?: any; token?: unknown; callId?: unknown }): Promise<{ kind: 'deny'; reason: string } | undefined> {
+    if (!this.getResolved().tasksEnabled || !isFileChangingTool(String(exec.name ?? ''))) return undefined;
+    const sessionId: string | undefined = exec.agent?.id;
+    if (!sessionId) return undefined;
+    const state = this.stateFor(sessionId, exec.agent?.session?.header?.cwd);
+    if (state.disposed) return undefined;
+
+    // Cheap path: the claim we found last time is still ours.
+    if (state.gateHolding) {
+      const held = await getTask(state.gateHolding).catch(() => null);
+      let claim = held?.metadata.claim as { session?: string } | string | undefined;
+      if (typeof claim === 'string') { try { claim = JSON.parse(claim) as { session?: string }; } catch { claim = undefined; } }
+      if (held && !isTaskClosed(held.metadata)
+        && (held.metadata.status === 'in_progress' || held.metadata.status === 'verifying')
+        && ((claim as { session?: string } | undefined)?.session === sessionId || held.metadata.claim_unshared === sessionId)) return undefined;
+      state.gateHolding = undefined;
+    }
+
+    // Let an in-flight prompt match or todo/goal umbrella settle first (bounded).
+    await Promise.race([this.whenIdle(), new Promise(resolve => setTimeout(resolve, 5000))]);
+    const { collection } = await this.collectionFor(state);
+    const candidates = [
+      state.primaryTaskId,
+      this.flowRouter?.flowForSession(sessionId)?.id,
+      ...taskIdsInText(state.goal?.objective ?? ''),
+      ...taskIdsInText(state.userText ?? ''),
+      // The task the agent created this turn, now that work starts on it.
+      state.pendingAgentTaskId,
+    ].filter((id): id is string => typeof id === 'string' && id.length > 0);
+    const createdIds = [...state.createdByTurn.values()].flatMap(s => [...s]);
+    const result = await claimBeforeWork({ collection, sessionId, candidateIds: candidates, createdIds });
+
+    if (result.action === 'allow') {
+      if ('holding' in result) {
+        state.gateHolding = result.holding;
+        if (!state.primaryTaskId) {
+          state.primaryTaskId = result.holding;
+          state.primarySource = 'agent';
+        }
+        if (state.pendingAgentTaskId === result.holding) state.pendingAgentTaskId = undefined;
+        if ('claimed' in result && result.claimed) log(`claimed ${result.holding} before ${exec.name} in ${sessionId}`);
+      }
+      return undefined;
+    }
+    if (result.action === 'deny') return { kind: 'deny', reason: result.reason };
+    log(result.reason);
+    if (state.gateWarnedTurn !== state.turn || state.turn === undefined) {
+      state.gateWarnedTurn = state.turn;
+      const key = exec.token ?? exec.callId;
+      if (key !== undefined) this.gateWarnings.set(key, result.reason);
+    }
+    return undefined;
   }
 
   /** The primary task id for a session, if one was adopted or created. */
@@ -201,7 +293,7 @@ export class TaskSupervisor {
   async workContext(sessionId: string, turn?: number): Promise<ExtractorWorkContext | undefined> {
     const state = this.states.get(sessionId);
     if (!state || state.disposed) return undefined;
-    if (!state.workSignalSeen && !state.primaryTaskId && !state.todos.length && !state.goal) return undefined;
+    if (!state.workSignalSeen && !state.primaryTaskId && !state.todos.length && !state.goal && !state.createdByTurn.size) return undefined;
     let collection: string;
     try {
       collection = (await this.collectionFor(state)).collection;
@@ -283,6 +375,9 @@ export class TaskSupervisor {
       state.turn = typeof data.turn === 'number' ? data.turn : undefined;
       state.tools = [];
       state.calls.clear();
+      // A task created in an earlier turn but never worked is backlog, not
+      // this turn's work (vuldin-780).
+      state.pendingAgentTaskId = undefined;
       while (state.createdByTurn.size > 20) {
         const oldest = [...state.createdByTurn.keys()].sort((a, b) => a - b)[0];
         state.createdByTurn.delete(oldest);
@@ -386,12 +481,14 @@ export class TaskSupervisor {
         fresh.add(id);
         state.createdByTurn.set(turn, fresh);
       }
-      if (id && !state.primaryTaskId && value?.status !== 'proposed') {
-        // Do not decide before a prompt match that is already in flight: the
-        // prompt may belong to an existing task, and making the newly created
-        // task primary would claim the wrong one.
-        if (!state.pendingAgentTaskId) state.pendingAgentTaskId = id;
-        this.signal(state, 'adopt');
+      // Creating a task is not starting it (vuldin-780). The first ready task
+      // the agent creates this turn is only the session's candidate: it is
+      // claimed when work actually starts (a todo list or goal, or a
+      // file-changing tool through the claim gate), never on creation, and
+      // the candidate expires with the turn. Follow-ups created after the
+      // work therefore never get claimed.
+      if (id && !state.primaryTaskId && value?.status !== 'proposed' && !state.pendingAgentTaskId) {
+        state.pendingAgentTaskId = id;
       }
       return;
     }
