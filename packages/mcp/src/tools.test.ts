@@ -299,15 +299,15 @@ describe('registered tools over the local store', () => {
     expect((await getTask(id))?.metadata).toMatchObject({ status: 'complete', outcome: 'adopt' });
   });
 
-  it('auto-creates a project scope for the session folder when no rule covers it', async () => {
+  it('auto-creates a private scope for the session folder when no rule covers it', async () => {
     const workspace = join(dir, 'workspaces', 'yapa');
     const saved = process.env.CLAUDE_PROJECT_DIR;
     process.env.CLAUDE_PROJECT_DIR = workspace;
     try {
       const stored = await call('memory_store', { content: 'the yapa workspace auto-scopes' });
       expect(stored.content[0].text).toMatch(/^Stored memory/);
-      expect((await listCollections()).map(c => c.name)).toContain('project-yapa');
-      expect((await getActiveProjectSpec('project-yapa'))?.sequence).toBe(1);
+      expect((await listCollections()).map(c => c.name)).toContain('private-yapa');
+      expect((await getActiveProjectSpec('private-yapa'))?.sequence).toBe(1);
     } finally {
       if (saved === undefined) delete process.env.CLAUDE_PROJECT_DIR;
       else process.env.CLAUDE_PROJECT_DIR = saved;

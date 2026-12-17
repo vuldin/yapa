@@ -62,12 +62,12 @@ describe('the DSH injector', () => {
     expect(await scopeLine(agent, 'and the prod config?')).toBe('**Scope:** `private-x` (local only, never synced)');
   });
 
-  it('auto-creates a project scope for a session workspace that no rule covers', async () => {
+  it('auto-creates a private scope for a session workspace that no rule covers', async () => {
     const cwd = join(dir, 'workspaces', 'yapa');
     const agent = { id: 'agent-auto', session: { id: 's-auto', header: { cwd } } };
-    expect(await scopeLine(agent, 'what should this workspace remember?')).toBe('**Scope:** `project-yapa`');
-    expect(JSON.parse(readFileSync(join(dir, 'scope.json'), 'utf8')).collection_map[cwd]).toBe('project-yapa');
-    expect((await getActiveProjectSpec('project-yapa'))?.sequence).toBe(1);
+    expect(await scopeLine(agent, 'what should this workspace remember?')).toBe('**Scope:** `private-yapa` (local only, never synced)');
+    expect(JSON.parse(readFileSync(join(dir, 'scope.json'), 'utf8')).collection_map[cwd]).toBe('private-yapa');
+    expect((await getActiveProjectSpec('private-yapa'))?.sequence).toBe(1);
   });
 
   it('warns but still injects context when project spec provisioning fails', async () => {

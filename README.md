@@ -63,7 +63,7 @@ node dist/yapa.mjs hooks install      # Claude Code only: the always-on hooks, i
 
 ## Getting started
 
-1. **Claude Code and DSH scope themselves.** A Claude Code session uses its project folder (`CLAUDE_PROJECT_DIR`) and a DSH session its workspace, creating `project-{folder}` automatically when no rule covers it. For other hosts, or to group many folders under one root, add a project root: ask the agent ("make `~/work` a YAPA project root"), or run `yapa scope add-root ~/work`.
+1. **Add a project root for shared projects.** Folders under a project root use shared `project-{folder}` collections: ask the agent ("make `~/work` a YAPA project root"), or run `yapa scope add-root ~/work`. A Claude Code session's project folder or a DSH workspace outside every root gets a local-only `private-{folder}` collection automatically; map it to a shared name yourself to share it.
 2. **Work as usual.** A session in `~/work/api` reads and writes `project-api`. The scope line at the top of the injected context names the collection.
 3. **Keep a folder private** if it needs to be: `yapa scope map ~/work/acme-notes private-acme`.
 4. **Connect a team remote** (optional): see [Sync](#sync).
@@ -77,7 +77,7 @@ A session's folder decides its collection, from these rules in one file on this 
 - **Project roots:** `~/work` makes `~/work/api` use `project-api` (or `customer-api`, when that collection exists or `api` is a listed customer). The root itself, and anything outside every root, uses `global`.
 - **Customers:** folder names under a root that are customers.
 - **Folder mappings:** a folder and everything below it uses one named collection, ahead of the roots. This is how a folder gets a `private-*` collection.
-- **Automatic workspace scopes:** Claude Code's project folder and DSH's workspace folder are mapped to `project-{folder name}` on first use when no rule above covers them. DSH's first-use workspace (`<Documents>/deepseek-harness/default-workspace`) maps to `global` instead. Explicit rules win; map a folder to `global` to opt out.
+- **Automatic workspace scopes:** Claude Code's project folder and DSH's workspace folder are mapped to a local-only `private-{folder name}` on first use when no rule above covers them (so they sit outside every project root: only folders under a root are shared automatically). DSH's first-use workspace (`<Documents>/deepseek-harness/default-workspace`) maps to `global` instead. Explicit rules win: map a folder to a `project-*` name to share it, or to `global` to opt out.
 
 The file is the only place the rules are configured; YAPA also records automatic workspace mappings there. The Claude Code hooks and tools, the CLI and DSH all read it, and a change applies on the next hook or tool call, with no restart. Edit it with `yapa scope`, or ask the agent, which uses its `scope` tool only when you ask:
 
@@ -92,7 +92,7 @@ yapa scope records-elsewhere add private-acme  # its project keeps its own recor
 
 **Projects with their own records.** A project that keeps its findings, decisions and questions in its own files can mark its collection with `yapa scope records-elsewhere add`. There, only what the project publishes with `yapa memory put --ref` is typed. Capture, `learned` items and other writes are stored as plain notes, so "Waiting on you" shows the project's items, not copies of them. See [Projects with their own records](docs/collections.md#projects-with-their-own-records).
 
-**New shared collections only come from project scopes.** An agent can name any collection on a write. One that would create a new shared collection is refused unless the session's folder is under a project root, is mapped to that collection, or the collection is itself mapped to a project folder on this machine (automatic workspace mappings count); the refusal suggests a `private-` name. Shared collections that already exist here can be written from anywhere. A Claude Code or DSH session gets its workspace mapping automatically; with no roots and no mappings, nothing new is shared.
+**New shared collections only come from project scopes.** An agent can name any collection on a write. One that would create a new shared collection is refused unless the session's folder is under a project root, is mapped to that collection, or the collection is itself mapped to a project folder on this machine; the refusal suggests a `private-` name. Shared collections that already exist here can be written from anywhere. Automatic workspace mappings are always `private-*`, so with no roots and no shared mappings you made, nothing new is shared.
 
 More, including symlinks, mappings inside roots and merging a shared collection into a private one: [Collections and folder rules](docs/collections.md).
 

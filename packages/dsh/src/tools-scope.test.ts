@@ -52,9 +52,9 @@ describe('DSH tools judge the session\'s folder (its header cwd)', () => {
     const ex = execIn(cwd);
     const memory = await tools.get('yapa_memory_store').execute({ content: 'the yapa workspace auto-scopes' }, ex);
     expect(memory.ids).toHaveLength(1);
-    expect(JSON.parse(readFileSync(join(dir, 'scope.json'), 'utf8')).collection_map[cwd]).toBe('project-yapa');
-    expect((await listCollections()).map(c => c.name)).toContain('project-yapa');
-    expect((await getActiveProjectSpec('project-yapa'))?.sequence).toBe(1);
+    expect(JSON.parse(readFileSync(join(dir, 'scope.json'), 'utf8')).collection_map[cwd]).toBe('private-yapa');
+    expect((await listCollections()).map(c => c.name)).toContain('private-yapa');
+    expect((await getActiveProjectSpec('private-yapa'))?.sequence).toBe(1);
     const task = await tools.get('yapa_task_create').execute({ title: 'auto-scoped task' }, ex);
     expect(task.id).toMatch(/^tester-/);
     await tools.get('yapa_journal_append').execute({ entry: 'auto-scoped journal entry' }, ex);

@@ -92,27 +92,48 @@ describe('the scope file', () => {
 
 describe('automatic workspace scopes', () => {
   it('names a scope from the workspace folder, within the collection-name rules', () => {
-    expect(autoProjectCollection('/home/u/projects/yapa')).toBe('project-yapa');
-    expect(autoProjectCollection('/home/u/projects/My Project')).toBe('project-My-Project');
+    expect(autoProjectCollection('/home/u/projects/yapa')).toBe('private-yapa');
+    expect(autoProjectCollection('/home/u/projects/yapa', 'project')).toBe('project-yapa');
+    expect(autoProjectCollection('/home/u/projects/My Project')).toBe('private-My-Project');
     expect(autoProjectCollection('/home/u/projects/.hidden')).toBeUndefined();
     expect(autoProjectCollection('/home/u/projects/---')).toBeUndefined();
     expect(autoProjectCollection('/')).toBeUndefined();
     expect(autoProjectCollection(undefined)).toBeUndefined();
-    const long = `project-${'a'.repeat(100)}`;
+    const long = `private-${'a'.repeat(100)}`;
     expect(autoProjectCollection(`/home/u/projects/${'a'.repeat(100)}`)!.length).toBeLessThanOrEqual(63);
     expect(autoProjectCollection(`/home/u/projects/${'a'.repeat(100)}`)).not.toBe(long);
   });
 
-  it('adds a mapping when no rule covers the folder, and detectCollection then uses it', async () => {
+  it('adds a local-only mapping when no rule covers the folder, and detectCollection then uses it', async () => {
     const workspace = join(dir, 'workspaces', 'yapa');
     const r = await ensureAutoScope(workspace);
-    expect(r).toMatchObject({ changed: true, collection: 'project-yapa' });
-    expect(readScopeSettings().collection_map).toEqual({ [workspace]: 'project-yapa' });
+    expect(r).toMatchObject({ changed: true, collection: 'private-yapa' });
+    expect(readScopeSettings().collection_map).toEqual({ [workspace]: 'private-yapa' });
     expect((await ensureAutoScope(workspace)).changed).toBe(false);
     const { detectCollection } = await import('./scope.js');
-    expect(await detectCollection(join(workspace, 'src'))).toMatchObject({ collection: 'project-yapa', mapped: true });
-    expect(mayCreateSharedFrom(workspace, 'project-yapa')).toBe(true);
-    expect(JSON.parse(readFileSync(file, 'utf8')).collection_map).toEqual({ [workspace]: 'project-yapa' });
+    expect(await detectCollection(join(workspace, 'src'))).toMatchObject({ collection: 'private-yapa', mapped: true });
+    expect(mayCreateSharedFrom(workspace, 'project-yapa')).toBe(false);
+    expect(JSON.parse(readFileSync(file, 'utf8')).collection_map).toEqual({ [workspace]: 'private-yapa' });
+  });
+
+  it('keeps an out-of-root folder private while an in-root folder stays a shared project, and a user mapping still overrides', async () => {
+    const { detectCollection } = await import('./scope.js');
+    await editScopeSettings({ op: 'add_root', dir: join(dir, 'projects') });
+    const inRoot = join(dir, 'projects', 'api');
+    const outside = join(dir, 'elsewhere', 'general');
+
+    expect((await ensureAutoScope(inRoot)).changed).toBe(false);
+    expect(await detectCollection(inRoot)).toEqual({ collection: 'project-api' });
+    expect(mayCreateSharedFrom(inRoot, 'project-api')).toBe(true);
+
+    expect(await ensureAutoScope(outside)).toMatchObject({ changed: true, collection: 'private-general' });
+    expect(await detectCollection(outside)).toMatchObject({ collection: 'private-general', mapped: true });
+    expect(mayCreateSharedFrom(outside, 'project-general')).toBe(false);
+
+    await editScopeSettings({ op: 'map', dir: outside, collection: 'project-general' });
+    expect((await ensureAutoScope(outside)).changed).toBe(false);
+    expect(await detectCollection(outside)).toMatchObject({ collection: 'project-general', mapped: true });
+    expect(mayCreateSharedFrom(outside, 'project-general')).toBe(true);
   });
 
   it('leaves folders covered by explicit rules, and the home/root folders, alone', async () => {

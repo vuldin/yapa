@@ -353,7 +353,7 @@ describe('sessionStart', () => {
     expect(ctx).not.toContain('standing rules');
   });
 
-  it('auto-creates a project scope from CLAUDE_PROJECT_DIR', async () => {
+  it('auto-creates a private scope from CLAUDE_PROJECT_DIR', async () => {
     const workspace = join(dir, 'workspaces', 'yapa');
     writeFileSync(join(dir, 'scope.json'), JSON.stringify({}));
     const saved = process.env.CLAUDE_PROJECT_DIR;
@@ -362,9 +362,9 @@ describe('sessionStart', () => {
       capture();
       await sessionStart({ session_id: 's-auto', cwd: join(workspace, 'sub'), source: 'startup' });
       const ctx = restore().hookSpecificOutput.additionalContext as string;
-      expect(ctx).toContain('**Scope:** `project-yapa`');
-      expect(JSON.parse(readFileSync(join(dir, 'scope.json'), 'utf8')).collection_map).toEqual({ [workspace]: 'project-yapa' });
-      expect((await getActiveProjectSpec('project-yapa'))?.sequence).toBe(1);
+      expect(ctx).toContain('**Scope:** `private-yapa` (local only, never synced)');
+      expect(JSON.parse(readFileSync(join(dir, 'scope.json'), 'utf8')).collection_map).toEqual({ [workspace]: 'private-yapa' });
+      expect((await getActiveProjectSpec('private-yapa'))?.sequence).toBe(1);
     } finally {
       if (saved === undefined) delete process.env.CLAUDE_PROJECT_DIR;
       else process.env.CLAUDE_PROJECT_DIR = saved;

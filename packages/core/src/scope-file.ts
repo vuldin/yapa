@@ -271,11 +271,13 @@ export async function editScopeSettings(edit: ScopeEdit, opts: { file?: string; 
 
 /**
  * The collection a host workspace/project folder gets automatically:
- * `project-{folder name}`, with characters that a collection name cannot hold
- * replaced by `-`. Undefined for a hidden folder or a name that cannot make a
- * valid collection.
+ * `{prefix}-{folder name}` (`private-` by default: an automatic scope is only
+ * ever recorded for a folder outside every project root, and those stay on
+ * this machine), with characters that a collection name cannot hold replaced
+ * by `-`. Undefined for a hidden folder or a name that cannot make a valid
+ * collection.
  */
-export function autoProjectCollection(folder: string | undefined): string | undefined {
+export function autoProjectCollection(folder: string | undefined, prefix: 'private' | 'project' = 'private'): string | undefined {
   if (!folder) return undefined;
   const base = path.basename(path.resolve(folder));
   if (!base || base.startsWith('.')) return undefined;
@@ -283,10 +285,10 @@ export function autoProjectCollection(folder: string | undefined): string | unde
     .replace(/[^A-Za-z0-9._-]+/g, '-')
     .replace(/^[^A-Za-z0-9]+/, '')
     .replace(/[^A-Za-z0-9]+$/, '');
-  const max = 63 - 'project-'.length;
+  const max = 63 - `${prefix}-`.length;
   if (segment.length > max) segment = segment.slice(0, max).replace(/[^A-Za-z0-9]+$/, '');
   if (!segment) return undefined;
-  const name = `project-${segment}`;
+  const name = `${prefix}-${segment}`;
   return COLLECTION_NAME_RE.test(name) ? name : undefined;
 }
 
@@ -300,7 +302,7 @@ export interface AutoScopeResult {
 export interface AutoScopeOptions {
   file?: string;
   /**
-   * Add `folder -> collection` instead of deriving `project-{folder name}`.
+   * Add `folder -> collection` instead of deriving `private-{folder name}`.
    * Explicit caller-provided mappings still win. This mode ignores project
    * roots (so a host can make a known cross-cutting folder global).
    */
@@ -309,10 +311,13 @@ export interface AutoScopeOptions {
 
 /**
  * Give a host session's workspace/project folder a scope when no folder rule
- * already covers it: add `folder -> project-{name}` to the scope file.
+ * already covers it: add `folder -> private-{name}` to the scope file.
  *
  * A folder already covered by a collection_map entry (including one mapped to
- * global), or at/under a project root, is left as the user configured it. With
+ * global), or at/under a project root, is left as the user configured it, so
+ * only folders outside every project root get an automatic entry, and that
+ * entry is local-only: only project roots, or a mapping the user makes, share
+ * a folder's collection. With
  * `collection`, an existing mapping still wins but project roots are ignored,
  * so a host can map a known cross-cutting folder to global. The home folder,
  * filesystem roots and names that cannot form a valid collection are skipped.
