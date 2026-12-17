@@ -107,6 +107,20 @@ export function flowProjectView(flow: YapaFlowSummary, t: Translate): { value: s
   };
 }
 
+/** A flow report older than this is called stale in the panel. */
+export const FLOW_STALE_MS = 5 * 60_000;
+
+/** Localized staleness line for flow or portfolio data, or undefined while fresh. */
+export function flowStaleLine(
+  generatedAt: number,
+  now: number,
+  locale: string,
+  t: Translate,
+): string | undefined {
+  if (!Number.isFinite(generatedAt) || now - generatedAt <= FLOW_STALE_MS) return undefined;
+  return t('flow.staleAt', { time: formatSince(generatedAt, now, locale) });
+}
+
 /** Single fixed-width glyph for a task priority; empty when none is recorded. */
 export function priorityGlyph(priority: string | undefined): string {
   return priority ? PRIORITY_GLYPHS[priority] ?? '·' : '';
@@ -115,6 +129,56 @@ export function priorityGlyph(priority: string | undefined): string {
 /** Width in monospace characters for the ID column shared by a task list. */
 export function taskIdColumnChars(tasks: readonly Pick<YapaTaskView, 'id'>[]): number {
   return Math.max(1, ...tasks.map(task => task.id.length));
+}
+
+export interface TaskTreeRow {
+  task: YapaTaskView;
+  children: TaskTreeRow[];
+}
+
+/**
+ * Nest children under their direct parent within this list, preserving order.
+ * A child whose parent is outside the list stays a root; the panel can still
+ * show that parent as a reference.
+ */
+export function nestTasksByParent(tasks: readonly YapaTaskView[]): TaskTreeRow[] {
+  const nodes = new Map(tasks.map(task => [task.id, { task, children: [] } as TaskTreeRow]));
+  const roots: TaskTreeRow[] = [];
+  for (const task of tasks) {
+    const node = nodes.get(task.id)!;
+    const parent = task.parentId && task.parentId !== task.id ? nodes.get(task.parentId) : undefined;
+    if (parent) parent.children.push(node);
+    else roots.push(node);
+  }
+  const reached = new Set<string>();
+  const visit = (node: TaskTreeRow): void => {
+    if (reached.has(node.task.id)) return;
+    reached.add(node.task.id);
+    for (const child of node.children) visit(child);
+  };
+  for (const root of roots) visit(root);
+  // Break a malformed parent cycle instead of losing its tasks.
+  for (const task of tasks) {
+    if (reached.has(task.id)) continue;
+    const node = nodes.get(task.id)!;
+    const parent = task.parentId ? nodes.get(task.parentId) : undefined;
+    if (parent) parent.children = parent.children.filter(child => child !== node);
+    roots.push(node);
+    visit(node);
+  }
+  return roots;
+}
+
+/** A readable label for the parent of a child that is rendered outside its parent's group. */
+export function taskParentReference(
+  task: YapaTaskView,
+  allTasks: ReadonlyMap<string, YapaTaskView>,
+): string | undefined {
+  if (!task.parentId) return undefined;
+  const parent = allTasks.get(task.parentId);
+  const linked = task.linkedTasks?.find(link => link.id === task.parentId);
+  const title = parent?.title ?? linked?.title;
+  return title ? `${title} (${task.parentId})` : task.parentId;
 }
 
 function label(t: Translate, key: string, fallback: string): string {
@@ -192,21 +256,17 @@ export function syncView(
         tone: 'success',
         text: withPush(t('sync.ok', { ago: formatAgo(sync.lastOkAt ?? sync.at ?? now, now, t) })),
       };
-    case 'signed_out':
-      return {
-        tone: 'error',
-        text: withPush(since ? t('sync.signedOutSince', { since }) : t('sync.signedOut')),
-      };
     case 'unreachable':
       return {
         tone: 'warn',
         text: withPush(since ? t('sync.offlineSince', { since }) : t('sync.offline')),
       };
+    case 'signed_out':
     case 'error':
       return {
         tone: 'warn',
         text: withPush(since ? t('sync.errorSince', { since }) : t('sync.error')),
-        ...(sync.message ? { detail: sync.message } : {}),
+        ...(sync.state === 'error' && sync.message ? { detail: sync.message } : {}),
       };
     case 'disabled':
       return { tone: 'idle', text: t('sync.disabled') };
@@ -282,10 +342,10 @@ export function taskMeta(
   now: number,
   locale: string,
   t: Translate,
-  options: { includePriority?: boolean; includeId?: boolean } = {},
+  options: { includePriority?: boolean; includeId?: boolean; includePendingStatus?: boolean } = {},
 ): string {
   const parts: string[] = [];
-  if (task.status && task.status !== 'pending') {
+  if (task.status && (task.status !== 'pending' || options.includePendingStatus)) {
     parts.push(label(t, `taskStatus.${task.status}`, task.status));
   }
   // The claim is the part a glance most needs; keep it ahead of the id and

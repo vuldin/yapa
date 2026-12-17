@@ -191,6 +191,19 @@ describe('DSH task claims and collection output', () => {
     expect((await getTask(prerequisite.value.id))?.metadata.status).toBe('in_progress');
   });
 
+  it('reports a direct blocking task it could not claim as read-only', async () => {
+    const C = 'private-claim-blockers-failed';
+    const execA = ex('session-a');
+    const prerequisite = await createReady({ title: 'read-only blocker', collection: C }, execA);
+    const dependent = await createReady({ title: 'dependent on read-only blocker', collection: C }, execA);
+    await addDependency(dependent.value.id, prerequisite.value.id);
+    await patchDocument(C, prerequisite.value.id, { read_only: true });
+
+    const r = await run('yapa_task_update', { id: dependent.value.id, status: 'in_progress' }, execA);
+
+    expect(r.text).toContain(`Could not claim direct blocking task(s): ${prerequisite.value.id} (read-only:`);
+  });
+
   it('limits the ready list and says how many were hidden', async () => {
     const C = 'private-next-limit';
     for (const title of ['one', 'two', 'three']) {
@@ -403,7 +416,11 @@ describe('DSH waiting with tasks disabled', () => {
 describe('DSH task accuracy audit', () => {
   it('reports drift and lists the task ids', async () => {
     const C = 'private-dsh-audit';
-    const legacy = await createTask('legacy task without ready fields', {}, C);
+    const legacy = await createTask('legacy task without ready fields', {
+      status: 'pending', value: 'v', acceptance: 'a', size_hint: 'small',
+    }, C);
+    // A legacy pending task written before the intake gate lacks its definition of ready.
+    await patchDocument(C, legacy, { value: null, acceptance: null, size_hint: null });
     expect(tools.get('yapa_task_audit')).toBeDefined();
     const r = await run('yapa_task_audit', { collection: C });
     expect(r.value.needs_attention).toBe(true);

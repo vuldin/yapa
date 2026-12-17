@@ -7,9 +7,11 @@ import {
   createLocalStore,
   getStore,
   getTask,
+  installBaselineProjectSpec,
   resetConfig,
   resetStore,
   setConfig,
+  setHostLLMCaller,
   setStore,
 } from '@yapa/core';
 import { TASK_START_PATH, registerTaskStartRoute } from './task-start-route.js';
@@ -53,6 +55,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setHostLLMCaller(undefined);
   resetStore();
   resetConfig();
   for (const key of ENV_KEYS) {
@@ -113,6 +116,79 @@ describe('task start route', () => {
       error: 'Task is already claimed',
       message: expect.stringContaining('task-2'),
     });
+  });
+
+  it('runs a fresh spec check when starting a pending task whose check is stale', async () => {
+    const installed = await installBaselineProjectSpec('project-demo');
+    await getStore().addDocument('project-demo', 'task-spec-stale', 'Stale spec check', {
+      type: 'task', status: 'pending', priority: 'medium', tags: [], notes: '',
+      value: 'Why this matters', acceptance: 'A check', size_hint: 'small',
+      spec_check: {
+        revision: 'spec-rev-old', outcome: 'conforms', clauses: ['SCOPE-1'],
+        rationale: 'Old check.', assessor: 'agent:test', assessed_at: 1_800_000_000,
+      },
+    });
+    setHostLLMCaller(async () => JSON.stringify({
+      outcome: 'conforms',
+      clauses: ['SCOPE-1'],
+      rationale: 'The current task fits the active spec.',
+    }));
+    const response = await route().fetch(post({
+      taskId: 'task-spec-stale', collection: 'project-demo', sessionId: 'ds-new',
+    }));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ id: 'task-spec-stale', collection: 'project-demo' });
+    expect((await getTask('task-spec-stale'))?.metadata).toMatchObject({
+      status: 'in_progress',
+      spec_check: { revision: installed.revision.id, outcome: 'conforms' },
+    });
+  });
+
+  it('refuses to start when the fresh spec check is unclear', async () => {
+    await installBaselineProjectSpec('project-demo');
+    await getStore().addDocument('project-demo', 'task-spec-unclear', 'Ambiguous task', {
+      type: 'task', status: 'pending', priority: 'medium', tags: [], notes: '',
+      value: 'Why this matters', acceptance: 'A check', size_hint: 'small',
+    });
+    setHostLLMCaller(async () => JSON.stringify({
+      outcome: 'unclear',
+      clauses: ['SCOPE-1'],
+      rationale: 'The task needs clarification.',
+    }));
+    const response = await route().fetch(post({
+      taskId: 'task-spec-unclear', collection: 'project-demo', sessionId: 'ds-new',
+    }));
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({
+      code: 'task_spec_admission',
+      gate: 'spec-clarity',
+    });
+    expect((await getTask('task-spec-unclear'))?.metadata).toMatchObject({
+      status: 'proposed',
+      spec_gate: { kind: 'spec-clarity', next_actor: 'agent' },
+    });
+  });
+
+  it('returns a definition-of-ready refusal when the start claim lacks ready fields', async () => {
+    await installBaselineProjectSpec('project-demo');
+    await getStore().addDocument('project-demo', 'task-spec-dor', 'Task missing its definition of ready', {
+      type: 'task', status: 'pending', priority: 'medium', tags: [], notes: '',
+      acceptance: 'A check', size_hint: 'small',
+    });
+    setHostLLMCaller(async () => JSON.stringify({
+      outcome: 'conforms',
+      clauses: ['SCOPE-1'],
+      rationale: 'The task fits the active spec.',
+    }));
+    const response = await route().fetch(post({
+      taskId: 'task-spec-dor', collection: 'project-demo', sessionId: 'ds-new',
+    }));
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({
+      code: 'task_definition_of_ready',
+      missing: expect.arrayContaining(['value']),
+    });
+    expect((await getTask('task-spec-dor'))?.metadata.status).toBe('proposed');
   });
 
   it('refuses a proposed task with the intake reason and leaves it untouched', async () => {

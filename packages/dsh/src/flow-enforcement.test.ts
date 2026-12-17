@@ -18,7 +18,7 @@ vi.mock('@yapa/core', async importOriginal => {
   return { ...actual, getTask: getTaskMocks.get };
 });
 
-import { FlowEnforcer } from './flow-enforcement.js';
+import { FlowEnforcer, MAX_FLOW_STEERS_PER_TURN } from './flow-enforcement.js';
 import { resolveConfig } from './config.js';
 
 let dir: string;
@@ -99,6 +99,34 @@ describe('DSH flow enforcement', () => {
     expect(steer).toHaveBeenCalledTimes(3);
   });
 
+  it('keeps the per-turn steer bound when the same enforcer registers its serial listener twice', async () => {
+    const C = 'private-enforce-dup-listener';
+    const flow = await ensureWorkstreamFlow({ brief: BRIEF, collection: C, title: 'Duplicate listener flow', key: 'enforce-dupe' });
+    flows.set('sess-dupe', { kind: 'workstream', id: flow.parentId, title: flow.title });
+    const listeners: Array<(event: any) => Promise<void>> = [];
+    const ctx = {
+      on: (name: string, fn: any) => {
+        if (name === 'agent/turn-stopping') listeners.push(fn);
+        return () => {};
+      },
+    };
+    const enforcer = new FlowEnforcer(
+      ctx as any,
+      () => resolveConfig({ tasksEnabled: true }),
+      { flowForSession: id => flows.get(id) } as any,
+    );
+    enforcer.register();
+    enforcer.register();
+    expect(listeners).toHaveLength(2);
+
+    const steer = vi.fn();
+    const event = { agent: { id: 'sess-dupe', steer }, turn: 1, signal: new AbortController().signal };
+    for (let round = 0; round < 3; round++) {
+      for (const listener of listeners) await listener(event);
+    }
+    expect(steer).toHaveBeenCalledTimes(MAX_FLOW_STEERS_PER_TURN);
+  });
+
   it('does not steer when there is no active workstream flow', async () => {
     const steer = vi.fn();
     await turnStopping({ agent: { id: 'sess-none', steer }, turn: 1, signal: new AbortController().signal });
@@ -136,6 +164,14 @@ describe('DSH flow enforcement', () => {
     const steer = vi.fn();
     getTaskMocks.get.mockResolvedValueOnce(undefined);
     await turnStopping({ agent: { id: 'sess-missing', steer }, turn: 1, signal: new AbortController().signal });
+    expect(steer).not.toHaveBeenCalled();
+  });
+
+  it('does not steer when the routed workstream parent id has no task', async () => {
+    expect(await getTask('missing-flow-parent-id')).toBeNull();
+    flows.set('sess-missing-id', { kind: 'workstream', id: 'missing-flow-parent-id', title: 'Missing flow id' });
+    const steer = vi.fn();
+    await turnStopping({ agent: { id: 'sess-missing-id', steer }, turn: 1, signal: new AbortController().signal });
     expect(steer).not.toHaveBeenCalled();
   });
 

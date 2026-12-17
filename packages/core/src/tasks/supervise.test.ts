@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setConfig, resetConfig, createConfig } from '../config.js';
 import { setStore, resetStore, createLocalStore } from '../store/index.js';
-import { createTask } from './create.js';
+import { createTask as createTaskRaw } from './create.js';
 import { getTask, updateTask } from './update.js';
 import { listTasks } from './list.js';
 import { claimsFor } from './claim.js';
@@ -15,6 +15,16 @@ import { ensureWorkstreamFlow, getWorkstreamFlow } from '../flows/workstream.js'
 let dir: string;
 const C = 'private-supervise';
 const S = 'session-super';
+
+// These fixtures exercise supervision, not the intake gate; explicit
+// statuses on a call still win.
+const createTask = (
+  title: string,
+  options: Parameters<typeof createTaskRaw>[1] = {},
+  requested?: string,
+) => createTaskRaw(title, {
+  status: 'pending', value: 'test value', acceptance: 'test acceptance', size_hint: 'small', ...options,
+}, requested);
 
 beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), 'yapa-supervise-test-'));
@@ -98,7 +108,33 @@ describe('applyWorkItems', () => {
     const parent = await getTask(flow.parentId);
     expect(parent?.metadata.depends_on).toContain(required);
     expect(parent?.metadata.depends_on).not.toContain(r.created[1]);
-   });
+  });
+
+  it('leaves a closed flow parent and its done final children untouched when stale work arrives', async () => {
+    const C2 = 'private-supervise-flow-closed';
+    const flow = await ensureWorkstreamFlow({ brief: FLOW_BRIEF, collection: C2, title: 'Closed supervised flow', key: 'supervise-flow-closed' });
+    for (const id of [flow.final.documentation!, flow.final.tests!, flow.final.verification!]) {
+      await updateTask(id, { status: 'complete' });
+    }
+    await updateTask(flow.parentId, { status: 'complete' });
+    const stale = await createTask('Stale in-progress step', {
+      status: 'in_progress', created_by_session: S,
+      value: 'stale', acceptance: 'stale', size_hint: 'small',
+    }, C2);
+
+    const r = await applyWorkItems(C2, S, [
+      work('Stale in-progress step', { flow_required: true, state: 'in_progress', task_id: stale }),
+    ], { flowParentId: flow.parentId });
+
+    expect(r.written).toEqual([]);
+    const parent = await getTask(flow.parentId);
+    expect(parent?.metadata.status).toBe('complete');
+    expect(parent?.metadata.depends_on).not.toContain(stale);
+    expect((await getWorkstreamFlow(flow.parentId)).implementation).not.toContain(stale);
+    for (const id of [flow.final.documentation!, flow.final.tests!, flow.final.verification!]) {
+      expect((await getTask(id))?.metadata.status).toBe('complete');
+    }
+  });
 
   it('claims in-progress work in the current session and leaves planned work in intake', async () => {
     const C3 = 'private-supervise-active';

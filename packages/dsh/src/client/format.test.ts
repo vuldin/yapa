@@ -9,12 +9,16 @@ import {
   formatSince,
   flowProjectView,
   flowRows,
+  flowStaleLine,
+  FLOW_STALE_MS,
+  nestTasksByParent,
   openGroupMore,
   priorityGlyph,
   showSyncRow,
   syncView,
   taskMeta,
   taskIdColumnChars,
+  taskParentReference,
   taskUiEnabled,
   visibleOpenGroups,
   visibleOpenStates,
@@ -24,6 +28,14 @@ import { en, zh } from './locales.js';
 
 const t = (key: string, params?: Record<string, string | number>): string => {
   let value = (en as Record<string, string>)[key] ?? key;
+  for (const [name, replacement] of Object.entries(params ?? {})) {
+    value = value.replaceAll(`{${name}}`, String(replacement));
+  }
+  return value;
+};
+
+const zhT = (key: string, params?: Record<string, string | number>): string => {
+  let value = (zh as Record<string, string>)[key] ?? key;
   for (const [name, replacement] of Object.entries(params ?? {})) {
     value = value.replaceAll(`{${name}}`, String(replacement));
   }
@@ -47,6 +59,15 @@ describe('relative and absolute time', () => {
   it('formats a clock and date in another locale', () => {
     expect(formatSince(now - 60_000, now, 'en')).toMatch(/\d/);
     expect(formatDate(now + 86_400_000, now, 'zh')).toBeTruthy();
+  });
+
+  it('falls back to English for an invalid locale and catches a bad date format', () => {
+    expect(formatSince(now - 60_000, now, 'not a locale')).toBe(formatSince(now - 60_000, now, 'en'));
+    expect(formatDate(now - 400 * 86_400_000, now, 'not a locale'))
+      .toBe(formatDate(now - 400 * 86_400_000, now, 'en'));
+    // An out-of-range finite timestamp makes Intl formatting throw; the catch
+    // returns the platform's own rendering instead of failing the panel.
+    expect(formatSince(8_700_000_000_000_000, now, 'en')).toBe('Invalid Date');
   });
 });
 
@@ -102,8 +123,17 @@ describe('flow panel formatting', () => {
     };
     const rows = flowRows(empty, t);
     expect(rows.find(row => row.key === 'wip')?.detail).toBe('age no data');
+    expect(rows.find(row => row.key === 'blocked')?.detail).toBe('age no data');
     expect(rows.find(row => row.key === 'lead')?.value).toBe('no data');
+    expect(rows.find(row => row.key === 'cycle')?.value).toBe('no data');
     expect(rows.find(row => row.key === 'rework')?.value).toContain('no data');
+  });
+
+  it('marks only stale flow or portfolio data', () => {
+    expect(flowStaleLine(now, now, 'en', t)).toBeUndefined();
+    expect(flowStaleLine(now - FLOW_STALE_MS, now, 'en', t)).toBeUndefined();
+    expect(flowStaleLine(now - FLOW_STALE_MS - 1, now, 'en', t)).toMatch(/^Flow data not refreshed since /);
+    expect(flowStaleLine(now - FLOW_STALE_MS - 1, now, 'zh', zhT)).toMatch(/^流程数据自 .+ 起未刷新$/);
   });
 });
 
@@ -114,6 +144,51 @@ describe('task UI visibility', () => {
   });
 });
 
+describe('task parent nesting', () => {
+  it('nests children under a parent that is present, preserving order', () => {
+    const parent = task({ id: 'parent', title: 'Parent' });
+    const childOne = task({ id: 'child-1', title: 'Child one', parentId: 'parent' });
+    const other = task({ id: 'other', title: 'Other' });
+    const childTwo = task({ id: 'child-2', title: 'Child two', parentId: 'parent' });
+
+    const roots = nestTasksByParent([childOne, other, parent, childTwo]);
+    expect(roots.map(row => row.task.id)).toEqual(['other', 'parent']);
+    expect(roots[1].children.map(row => row.task.id)).toEqual(['child-1', 'child-2']);
+  });
+
+  it('keeps a child whose parent is outside the list as a root and labels it', () => {
+    const child = task({ id: 'child', parentId: 'parent' });
+    const roots = nestTasksByParent([child]);
+    expect(roots).toHaveLength(1);
+    expect(roots[0].children).toEqual([]);
+
+    const all = new Map([['parent', task({ id: 'parent', title: 'Parent across groups' })]]);
+    expect(taskParentReference(child, all)).toBe('Parent across groups (parent)');
+    expect(taskParentReference(task({ id: 'no-parent' }), all)).toBeUndefined();
+  });
+
+  it('falls back to linked parent context and then the parent id', () => {
+    const linked = task({
+      id: 'child',
+      parentId: 'parent',
+      linkedTasks: [{ id: 'parent', title: 'Linked parent', status: 'pending', relation: 'blocks' }],
+    });
+    expect(taskParentReference(linked, new Map())).toBe('Linked parent (parent)');
+    expect(taskParentReference(task({ id: 'child', parentId: 'parent' }), new Map())).toBe('parent');
+  });
+
+  it('does not lose tasks in a malformed parent cycle', () => {
+    const a = task({ id: 'a', parentId: 'b' });
+    const b = task({ id: 'b', parentId: 'a' });
+    const roots = nestTasksByParent([a, b]);
+    const ids = roots.flatMap(root => [
+      root.task.id,
+      ...root.children.flatMap(child => [child.task.id, ...child.children.map(grandchild => grandchild.task.id)]),
+    ]).sort();
+    expect(ids).toEqual(['a', 'b']);
+  });
+});
+
 describe('sync state', () => {
   it('shows a healthy sync, the last wall time and the to-push count', () => {
     expect(syncView({
@@ -121,13 +196,15 @@ describe('sync state', () => {
     }, now, 'en', t)).toEqual({ tone: 'success', text: 'Synced 2m ago · 3 to push' });
   });
 
-  it('shows the sign-in hint when unavailable', () => {
-    const view = syncView({
-      state: 'signed_out', configured: true, at: now,
-    }, now, 'en', t);
-    expect(view).toMatchObject({ tone: 'error' });
-    expect(view.detail).toBeUndefined();
-    expect(view.text.startsWith('Signed out')).toBe(true);
+  it('renders a legacy signed-out record as the sync error state', () => {
+    expect(syncView({
+      state: 'signed_out', configured: true, at: now, message: 'token expired',
+    }, now, 'en', t)).toEqual({ tone: 'warn', text: 'Sync error' });
+
+    const since = formatSince(now - 60_000, now, 'en');
+    expect(syncView({
+      state: 'signed_out', configured: true, at: now, since: now - 60_000, unpushed: 2, message: 'token expired',
+    }, now, 'en', t)).toEqual({ tone: 'warn', text: `Sync error since ${since} · 2 to push` });
   });
 
   it('shows local-only and unknown states without inventing a time', () => {
@@ -198,6 +275,11 @@ describe('claims and task metadata', () => {
       includePriority: false,
       includeId: false,
     })).toMatch(/^verifying · since /);
+    expect(taskMeta(task({ status: 'pending' }), 'claimed', now, 'en', t, {
+      includePriority: false,
+      includeId: false,
+      includePendingStatus: true,
+    })).toBe('pending');
   });
 });
 
@@ -228,7 +310,16 @@ describe('other panel rows', () => {
     expect(collectionView(undefined, t)).toBe('none');
     expect(versionView({ version: '1.2.3', latest: '1.4.0' }, t)).toBe('v1.2.3 (v1.4.0 available)');
     expect(versionView({ version: '1.2.3' }, t)).toBe('v1.2.3');
+    expect(versionView({ version: '1.2.3', latest: '' }, t)).toBe('v1.2.3');
     expect(Object.keys(en).sort()).toEqual(Object.keys(zh).sort());
+  });
+
+  it('keeps placeholder names aligned between locales for settings keys', () => {
+    const placeholders = (value: string): string[] =>
+      [...value.matchAll(/\{([^}]+)\}/g)].map(match => match[1]).sort();
+    for (const key of Object.keys(en).filter(name => name.startsWith('settings.'))) {
+      expect(placeholders(en[key]), key).toEqual(placeholders(zh[key]));
+    }
   });
 
   it('shows the Sync row only when sync is configured', () => {
@@ -264,6 +355,42 @@ describe('open-task groups', () => {
 
   it('returns undefined for an older Host without the grouped shape', () => {
     expect(visibleOpenGroups({ total: 2, tasks: [] })).toBeUndefined();
+  });
+
+  it('renders both subgroup headings and their per-group more lines when both sides exist', () => {
+    const groups = visibleOpenGroups({
+      total: 9,
+      tasks: [],
+      openedBySession: { total: 5, tasks: [task({ id: 'opened-1' })] },
+      other: { total: 4, tasks: [task({ id: 'other-1' }), task({ id: 'other-2' })] },
+    });
+    expect(groups).toMatchObject({ headings: true });
+    expect(groups?.groups.map(group => ({
+      key: group.key, heading: group.heading, moreKey: group.moreKey,
+    }))).toEqual([
+      { key: 'opened', heading: 'tasks.openedBySessionCount', moreKey: 'tasks.moreOpened' },
+      { key: 'other', heading: 'tasks.otherOpenCount', moreKey: 'tasks.moreOtherOpen' },
+    ]);
+    expect(groups?.groups.map(group => openGroupMore(group.group))).toEqual([4, 2]);
+    expect(en['tasks.moreOpened']).toContain('{count}');
+    expect(en['tasks.moreOtherOpen']).toContain('{count}');
+  });
+
+  it('suppresses headings for an openedBySession-only group with truncated rows', () => {
+    const groups = visibleOpenGroups({
+      total: 5,
+      tasks: [],
+      openedBySession: {
+        total: 5,
+        tasks: [task({ id: 'opened-1' }), task({ id: 'opened-2' })],
+      },
+      other: { total: 0, tasks: [] },
+    });
+    expect(groups).toMatchObject({ headings: false });
+    expect(groups?.groups.map(group => ({ key: group.key, moreKey: group.moreKey }))).toEqual([
+      { key: 'opened', moreKey: 'tasks.moreOpened' },
+    ]);
+    expect(groups ? openGroupMore(groups.groups[0].group) : -1).toBe(3);
   });
 
   it('counts the rows hidden below each group cap', () => {
@@ -314,5 +441,42 @@ describe('open-task state sections', () => {
       headings: true,
     });
     expect(visibleOpenStates({} as any)).toBeUndefined();
+  });
+
+  it('tolerates an older byState payload without opener group fields', () => {
+    const view = visibleOpenStates({
+      total: 2, tasks: [],
+      byState: [{ state: 'pending', total: 2 }] as any,
+    });
+    expect(view?.states).toEqual([{
+      key: 'pending',
+      headingKey: 'tasks.state.ready',
+      total: 2,
+      openedBySession: { total: 0, tasks: [] },
+      other: { total: 0, tasks: [] },
+      headings: false,
+    }]);
+  });
+
+  it('keeps state totals while suppressing headings for a truncated openedBySession-only state group', () => {
+    const view = visibleOpenStates({
+      total: 4, tasks: [],
+      byState: [{
+        state: 'pending', total: 4,
+        openedBySession: {
+          total: 4,
+          tasks: [task({ id: 'opened-1' }), task({ id: 'opened-2' })],
+        },
+        other: { total: 0, tasks: [] },
+      }],
+    });
+    expect(view?.states[0]).toMatchObject({
+      key: 'pending',
+      total: 4,
+      headings: false,
+      openedBySession: { total: 4, tasks: [{ id: 'opened-1' }, { id: 'opened-2' }] },
+      other: { total: 0, tasks: [] },
+    });
+    expect(view ? openGroupMore(view.states[0].openedBySession) : -1).toBe(2);
   });
 });

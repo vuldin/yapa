@@ -15,7 +15,9 @@
 
 import { callCurationLLM } from './provider.js';
 
-export const EXTRACTOR_PROMPT_VERSION = 'v11';
+export const EXTRACTOR_PROMPT_VERSION = 'v12';
+/** Max open-collection task lines included in the extractor prompt. */
+export const OPEN_TASK_PROMPT_LIMIT = 100;
 
 export const EXTRACTOR_SYSTEM_PROMPT = `You are a memory extractor for a long-term memory system. Given ONE conversation turn — the user's message and the assistant's response — decide whether anything said is worth storing in long-term memory, and extract it.
 
@@ -68,7 +70,7 @@ Return 0 to 5 concrete follow-up tasks when the turn identifies work that should
 - requested: true when the person asked for it or explicitly committed to it; false when the assistant merely surfaced an observed defect, idea, or risk.
 - flow_required: when the context names an ACTIVE WORKSTREAM FLOW, true only if this task is necessary to satisfy that flow parent's outcome/acceptance; false or omit for optional follow-ups. Never invent an active flow when none is shown.
 - If the turn says the work is already tracked by an existing task ID (for example "Tracked as vuldin-318"), do not return a new TASKS item for it; that task already exists. A separate follow-up that merely mentions another task as context is still valid.
-Before returning a TASKS item, check ALL OPEN TASKS IN THIS COLLECTION below: it includes every open task in the collection across sessions, not only this session's. If an existing open task already covers the same work — even with different wording — do not return a TASKS item for it; omit work already covered. Only ids listed under SESSION TASKS may be targeted by a WORK task_id.
+Before returning a TASKS item, check ALL OPEN TASKS IN THIS COLLECTION below: it lists open tasks in the collection across sessions, not only this session's, and may be capped with a note about omitted tasks. If an existing open task already covers the same work — even with different wording — do not return a TASKS item for it; omit work already covered. Only ids listed under SESSION TASKS may be targeted by a WORK task_id.
 
 WORK (the session ledger, separate from follow-up tasks)
 Also return 0 to 6 significant work items from this turn: deliverables the assistant actually worked on (done or in progress) or planned as the next steps, with enough context to stand as a durable task. This is how completed work is recorded, so include finished deliverables even though TASKS excludes them.
@@ -281,10 +283,13 @@ export function buildExtractorUserPrompt(input: ExtractorInput): string {
       for (const t of ctx.tasks.slice(0, 40)) block.push(`- ${t.id} [${clip(t.status, 20)}]${t.primary ? ' (PRIMARY)' : ''}${t.closed ? ' (CLOSED)' : ''}${t.createdThisTurn ? ' (CREATED THIS TURN)' : ''} ${clip(t.title, 300)}`);
     }
     if (ctx.openTasks?.length) {
-      // No count cap: duplicate checks need every open task, not only this
-      // session's. Closed history is excluded and titles are clipped.
+      // Bound duplicate-check context; overflow is explicit so the model knows
+      // the list was truncated. Closed history is excluded and titles clipped.
+      const shown = ctx.openTasks.slice(0, OPEN_TASK_PROMPT_LIMIT);
       block.push('ALL OPEN TASKS IN THIS COLLECTION (every session; avoid duplicating these in TASKS):');
-      for (const t of ctx.openTasks) block.push(`- ${t.id} [${clip(t.status, 20)}] ${clip(t.title, 300)}`);
+      for (const t of shown) block.push(`- ${t.id} [${clip(t.status, 20)}] ${clip(t.title, 300)}`);
+      const omitted = ctx.openTasks.length - shown.length;
+      if (omitted > 0) block.push(`(${omitted} more open task${omitted === 1 ? '' : 's'} not shown here; duplicate checks still cover them.)`);
     }
     if (ctx.tools?.length) {
       block.push('TOOL ACTIVITY THIS TURN:');

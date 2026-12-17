@@ -5,7 +5,8 @@ import { withDocLock } from '../doc-lock.js';
 import { getConfig } from '../config.js';
 import { listCollections, addDocument, deleteDocument, getOrCreateCollection, getDocumentsByIds, getDocumentsByFilter, queryDocuments, updateDocument, patchDocument } from '../store/index.js';
 
-import { getSyncBackend, isCycleFatal, noteSyncError, resolveSyncUsername, type RemoteDeletion, type RemoteDocument, type SyncBackend } from './backend.js';
+import { getSyncBackend, isCycleFatal, noteSyncError, type RemoteDeletion, type RemoteDocument, type SyncBackend } from './backend.js';
+import { redactSyncError } from './health.js';
 import { addSyncSubscriptions, getSyncPullTimestamp, updateSyncPullTimestamp, getSyncSubscriptions, updateSyncSubscriptions, getUnfollowedCollections, getPendingBackfills, clearPendingBackfill } from './sentinel.js';
 import { getLocalTombstones } from './deletes.js';
 import { getDeviceId } from './device.js';
@@ -48,7 +49,6 @@ export async function pullFromRemote(): Promise<PullStats> {
   const stats = emptyPullStats();
   const backend = await getSyncBackend();
   if (!backend) return stats;
-  await resolveSyncUsername();
 
   const cycleStartedAt = Math.floor(Date.now() / 1000) - getConfig().SYNC_PULL_OVERLAP_SECONDS;
   const lastPull = await getSyncPullTimestamp();
@@ -66,7 +66,7 @@ export async function pullFromRemote(): Promise<PullStats> {
       const mine = (await backend.collectionsForUser()).filter(c => isSyncable(c) && !unfollowed.has(c));
       await addSyncSubscriptions(mine);
     } catch (e) {
-      process.stderr.write(`[yapa-sync] Recovery subscribe failed: ${e}\n`);
+      process.stderr.write(`[yapa-sync] Recovery subscribe failed: ${redactSyncError(`${e}`)}\n`);
       noteSyncError(e);
       // Not signed in / unreachable: keep the store marked as never-pulled so
       // recovery runs again next cycle.
@@ -146,7 +146,7 @@ export async function pullCollection(
   const backend = await getSyncBackend();
   if (!backend) return stats;
   const failed = (what: string, e: unknown) => {
-    process.stderr.write(`[yapa-sync] ${what}: ${e}\n`);
+    process.stderr.write(`[yapa-sync] ${what}: ${redactSyncError(`${e}`)}\n`);
     noteSyncError(e);
     stats.errors++;
     if (isCycleFatal(e)) opts.onFatal?.();
@@ -177,7 +177,7 @@ export async function pullCollection(
           try {
             await applyRemoteDeletion(collectionName, del, stats);
           } catch (e) {
-            process.stderr.write(`[yapa-sync] Pull delete error for ${del.id}: ${e}\n`);
+            process.stderr.write(`[yapa-sync] Pull delete error for ${del.id}: ${redactSyncError(`${e}`)}\n`);
             stats.errors++;
           }
         }
@@ -191,7 +191,7 @@ export async function pullCollection(
             }
             await applyRemoteDoc(backend, collectionName, remoteDoc, stats);
           } catch (e) {
-            process.stderr.write(`[yapa-sync] Pull error for ${remoteDoc.id}: ${e}\n`);
+            process.stderr.write(`[yapa-sync] Pull error for ${remoteDoc.id}: ${redactSyncError(`${e}`)}\n`);
             stats.errors++;
           }
         }
@@ -334,7 +334,7 @@ async function dropMovedOut(backend: SyncBackend, collectionName: string, follow
 async function applyRemoteDoc(backend: SyncBackend, collectionName: string, remoteDoc: RemoteDocument, stats: PullStats): Promise<void> {
   const after: Array<() => Promise<void>> = [];
   await withDocLock(collectionName, remoteDoc.id, () => applyRemoteDocLocked(backend, collectionName, remoteDoc, stats, after));
-  for (const fn of after) await fn().catch(e => process.stderr.write(`[yapa-sync] Link error for ${remoteDoc.id}: ${e}\n`));
+  for (const fn of after) await fn().catch(e => process.stderr.write(`[yapa-sync] Link error for ${remoteDoc.id}: ${redactSyncError(`${e}`)}\n`));
 }
 
 async function applyRemoteDocLocked(backend: SyncBackend, collectionName: string, remoteDoc: RemoteDocument, stats: PullStats, after: Array<() => Promise<void>>): Promise<void> {

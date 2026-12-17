@@ -1,8 +1,8 @@
 # YAPA for DeepSeek Harness
 
-`@vuldin/yapa` is the native DeepSeek Harness bundle for YAPA: durable memory and
-tasks that the harness injects into every prompt, captures from every turn, and
-can share with a team.
+`@vuldin/yapa` is the native DeepSeek Harness bundle for YAPA: durable memory,
+tasks and project specs that the harness injects into every prompt, captures
+from every turn, and can share with a team.
 
 ## Install
 
@@ -43,13 +43,23 @@ need no database: memories and tasks live in `~/.local/share/yapa/store`.
 
 ## What it adds
 
-- 35 always-on `yapa_*` tools (memory, tasks, collections, journal, sync,
-  maintenance) plus `yapa_capture_status`, `yapa_memory_expire`,
+- 38 `yapa_*` tools (memory, tasks, collections, journal, project specs, scope,
+  waiting, status, decay, maintenance, impact and sync), including the DSH-only
+  `yapa_capture_status`, `yapa_memory_expire`,
   `yapa_memory_harvest_summaries`, `yapa_memory_sweep_findings`,
-  `yapa_janitor_status`, and the manual triggers `yapa_janitor_now` /
-  `yapa_decay_sweep`.
+  `yapa_janitor_status`, `yapa_impact_digest`, and `yapa_janitor_now`.
+- Project specs: each project-scoped collection gets a copy of the generic
+  baseline, task admission is checked against its active revision, and the
+  task card shows spec checks and gates plus a human-only approval form for
+  spec-change requests. Read it with `yapa_project_spec`; agent tools never
+  approve a human-approved revision.
 - Recall and open tasks injected at the turn seam, capture after each turn,
   compaction-summary harvest, and a daily contradiction janitor.
+  Capture in a subagent session does not create follow-up tasks itself; its
+  task candidates (without an automatic `needs-human` tag) are sent to the
+  parent session as a YAPA notification with suggested definition-of-ready
+  fields. The parent creates clear, acceptable work ready and uses proposed
+  only for uncertain tasks, adding `needs-human` only when a person must act.
 - Automatic task supervision (when `tasksEnabled` is on, the default): adopts or
   creates the session task, claims it when work starts, records completed work
   as closed ledger tasks, closes only certain completions, and releases
@@ -65,10 +75,13 @@ need no database: memories and tasks live in `~/.local/share/yapa/store`.
   explanation and value descriptions; secret values are write-only.
 - A **YAPA** section in the DSH Session panel: version, sync (when sync is
   configured), the session's collection, this session's
-  claimed tasks, open tasks behind a toggle split into lifecycle sections
+  claimed tasks, a **Parent tasks** hierarchy (each visible parent with its
+  visible open descendants across claim and lifecycle sections), open tasks
+  behind a toggle split into lifecycle sections
   (Proposed — needs acceptance, Ready, In progress — unclaimed, Blocked,
   Verifying), each split into those opened by this session and all others (up to
-  12 rows per leaf group), last-seven-day flow metrics, and a read-only
+  12 rows per leaf group, plus any parent/child rows needed to keep a visible
+  parent tree whole), last-seven-day flow metrics, and a read-only
   cross-project flow list. Every lifecycle heading is
   collapsible; Proposed starts collapsed.
   Claims held by other sessions are not
@@ -77,23 +90,40 @@ need no database: memories and tasks live in `~/.local/share/yapa/store`.
   come from the local task store (each task carries its claim metadata), not
   from a remote/MCP reader. Every task row has one **Expand** control.
   Expanding opens a full-width task card above the composer in the current
-  Session with the task's current details (notes, tags, dependency titles,
-  recurrence, origin session, linked memory context, etc.). The card carries
-  the actions: a ready task offers **Start here** and **Start in new session**,
-  claiming it for the chosen Session and sending the work prompt; a proposed
-  task offers **Review here** and **Review in new session**, starting the
-  guided review. A new Session is opened in the same workspace only when one of
-  the new-session actions is chosen. Verifying and already-claimed tasks show
-  details without a start or review action; **Dismiss** closes the card. The
-  review agent explains the task, lets the user accept or reject, recommends
-  the missing definition-of-ready answers, writes confirmed fields while
-  keeping the task proposed, and moves it to ready only after final
-  confirmation; an explicit rejection closes it as cancelled, and an abandoned
-  review leaves it proposed. With
+  Session with the task's current details (definition-of-ready and experiment
+  fields, missing ready fields, notes, tags, dependency titles, recurrence,
+  origin session, linked memory context, spec revision/check/gate, and any
+  spec-change request). The card carries the actions:
+  a ready task offers **Start here** and **Start in new session**, claiming it
+  for the chosen Session and sending the work prompt; a proposed task offers
+  **Move to ready** (one-click acceptance when the current spec check conforms
+  and the definition of ready is complete; new proposals arrive with suggested
+  value, acceptance and size_hint filled at creation, while legacy proposals
+  missing fields show them as missing; a spec gate shows its reason instead of
+  offering acceptance), **Reject** (closes it as cancelled with the standard
+  review reason), **Close**, and **Edit in session** / **Edit in new
+  session**. Editing sends a refinement prompt so the agent can fill
+  missing or unclear fields with recommended answers and write confirmed
+  changes while keeping the task proposed; it does not move the task to
+  pending or ask for acceptance, which the user does directly from the card.
+  A pending task whose check is missing, stale or non-conforming still offers
+  Start when its gate is agent-side; the start attempt runs a fresh check and
+  refuses it when the task cannot be admitted. A pending task behind a
+  human-next spec gate does not offer a start action. A spec-change request task offers a
+  human-only approval form for the active spec and requires the expected
+  revision and evidence, with no ordinary start action on that card. A new Session
+  is opened in the same workspace only when one of the new-session actions is
+  chosen. Verifying and already-claimed tasks show details without a start or
+  review action; **Close/Dismiss** closes the card. With
   `tasksEnabled: false`, the panel hides the flow and task rows and the task
   card dock while keeping the version, sync and collection rows. A failed
   action shows the actual intake/claim/session error, not only a generic retry
   line.
+  Children in a visible parent tree are indented under their parent in the
+  Parent tasks section; a visible child whose parent is not shown stays in its
+  lifecycle section and carries an **Under …** reference. Tree rows show their
+  state and claim, and parent and child rows keep their own **Expand** action
+  and card.
   Task rows are two lines: the title, then a fixed priority glyph column
   (`⇑` critical, `↑` high,
   `–` medium, `↓` low), an ID column sized to the longest visible ID, and a

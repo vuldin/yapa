@@ -3,7 +3,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setHostLLMCaller } from '../curation/provider.js';
-import { classifyFlowRequest, parseFlowRoute } from './classify.js';
+import {
+  buildFlowRouterPrompt, classifyFlowRequest, FLOW_ROUTER_PROMPT_VERSION, FLOW_ROUTER_SYSTEM_PROMPT,
+  isWorkflowInstruction, parseFlowRoute,
+} from './classify.js';
 import { createConfig, resetConfig, setConfig } from '../config.js';
 import { createLocalStore, resetStore, setStore } from '../store/index.js';
 import { ensureChangeFlow } from './change.js';
@@ -56,6 +59,44 @@ describe('flow classification', () => {
     setHostLLMCaller(async () => { called = true; return '{"kind":"change"}'; });
     expect(await classifyFlowRequest({ prompt: '   ' })).toEqual({ kind: 'answer' });
     expect(called).toBe(false);
+  });
+
+  it('treats workflow instructions as answers when a goal is active without calling the LLM', async () => {
+    let called = false;
+    setHostLLMCaller(async () => { called = true; return '{"kind":"change","title":"Bogus"}'; });
+    const instruction = 'if any task is not detailed enough to complete the task, then add an update saying so an mark it as needs-human then proceed to the next';
+    const goalInstruction = 'work on yapa tasks in order of priority: look at open tasks, claim the task and start the work; if any task is blocked by needs-human then skip and move to the next open and ready task';
+    expect(isWorkflowInstruction(instruction)).toBe(true);
+    expect(isWorkflowInstruction(goalInstruction)).toBe(true);
+    expect(isWorkflowInstruction('please fix the widget')).toBe(false);
+    expect(isWorkflowInstruction('implement a feature so under-specified tasks are marked needs-human and skipped')).toBe(false);
+    expect(isWorkflowInstruction('if any task is missing tests, update the task and add unit tests')).toBe(false);
+    expect(await classifyFlowRequest({ prompt: instruction, activeGoal: goalInstruction })).toEqual({ kind: 'answer' });
+    expect(await classifyFlowRequest({ prompt: goalInstruction, activeGoal: goalInstruction })).toEqual({ kind: 'answer' });
+    expect(called).toBe(false);
+  });
+
+  it('sends active-goal context and workflow-rule guidance to the classifier for real requests', async () => {
+    let seen: any;
+    setHostLLMCaller(async options => { seen = options; return '{"kind":"answer"}'; });
+    await classifyFlowRequest({ prompt: 'please fix the widget', activeGoal: 'work on yapa tasks in order of priority' });
+    const messages = JSON.stringify(seen.messages);
+    expect(messages).toContain('ACTIVE GOAL: work on yapa tasks in order of priority');
+    expect(messages).toContain('workflow rules');
+  });
+
+  it('builds the ACTIVE GOAL line with clipping and keeps the v2 workflow-rule clause', () => {
+    expect(FLOW_ROUTER_PROMPT_VERSION).toBe('v2');
+    expect(FLOW_ROUTER_SYSTEM_PROMPT).toContain('If an ACTIVE GOAL is given');
+    expect(FLOW_ROUTER_SYSTEM_PROMPT).toContain('workflow rules');
+
+    const goal = 'g'.repeat(2050);
+    const prompt = buildFlowRouterPrompt({
+      collection: 'project-classify', prompt: 'please fix the widget', activeGoal: goal,
+    });
+    expect(prompt).toContain(`ACTIVE GOAL: ${'g'.repeat(1999)}…`);
+    expect(prompt).not.toContain(goal);
+    expect(prompt.indexOf('ACTIVE GOAL:')).toBeLessThan(prompt.indexOf('Request:'));
   });
 });
 

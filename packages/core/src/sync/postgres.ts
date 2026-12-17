@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { getConfig } from '../config.js';
+import { redactSyncError } from './health.js';
 import pg from 'pg';
 import type { RemoteDocument } from './backend.js';
 
@@ -305,7 +306,7 @@ export async function checkRemoteHealth(): Promise<{ ok: boolean; error?: string
     const result = await p.query('SELECT 1 FROM schema_version LIMIT 1');
     return { ok: true };
   } catch (e: any) {
-    return { ok: false, error: e.message };
+    return { ok: false, error: redactSyncError(e instanceof Error ? e.message : String(e)) };
   }
 }
 

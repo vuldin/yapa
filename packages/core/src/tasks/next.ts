@@ -2,7 +2,10 @@
  * The ready queue: which task in a collection to start next, and (with
  * `claim`) claiming it in the same call. A task is ready when it is pending,
  * every task it depends on is complete, nobody holds a live claim on it, and
- * it passes the tag filters. An in_progress task whose claim lapsed (its
+ * it passes the tag filters. With an active project spec, a pending task whose
+ * check is missing or stale is still offered so the claim attempt can refresh
+ * it; proposed spec work and pending work behind a human-next gate stay out.
+ * An in_progress task whose claim lapsed (its
  * holder went quiet past the TTL) is offered again, marked as such.
  *
  * Order: tasks "near" live work last (their soft scope, `claim_scope`,
@@ -11,19 +14,23 @@
  */
 import { staleFindings } from '../memory/sweep.js';
 import { getDocumentsByFilter } from '../store/index.js';
-import { getConfig } from '../config.js';
+import { getConfig, type WipCapMode, type WipStage } from '../config.js';
 import { collectionSize } from '../memory/compact.js';
 import type { Lease } from '../sync/backend.js';
 import { coordinatedLocally, requireCoordination } from '../sync/coordination.js';
-import { LEASE_TTL_DEFAULT } from '../sync/local-coordination.js';
+import { LEASE_TTL_DEFAULT, LEASE_TTL_MIN } from '../sync/local-coordination.js';
 import { claimKey, claimSession, claimsFor, describeHolder, TaskClaimedError, type ClaimOptions, type ClaimResult } from './claim.js';
 import { getTask, updateTask } from './update.js';
 import { describeWaits, openWaits } from './close.js';
 import { taskNeedsPeople } from './waiting.js';
 import { isUpcoming } from './recurrence.js';
 import { metadataList } from '../metadata-adapter.js';
-import { isFinalFlowRole, isProgramTask, isTaskClosed } from './status.js';
+import { isFinalFlowRole, isProgramTask, isTaskClosed, missingDefinitionOfReady, TaskDefinitionOfReadyError } from './status.js';
 import { isWorkstreamFlowParent } from '../flows/workstream.js';
+import { wipCapFor, wipCapSkipReason, wipUsage } from './wip.js';
+import { evaluateTaskSpecAdmission, isSpecExemptTask, TaskSpecAdmissionError } from '../specs/admission.js';
+import { getActiveProjectSpec, getProjectSpecHead, type ProjectSpecRevision } from '../specs/store.js';
+import { taskSpecSurfaceView, type TaskSpecSurfaceView } from '../specs/surface.js';
 
 const PRIORITY_RANK: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
 
@@ -77,17 +84,21 @@ export interface ReadyTask {
   near: string[];
   /** in_progress before, but its claim lapsed: someone started and went quiet. */
   lapsed: boolean;
+  /** The check that admitted this task, when a project spec applies. */
+  spec?: TaskSpecSurfaceView;
 }
 
 export interface NextResult {
   /** The queue this result came from. */
   queue: 'ready' | 'verification';
   ready: ReadyTask[];
-  skipped: Array<{ id: string; reason: string }>;
+  skipped: Array<{ id: string; reason: string; spec?: TaskSpecSurfaceView }>;
   /** False when live claims could not be read (offline): readiness then ignores claims. */
   claimsKnown: boolean;
   /** With `claim`: what happened to the task that was claimed (or the last refusal). */
   claimed?: ClaimResult;
+  /** Set when a configured WIP cap hid otherwise-ready work. */
+  wipCap?: { collection: string; stage: WipStage; count: number; limit: number; mode: WipCapMode; user: string };
   /** Upkeep when nothing is ready (or with includeCleanup). */
   cleanup: CleanupItem[];
 }
@@ -132,6 +143,15 @@ export async function nextTasks(opts: NextOptions): Promise<NextResult> {
   const open = docs.filter(d => !isTaskClosed(d.metadata) && !isUpcoming(d.metadata, nowS));
   const byId = new Map(docs.map(d => [d.id, d]));
   const claims = await claimsFor(opts.collection);
+  let activeSpec: ProjectSpecRevision | null = null;
+  let specHead: Awaited<ReturnType<typeof getProjectSpecHead>> = null;
+  let specError: string | undefined;
+  try {
+    activeSpec = await getActiveProjectSpec(opts.collection);
+    if (activeSpec) specHead = await getProjectSpecHead(opts.collection);
+  } catch (e) {
+    specError = e instanceof Error ? e.message : String(e);
+  }
   const live: Lease[] = claims ? [...claims.values()] : [];
   // On this machine an in_progress task with no lease may predate claims
   // here (local-only collections and sync-off ones got them in 1.10), or come
@@ -198,6 +218,33 @@ export async function nextTasks(opts: NextOptions): Promise<NextResult> {
       continue;
     }
     const status = d.metadata.status ?? 'pending';
+    if (specError && !isSpecExemptTask(d.metadata) && !verificationQueue && (status === 'pending' || status === 'proposed')) {
+      skipped.push({ id: d.id, reason: `project spec is unavailable: ${specError}` });
+      continue;
+    }
+    if (activeSpec && !isSpecExemptTask(d.metadata) && !verificationQueue && (status === 'pending' || status === 'proposed')) {
+      const spec = taskSpecSurfaceView(d.metadata, activeSpec, { headCreatedAt: specHead?.createdAt });
+      if (status === 'pending') {
+        const missing = missingDefinitionOfReady(d.metadata);
+        if (missing.length) {
+          skipped.push({ id: d.id, reason: `definition of ready is incomplete (${missing.join(', ')})` });
+          continue;
+        }
+        if (spec.gate?.next_actor === 'human') {
+          skipped.push({ id: d.id, reason: spec.gate.reason, spec });
+          continue;
+        }
+      }
+      // Pending tasks that need a check stay claimable in the queue: the
+      // claim attempt refreshes the check and gates the task if it fails.
+      if (status === 'proposed') {
+        const admission = evaluateTaskSpecAdmission(d.metadata.spec_check, activeSpec);
+        if (!admission.ready) {
+          skipped.push({ id: d.id, reason: admission.reason ?? 'spec admission required', spec });
+          continue;
+        }
+      }
+    }
     if (status === 'proposed') {
       skipped.push({ id: d.id, reason: 'proposed (needs acceptance into ready)' });
       continue;
@@ -264,6 +311,7 @@ export async function nextTasks(opts: NextOptions): Promise<NextResult> {
       unblocks: metadataList(d.metadata.blocks).filter(b => openIds.has(b)).length,
       near,
       lapsed: status === 'in_progress',
+      ...(activeSpec ? { spec: taskSpecSurfaceView(d.metadata, activeSpec, { headCreatedAt: specHead?.createdAt }) } : {}),
     });
   }
 
@@ -275,17 +323,36 @@ export async function nextTasks(opts: NextOptions): Promise<NextResult> {
     || b.unblocks - a.unblocks
     || created(a.id) - created(b.id));
 
+  let wipCap: NextResult['wipCap'];
+  const claimStage: WipStage = verificationQueue ? 'verifying' : 'in_progress';
+  if (!opts.cleanupKey && ready.length && claims) {
+    const cap = wipCapFor(opts.collection, claimStage);
+    if (cap) {
+      const usage = wipUsage({ collection: opts.collection, stage: claimStage, docs: open, claims });
+      if (usage && usage.count >= usage.limit) {
+        wipCap = {
+          collection: opts.collection, stage: claimStage, count: usage.count, limit: usage.limit, mode: cap.mode, user: usage.user,
+        };
+        const reason = wipCapSkipReason(opts.collection, claimStage, usage);
+        for (const r of ready) skipped.push({ id: r.id, reason });
+        ready.length = 0;
+      }
+    }
+  }
+
   const result: NextResult = {
     queue,
     ready: verificationQueue ? ready : (opts.cleanupKey ? [] : ready),
     skipped,
     claimsKnown: claims !== undefined,
+    ...(wipCap ? { wipCap } : {}),
     cleanup: [],
   };
+  const session = claimSession(opts.session);
   if (!verificationQueue) {
-    if (opts.cleanupKey) result.cleanup = await cleanupItems(opts.collection, open, claims, [opts.cleanupKey], opts.session, local, expired);
-    else if (!ready.length || opts.includeCleanup) result.cleanup = await cleanupItems(opts.collection, open, claims, undefined, opts.session, local, expired);
-    else result.cleanup = (await cleanupItems(opts.collection, open, claims, ['cleanup:findings'], opts.session, local, expired))
+    if (opts.cleanupKey) result.cleanup = await cleanupItems(opts.collection, open, claims, [opts.cleanupKey], session, local, expired);
+    else if (!ready.length || opts.includeCleanup) result.cleanup = await cleanupItems(opts.collection, open, claims, undefined, session, local, expired);
+    else result.cleanup = (await cleanupItems(opts.collection, open, claims, ['cleanup:findings'], session, local, expired))
       .filter(c => c.count >= getConfig().FINDINGS_CLEANUP_THRESHOLD);
   }
   if (!opts.claim) return result;
@@ -293,10 +360,12 @@ export async function nextTasks(opts: NextOptions): Promise<NextResult> {
   const { collection: _c, tags: _t, excludeTags: _x, claim: _k, autoOnly: _a, includeCleanup: _i, cleanupKey: _ck, queue: _q, ...claimOpts } = opts;
   if (verificationQueue || !opts.cleanupKey) {
     const claimStatus: 'verifying' | 'in_progress' = verificationQueue ? 'verifying' : 'in_progress';
+    const specRefused = new Set<string>();
     for (const r of ready) {
       try {
         const u = await updateTask(r.id, { status: claimStatus }, claimOpts);
         result.claimed = u.claim ?? { kind: 'local', id: u.id };
+        if (specRefused.size) result.ready = result.ready.filter(t => !specRefused.has(t.id));
         return result;
       } catch (e) {
         if (e instanceof TaskClaimedError) {
@@ -305,22 +374,46 @@ export async function nextTasks(opts: NextOptions): Promise<NextResult> {
           skipped.push({ id: r.id, reason: `claim refused: ${e.message}` });
           continue;
         }
+        if (e instanceof TaskSpecAdmissionError || e instanceof TaskDefinitionOfReadyError) {
+          specRefused.add(r.id);
+          skipped.push({ id: r.id, reason: `claim refused: ${e.message}` });
+          continue;
+        }
         throw e;
       }
     }
+    if (specRefused.size) result.ready = result.ready.filter(t => !specRefused.has(t.id));
   }
   // Nothing to start: take the first cleanup item nobody else holds. The same
   // session may renew its own lease so an audit run can drain several batches.
-  const session = claimSession(claimOpts.session);
+  const now = Math.floor(Date.now() / 1000);
   for (const c of result.cleanup) {
     if (c.held_by) {
       const lease = claims?.get(c.key);
       if (!lease || lease.holder.session !== session || lease.holder.user !== getConfig().USERNAME) continue;
+      const expiresAt = Number(lease.expires_at);
+      const acquiredAt = Number(lease.acquired_at ?? 0);
+      const heartbeatAt = Number(lease.heartbeat_at ?? acquiredAt);
+      // Do not extend the lease past its original deadline: same-session
+      // renewal exists to drain the current audit's batches, not to hold the
+      // item indefinitely (and not to resurrect a stale heartbeat).
+      const maxAge = acquiredAt > 0 && Number.isFinite(expiresAt) && expiresAt > acquiredAt
+        ? expiresAt - acquiredAt
+        : Math.max(Number(lease.ttl_seconds) || 0, LEASE_TTL_DEFAULT);
+      if (!Number.isFinite(expiresAt) || expiresAt <= now
+        || !Number.isFinite(heartbeatAt) || heartbeatAt <= 0 || now - heartbeatAt >= maxAge) continue;
+      const remaining = Math.floor(expiresAt - now);
+      if (remaining < LEASE_TTL_MIN) continue;
+      const r = await claimKey(opts.collection, c.key, { ...claimOpts, ttlSeconds: remaining });
+      result.claimed = r;
+      if (r.kind !== 'refused') return result;
+      c.held_by = r.conflicts.map(x => describeHolder(x.lease, undefined, session)).join('; ');
+      continue;
     }
     const r = await claimKey(opts.collection, c.key, claimOpts);
     result.claimed = r;
     if (r.kind !== 'refused') return result;
-    c.held_by = r.conflicts.map(x => describeHolder(x.lease, undefined, opts.session)).join('; ');
+    c.held_by = r.conflicts.map(x => describeHolder(x.lease, undefined, session)).join('; ');
   }
   return result;
 }
@@ -333,8 +426,9 @@ async function cleanupItems(
   const items: CleanupItem[] = [];
   const want = (key: string) => !only || only.includes(key);
   const triageTag = (tags: string[]) => tags.includes('auto') || tags.includes('needs-human') || tags.some(t => t.startsWith('needs:'));
-  if (want('cleanup:triage') && open.some(d => triageTag(metadataList(d.metadata.tags)))) {
-    const untriaged = open.filter(d => !triageTag(metadataList(d.metadata.tags))).length;
+  const triageable = open.filter(d => !isProgramTask(d.metadata));
+  if (want('cleanup:triage') && triageable.some(d => triageTag(metadataList(d.metadata.tags)))) {
+    const untriaged = triageable.filter(d => !triageTag(metadataList(d.metadata.tags))).length;
     if (untriaged) items.push({ key: 'cleanup:triage', title: `Triage ${untriaged} open task(s): tag each auto or needs-human (and needs:<user> when one person must take it)`, count: untriaged });
   }
   const findings = want('cleanup:findings') ? await staleFindings(collection) : [];

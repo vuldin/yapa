@@ -58,7 +58,7 @@ export interface StoreMemoryResult {
 }
 
 /** Who is storing the memory, for the impact ledger (never used for behavior). */
-function memorySource(options: StoreOptions): string {
+export function memorySource(options: Pick<StoreOptions, 'tags' | 'metadata'>): string {
   const tags = Array.isArray(options.tags) ? options.tags : [];
   const declared = typeof options.metadata?.source === 'string' ? options.metadata.source : '';
   if (declared === 'auto-capture') return 'capture';

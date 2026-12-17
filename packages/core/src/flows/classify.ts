@@ -24,9 +24,11 @@ export interface FlowRouterInput {
   collection?: string;
   /** A short description of an active flow in this session, when one exists. */
   activeFlow?: string;
+  /** The active goal's objective, when one exists: rules for carrying it out are not new tasks. */
+  activeGoal?: string;
 }
 
-export const FLOW_ROUTER_PROMPT_VERSION = 'v1';
+export const FLOW_ROUTER_PROMPT_VERSION = 'v2';
 
 export const FLOW_ROUTER_SYSTEM_PROMPT = `You route a direct human request in a working session into a standard flow. Return valid JSON only, no commentary and no markdown fences.
 
@@ -36,6 +38,7 @@ Choose exactly one kind:
 - "workstream": a broad, multi-deliverable effort (for example simplify a project, overhaul or migrate a subsystem, rework several features), or an explicit request for a program/workstream. It will get a parent plus documentation, tests and verification children, so do not use it for a single small change.
 
 If an ACTIVE FLOW is given, a prompt that answers or continues it is "answer" unless the person clearly asks for a new deliverable or a new workstream.
+If an ACTIVE GOAL is given, instructions about how to carry out that goal — for example task priorities, when to skip a blocked or needs-human task, how to update or release claims, or when to move to the next task — are workflow rules to follow, not new deliverables: return "answer". The same applies without an active goal to a session/about-how-to-work rule. Only create a flow when the person asks for a concrete code, documentation, configuration or behavior change to a named system, not when they tell you how to work.
 
 For "change" and "workstream", return these string fields:
 - title: a short imperative title (for a workstream, the broad outcome)
@@ -60,9 +63,30 @@ export function buildFlowRouterPrompt(input: FlowRouterInput): string {
   const parts = [
     input.collection ? `Collection: ${input.collection}` : '',
     input.activeFlow ? `ACTIVE FLOW: ${input.activeFlow}` : '',
+    input.activeGoal ? `ACTIVE GOAL: ${clip(input.activeGoal, 2000)}` : '',
     `Request:\n${clip(input.prompt, 6000)}`,
   ].filter(Boolean);
   return parts.join('\n\n');
+}
+
+/**
+ * A conservative deterministic guard for session/workflow rules (for example
+ * "if any task is under-specified, mark it needs-human and continue" or
+ * "work on tasks in priority order"). These tell the agent how to work; they
+ * are not a request to create or modify a deliverable.
+ */
+export function isWorkflowInstruction(prompt: string): boolean {
+  const text = prompt.replace(/\s+/g, ' ').trim().toLowerCase();
+  if (!text || text.length > 2000) return false;
+  const conditionalTaskRule = /\b(?:if|when|whenever)\s+(?:any\s+|a\s+|an\s+|the\s+)?(?:task|tasks|work item|work items|todo|todos|issue|issues|item|items)\b/.test(text)
+    && /\b(?:mark|tag|add|update|skip|move|proceed|continue|remove|release|claim|ignore|leave|set|close|finish|complete|pick|choose|start|work on|open|ready|blocked|needs-human|next)\b/.test(text);
+  const priorityWorkRule = /\b(?:work on|go through|process|pick|drain|handle|triage)\b[\s\S]{0,120}\b(?:tasks?|queue|backlog|work items?)\b/.test(text)
+    && /\b(?:priority|in order|blocked|needs-human|claim|open and ready|next task|skip|remove the claim|update the task|proceed)\b/.test(text);
+  if (!conditionalTaskRule && !priorityWorkRule) return false;
+  // An explicit request to change the product/code is a real deliverable even
+  // when it talks about task handling; let the classifier decide it.
+  if (/\b(?:implement|fix|feature|bug|code|plugin|source|classifier|flow[- ]router|hook|tests?|test suite|spec|coverage|api|endpoint|schema|field|ui|screen|page|panel|button|settings|options?|flags?|toggles?|config(?:uration)?|docs?|documentation)\b/.test(text)) return false;
+  return true;
 }
 
 function parseJsonObject(raw: string): unknown {
@@ -98,6 +122,7 @@ export function parseFlowRoute(raw: string): FlowRoute {
 /** Classify a direct human prompt through the auxiliary LLM route. Throws on no route/bad output; callers fail open. */
 export async function classifyFlowRequest(input: FlowRouterInput): Promise<FlowRoute> {
   if (!input.prompt.trim()) return { kind: 'answer' };
+  if (input.activeGoal && isWorkflowInstruction(input.prompt)) return { kind: 'answer' };
   const raw = await callCurationLLM({
     messages: [
       { role: 'system', content: FLOW_ROUTER_SYSTEM_PROMPT },

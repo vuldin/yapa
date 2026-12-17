@@ -145,7 +145,8 @@ Plugin-only knobs (row config only): `tasksEnabled` (default on; the single
 switch for all durable-task features — task tools, task skills, open-task and
 task-waiting injection, capture task creation and work tracking, the task
 supervisor, due-date reminders, weekly reconciliation schedules, the
-task-start route and task standing rules), `recallResults`, `maxContextBytes`,
+task-start, task-review and spec-approval routes and task standing rules),
+`recallResults`, `maxContextBytes`,
 `captureMinChars`, and `captureMaxMemories`.
 
 Capture (every completed turn through the aux-LLM extractor, plus harness

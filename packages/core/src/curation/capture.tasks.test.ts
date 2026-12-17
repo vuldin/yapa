@@ -108,6 +108,33 @@ describe('capture creates tasks from a multi-task turn', () => {
     });
   });
 
+  it('returns deferred task candidates without creating tasks when deferTaskCreation is set', async () => {
+    const d = deps([
+      { title: 'Fix the child finding', requested: false, tags: ['review'] },
+      { title: 'Add a child regression test', requested: true, priority: 'high' },
+    ]);
+    const r = await captureTurn(input, { ...options, deferTaskCreation: true }, d as CaptureDeps);
+    expect(r.tasks).toBeUndefined();
+    expect(r.deferredTasks?.map(task => task.title)).toEqual([
+      'Fix the child finding',
+      'Add a child regression test',
+    ]);
+    expect(r.deferredTasks?.[0]).toMatchObject({
+      tags: expect.arrayContaining(['capture', 'review']),
+      notes: expect.stringContaining('session s1, turn 4'),
+    });
+    expect(r.deferredTasks?.[0]?.tags).not.toContain('needs-human');
+    expect(r.deferredTasks?.[1]?.tags).toContain('auto');
+    expect(r.deferredTasks?.[1]?.priority).toBe('high');
+    for (const task of r.deferredTasks ?? []) {
+      expect(task.value).toBeTruthy();
+      expect(task.acceptance).toBeTruthy();
+      expect(task.size_hint).toBe('<= 1 day');
+    }
+    expect(r.notice).toContain('Deferred 2 task candidates');
+    expect(await getDocumentsByFilter(C, { type: 'task' }, 50)).toHaveLength(0);
+  });
+
   it('shows tasks owned by another session and avoids creating a duplicate', async () => {
     const W = 'private-capture-foreign-task';
     const existingTitle = 'Fix FlowRouter.activateFlow treating a thrown getTask as a missing task';

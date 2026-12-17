@@ -102,6 +102,32 @@ describe('direct Postgres coordination', () => {
     });
   });
 
+  it('maps the Postgres expired flag and filters expired rows unless includeExpired', async () => {
+    const { pool, queries } = fakePool((sql) => {
+      if (sql.includes('FROM leases WHERE collection = $1') && !sql.includes('FOR UPDATE')) {
+        return { rows: [leaseRow({ expired: true })], rowCount: 1 };
+      }
+      if (sql.includes('AS now')) return { rows: [{ now: '1000' }], rowCount: 1 };
+      return { rows: [], rowCount: 0 };
+    });
+    state.pool = pool;
+    const coord = createPostgresCoordination();
+
+    const filtered = await coord.leaseList('project-x');
+    expect(filtered.leases[0].expired).toBe(true);
+    const filteredQuery = queries.find(q =>
+      q.sql.includes('FROM leases WHERE collection = $1') && !q.sql.includes('FOR UPDATE'))!;
+    expect(filteredQuery.sql).toContain('AND expires_at > clock_timestamp()');
+
+    queries.length = 0;
+    const all = await coord.leaseList('project-x', true);
+    expect(all.leases[0].expired).toBe(true);
+    const allQuery = queries.find(q =>
+      q.sql.includes('FROM leases WHERE collection = $1') && !q.sql.includes('FOR UPDATE'))!;
+    expect(allQuery.sql).not.toContain('AND expires_at > clock_timestamp()');
+    expect(allQuery.sql).toContain('(expires_at <= clock_timestamp()) AS expired');
+  });
+
   it('acquires a lease and refuses a conflicting one with the holder', async () => {
     let live: Record<string, any>[] = [];
     const { pool, queries } = fakePool((sql) => {

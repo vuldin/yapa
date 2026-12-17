@@ -107,6 +107,11 @@ export async function applyWorkItems(
 
   const attachFlowChild = async (task: TaskResult, item: ExtractedWork): Promise<void> => {
     if (!item.flow_required || !opts.flowParentId || isTaskClosed(task.metadata)) return;
+    const parent = await getTask(opts.flowParentId).catch(() => null);
+    if (!parent || isTaskClosed(parent.metadata)) {
+      log(`Task supervisor skipped attaching ${task.id} to closed or missing flow ${opts.flowParentId}.`);
+      return;
+    }
     try {
       await attachImplementationChild(opts.flowParentId, task.id);
     } catch (e) {

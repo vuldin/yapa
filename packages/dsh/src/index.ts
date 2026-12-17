@@ -36,6 +36,7 @@ import { installLlmBridge } from './llm-bridge.js';
 import { registerSkills } from './skills.js';
 import { registerScheduleBridge } from './schedule-bridge.js';
 import { registerTaskReconcileSchedule } from './reconcile-schedule.js';
+import { registerImpactDigestSchedule } from './impact-schedule.js';
 import { registerCompactionCapture } from './compaction-capture.js';
 import { registerResponseCapture } from './response-capture.js';
 import { TaskSupervisor } from './task-supervisor.js';
@@ -46,6 +47,8 @@ import { registerApprovalGate } from './approval-gate.js';
 import { registerStatusRoute } from './status.js';
 import { registerSettingsRoute } from './settings-route.js';
 import { registerTaskStartRoute } from './task-start-route.js';
+import { registerTaskReviewRoute } from './task-review-route.js';
+import { registerSpecRoute } from './spec-route.js';
 import { registerImpact } from './impact.js';
 import { RULES_SECTION_NAME, RULES_SECTION_ORDER, rulesText } from './rules.js';
 
@@ -55,7 +58,7 @@ export { Config } from './config.js';
 export const name = 'yapa';
 
 /** Services required by this plugin (all composed by dsh-base). */
-export const inject = ['tools', 'systemPrompt', 'settings', 'sessions', 'timer', 'llm', 'skills', 'approval'];
+export const inject = ['tools', 'systemPrompt', 'settings', 'sessions', 'timer', 'llm', 'skills', 'approval', 'agents'];
 
 export function apply(ctx: Context, config: Config): void {
   // --- Config resolution: env → cordis row ------------------------------------
@@ -96,6 +99,7 @@ export function apply(ctx: Context, config: Config): void {
   if (resolved.tasksEnabled) {
     registerScheduleBridge(ctx, getResolved);
     registerTaskReconcileSchedule(ctx, getResolved);
+    registerImpactDigestSchedule(ctx, getResolved);
   }
   registerCompactionCapture(ctx, getResolved);
   const supervisor = resolved.tasksEnabled ? new TaskSupervisor(ctx, getResolved, flowRouter) : undefined;
@@ -104,7 +108,11 @@ export function apply(ctx: Context, config: Config): void {
   registerApprovalGate(ctx);
   registerStatusRoute(ctx, getResolved);
   registerSettingsRoute(ctx, getConfigValues);
-  if (resolved.tasksEnabled) registerTaskStartRoute(ctx);
+  if (resolved.tasksEnabled) {
+    registerTaskStartRoute(ctx);
+    registerTaskReviewRoute(ctx);
+    registerSpecRoute(ctx);
+  }
   registerImpact(ctx);
   recordActiveSettings(config);
   recordImpact({ kind: 'settings.available', keys: SETTING_FIELDS.filter(field => field.kind !== 'secret').map(field => field.key), source: 'dsh' });

@@ -22,9 +22,16 @@ import {
   isSyncConfigured,
   getDocumentsByIds,
   getDocumentsByFilter,
+  getActiveProjectSpec,
+  getProjectSpecHead,
+  isProgramTask,
+  isTaskClosed,
   listCollectionsWithCounts,
   listTasks,
   localClaimsFor,
+  metadataList,
+  missingDefinitionOfReady,
+  missingExperimentDefinition,
   readSyncHealth,
   readUpdateState,
   updateStatePath,
@@ -32,6 +39,8 @@ import {
   type FlowReport,
   type SyncHealth,
   type TaskListResult,
+  type ProjectSpecRevision,
+  taskSpecSurfaceView,
 } from '@yapa/core';
 import type { ResolvedConfig } from './config.js';
 import { VERSION } from './version.js';
@@ -45,6 +54,7 @@ import type {
   YapaTaskGroup,
   YapaTaskStateGroup,
   YapaTaskView,
+  YapaSessionLineage,
   YapaFlowPortfolio,
   YapaFlowPortfolioEntry,
   YapaFlowSummary,
@@ -53,7 +63,7 @@ import type {
 /** Where the browser reaches the Host snapshot. */
 export const STATUS_PATH = '/api/yapa.status';
 
-/** Open-task rows returned; `total` still reports the complete count. */
+/** Desired open-task rows per group; parent/child trees may add rows to stay whole. */
 export const OPEN_TASK_LIMIT = 12;
 /** State sections shown under the Open tasks toggle, in lifecycle order. */
 export const OPEN_TASK_STATE_ORDER = ['proposed', 'pending', 'in_progress', 'blocked', 'verifying'] as const;
@@ -68,7 +78,8 @@ const STALE_INTERVALS = 3;
 
 export interface StatusHostContext {
   sessions?: {
-    get(id: any): { header?: { cwd?: string } } | undefined;
+    get(id: any): { id?: string; header?: { cwd?: string; origin?: string; parentSession?: string } } | undefined;
+    list?(): Array<{ id?: string; header?: { cwd?: string; origin?: string; parentSession?: string } }>;
   };
 }
 
@@ -129,6 +140,14 @@ export function classifyTasks(
     held?: ReadonlySet<string>;
     memories?: ReadonlyMap<string, YapaLinkedMemory>;
     taskLinks?: ReadonlyMap<string, { title: string; status?: string }>;
+    /** Direct child id -> parent id for program/workstream parents. */
+    parents?: ReadonlyMap<string, string>;
+    /** Related session ids (this session, its ancestors and subagent descendants). */
+    lineageSessionIds?: ReadonlySet<string>;
+    /** The active project spec for the task's collection, when known. */
+    activeSpec?: ProjectSpecRevision | null;
+    /** When the project's spec head was created. */
+    specHeadCreatedAt?: number;
   } = {},
 ): { claimed: YapaTaskView[]; open: YapaTaskView[]; openedBySession: YapaTaskView[]; otherOpen: YapaTaskView[] } {
   const claimed: YapaTaskView[] = [];
@@ -212,6 +231,16 @@ export function classifyTasks(
         ...(recurrenceTimezone ? { timezone: recurrenceTimezone } : {}),
       }
       : undefined;
+    const value = taskNotes(meta.value);
+    const acceptance = taskNotes(meta.acceptance);
+    const sizeHint = cleanText(meta.size_hint, 120);
+    const nonGoals = taskNotes(meta.non_goals);
+    const taskType = cleanText(meta.task_type, 32);
+    const hypothesis = taskNotes(meta.hypothesis);
+    const discardCriteria = taskNotes(meta.discard_criteria);
+    const missingReady = String(meta.status ?? 'pending') === 'proposed'
+      ? [...new Set([...missingDefinitionOfReady(meta), ...missingExperimentDefinition(meta)])]
+      : [];
     const linkedMemoryIds = [...new Set([
       ...(stringList(meta.memory_ids) ?? []),
       ...(stringList(meta.waits_on) ?? []),
@@ -221,6 +250,17 @@ export function classifyTasks(
         .map(id => opts.memories!.get(id))
         .filter((memory): memory is YapaLinkedMemory => !!memory)
       : [];
+    const specView = taskSpecSurfaceView(meta, opts.activeSpec, { headCreatedAt: opts.specHeadCreatedAt });
+    const specRequestRaw = meta.spec_change_request;
+    const specChangeRequest = specRequestRaw && typeof specRequestRaw === 'object' && !Array.isArray(specRequestRaw)
+      && typeof specRequestRaw.revisionId === 'string' && Array.isArray(specRequestRaw.clauses)
+      ? {
+        revisionId: specRequestRaw.revisionId,
+        clauses: specRequestRaw.clauses.filter((id: unknown): id is string => typeof id === 'string'),
+        ...(typeof specRequestRaw.publishedRevisionId === 'string' ? { publishedRevisionId: specRequestRaw.publishedRevisionId } : {}),
+        ...(typeof specRequestRaw.publishedAt === 'number' ? { publishedAt: specRequestRaw.publishedAt } : {}),
+      }
+      : undefined;
     const linkedTasks = opts.taskLinks
       ? [
         ...(stringList(meta.depends_on) ?? []).map(id => ({ id, relation: 'dependsOn' as const })),
@@ -240,6 +280,41 @@ export function classifyTasks(
       ...(typeof meta.priority === 'string' ? { priority: meta.priority } : {}),
       ...(typeof meta.due_date === 'number' ? { dueDate: milliseconds(meta.due_date) } : {}),
       ...(claim ? { claim } : {}),
+      ...(value ? { value } : {}),
+      ...(acceptance ? { acceptance } : {}),
+      ...(sizeHint ? { sizeHint } : {}),
+      ...(nonGoals ? { nonGoals } : {}),
+      ...(taskType ? { taskType } : {}),
+      ...(hypothesis ? { hypothesis } : {}),
+      ...(discardCriteria ? { discardCriteria } : {}),
+      ...(missingReady.length > 0 ? { missingDefinitionOfReady: missingReady } : {}),
+      ...(specView.check
+        ? { specCheck: {
+          revision: specView.check.revision,
+          outcome: specView.check.outcome,
+          clauses: specView.check.clauses,
+          rationale: specView.check.rationale,
+          assessor: specView.check.assessor,
+          assessedAt: specView.check.assessed_at,
+        } }
+        : {}),
+      ...(specView.gate
+        ? { specGate: {
+          kind: specView.gate.kind,
+          reason: specView.gate.reason,
+          nextActor: specView.gate.next_actor,
+          ...(specView.gate.target ? { target: specView.gate.target } : {}),
+        } }
+        : {}),
+      ...(specView.revision || specView.check || specView.gate || specView.applicable
+        ? { specAdmission: {
+          applicable: specView.applicable,
+          ready: specView.ready,
+          ...(specView.revision ? { revision: specView.revision } : {}),
+          ...(specView.reason ? { reason: specView.reason } : {}),
+        } }
+        : {}),
+      ...(specChangeRequest ? { specChangeRequest } : {}),
       ...(taskNotes(meta.notes) ? { notes: taskNotes(meta.notes) } : {}),
       ...(stringList(meta.tags) ? { tags: stringList(meta.tags) } : {}),
       ...(stringList(meta.depends_on) ? { dependsOn: stringList(meta.depends_on) } : {}),
@@ -247,11 +322,15 @@ export function classifyTasks(
       ...(stringList(meta.waits_on) ? { waitsOn: stringList(meta.waits_on) } : {}),
       ...(cleanText(meta.created_by_session, 128) ? { createdBySession: cleanText(meta.created_by_session, 128) } : {}),
       ...(cleanText(meta.created_by_actor, 64) ? { createdByActor: cleanText(meta.created_by_actor, 64) } : {}),
+      ...(cleanText(meta.closed_by_session, 128) ? { closedBySession: cleanText(meta.closed_by_session, 128) } : {}),
+      ...(milliseconds(meta.closed_at ?? meta.completed_at) !== undefined ? { closedAt: milliseconds(meta.closed_at ?? meta.completed_at) } : {}),
+      ...(cleanText(meta.resolution, 32) ? { resolution: cleanText(meta.resolution, 32) } : {}),
       ...(cleanText(meta.blockedReason, 300) ? { blockedReason: cleanText(meta.blockedReason, 300) } : {}),
       ...(recurrence ? { recurrence } : {}),
       ...(reviewedAt !== undefined && reviewedAt > 0 ? { reviewedAt } : {}),
       ...(cleanText(meta.verified_commit, 80) ? { verifiedCommit: cleanText(meta.verified_commit, 80) } : {}),
       ...(stringList(meta.claim_scope) ? { claimScope: stringList(meta.claim_scope) } : {}),
+      ...(opts.parents?.get(task.id) ? { parentId: opts.parents.get(task.id) } : {}),
       ...(typeof meta.duration_minutes === 'number' && Number.isFinite(meta.duration_minutes)
         ? { durationMinutes: meta.duration_minutes }
         : {}),
@@ -264,12 +343,100 @@ export function classifyTasks(
     if (disposition === 'claimed') claimed.push(view);
     else {
       open.push(view);
-      if (sessionId && meta.created_by_session === sessionId) openedBySession.push(view);
+      if (sessionId && (meta.created_by_session === sessionId || opts.lineageSessionIds?.has(meta.created_by_session))) openedBySession.push(view);
       else otherOpen.push(view);
     }
   }
 
   return { claimed, open, openedBySession, otherOpen };
+}
+
+/** Collect the current session, its known ancestors, and its live subagent descendants. */
+export function sessionLineageIds(ctx: StatusHostContext, sessionId: string | undefined): Set<string> {
+  const ids = new Set<string>();
+  if (!sessionId) return ids;
+  const known = new Map<string, { id?: string; header?: { parentSession?: string } }>();
+  for (const session of ctx.sessions?.list?.() ?? []) {
+    if (session?.id) known.set(String(session.id), session);
+  }
+  const get = (id: string): { id?: string; header?: { parentSession?: string } } | undefined => {
+    if (known.has(id)) return known.get(id);
+    const session = ctx.sessions?.get?.(id);
+    if (session) known.set(id, session);
+    return session;
+  };
+
+  let current: string | undefined = sessionId;
+  while (current && !ids.has(current)) {
+    ids.add(current);
+    const session = get(current);
+    const parent: string | undefined = session?.header?.parentSession;
+    current = typeof parent === 'string' && parent ? parent : undefined;
+  }
+  for (const id of known.keys()) {
+    if (ids.has(id)) continue;
+    let cursor: string | undefined = id;
+    const chain = new Set<string>();
+    while (cursor && !chain.has(cursor)) {
+      chain.add(cursor);
+      const parent: string | undefined = get(cursor)?.header?.parentSession;
+      if (parent === sessionId) {
+        for (const member of chain) ids.add(member);
+        break;
+      }
+      cursor = typeof parent === 'string' && parent ? parent : undefined;
+    }
+  }
+  return ids;
+}
+
+/** Direct children of program/workstream parents, mapped to their parent id. */
+export function parentIdsByChild(tasks: readonly TaskListResult[]): Map<string, string> {
+  const parents = new Map<string, string>();
+  for (const task of tasks) {
+    if (!isProgramTask(task.metadata)) continue;
+    for (const childId of metadataList(task.metadata?.depends_on)) {
+      if (childId && childId !== task.id && !parents.has(childId)) parents.set(childId, task.id);
+    }
+  }
+  return parents;
+}
+
+/**
+ * Keep the first `limit` rows, but never split a parent/child group that is
+ * otherwise visible. A selected parent brings its children in and a selected
+ * child brings its parent in, repeatedly, so the panel can show the same tree
+ * in every session even when the group is capped.
+ */
+export function capTasksKeepingParents<T extends { id: string }>(
+  tasks: readonly T[],
+  limit: number,
+  parentIds: ReadonlyMap<string, string>,
+): T[] {
+  if (tasks.length <= limit) return [...tasks];
+  const byId = new Map(tasks.map(task => [task.id, task]));
+  const selected = new Set(tasks.slice(0, limit).map(task => task.id));
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const task of tasks) {
+      if (selected.has(task.id)) continue;
+      const parentId = parentIds.get(task.id);
+      if (parentId && selected.has(parentId)) {
+        selected.add(task.id);
+        changed = true;
+      }
+    }
+    for (const task of tasks) {
+      if (!selected.has(task.id)) continue;
+      const parentId = parentIds.get(task.id);
+      if (parentId && byId.has(parentId) && !selected.has(parentId)) {
+        selected.add(parentId);
+        changed = true;
+      }
+    }
+  }
+  return tasks.filter(task => selected.has(task.id));
 }
 
 /**
@@ -280,6 +447,7 @@ export function classifyTasks(
 export function groupOpenByState(
   openedBySession: readonly YapaTaskView[],
   other: readonly YapaTaskView[],
+  parentIds: ReadonlyMap<string, string> = new Map(),
 ): YapaTaskStateGroup[] {
   const buckets = new Map<string, { opened: YapaTaskView[]; other: YapaTaskView[] }>();
   const bucket = (state: string) => {
@@ -303,11 +471,11 @@ export function groupOpenByState(
       total: entry.opened.length + entry.other.length,
       openedBySession: {
         total: entry.opened.length,
-        tasks: entry.opened.slice(0, OPEN_TASK_LIMIT),
+        tasks: capTasksKeepingParents(entry.opened, OPEN_TASK_LIMIT, parentIds),
       },
       other: {
         total: entry.other.length,
-        tasks: entry.other.slice(0, OPEN_TASK_LIMIT),
+        tasks: capTasksKeepingParents(entry.other, OPEN_TASK_LIMIT, parentIds),
       },
     };
   });
@@ -352,13 +520,24 @@ function flowHasActivity(flow: YapaFlowSummary): boolean {
 
 async function readFlowPortfolio(
   nowSec: number,
-  now: number,
   excludeCollection?: string,
 ): Promise<YapaFlowPortfolio | undefined> {
+  let collections: Awaited<ReturnType<typeof listCollectionsWithCounts>>;
   try {
-    const collections = (await listCollectionsWithCounts())
+    collections = (await listCollectionsWithCounts())
       .filter(c => c.documentCount > 0 && c.name !== excludeCollection);
-    const rows = await Promise.all(collections.map(async (c) => {
+  } catch {
+    return {
+      windowDays: FLOW_WINDOW_DAYS,
+      generatedAt: Date.now(),
+      total: 0,
+      collections: [],
+      unavailable: true,
+    };
+  }
+  const failed: string[] = [];
+  const rows = await Promise.all(collections.map(async (c) => {
+    try {
       // A collection with no task documents cannot contribute flow. Checking
       // that first keeps memory-only collections from paying for a full report.
       const taskDocs = await getDocumentsByFilter(c.name, { type: 'task' }, 1);
@@ -369,23 +548,26 @@ async function readFlowPortfolio(
         until: nowSec,
         now: nowSec,
       });
-      return { collection: c.name, ...flowSummaryOf(report, now) };
-    }));
-    const active = rows
-      .filter((row): row is YapaFlowPortfolioEntry => !!row && flowHasActivity(row))
-      .sort((a, b) => b.wip.total - a.wip.total
-        || b.blocked.total - a.blocked.total
-        || b.throughput.total - a.throughput.total
-        || a.collection.localeCompare(b.collection));
-    return {
-      windowDays: FLOW_WINDOW_DAYS,
-      generatedAt: now,
-      total: active.length,
-      collections: active.slice(0, PORTFOLIO_LIMIT),
-    };
-  } catch {
-    return undefined;
-  }
+      // Stamp when this row was actually read, not when the snapshot began.
+      return { collection: c.name, ...flowSummaryOf(report, Date.now()) };
+    } catch {
+      failed.push(c.name);
+      return undefined;
+    }
+  }));
+  const active = rows
+    .filter((row): row is YapaFlowPortfolioEntry => !!row && flowHasActivity(row))
+    .sort((a, b) => b.wip.total - a.wip.total
+      || b.blocked.total - a.blocked.total
+      || b.throughput.total - a.throughput.total
+      || a.collection.localeCompare(b.collection));
+  return {
+    windowDays: FLOW_WINDOW_DAYS,
+    generatedAt: Date.now(),
+    total: active.length,
+    collections: active.slice(0, PORTFOLIO_LIMIT),
+    ...(failed.length ? { failedCollections: failed.sort() } : {}),
+  };
 }
 
 /** The release to advertise, if the current version is known and older. */
@@ -491,6 +673,7 @@ export async function buildStatusSnapshot(
   let openedBySession: YapaTaskGroup = { total: 0, tasks: [] };
   let otherOpen: YapaTaskGroup = { total: 0, tasks: [] };
   let openByState: YapaTaskStateGroup[] = [];
+  let lineage: YapaSessionLineage | undefined;
   let scopeKnown = false;
   let tasksKnown = false;
 
@@ -516,23 +699,36 @@ export async function buildStatusSnapshot(
       if (tasksEnabled) {
         let tasks: TaskListResult[] = [];
         try {
-          tasks = await listTasks({ collection: detection.collection, includeComplete: false, includeUpcoming: false });
+          tasks = await listTasks({ collection: detection.collection, includeComplete: true, includeUpcoming: false });
           tasksKnown = true;
         } catch {
           tasksKnown = false;
         }
+        let activeSpec: ProjectSpecRevision | null = null;
+        let specHead: Awaited<ReturnType<typeof getProjectSpecHead>> = null;
+        try {
+          activeSpec = await getActiveProjectSpec(detection.collection);
+          if (activeSpec) specHead = await getProjectSpecHead(detection.collection);
+        } catch {
+          activeSpec = null;
+          specHead = null;
+        }
+        const openTasks = tasks.filter(t => !isTaskClosed(t.metadata));
+        const lineageSessionIds = sessionLineageIds(ctx, sessionId);
+        const parentIds = parentIdsByChild(openTasks);
         // Resolve linked memories and related tasks so the task card can show
         // readable context instead of raw ids.
         let linkedMemories: Map<string, YapaLinkedMemory> | undefined;
         let linkedTasks: Map<string, { title: string; status?: string }> | undefined;
         try {
           const ids = new Set<string>();
-          for (const task of tasks) {
+          for (const task of openTasks) {
             for (const id of [
               ...(stringList(task.metadata?.memory_ids) ?? []),
               ...(stringList(task.metadata?.waits_on) ?? []),
               ...(stringList(task.metadata?.depends_on) ?? []),
               ...(stringList(task.metadata?.blocks) ?? []),
+              ...parentIds.values(),
             ]) ids.add(id);
           }
           if (ids.size > 0) {
@@ -569,12 +765,12 @@ export async function buildStatusSnapshot(
         // is synced with the task). The older local held marker covers a claim
         // made before that metadata existed; no remote/MCP round-trip is needed.
         const localUser = opts.localUser ?? core.USERNAME;
-        const claims = localClaimsFor(tasks, Math.floor(now / 1000));
+        const claims = localClaimsFor(openTasks, Math.floor(now / 1000));
         if (sessionId) {
           // classifyTasks' own held fallback only runs without a claim map;
           // the panel always has one, so synthesize legacy held claims here.
           const held = new Set(safe(() => heldKeys(sessionId, detection.collection), [] as string[]));
-          for (const task of tasks) {
+          for (const task of openTasks) {
             if (claims.has(task.id) || !held.has(task.id) || task.metadata?.status !== 'in_progress') continue;
             if (claimMetadataOf(task.metadata)) continue; // known but expired: do not revive it
             const at = Number(task.metadata?.updated_at) || Math.floor(now / 1000);
@@ -593,25 +789,67 @@ export async function buildStatusSnapshot(
             });
           }
         }
-        const grouped = classifyTasks(tasks, claims, {
+        const grouped = classifyTasks(openTasks, claims, {
           sessionId,
           localUser,
+          lineageSessionIds,
+          activeSpec,
+          specHeadCreatedAt: specHead?.createdAt,
           ...(linkedMemories ? { memories: linkedMemories } : {}),
           ...(linkedTasks ? { taskLinks: linkedTasks } : {}),
+          ...(parentIds.size > 0 ? { parents: parentIds } : {}),
         });
         // Only this Session's claims are "claimed"; the unclaimed backlog is
         // the part that can be long.
         claimed = { total: grouped.claimed.length, tasks: grouped.claimed };
-        open = { total: grouped.open.length, tasks: grouped.open.slice(0, OPEN_TASK_LIMIT) };
+        open = {
+          total: grouped.open.length,
+          tasks: capTasksKeepingParents(grouped.open, OPEN_TASK_LIMIT, parentIds),
+        };
         openedBySession = {
           total: grouped.openedBySession.length,
-          tasks: grouped.openedBySession.slice(0, OPEN_TASK_LIMIT),
+          tasks: capTasksKeepingParents(grouped.openedBySession, OPEN_TASK_LIMIT, parentIds),
         };
         otherOpen = {
           total: grouped.otherOpen.length,
-          tasks: grouped.otherOpen.slice(0, OPEN_TASK_LIMIT),
+          tasks: capTasksKeepingParents(grouped.otherOpen, OPEN_TASK_LIMIT, parentIds),
         };
-        openByState = groupOpenByState(grouped.openedBySession, grouped.otherOpen);
+        openByState = groupOpenByState(grouped.openedBySession, grouped.otherOpen, parentIds);
+        const lineageTasks = tasks
+          .filter(task => {
+            const created = cleanText(task.metadata?.created_by_session, 128);
+            const closed = cleanText(task.metadata?.closed_by_session, 128);
+            return (!!created && lineageSessionIds.has(created)) || (!!closed && lineageSessionIds.has(closed));
+          })
+          .sort((a, b) => {
+            const stamp = (task: TaskListResult) => Number(
+              task.metadata?.closed_at ?? task.metadata?.completed_at ?? task.metadata?.updated_at ?? task.metadata?.created_at ?? 0,
+            );
+            return stamp(b) - stamp(a);
+          });
+        if (lineageTasks.length > 0) {
+          const views: YapaTaskView[] = [];
+          for (const task of lineageTasks.slice(0, 20)) {
+            const metadata = { ...task.metadata };
+            delete metadata.claim;
+            delete metadata.claim_unshared;
+            const groupedTask = classifyTasks([{ ...task, metadata }], new Map(), {
+              sessionId,
+              localUser,
+              lineageSessionIds,
+              activeSpec,
+              specHeadCreatedAt: specHead?.createdAt,
+              ...(parentIds.size > 0 ? { parents: parentIds } : {}),
+            });
+            const view = groupedTask.claimed[0] ?? groupedTask.open[0];
+            if (view) views.push(view);
+          }
+          lineage = {
+            sessions: [...lineageSessionIds],
+            total: lineageTasks.length,
+            tasks: views,
+          };
+        }
       }
     }
   }
@@ -631,7 +869,7 @@ export async function buildStatusSnapshot(
       flow = undefined;
     }
   }
-  const portfolio = tasksEnabled && sessionId ? await readFlowPortfolio(nowSec, now, scope?.collection) : undefined;
+  const portfolio = tasksEnabled && sessionId ? await readFlowPortfolio(nowSec, scope?.collection) : undefined;
 
   return {
     version: VERSION,
@@ -652,6 +890,7 @@ export async function buildStatusSnapshot(
     ...(scope ? { scope } : {}),
     claimed,
     open: { ...open, openedBySession, other: otherOpen, byState: openByState },
+    ...(lineage ? { lineage } : {}),
     ...(flow ? { flow } : {}),
     ...(portfolio ? { portfolio } : {}),
     refreshedAt: now,

@@ -11,6 +11,8 @@ import { dirname, join } from 'node:path';
 export const HOOK_EVENTS: Array<{ event: string; sub: string; async?: boolean; timeout?: number }> = [
   { event: 'SessionStart', sub: 'session-start', timeout: 30 },
   { event: 'UserPromptSubmit', sub: 'user-prompt-submit', timeout: 15 },
+  // Observe tool/todo/task activity for the task supervisor context.
+  { event: 'PostToolUse', sub: 'post-tool-use', timeout: 15 },
   // Response capture calls an aux LLM; never make the user wait on it.
   { event: 'Stop', sub: 'stop', async: true },
   // Also harvests the summary's facts (core SUMMARY_HARVEST_BUDGET_MS).

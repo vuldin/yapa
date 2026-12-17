@@ -1,8 +1,8 @@
 # Lean flow in YAPA
 
-**Status:** living design and rollout note, updated 2026-12-15. Phase 0
-(trust the base) and Phase 1 (measure) are implemented; Phase 2 is in
-progress, Phase 3 is implemented and Phase 4 is in progress. Keep the [Status](#status) table and phase notes
+**Status:** living design and rollout note, updated 2026-12-16. Phase 0
+(trust the base), Phase 1 (measure), Phase 2 (pull) and Phase 3 (verify) are
+implemented; Phase 4 is in progress. Keep the [Status](#status) table and phase notes
 current when a lean-flow task completes.
 
 The [software factory](https://tomtunguz.com/dan-shiebler-office-hours-debrief/)
@@ -21,13 +21,13 @@ are the waste to remove.
 
 ## Status
 
-Last updated: 2026-12-15.
+Last updated: 2026-12-16.
 
 | Phase | State | What is done / next |
 |---|---|---|
 | 0 Trust the base | Done | Impact-ledger review and fixes (`vuldin-204`, `vuldin-206`, `vuldin-211`), duplicate-backlog reconciliation, WIP policy (`vuldin-263`), claim cascade (`vuldin-275`), design note (`vuldin-267`) and decisions (`vuldin-281`). |
 | 1 Measure | Done | `vuldin-264`: task start/block/unblock events, `started_at`/`blocked_at` metadata, cycle time and `yapa flow`; see [Flow measurement](flow.md). |
-| 2 Pull | In progress | Done: `vuldin-270` intake/refusal, `proposed` status and definition-of-ready fields. Next: `vuldin-265` opt-in, warn-first per-collection/per-stage WIP caps. Baseline the flow first. |
+| 2 Pull | Done | `vuldin-270` intake/refusal, `proposed` status and definition-of-ready fields; `vuldin-265` opt-in, warn-first per-collection/per-stage WIP caps. |
 | 3 Verify | Done | `vuldin-271` verification lane, claim/WIP accounting, evidence metadata and the warn-first/strict definition-of-done gate; `vuldin-338` verification pull queue; `vuldin-266` `yapa-ready-done` skill and weekly flow-review checklist in `yapa-standup`. |
 | 4 Learn | In progress | Done: `vuldin-272` experiment/spike type; `vuldin-273` DSH flow panel and cross-project visibility. Next: run the weekly review (2026-12-22) and pick one countermeasure. |
 
@@ -234,6 +234,13 @@ constraint.
 - **Decision (2026-12-14, `vuldin-263`): no cap yet — measure first.** Build
   the flow report (`vuldin-264`) and set per-project caps only if the numbers
   show a queue at a constrained stage. Caps are opt-in, not a tooling default.
+- **Implemented (`vuldin-265`):** `YAPA_WIP_CAPS` sets opt-in caps per
+  collection and stage as JSON; `YAPA_WIP_CAP_MODE=warn` (default) warns an
+  explicit claim and still claims, while `hard` refuses it before taking a
+  lease. `task_next` omits work from a full stage and says why. Caps count
+  only the current user's live claims in that collection (other users, blocked
+  tasks and program parents are excluded); renewing/reclaiming a held task
+  does not add a slot, and dependency cascade claims obey the same cap.
 
 ### 5. Flow ledger and report
 
@@ -265,7 +272,8 @@ submit/verify events for measuring time in verification and its outcome.
 
 - **snapshot from the task store:** WIP by stage and collection (in progress
   and verifying), blocked count and aging WIP (time since start/verifying/
-  block). Cap comparison awaits the WIP-cap task.
+  block). Cap enforcement lives on claims and `task_next`; the report does not
+  compare itself to configured caps.
 - **window from the ledger:** throughput (done resolutions only, no
   cancelled/duplicate/superseded), lead time (created → done), cycle time
   (first start → done), start wait (created → first start), blocked time,

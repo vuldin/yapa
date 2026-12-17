@@ -5,6 +5,7 @@
  */
 import { getConfig } from '../config.js';
 import { getDeviceId } from './device.js';
+import { redactSyncError } from './health.js';
 import {
   addRemoteRelatedIds, checkRemoteHealth, closePool, deleteRemoteDocuments, findSimilarRemote, getRemoteCollections,
   getRemoteCollectionsByIds, getRemoteCollectionsForUser, getRemoteCreatedAt, getRemoteDocsSince, getRemoteMaxTaskNumber,
@@ -116,7 +117,7 @@ export class PostgresBackend implements SyncBackend {
     // The direct schema carries its own coordination tables; create them on
     // first use, but do not let a missing privilege stop document sync.
     await ensureCoordinationSchema().catch(error => {
-      process.stderr.write(`[yapa-sync] coordination tables unavailable: ${error instanceof Error ? error.message : String(error)}\n`);
+      process.stderr.write(`[yapa-sync] coordination tables unavailable: ${redactSyncError(error instanceof Error ? error.message : String(error))}\n`);
     });
   }
 
@@ -128,10 +129,10 @@ export class PostgresBackend implements SyncBackend {
     const lines = ['Backend: direct database (advanced/self-host)', `Remote: ${this.target}`];
     try {
       const health = await checkRemoteHealth();
-      lines.push(`Connection: ${health.ok ? 'healthy' : `error - ${health.error}`}`);
+      lines.push(`Connection: ${health.ok ? 'healthy' : `error - ${redactSyncError(health.error ?? '')}`}`);
       lines.push(`TLS: ${TLS_LABEL[getSyncTlsMode()]}`);
     } catch (e) {
-      lines.push(`Connection: error - ${e instanceof Error ? e.message : e}`);
+      lines.push(`Connection: error - ${redactSyncError(e instanceof Error ? e.message : String(e))}`);
     }
     return lines;
   }

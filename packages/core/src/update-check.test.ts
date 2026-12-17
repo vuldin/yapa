@@ -1,9 +1,12 @@
-import { describe, it, expect, beforeEach, afterAll } from 'vitest';
+import { describe, it, expect, beforeEach, afterAll, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createConfig, resetConfig, setConfig } from './config.js';
-import { checkForUpdate, compareVersions, markUpdateNotified, noteInstalledVersion, readUpdateState, UPDATE_CHECK_INTERVAL_MS } from './update-check.js';
+import {
+  checkForUpdate, compareVersions, markUpdateNotified, noteInstalledVersion, readUpdateState,
+  startUpdateChecks, stopUpdateChecks, UPDATE_CHECK_INTERVAL_MS,
+} from './update-check.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'yapa-update-'));
 const path = join(dir, 'update-check.json');
@@ -73,5 +76,38 @@ describe('checkForUpdate', () => {
     setConfig(createConfig({ YAPA_SYNC_HEALTH_FILE: join(dir, 'sync-health.json'), YAPA_UPDATE_CHECK: 'false' }));
     expect(await checkForUpdate('1.6.0', { fetchImpl: counting('9.9.9'), path })).toBeUndefined();
     expect(calls).toBe(0);
+  });
+
+  it('starts the lifecycle timer only when YAPA_UPDATE_CHECK is enabled', () => {
+    const fakeTimer = { unref: vi.fn() };
+    const setIntervalSpy = vi.spyOn(globalThis, 'setInterval').mockReturnValue(fakeTimer as any);
+    const clearIntervalSpy = vi.spyOn(globalThis, 'clearInterval').mockImplementation(() => {});
+    try {
+      setConfig(createConfig({
+        // "off" gives updateStatePath() no path, so the background check
+        // returns without network while the timer decision still runs.
+        YAPA_SYNC_HEALTH_FILE: 'off',
+        YAPA_UPDATE_CHECK: 'true',
+      }));
+      startUpdateChecks('1.6.0');
+      expect(setIntervalSpy).toHaveBeenCalledTimes(1);
+      expect(setIntervalSpy.mock.calls[0][1]).toBe(UPDATE_CHECK_INTERVAL_MS);
+      expect(fakeTimer.unref).toHaveBeenCalledTimes(1);
+      startUpdateChecks('1.6.0');
+      expect(setIntervalSpy).toHaveBeenCalledTimes(1);
+      stopUpdateChecks();
+      expect(clearIntervalSpy).toHaveBeenCalledTimes(1);
+
+      setConfig(createConfig({
+        YAPA_SYNC_HEALTH_FILE: 'off',
+        YAPA_UPDATE_CHECK: 'false',
+      }));
+      startUpdateChecks('1.6.0');
+      expect(setIntervalSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      stopUpdateChecks();
+      setIntervalSpy.mockRestore();
+      clearIntervalSpy.mockRestore();
+    }
   });
 });

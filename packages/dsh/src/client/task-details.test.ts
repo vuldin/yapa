@@ -24,6 +24,13 @@ const task: YapaTaskView = {
   priority: 'high',
   dueDate: now + 86_400_000,
   claim: { kind: 'none', shared: true },
+  value: 'Make the panel clearer',
+  acceptance: 'A proposed task can be decided from the card',
+  sizeHint: '<= 1 day',
+  nonGoals: 'No backend changes',
+  taskType: 'experiment',
+  hypothesis: 'Inline details reduce review round-trips',
+  discardCriteria: 'If the card cannot show the fields',
   notes: 'line one\nline two',
   tags: ['ui', 'beta'],
   dependsOn: ['user-0'],
@@ -57,6 +64,13 @@ describe('task start details', () => {
       status: 'pending',
       priority: 'high',
       claim: 'unclaimed',
+      value: 'Make the panel clearer',
+      acceptance: 'A proposed task can be decided from the card',
+      sizeHint: '<= 1 day',
+      nonGoals: 'No backend changes',
+      taskType: 'experiment',
+      hypothesis: 'Inline details reduce review round-trips',
+      discardCriteria: 'If the card cannot show the fields',
       tags: 'ui, beta',
       notes: 'line one\nline two',
       dependsOn: 'user-0',
@@ -77,6 +91,7 @@ describe('task start details', () => {
     expect(byKey.updatedAt).toBeTruthy();
     expect(lines.map(line => line.key)).toEqual(expect.arrayContaining([
       'id', 'collection', 'status', 'priority', 'due', 'claim', 'tags', 'notes',
+      'value', 'acceptance', 'sizeHint', 'nonGoals', 'taskType', 'hypothesis', 'discardCriteria',
       'createdBySession', 'createdByActor', 'dependsOn', 'blocks', 'waitsOn', 'blockedReason',
       'recurrence', 'reviewedAt', 'verifiedCommit', 'claimScope', 'durationMinutes', 'createdAt', 'updatedAt',
       'memory:mem-1',
@@ -88,6 +103,34 @@ describe('task start details', () => {
       id: 'user-2', title: 'Plain task', status: 'pending', priority: 'medium',
     }, 'project-yapa', now, 'en', t);
     expect(lines.map(line => line.key)).toEqual(['id', 'collection', 'status', 'priority', 'claim']);
+  });
+
+  it('shows the parent of a child task when that parent is linked', () => {
+    const lines = taskDetailLines({
+      id: 'child',
+      title: 'Child task',
+      status: 'pending',
+      parentId: 'parent',
+      linkedTasks: [{ id: 'parent', title: 'Parent task', status: 'in_progress', relation: 'blocks' }],
+    }, 'project-yapa', now, 'en', t);
+    expect(lines.find(line => line.key === 'parent')).toEqual({
+      key: 'parent',
+      label: 'Parent',
+      value: 'Parent task (parent · in progress)',
+    });
+  });
+
+  it('shows the missing ready fields for a proposed task', () => {
+    const lines = taskDetailLines({
+      id: 'proposal', title: 'Proposal', status: 'proposed', value: 'v',
+      missingDefinitionOfReady: ['acceptance', 'size_hint'],
+    }, 'project-yapa', now, 'en', t);
+    const missing = lines.find(line => line.key === 'missingDefinitionOfReady');
+    expect(missing).toEqual({
+      key: 'missingDefinitionOfReady',
+      label: 'Missing ready fields',
+      value: 'Acceptance check, Size hint',
+    });
   });
 
   it('builds a work prompt that carries every shown detail', () => {
@@ -109,23 +152,54 @@ describe('task start details', () => {
     expect(byKey.notes).toBe('line one\nline two');
   });
 
-  it('builds a guided acceptance prompt for a proposed task', () => {
+  it('builds a refinement prompt for a proposed task that keeps it proposed', () => {
     const prompt = taskReviewPrompt('user-1');
     expect(prompt).toContain('proposed YAPA task user-1');
-    expect(prompt).toContain('explain to the user');
-    expect(prompt).toContain('accept or reject');
-    expect(prompt).toContain('yapa_task_close');
-    expect(prompt).toContain('their reason is optional');
-    expect(prompt).toContain('Rejected at task review');
-    expect(prompt).toContain('leave it proposed');
-    expect(prompt).toContain('missing answers in one pass');
-    expect(prompt).toContain('recommended answer');
-    expect(prompt).toContain('override or edit');
+    expect(prompt).toContain('refinement request');
+    expect(prompt).toContain('definition-of-ready');
+    expect(prompt).toContain('recommended answers in one pass');
+    expect(prompt).toContain('override them');
     expect(prompt).toContain('keeping status proposed');
-    expect(prompt).toContain('final confirmation');
-    expect(prompt).toContain('set status pending with yapa_task_update');
-    expect(prompt).toContain('Then stop');
+    expect(prompt).toContain('do not set its status to pending');
     expect(prompt).toContain('Do not create a new task or goal');
+    expect(prompt).not.toContain('final confirmation');
+  });
+
+  it('shows spec checks, gates, next actor and spec-change request details', () => {
+    const lines = taskDetailLines({
+      ...task,
+      status: 'proposed',
+      specAdmission: { applicable: true, ready: false, revision: 'spec-rev-2', reason: 'Needs a new rule.' },
+      specCheck: {
+        revision: 'spec-rev-2', outcome: 'needs-spec-change', clauses: ['SCOPE-2'],
+        rationale: 'A new rule is needed.', assessor: 'agent:test', assessedAt: 1_800_000_000_000,
+      },
+      specGate: {
+        kind: 'spec-change', reason: 'Revise SCOPE-2 first', nextActor: 'agent', target: 'request-1',
+      },
+      specChangeRequest: { revisionId: 'spec-rev-2', clauses: ['SCOPE-2'] },
+    }, 'project-yapa', now, 'en', t);
+    const byKey = Object.fromEntries(lines.map(line => [line.key, line.value]));
+    expect(byKey.specRevision).toBe('spec-rev-2');
+    expect(byKey.specCheck).toBe('needs-spec-change · spec-rev-2 · SCOPE-2 — A new rule is needed.');
+    expect(byKey.specGate).toBe('spec-change · next: agent · request-1 · Revise SCOPE-2 first');
+    expect(byKey.specChangeRequest).toBe('Revise SCOPE-2 against revision spec-rev-2');
+    expect(byKey.specChangeRequest).not.toContain('published as');
+  });
+
+  it('shows a missing check, a conflict gate needing a person, and a published request', () => {
+    const lines = taskDetailLines({
+      ...task,
+      specAdmission: { applicable: true, ready: false, revision: 'spec-rev-2', reason: 'no spec check against active revision spec-rev-2' },
+      specGate: { kind: 'human-decision', reason: 'Conflicts with a protected clause', nextActor: 'human' },
+      specChangeRequest: {
+        revisionId: 'spec-rev-1', clauses: ['SCOPE-2'], publishedRevisionId: 'spec-rev-2',
+      },
+    }, 'project-yapa', now, 'en', t);
+    const byKey = Object.fromEntries(lines.map(line => [line.key, line.value]));
+    expect(byKey.specCheck).toBe('no spec check against active revision spec-rev-2');
+    expect(byKey.specGate).toBe('human-decision · next: human · Conflicts with a protected clause');
+    expect(byKey.specChangeRequest).toContain('published as spec-rev-2');
   });
 
   it('shows the origin session title in place of its raw id when known', () => {

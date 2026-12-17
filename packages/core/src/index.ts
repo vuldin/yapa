@@ -23,6 +23,7 @@ export * from './impact/index.js';
 // Memory subsystem.
 export * from './memory/store.js';
 export * from './memory/recall.js';
+export * from './memory/reuse.js';
 export * from './memory/forget.js';
 export * from './memory/list.js';
 export * from './memory/decay.js';
@@ -43,12 +44,16 @@ export * from './tasks/audit.js';
 export * from './tasks/update.js';
 export * from './tasks/claim.js';
 export * from './tasks/claim-meta.js';
+export * from './tasks/wip.js';
 export * from './tasks/next.js';
 export * from './tasks/search.js';
 export * from './tasks/delete.js';
 export * from './tasks/dependencies.js';
 export * from './tasks/dates.js';
 export * from './tasks/recurrence.js';
+
+// Project specs: built-in baseline, immutable revisions, active revision.
+export * from './specs/index.js';
 
 // Collections.
 export * from './collections/manage.js';

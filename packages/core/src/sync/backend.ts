@@ -7,7 +7,7 @@
  * talk to the remote through `getSyncBackend()`.
  */
 import { getConfig, setConfig, type YapaConfig } from '../config.js';
-import { healthStatusFor, recordSyncHealth } from './health.js';
+import { healthStatusFor, recordSyncHealth, redactSyncError } from './health.js';
 
 export interface RemoteDocument {
   id: string;
@@ -245,17 +245,6 @@ export interface SyncBackend {
   prepare(): Promise<void>;
   /** Periodic best-effort maintenance (Postgres: vector index). */
   maintain(): Promise<void>;
-  /**
-   * The caller as the remote knows it (service: GET /v1/me). Backends without
-   * server-side identity (Postgres) omit it and use YAPA_USERNAME.
-   */
-  identity?(): Promise<{ username: string; email: string }>;
-  /** How the remote keeps deleted data (service: GET /v1/me `limits`). Absent: the reference's rules. */
-  dataRules?(): Promise<DataRules>;
-  /** The rules from the last GET /v1/me, without asking the remote. */
-  cachedDataRules?(): DataRules | undefined;
-  /** Where the remote's username comes from, for `sync status` (default: your Google account). */
-  readonly identitySource?: string;
   /** Lines for `sync status`: backend, target, identity, TLS, last error. */
   describe(): Promise<string[]>;
   close(): Promise<void>;
@@ -337,7 +326,7 @@ let lastError: { message: string; at: number } | undefined;
  * tokens), and record it in the health file the status line reads.
  */
 export function noteSyncError(e: unknown): void {
-  const message = e instanceof Error ? e.message : String(e);
+  const message = redactSyncError(e instanceof Error ? e.message : String(e));
   lastError = { message, at: Date.now() };
   const code = (e as { code?: unknown })?.code;
   recordSyncHealth({ status: healthStatusFor(code), code: typeof code === 'string' ? code : undefined, message });
@@ -349,7 +338,7 @@ export function noteSyncOk(unpushed?: number): void {
   recordSyncHealth({ status: 'ok', unpushed });
 }
 
-/** Not signed in (or the token command failed): worth recording even for quiet requests. */
+/** Legacy predicate kept for callers; retired service auth codes now classify as generic errors. */
 export function isSignedOutError(e: unknown): boolean {
   return healthStatusFor((e as { code?: unknown })?.code) === 'signed_out';
 }
@@ -362,8 +351,8 @@ export function lastSyncError(): { message: string; at: number } | undefined {
 export function isCycleFatal(e: unknown): boolean {
   const code = (e as { code?: unknown })?.code;
   return typeof code === 'string' && [
-    'unreachable', 'unauthenticated', 'cloud_run_unauthenticated', 'cloud_run_forbidden', 'not_member', 'user_inactive',
-    'rate_limited', 'unavailable', 'token_command',
+    'unreachable', 'unauthenticated', 'not_member', 'user_inactive',
+    'rate_limited', 'unavailable',
   ].includes(code);
 }
 
@@ -399,23 +388,6 @@ export function isOwnAuthor(metadata: Record<string, any>): boolean {
   return !!a && ownUsernames().includes(a);
 }
 
-/**
- * The effective username: the remote database's (fetched once per token, then
- * cached) or YAPA_USERNAME for backends without server identity. Fails open:
- * an unreachable service leaves the current value.
- */
-export async function resolveSyncUsername(): Promise<string> {
-  const b = await getSyncBackend();
-  if (b?.identity) {
-    try {
-      applyServerUsername((await b.identity()).username);
-    } catch {
-      // offline or not signed in: keep what we have; push/pull report the error
-    }
-  }
-  return getConfig().USERNAME;
-}
-
 /** Data rules a remote may declare; absent keys use the reference values. */
 export interface DataRules {
   /** Days a deleted row stays restorable; null: until it is purged; undefined: declared but not understood. */
@@ -448,18 +420,6 @@ export function parseDataRules(limits: unknown): DataRules {
   return { deletedRetentionDays, erasure, ...(unrecognized.length ? { unrecognized } : {}) };
 }
 
-/** The remote's data rules, or undefined when sync is off or the remote can't be asked. `cachedOnly` never waits on the network. */
-export async function remoteDataRules(opts: { cachedOnly?: boolean } = {}): Promise<DataRules | undefined> {
-  if (!isSyncConfigured()) return undefined;
-  try {
-    const b = await getSyncBackend();
-    if (opts.cachedOnly) return b?.cachedDataRules?.();
-    return b?.dataRules ? await b.dataRules() : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 /** One line for `sync status` and the trash listing. */
 export function describeDataRules(r: DataRules): string {
   const kept = r.deletedRetentionDays === null ? 'until purged' : r.deletedRetentionDays === undefined ? 'for an unknown time' : `${r.deletedRetentionDays} days`;
@@ -468,10 +428,4 @@ export function describeDataRules(r: DataRules): string {
   }
   const erased = { delete: 'removed', redact: 'redacted (an audit stub stays)', none: 'kept on the remote, hidden (it cannot erase)' }[r.erasure];
   return `deleted documents restorable ${kept}; retracted or purged content ${erased}`;
-}
-
-/** Explanation for `sync status` when the configured username was replaced. */
-export function syncUsernameNote(source = (override ?? active?.backend)?.identitySource): string | undefined {
-  if (!serverUsername || !configuredUsername || configuredUsername === serverUsername) return undefined;
-  return `Username: using '${serverUsername}' from ${source ?? 'your Google account'} (the username option '${configuredUsername}' is informational with the remote database)`;
 }

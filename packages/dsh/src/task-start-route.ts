@@ -8,7 +8,9 @@
  * prompt to that Session.
  */
 import type { Context } from '@deepseek-ai/cordis';
-import { getTask, isTaskClosed, TaskClaimedError, TaskIntakeError, updateTask } from '@yapa/core';
+import {
+  getTask, isTaskClosed, TaskClaimedError, TaskDefinitionOfReadyError, TaskIntakeError, TaskSpecAdmissionError, updateTask,
+} from '@yapa/core';
 
 export const TASK_START_PATH = '/api/yapa.task-start';
 
@@ -92,6 +94,23 @@ export function registerTaskStartRoute(ctx: Context): void {
               code: 'task_claimed',
               error: 'Task is already claimed',
               message: error.message,
+            }, { status: 409, headers: headers() });
+          }
+          if (error instanceof TaskSpecAdmissionError) {
+            return Response.json({
+              code: 'task_spec_admission',
+              error: 'Spec admission is not satisfied',
+              message: error.message,
+              gate: error.gate,
+              reason: error.reason,
+            }, { status: 409, headers: headers() });
+          }
+          if (error instanceof TaskDefinitionOfReadyError) {
+            return Response.json({
+              code: 'task_definition_of_ready',
+              error: 'Definition of ready is incomplete',
+              message: error.message,
+              missing: error.missing,
             }, { status: 409, headers: headers() });
           }
           const message = error instanceof Error && error.message

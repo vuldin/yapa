@@ -4,8 +4,10 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { createConfig, setConfig, resetConfig } from '../config.js';
-import { healthStatusFor, readSyncHealth, recordSyncHealth, recordUnpushed } from './health.js';
-import { isSignedOutError, lastSyncError, noteSyncError, noteSyncOk } from './backend.js';
+import { healthStatusFor, readSyncHealth, recordSyncHealth, recordUnpushed, redactSyncError } from './health.js';
+import {
+  isCycleFatal, isSignedOutError, isSyncConfigured, lastSyncError, noteSyncError, noteSyncOk, syncBackendKind,
+} from './backend.js';
 
 let dir: string;
 let file: string;
@@ -23,10 +25,10 @@ afterEach(() => {
 
 describe('sync health record', () => {
   it('maps error codes to what the person sees', () => {
-    expect(healthStatusFor('token_command')).toBe('signed_out');
-    expect(healthStatusFor('unauthenticated')).toBe('signed_out');
-    expect(healthStatusFor('cloud_run_unauthenticated')).toBe('signed_out');
     expect(healthStatusFor('unreachable')).toBe('unreachable');
+    expect(healthStatusFor('token_command')).toBe('error');
+    expect(healthStatusFor('unauthenticated')).toBe('error');
+    expect(healthStatusFor('cloud_run_unauthenticated')).toBe('error');
     expect(healthStatusFor('rate_limited')).toBe('error');
     expect(healthStatusFor(undefined)).toBe('error');
   });
@@ -68,7 +70,7 @@ describe('sync health record', () => {
 describe('noteSyncError / noteSyncOk', () => {
   it('record failures by code and clear the in-memory error on success', () => {
     noteSyncError(Object.assign(new Error('token command failed'), { code: 'token_command' }));
-    expect(readSyncHealth()).toMatchObject({ status: 'signed_out', code: 'token_command' });
+    expect(readSyncHealth()).toMatchObject({ status: 'error', code: 'token_command' });
     expect(lastSyncError()?.message).toContain('token command failed');
     noteSyncOk(2);
     expect(readSyncHealth()).toMatchObject({ status: 'ok', unpushed: 2 });
@@ -80,9 +82,84 @@ describe('noteSyncError / noteSyncOk', () => {
     expect(JSON.parse(readFileSync(file, 'utf-8'))).toMatchObject({ status: 'error', message: 'relation does not exist' });
   });
 
-  it('isSignedOutError picks out sign-in failures only', () => {
-    expect(isSignedOutError(Object.assign(new Error('x'), { code: 'unauthenticated' }))).toBe(true);
+  it('no longer treats retired service auth codes as signed-out failures', () => {
+    expect(isSignedOutError(Object.assign(new Error('x'), { code: 'unauthenticated' }))).toBe(false);
+    expect(isSignedOutError(Object.assign(new Error('x'), { code: 'token_command' }))).toBe(false);
     expect(isSignedOutError(Object.assign(new Error('x'), { code: 'unavailable' }))).toBe(false);
+  });
+});
+
+describe('single-backend error classification', () => {
+  it('maps Postgres failures to error/unreachable, never signed_out', () => {
+    expect(healthStatusFor('28P01')).toBe('error');
+    expect(healthStatusFor('08006')).toBe('error');
+    expect(healthStatusFor('ECONNREFUSED')).toBe('error');
+    expect(healthStatusFor('unreachable')).toBe('unreachable');
+    expect(healthStatusFor(undefined)).toBe('error');
+
+    noteSyncError(Object.assign(new Error('password authentication failed'), { code: '28P01' }));
+    expect(readSyncHealth()).toMatchObject({ status: 'error', code: '28P01' });
+    expect(isSignedOutError(Object.assign(new Error('x'), { code: '28P01' }))).toBe(false);
+
+    noteSyncError(Object.assign(new Error('connection refused'), { code: 'unreachable' }));
+    expect(readSyncHealth()).toMatchObject({ status: 'unreachable', code: 'unreachable' });
+  });
+
+  it('isCycleFatal keeps only transport and access codes that end a cycle', () => {
+    for (const code of ['unreachable', 'unauthenticated', 'not_member', 'user_inactive', 'rate_limited', 'unavailable']) {
+      expect(isCycleFatal(Object.assign(new Error('x'), { code }))).toBe(true);
+    }
+    for (const code of ['28P01', 'gateway_forbidden', 'no_sync_tool', 'ambiguous_sync_tool', 'token_command']) {
+      expect(isCycleFatal(Object.assign(new Error('x'), { code }))).toBe(false);
+    }
+    expect(isCycleFatal(new Error('plain'))).toBe(false);
+  });
+
+  it('selects the direct Postgres backend only when a database URL is configured', () => {
+    expect(syncBackendKind(createConfig({}))).toBeUndefined();
+    expect(syncBackendKind(createConfig({ YAPA_SYNC_DATABASE_URL: 'postgres://u:p@db:5432/yapa' }))).toBe('postgres');
+    expect(isSyncConfigured(createConfig({
+      YAPA_SYNC_ENABLED: 'true', YAPA_SYNC_DATABASE_URL: 'postgres://u:p@db:5432/yapa',
+    }))).toBe(true);
+    expect(isSyncConfigured(createConfig({ YAPA_SYNC_ENABLED: 'false', YAPA_SYNC_DATABASE_URL: 'postgres://u:p@db:5432/yapa' }))).toBe(false);
+  });
+});
+
+describe('sync error redaction', () => {
+  const url = 'postgres://user:password@db.example.com:5432/yapa';
+
+  it('redacts database URL credentials before recording a Postgres error', () => {
+    setConfig(createConfig({ YAPA_SYNC_HEALTH_FILE: file, YAPA_SYNC_DATABASE_URL: url }));
+    noteSyncError(Object.assign(new Error(`could not connect to ${url}`), { code: 'unreachable' }));
+
+    const stored = JSON.parse(readFileSync(file, 'utf-8'));
+    expect(stored).toMatchObject({ status: 'unreachable', code: 'unreachable' });
+    expect(stored.message).toContain('postgres://***@db.example.com:5432/yapa');
+    expect(stored.message).not.toContain('password');
+    expect(stored.message).not.toContain('user:password');
+    expect(readSyncHealth()?.message).toBe(stored.message);
+    expect(lastSyncError()?.message).toBe(stored.message);
+  });
+
+  it('redacts credentials in direct health records and legacy files on read', () => {
+    recordSyncHealth({ status: 'error', message: `connect failed: ${url}` }, 1000);
+    expect(JSON.parse(readFileSync(file, 'utf-8')).message).toBe('connect failed: postgres://***@db.example.com:5432/yapa');
+
+    writeFileSync(file, JSON.stringify({
+      status: 'error', at: 1000, interval_ms: 60000, label: 'acme-sync',
+      message: 'legacy postgres://alice:hunter2@db.example.com/yapa',
+    }));
+    const read = readSyncHealth();
+    expect(read?.message).toContain('postgres://***@db.example.com/yapa');
+    expect(read?.message).not.toContain('hunter2');
+  });
+
+  it('redacts URL passwords, query passwords, DSN passwords, and tokens', () => {
+    expect(redactSyncError(`could not connect to ${url}`, url)).toBe('could not connect to postgres://***@db.example.com:5432/yapa');
+    expect(redactSyncError('connect postgres://host/db?password=s3cret&sslmode=require'))
+      .toBe('connect postgres://host/db?password=***&sslmode=require');
+    expect(redactSyncError('host=db user=alice password=s3cret dbname=yapa')).toBe('host=db user=alice password=*** dbname=yapa');
+    expect(redactSyncError('bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature')).not.toContain('eyJhbGciOiJIUzI1NiJ9');
   });
 });
 

@@ -22,6 +22,11 @@ export const CHUNK_OVERLAP = 200;
 
 export type CurationLLMProvider = 'fireworks' | 'openai' | 'anthropic' | 'ollama' | 'claude-cli';
 
+export type WipStage = 'in_progress' | 'verifying';
+export type WipCapMode = 'warn' | 'hard';
+/** Per-collection, per-stage WIP caps. An absent collection or stage has no cap. */
+export type WipCaps = Record<string, Partial<Record<WipStage, number>>>;
+
 /**
  * Every env-driven YAPA setting, resolved once into an immutable snapshot.
  * Field names keep their historic SCREAMING_SNAKE shape so call sites read
@@ -92,6 +97,10 @@ export interface YapaConfig {
   TASK_VERIFICATION_STRICT: boolean;
   /** Refuse completing an ordinary task while its dependencies are open; false warns instead. Program parents always refuse. */
   TASK_DEPENDENCY_STRICT: boolean;
+  /** Opt-in WIP caps by collection and stage (in_progress, verifying); absent means no cap. */
+  WIP_CAPS: WipCaps;
+  /** What an explicit claim over a configured WIP cap does: warn (default) or refuse. task_next always omits work. */
+  WIP_CAP_MODE: WipCapMode;
   COMPACTION_MIN_GROUP_SIZE: number;
   COMPACTION_SIMILARITY_DISTANCE: number;
   /** Run the conservative findings sweep in the background (progress notes/superseded only). */
@@ -201,6 +210,28 @@ function list(value: string): string[] {
   return value.split(/[,:]/).map(v => v.trim()).filter(Boolean);
 }
 
+/** Parse YAPA_WIP_CAPS, ignoring malformed entries rather than breaking task claims. */
+function wipCaps(raw: string): WipCaps {
+  if (!raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: WipCaps = {};
+    for (const [collection, stages] of Object.entries(parsed)) {
+      if (!collection.trim() || !stages || typeof stages !== 'object' || Array.isArray(stages)) continue;
+      const entry: Partial<Record<WipStage, number>> = {};
+      for (const stage of ['in_progress', 'verifying'] as const) {
+        const limit = (stages as Record<string, unknown>)[stage];
+        if (typeof limit === 'number' && Number.isInteger(limit) && limit >= 0) entry[stage] = limit;
+      }
+      if (Object.keys(entry).length) out[collection] = entry;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
 /** The scope file's path (the folder rules; see scope-file.ts). */
 function scopeFile(env: Record<string, string | undefined>): string {
   return get(env, 'SCOPE_FILE', process.env.VITEST ? pathJoin(tmpdir(), `yapa-test-scope-${process.pid}.json`) : pathJoin(homedir(), '.local', 'share', 'yapa', 'scope.json'));
@@ -273,6 +304,8 @@ export function createConfig(env: Record<string, string | undefined> = process.e
     TASK_RECONCILE_BATCH: Math.max(1, parseInt(get(env, 'TASK_RECONCILE_BATCH', '10'), 10) || 10),
     TASK_VERIFICATION_STRICT: get(env, 'TASK_VERIFICATION_STRICT', 'false') === 'true',
     TASK_DEPENDENCY_STRICT: get(env, 'TASK_DEPENDENCY_STRICT', 'false') === 'true',
+    WIP_CAPS: wipCaps(get(env, 'WIP_CAPS', '')),
+    WIP_CAP_MODE: get(env, 'WIP_CAP_MODE', 'warn').trim().toLowerCase() === 'hard' ? 'hard' : 'warn',
     COMPACTION_MIN_GROUP_SIZE: parseInt(get(env, 'COMPACTION_MIN_GROUP_SIZE', '3'), 10),
     COMPACTION_SIMILARITY_DISTANCE: parseFloat(get(env, 'COMPACTION_SIMILARITY_DISTANCE', '0.30')),
     FINDINGS_SWEEP_ENABLED: get(env, 'FINDINGS_SWEEP_ENABLED', 'true') !== 'false',

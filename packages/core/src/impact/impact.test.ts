@@ -6,8 +6,9 @@ import { createConfig, resetConfig, setConfig } from '../config.js';
 import { createLocalStore, getDocumentsByIds, resetStore, setStore, updateDocument } from '../store/index.js';
 import { storeMemory } from '../memory/store.js';
 import { recallMemory, settleRecallBoosts } from '../memory/recall.js';
-import { createTask } from '../tasks/create.js';
+import { createTask as createTaskRaw } from '../tasks/create.js';
 import { closeTask, completeTask, getTask, updateTask } from '../tasks/update.js';
+import { recallReuseMatch, recallReuseWords } from '../memory/reuse.js';
 import {
   buildImpactReport,
   coreVersion,
@@ -26,6 +27,15 @@ import {
 let root: string;
 let storeDir: string;
 let impactDir: string;
+
+// These fixtures exercise impact accounting, not the intake gate.
+const createTask = (
+  title: string,
+  options: Parameters<typeof createTaskRaw>[1] = {},
+  requested?: string,
+) => createTaskRaw(title, {
+  status: 'pending', value: 'test value', acceptance: 'test acceptance', size_hint: 'small', ...options,
+}, requested);
 
 const env = (extra: Record<string, string> = {}) => ({
   YAPA_USERNAME: 'tester',
@@ -89,6 +99,65 @@ describe('impact ledger', () => {
       expect(events.map(e => e.kind)).toEqual(['memory.created', 'task.created']);
       expect(readImpactEvents({ dir, since: ts + 5 }).map(e => e.kind)).toEqual(['task.created']);
       expect(readImpactEvents({ dir, until: ts }).map(e => e.kind)).toEqual(['memory.created']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      setConfig(createConfig(env()));
+    }
+  });
+
+  it('reads a mid-month window across two monthly event files', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'yapa-impact-cross-month-'));
+    try {
+      setConfig(createConfig(env({ YAPA_IMPACT_DIR: dir })));
+      const ts = (month: number, day: number): number => Date.UTC(2026, month - 1, day, 12, 0, 0) / 1000;
+      recordImpact({ kind: 'task.created', source: 'agent' }, ts(1, 5));
+      recordImpact({ kind: 'task.started', source: 'agent' }, ts(1, 20));
+      recordImpact({ kind: 'task.closed', resolution: 'done', source: 'agent' }, ts(2, 5));
+      recordImpact({ kind: 'task.reopened' }, ts(2, 20));
+      recordImpact({ kind: 'task.created', source: 'user' }, ts(3, 1));
+      expect(impactEventFiles(dir).map(file => file.slice(file.lastIndexOf('/') + 1))).toEqual([
+        'events-2026-01.jsonl', 'events-2026-02.jsonl', 'events-2026-03.jsonl',
+      ]);
+
+      const events = readImpactEvents({ dir, since: ts(1, 15), until: ts(2, 15) });
+      expect(events.map(e => e.kind)).toEqual(['task.started', 'task.closed']);
+      expect(events.map(e => e.ts)).toEqual([ts(1, 20), ts(2, 5)]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      setConfig(createConfig(env()));
+    }
+  });
+
+  it('never writes task titles, notes/prompt text, memory_ids or waits_on to the JSONL', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'yapa-impact-content-'));
+    try {
+      setConfig(createConfig(env({ YAPA_IMPACT_DIR: dir })));
+      const collection = 'project-impact-private';
+      const title = 'SECRET TASK TITLE must not reach the ledger';
+      const prompt = 'SECRET PROMPT TEXT must not reach the ledger';
+      const memoryId = 'mem-secret-linked-memory';
+      const waitId = 'user-secret-waits-on';
+      const id = await createTask(title, {
+        notes: prompt,
+        memory_ids: [memoryId],
+        waits_on: [waitId],
+        created_by_actor: 'agent',
+      }, collection);
+      await updateTask(id, {
+        title: `${title} updated`,
+        notes: prompt,
+        memory_ids: [memoryId],
+        waits_on: [waitId],
+      }, { actor: 'agent' });
+      const output = impactEventFiles(dir).map(file => readFileSync(file, 'utf8')).join('\n');
+      expect(output).not.toContain(title);
+      expect(output).not.toContain(prompt);
+      expect(output).not.toContain(memoryId);
+      expect(output).not.toContain(waitId);
+      expect(output).not.toContain('memory_ids');
+      expect(output).not.toContain('waits_on');
+      expect(output).not.toContain('"title"');
+      expect(output).not.toContain('"prompt"');
     } finally {
       rmSync(dir, { recursive: true, force: true });
       setConfig(createConfig(env()));
@@ -193,6 +262,111 @@ describe('impact report', () => {
       expect(renderImpactMarkdown(report)).toContain('No impact events');
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('filters events before since even when they share the selected month file', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'yapa-impact-since-edge-'));
+    try {
+      setConfig(createConfig(env({ YAPA_IMPACT_DIR: dir })));
+      const base = Date.UTC(2026, 11, 5, 12, 0, 0) / 1000;
+      recordImpact({ kind: 'task.created', source: 'agent' }, base - 3600);
+      recordImpact({ kind: 'task.created', source: 'agent' }, base);
+      recordImpact({ kind: 'task.created', source: 'agent' }, base + 3600);
+
+      const report = buildImpactReport({ dir, since: base, until: base + 3600, now: base + 3600 });
+      expect(report.events.total).toBe(2);
+      expect(report.tasks.created).toBe(2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      setConfig(createConfig(env()));
+    }
+  });
+
+  it('counts exactly the events inside a single UTC day window', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'yapa-impact-day-window-'));
+    try {
+      setConfig(createConfig(env({ YAPA_IMPACT_DIR: dir })));
+      const dayStart = Date.UTC(2026, 11, 5) / 1000;
+      recordImpact({ kind: 'task.created', source: 'agent' }, dayStart - 1);
+      recordImpact({ kind: 'task.created', source: 'agent' }, dayStart);
+      recordImpact({ kind: 'task.created', source: 'agent' }, dayStart + 12 * 3600);
+      recordImpact({ kind: 'task.created', source: 'agent' }, dayStart + 86_400);
+
+      const report = buildImpactReport({
+        dir, since: dayStart, until: dayStart + 86_399, now: dayStart + 86_399,
+      });
+      expect(report.events.total).toBe(2);
+      expect(report.tasks.created).toBe(2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      setConfig(createConfig(env()));
+    }
+  });
+
+  it('aggregates recall reuse and computes a labelled break-even estimate', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'yapa-impact-reuse-'));
+    try {
+      setConfig(createConfig(env({ YAPA_IMPACT_DIR: dir })));
+      const base = Date.UTC(2026, 2, 1, 0, 0, 0) / 1000;
+      recordImpact({ kind: 'session.usage', session: 's1', tokens: { input: 100, cache_read: 900, output: 10 } }, base);
+      recordImpact({ kind: 'session.usage', session: 's1', tokens: { input: 100, cache_read: 900, output: 10 } }, base + 300);
+      recordImpact({ kind: 'context.injected', session: 's1', form: 'recall', chars: 234, hits: 4 }, base + 1);
+      recordImpact({ kind: 'memory.reused', session: 's1', collection: 'c', hits: 1, chars: 100, tokens_est: 43, via: 'id' }, base + 2);
+      recordImpact({ kind: 'memory.reused', session: 's1', collection: 'c', hits: 1, chars: 50, tokens_est: 21, via: 'preview' }, base + 3);
+
+      const report = buildImpactReport({ dir, since: base, until: base + 300, now: base + 300 });
+      expect(report.reuse).toMatchObject({
+        used_hits: 2, reused_events: 2, by_via: { id: 1, preview: 1 },
+        chars_reused: 150, tokens_est_reused: 64, avg_tokens_est_per_use: 32,
+        hits_shown: 4, reuse_rate_est: 0.5,
+        baseline_discovery_equivalents_per_reuse: 130_000, median_turn_equivalents: 105_000,
+        breaks_even_est: true,
+      });
+      expect(report.reuse.active_hours_est).toBeCloseTo(300 / 3600, 6);
+      expect(report.reuse.active_hours_est).toBe(0.083333);
+      expect(report.reuse.reuses_per_active_hour_est).toBe(24);
+      // Prompt cache mix: (100 input + 900 cache_read * 0.1) / 1000 tokens = 0.19
+      expect(report.reuse.yapa_context_equivalents_est).toBe(19);
+      expect(report.reuse.yapa_context_share_est).toBe(0.039583);
+      expect(report.reuse.estimated_savings_equivalents).toBe(260_000);
+      expect(report.reuse.net_equivalents_est).toBe(259_981);
+      expect(report.reuse.break_even_reuses_per_active_hour_est).toBe(0.001754);
+      expect(report.reuse.break_even_turns_per_active_hour_est).toBe(0.002171);
+
+      const text = renderImpactText(report);
+      expect(text).toContain('Recall reuse and break-even (estimated)');
+      expect(text).toContain('Estimates only, not measured dollars');
+      const md = renderImpactMarkdown(report);
+      expect(md).toContain('## Recall reuse and break-even (estimated)');
+      expect(md).toContain('estimates only, not measured dollars');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      setConfig(createConfig(env()));
+    }
+  });
+
+  it('matches recall reuse conservatively by id or three long preview words', () => {
+    expect(recallReuseWords('alphabet bravado charlie delight should because')).toEqual(['alphabet', 'bravado', 'charlie', 'delight']);
+    expect(recallReuseMatch('mem-1', ['alphabet', 'bravado', 'charlie'], 'check mem-1')).toBe('id');
+    expect(recallReuseMatch('mem-1', ['alphabet', 'bravado', 'charlie'], 'alphabet bravado charlie')).toBe('preview');
+    expect(recallReuseMatch('mem-1', ['alphabet', 'bravado', 'charlie'], 'alphabet bravado')).toBeUndefined();
+    expect(recallReuseMatch('mem-1', ['alphabet', 'bravado', 'charlie'], 'nothing relevant here')).toBeUndefined();
+  });
+
+  it('counts active time from measured session calls and injected context only', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'yapa-impact-active-'));
+    try {
+      setConfig(createConfig(env({ YAPA_IMPACT_DIR: dir })));
+      const base = Date.UTC(2026, 2, 1, 0, 0, 0) / 1000;
+      recordImpact({ kind: 'session.usage', session: 's', tokens: { input: 1 } }, base);
+      recordImpact({ kind: 'context.injected', session: 's', form: 'recall', chars: 10 }, base + 300);
+      recordImpact({ kind: 'memory.reused', session: 's', hits: 1, via: 'id' }, base + 600);
+      const report = buildImpactReport({ dir, since: base, until: base + 600, now: base + 600 });
+      expect(report.reuse.active_hours_est).toBe(0.083333);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      setConfig(createConfig(env()));
     }
   });
 

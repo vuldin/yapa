@@ -13,6 +13,7 @@ import {
   setConfig,
   setImpactContext,
   setStore,
+  storeMemory,
 } from '@yapa/core';
 import { registerImpact } from './impact.js';
 import { installLlmBridge } from './llm-bridge.js';
@@ -188,6 +189,65 @@ describe('DSH impact measurement', () => {
       form: 'prompt_context', host: 'dsh', version: VERSION, chars: text.length,
     });
     expect((event as any).tokens_est).toBe(Math.round(text.length / 2.34));
+  });
+
+  it('records recall reuse from DSH assistant messages and tool calls', async () => {
+    setImpactContext({ host: 'dsh', version: VERSION });
+    const cwd = join(dir, 'projects', 'reuse');
+    const collection = 'project-reuse';
+    const content1 = 'zephyr deployment requires quarterly maintenance validation';
+    const content2 = 'helios migration depends on secure archival retention';
+    const { ids: [mem1] } = await storeMemory(content1, { collection, salience: 3 });
+    const { ids: [mem2] } = await storeMemory(content2, { collection, salience: 3 });
+    let preStep: ((event: any, next: () => Promise<any>) => Promise<any>) | undefined;
+    const sessionListeners: Array<(session: any, event: any) => void> = [];
+    const ctx = {
+      on: (name: string, fn: any) => {
+        if (name === 'agent/pre-step') preStep = fn;
+        if (name === 'session/event') sessionListeners.push(fn);
+      },
+    };
+    registerInjector(ctx as any, () => resolveConfig({}), undefined);
+    const fire = (session: any, type: string, data: unknown) => {
+      for (const fn of sessionListeners) fn(session, { type, data });
+    };
+    const run = async (sid: string, text: string) => {
+      const agent = { id: sid, session: { id: sid, header: { cwd } } };
+      const prompt = createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } as any });
+      const decision = await preStep!(
+        { agent, messages: [prompt], signal: new AbortController().signal },
+        async () => ({ kind: 'enter', messages: [prompt] }),
+      );
+      const injected = decision.messages.find((m: any) => m.source?.kind === 'yapa');
+      return { agent, body: injected?.content.map((c: any) => c.text).join('') ?? '' };
+    };
+
+    const first = await run('sess-reuse-1', content1);
+    expect(first.body).toContain(mem1);
+    fire(first.agent.session, 'assistant/message', {
+      message: { content: [{ type: 'text', text: `The zephyr deployment requires quarterly maintenance validation.` }] },
+    });
+    fire(first.agent.session, 'assistant/message', {
+      message: { content: [{ type: 'text', text: `The zephyr deployment requires quarterly maintenance validation.` }] },
+    });
+    const second = await run('sess-reuse-2', content2);
+    expect(second.body).toContain(mem2);
+    fire(second.agent.session, 'tool/call', {
+      name: 'bash', callId: 'c1',
+      arguments: JSON.stringify({ command: 'grep helios migration depends secure archival retention' }),
+    });
+
+    const events = readImpactEvents({ dir: impactDir }).filter(e => e.kind === 'memory.reused');
+    expect(events).toHaveLength(2);
+    expect(events[0]).toMatchObject({
+      kind: 'memory.reused', session: 'sess-reuse-1', collection, hits: 1,
+      chars: content1.length, tokens_est: Math.round(content1.length / 2.34), via: 'preview',
+      host: 'dsh', version: VERSION,
+    });
+    expect(events[1]).toMatchObject({
+      kind: 'memory.reused', session: 'sess-reuse-2', collection, hits: 1,
+      chars: content2.length, tokens_est: Math.round(content2.length / 2.34), via: 'preview',
+    });
   });
 
   it('reports a missing harness default model route for auxiliary calls', async () => {

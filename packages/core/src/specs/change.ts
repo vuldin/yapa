@@ -1,0 +1,536 @@
+/**
+ * Spec-change requests and authorized project-spec publication.
+ *
+ * A request is an ordinary YAPA task carrying `spec_change_request`; it can
+ * be shared by several waiting tasks and is worked like any other task. It
+ * completes only when a new immutable spec revision is published against its
+ * exact parent revision, and that publication marks/rechecks the waiting
+ * tasks. Agents can publish only routine (generated/editorial) or
+ * pre-delegated changes. Human-approved changes require a dedicated human
+ * approval record produced by a human-only surface; task status, task notes
+ * and memories are not approvals.
+ */
+import { getDocumentsByFilter } from '../store/index.js';
+import { metadataList } from '../metadata-adapter.js';
+import { getActiveProjectSpec, publishProjectSpecRevision, recordHumanSpecApproval, type ProjectSpecRevision } from './store.js';
+import { AGENT_SPEC_REVISION_ORIGINS, assertAgentSpecRevisionAllowed, SpecChangeAuthorizationError } from './change-policy.js';
+import { assessTaskSpec, type SpecAssessmentOptions } from './assess.js';
+import {
+  evaluateTaskSpecAdmission, isSpecChangeRequestTask,
+  type SpecChangeRequest, type TaskAdmissionGate, type TaskSpecCheck,
+} from './admission.js';
+import { ensureSpecChangeTask } from '../tasks/create.js';
+import { addDependency } from '../tasks/dependencies.js';
+import { closeTask, completeTask, getTask, updateTask, type TaskUpdateContext } from '../tasks/update.js';
+import { isTaskClosed, missingDefinitionOfReady } from '../tasks/status.js';
+
+export class SpecChangeError extends Error {
+  readonly code = 'spec_change';
+  constructor(message: string) {
+    super(message);
+    this.name = 'SpecChangeError';
+  }
+}
+
+export type SpecChangeLane = (typeof AGENT_SPEC_REVISION_ORIGINS)[number];
+
+export interface CreateSpecChangeRequestInput {
+  project: string;
+  /** Defaults to the current active revision; must equal it when given. */
+  revisionId?: string;
+  /** Clause ids this request looks at. Derived from waiting task checks when omitted. */
+  clauses?: string[];
+  /** Existing tasks that wait on this request. */
+  waitingTaskIds?: string[];
+  /** Human-readable trigger for the request's notes. */
+  title?: string;
+  reason?: string;
+}
+
+export interface SpecChangeRequestCreated {
+  requestId: string;
+  project: string;
+  revisionId: string;
+  clauses: string[];
+  waitingTaskIds: string[];
+}
+
+export interface AgentSpecChangeInput {
+  content: string;
+  lane: SpecChangeLane;
+  evidence: string;
+  authorityBasis?: string;
+  createdBy?: string;
+}
+
+export interface HumanSpecChangeInput {
+  content: string;
+  evidence: string;
+  approvedBy: string;
+  channel: string;
+  authorityBasis?: string;
+  createdBy?: string;
+}
+
+export interface SpecChangePublishOptions {
+  /** Injectable aux-model route used to re-check waiting tasks in tests or a host. */
+  assessmentCall?: SpecAssessmentOptions['call'];
+  assessmentTimeoutMs?: number;
+  /** Task context used when the request task is completed (a claim session when it is claimed). */
+  ctx?: TaskUpdateContext;
+}
+
+export interface RecheckedTask {
+  taskId: string;
+  admitted: boolean;
+  outcome?: string;
+  reason?: string;
+}
+
+export interface SpecChangePublication {
+  requestId: string;
+  revision: ProjectSpecRevision;
+  approvalId?: string;
+  requestCompleted: boolean;
+  rechecked: RecheckedTask[];
+}
+
+function normalizeClauses(clauses: string[]): string[] {
+  return [...new Set(clauses.map(clause => clause.trim()).filter(Boolean))];
+}
+
+function clauseCheck(task: Record<string, any>): string[] {
+  const check = task.spec_check;
+  if (!check || typeof check !== 'object') return [];
+  if (check.outcome !== 'needs-spec-change' && check.outcome !== 'auto-amendable') return [];
+  return Array.isArray(check.clauses) ? check.clauses.filter((value: unknown): value is string => typeof value === 'string') : [];
+}
+
+/** Find and validate the open spec-change request task and its active parent revision. */
+async function loadOpenRequest(requestId: string) {
+  const task = await getTask(requestId);
+  if (!task) throw new SpecChangeError(`spec-change request ${requestId} not found`);
+  if (!isSpecChangeRequestTask(task.metadata)) {
+    throw new SpecChangeError(`task ${requestId} is not a spec-change request`);
+  }
+  if (isTaskClosed(task.metadata) || task.metadata.resolution || task.metadata.closed_at) {
+    throw new SpecChangeError(`spec-change request ${requestId} is closed and cannot publish a revision`);
+  }
+  const request = task.metadata.spec_change_request as SpecChangeRequest;
+  const active = await getActiveProjectSpec(task.collection);
+  if (!active) throw new SpecChangeError(`project ${task.collection} has no active project spec`);
+  const resolvesThisRequest = active.requestId === requestId && active.parentRevisionId === request.revisionId;
+  if (request.publishedRevisionId) {
+    // Recovery after a crash between marking the request as published and
+    // completing its task. The active revision must still be the revision
+    // this request recorded; a newer spec revision leaves this gate for
+    // normal/manual completion instead.
+    if (request.publishedRevisionId === active.id && resolvesThisRequest) {
+      return { task, active, resolved: active };
+    }
+    throw new SpecChangeError(`spec-change request ${requestId} already has a published revision`);
+  }
+  if (request.revisionId !== active.id) {
+    // Recovery after a publication whose request task was not finalized:
+    // the active revision already names this request as the one it resolves.
+    if (resolvesThisRequest) return { task, active, resolved: active };
+    throw new SpecChangeError(
+      `spec-change request ${requestId} was opened against revision ${request.revisionId}, but the active revision is ${active.id}`,
+    );
+  }
+  return { task, active, resolved: undefined };
+}
+
+/**
+ * Create (or reuse) a spec-change request for the active revision and link it
+ * to one or more existing waiting tasks. The request task is an internal gate
+ * task, not delivery work.
+ */
+export async function createSpecChangeRequest(input: CreateSpecChangeRequestInput): Promise<SpecChangeRequestCreated> {
+  const project = input.project.trim();
+  if (!project) throw new SpecChangeError('a spec-change request needs a project/collection');
+  const active = await getActiveProjectSpec(project);
+  if (!active) throw new SpecChangeError(`project ${project} has no active project spec`);
+  const revisionId = input.revisionId?.trim() || active.id;
+  if (revisionId !== active.id) {
+    throw new SpecChangeError(`spec-change requests must use the active revision ${active.id}, not ${revisionId}`);
+  }
+  const waitingTaskIds = [...new Set((input.waitingTaskIds ?? []).map(id => id.trim()).filter(Boolean))];
+  const waitingDocs = await Promise.all(waitingTaskIds.map(async id => {
+    const task = await getTask(id);
+    if (!task) throw new SpecChangeError(`waiting task ${id} was not found`);
+    if (task.collection !== project) throw new SpecChangeError(`waiting task ${id} is in ${task.collection}, not ${project}`);
+    if (isTaskClosed(task.metadata)) throw new SpecChangeError(`waiting task ${id} is already closed`);
+    if (task.metadata.status !== 'proposed' && task.metadata.status !== 'pending') {
+      throw new SpecChangeError(`waiting task ${id} is already ${String(task.metadata.status ?? 'in an unknown state')}, not waiting for a spec change`);
+    }
+    return task;
+  }));
+  let clauses = normalizeClauses(input.clauses ?? []);
+  if (!clauses.length) {
+    clauses = [...new Set(waitingDocs.flatMap(task => clauseCheck(task.metadata)))];
+  }
+  if (!clauses.length) {
+    throw new SpecChangeError('a spec-change request needs at least one clause id (or a waiting task check naming clauses)');
+  }
+  const known = new Set(active.clauses.map(clause => clause.id));
+  const unknown = clauses.filter(id => !known.has(id));
+  if (unknown.length) {
+    throw new SpecChangeError(`spec-change request cites unknown clause(s) ${unknown.join(', ')} for revision ${revisionId}`);
+  }
+  const trigger = input.title?.trim() || waitingDocs[0]?.metadata.title || 'Spec change request';
+  const reason = input.reason?.trim() || 'Requested spec change';
+  const requestId = await ensureSpecChangeTask(project, String(trigger), revisionId, clauses, reason);
+  if (waitingTaskIds.length) await linkSpecChangeRequest(requestId, waitingTaskIds);
+  return { requestId, project, revisionId, clauses, waitingTaskIds };
+}
+
+/** Link existing waiting tasks to an open spec-change request (idempotent both ways). */
+export async function linkSpecChangeRequest(requestId: string, taskIds: string[]): Promise<string[]> {
+  const request = await getTask(requestId);
+  if (!request || !isSpecChangeRequestTask(request.metadata)) {
+    throw new SpecChangeError(`task ${requestId} is not a spec-change request`);
+  }
+  if (isTaskClosed(request.metadata)) throw new SpecChangeError(`spec-change request ${requestId} is closed`);
+  if (request.metadata.spec_change_request.publishedRevisionId) {
+    throw new SpecChangeError(`spec-change request ${requestId} already has a published revision`);
+  }
+  const active = await getActiveProjectSpec(request.collection);
+  if (!active) throw new SpecChangeError(`project ${request.collection} has no active project spec`);
+  if (request.metadata.spec_change_request.revisionId !== active.id) {
+    throw new SpecChangeError(`spec-change request ${requestId} is stale: it targets revision ${request.metadata.spec_change_request.revisionId}, not the active revision ${active.id}`);
+  }
+  const ids = [...new Set(taskIds.map(id => id.trim()).filter(Boolean))];
+  for (const id of ids) {
+    if (id === requestId) throw new SpecChangeError('a spec-change request cannot wait on itself');
+    const task = await getTask(id);
+    if (!task) throw new SpecChangeError(`waiting task ${id} was not found`);
+    if (task.collection !== request.collection) throw new SpecChangeError(`waiting task ${id} is in a different collection`);
+    if (isTaskClosed(task.metadata)) throw new SpecChangeError(`waiting task ${id} is already closed`);
+    if (task.metadata.status !== 'proposed' && task.metadata.status !== 'pending') {
+      throw new SpecChangeError(`waiting task ${id} is already ${String(task.metadata.status ?? 'in an unknown state')}, not waiting for a spec change`);
+    }
+    await addDependency(id, requestId);
+  }
+  return ids;
+}
+
+function gateFromAssessment(
+  check: TaskSpecCheck | undefined,
+  active: ProjectSpecRevision,
+  fallback: { gate?: TaskAdmissionGate['kind']; reason?: string },
+): { kind: TaskAdmissionGate['kind']; reason: string; next_actor: 'agent' | 'human' } {
+  if (check) {
+    const admission = evaluateTaskSpecAdmission(check, active);
+    const kind = admission.gate ?? 'spec-check';
+    return {
+      kind,
+      reason: admission.reason ?? fallback.reason ?? check.rationale,
+      next_actor: kind === 'human-decision' ? 'human' : 'agent',
+    };
+  }
+  const kind = fallback.gate ?? 'spec-check';
+  return {
+    kind,
+    reason: fallback.reason ?? 'spec admission is required after the spec revision',
+    next_actor: kind === 'human-decision' ? 'human' : 'agent',
+  };
+}
+
+/**
+ * Re-check tasks that were waiting on this request against the newly active
+ * revision. Conforming, ready tasks are admitted; still-nonconforming tasks
+ * stay proposed with a fresh check/gate, never admitted by dependence alone.
+ */
+async function recheckWaitingTasks(
+  project: string,
+  requestId: string,
+  revision: ProjectSpecRevision,
+  options: SpecChangePublishOptions,
+): Promise<RecheckedTask[]> {
+  // In-flight work is not demoted or retagged by a spec publication. The
+  // public request API links only proposed/pending tasks; an in-flight task
+  // has already been admitted and will be checked at its next transition.
+  const docs = (await getDocumentsByFilter(project, { type: 'task' }, 5000))
+    .filter(doc => doc.id !== requestId
+      && doc.metadata.archived !== true
+      && !isTaskClosed(doc.metadata)
+      && (doc.metadata.status === 'proposed' || doc.metadata.status === 'pending')
+      && (doc.metadata.spec_gate?.target === requestId || metadataList(doc.metadata.depends_on).includes(requestId)));
+  const out: RecheckedTask[] = [];
+  for (const doc of docs) {
+    const title = String(doc.metadata.title ?? doc.content ?? '');
+    let assessed: Awaited<ReturnType<typeof assessTaskSpec>>;
+    try {
+      assessed = await assessTaskSpec({
+        collection: project,
+        title,
+        notes: doc.metadata.notes,
+        value: doc.metadata.value,
+        acceptance: doc.metadata.acceptance,
+        non_goals: doc.metadata.non_goals,
+        tags: metadataList(doc.metadata.tags),
+        priority: doc.metadata.priority,
+        task_type: doc.metadata.task_type,
+      }, {
+        ...(options.assessmentCall ? { call: options.assessmentCall } : {}),
+        ...(options.assessmentTimeoutMs ? { timeoutMs: options.assessmentTimeoutMs } : {}),
+      });
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      await updateTask(doc.id, {
+        status: 'proposed',
+        spec_gate: { kind: 'spec-check', reason: `the project spec could not be checked after publication: ${reason}`, next_actor: 'agent' },
+      }, options.ctx).catch(() => undefined);
+      out.push({ taskId: doc.id, admitted: false, reason });
+      continue;
+    }
+    const check = assessed.check;
+    const missing = missingDefinitionOfReady(doc.metadata);
+    try {
+      if (check?.outcome === 'conforms' && !missing.length) {
+        await updateTask(doc.id, {
+          status: 'pending',
+          spec_check: check,
+          spec_gate: undefined,
+        }, options.ctx);
+        out.push({ taskId: doc.id, admitted: true, outcome: check.outcome });
+        continue;
+      }
+      if (check?.outcome === 'conforms') {
+        await updateTask(doc.id, {
+          status: 'proposed',
+          spec_check: check,
+          spec_gate: {
+            kind: 'definition-of-ready',
+            reason: `missing definition of ready: ${missing.join(', ')}`,
+            next_actor: 'agent',
+          },
+        }, options.ctx);
+        out.push({ taskId: doc.id, admitted: false, outcome: check.outcome, reason: 'incomplete definition of ready' });
+        continue;
+      }
+      const gate = gateFromAssessment(check, revision, { gate: assessed.gate, reason: assessed.reason });
+      await updateTask(doc.id, {
+        status: 'proposed',
+        spec_check: check,
+        spec_gate: gate,
+      }, options.ctx);
+      out.push({
+        taskId: doc.id,
+        admitted: false,
+        ...(check ? { outcome: check.outcome } : {}),
+        reason: gate.reason,
+      });
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      out.push({ taskId: doc.id, admitted: false, reason: `could not update the task after publication: ${reason}` });
+    }
+  }
+  return out;
+}
+
+/** Mark the request task complete only after its exact revision was published. */
+async function completeRequestAfterPublish(
+  requestId: string,
+  revision: ProjectSpecRevision,
+  ctx: TaskUpdateContext | undefined,
+): Promise<void> {
+  const task = await getTask(requestId);
+  if (!task) throw new SpecChangeError(`spec-change request ${requestId} disappeared after publication`);
+  if (!isSpecChangeRequestTask(task.metadata)) {
+    throw new SpecChangeError(`task ${requestId} lost its spec-change request metadata before completion`);
+  }
+  if (isTaskClosed(task.metadata) || task.metadata.resolution || task.metadata.closed_at) {
+    throw new SpecChangeError(`spec-change request ${requestId} was closed while its revision was being published`);
+  }
+  const request = task.metadata.spec_change_request as SpecChangeRequest;
+  if (request.publishedRevisionId && request.publishedRevisionId !== revision.id) {
+    throw new SpecChangeError(`spec-change request ${requestId} is linked to a different published revision`);
+  }
+  const evidence = `Spec revision ${revision.id} published for request ${requestId}.`;
+  await updateTask(requestId, {
+    status: 'verifying',
+    evidence,
+    spec_change_request: {
+      ...request,
+      publishedRevisionId: revision.id,
+      publishedAt: revision.createdAt,
+    },
+  }, ctx);
+  await completeTask(requestId, undefined, ctx, {}, { evidence });
+}
+
+/** Publish an agent-lane spec revision and complete the request. */
+export async function publishAgentSpecChange(
+  requestId: string,
+  input: AgentSpecChangeInput,
+  options: SpecChangePublishOptions = {},
+): Promise<SpecChangePublication> {
+  if (!(AGENT_SPEC_REVISION_ORIGINS as readonly string[]).includes(input.lane)) {
+    throw new SpecChangeAuthorizationError(
+      `agents may publish only agent-delegated, generated or editorial revisions; "${String(input.lane)}" requires a human-only surface`,
+      'unknown-lane',
+    );
+  }
+  if (!input.evidence?.trim()) throw new SpecChangeError('a spec revision needs evidence');
+  const { task, active, resolved } = await loadOpenRequest(requestId);
+  if (resolved) {
+    if (resolved.origin !== input.lane) {
+      throw new SpecChangeError(`request ${requestId} was already published as a ${resolved.origin} revision, not ${input.lane}`);
+    }
+    if (resolved.content !== input.content) {
+      throw new SpecChangeError(`request ${requestId} was already published as revision ${resolved.id} with different content`);
+    }
+    const ctx = options.ctx ?? { actor: 'agent' as const, reclaim: true };
+    const rechecked = await recheckWaitingTasks(task.collection, requestId, resolved, options);
+    await completeRequestAfterPublish(requestId, resolved, ctx);
+    return { requestId, revision: resolved, requestCompleted: true, rechecked };
+  }
+  let changed: string[];
+  try {
+    changed = assertAgentSpecRevisionAllowed(active.content, input.content, input.lane);
+  } catch (error) {
+    if (error instanceof SpecChangeAuthorizationError) throw error;
+    throw error;
+  }
+  const authorityBasis = input.authorityBasis?.trim()
+    || (input.lane === 'agent-delegated'
+      ? `agent-delegated clause(s): ${changed.join(', ')}`
+      : `${input.lane} update to clause(s): ${changed.join(', ')}`);
+  const ctx = options.ctx ?? { actor: 'agent' as const, reclaim: true };
+  const revision = await publishProjectSpecRevision({
+    project: task.collection,
+    parentRevisionId: active.id,
+    content: input.content,
+    origin: input.lane,
+    authorityBasis,
+    evidence: input.evidence,
+    requestId,
+    createdBy: input.createdBy ?? 'agent',
+  });
+  // Recheck before this becomes an unrecoverable completed gate: if the
+  // process stops here, the active revision's requestId still lets a retry
+  // recover. The waiting tasks stay blocked by the still-open request task.
+  const rechecked = await recheckWaitingTasks(task.collection, requestId, revision, options);
+  await completeRequestAfterPublish(requestId, revision, ctx);
+  return { requestId, revision, requestCompleted: true, rechecked };
+}
+
+/**
+ * Publish a human-approved spec revision and complete the request. This is
+ * the human-only publication lane: the approval record comes from the
+ * dedicated human approval record store, never from an agent task status or
+ * memory. Host surfaces must call this only from an authenticated human
+ * channel (vuldin-726 wires the UI/API).
+ */
+export async function publishHumanSpecChange(
+  requestId: string,
+  input: HumanSpecChangeInput,
+  options: SpecChangePublishOptions = {},
+): Promise<SpecChangePublication> {
+  if (!input.evidence?.trim()) throw new SpecChangeError('a human-approved revision needs evidence');
+  if (!input.approvedBy?.trim() || !input.channel?.trim()) {
+    throw new SpecChangeError('a human-approved revision needs an approver and a human channel');
+  }
+  const { task, active, resolved } = await loadOpenRequest(requestId);
+  if (resolved) {
+    if (resolved.origin !== 'human-approved') {
+      throw new SpecChangeError(`request ${requestId} was already published as a ${resolved.origin} revision, not a human-approved revision`);
+    }
+    if (resolved.content !== input.content) {
+      throw new SpecChangeError(`request ${requestId} was already published as revision ${resolved.id} with different content`);
+    }
+    const ctx = options.ctx ?? { actor: 'user' as const, reclaim: true };
+    const rechecked = await recheckWaitingTasks(task.collection, requestId, resolved, options);
+    await completeRequestAfterPublish(requestId, resolved, ctx);
+    return { requestId, revision: resolved, ...(resolved.approvalId ? { approvalId: resolved.approvalId } : {}), requestCompleted: true, rechecked };
+  }
+  const approval = await recordHumanSpecApproval({
+    project: task.collection,
+    content: input.content,
+    parentRevisionId: active.id,
+    requestId,
+    evidence: input.evidence,
+    approvedBy: input.approvedBy,
+    channel: input.channel,
+  });
+  const ctx = options.ctx ?? { actor: 'user' as const, reclaim: true };
+  const revision = await publishProjectSpecRevision({
+    project: task.collection,
+    parentRevisionId: active.id,
+    content: input.content,
+    origin: 'human-approved',
+    authorityBasis: input.authorityBasis?.trim()
+      || `human approval ${approval.id} via ${approval.channel} by ${approval.approvedBy}`,
+    evidence: approval.evidence,
+    approvalId: approval.id,
+    requestId,
+    createdBy: input.createdBy ?? approval.approvedBy,
+  });
+  const rechecked = await recheckWaitingTasks(task.collection, requestId, revision, options);
+  await completeRequestAfterPublish(requestId, revision, ctx);
+  return { requestId, revision, approvalId: approval.id, requestCompleted: true, rechecked };
+}
+
+/**
+ * A withdrawn/rejected request leaves its waiting tasks proposed, not ready.
+ * Point them at the fact that they still need a specs change/decision rather
+ * than leaving a gate target on a cancelled task.
+ */
+async function regateClosedRequestTasks(
+  project: string,
+  requestId: string,
+  mode: 'withdrawn' | 'rejected',
+  reason: string,
+  ctx: TaskUpdateContext,
+): Promise<void> {
+  const docs = (await getDocumentsByFilter(project, { type: 'task' }, 5000))
+    .filter(doc => doc.id !== requestId
+      && doc.metadata.archived !== true
+      && !isTaskClosed(doc.metadata)
+      && doc.metadata.status === 'proposed'
+      && (doc.metadata.spec_gate?.target === requestId || metadataList(doc.metadata.depends_on).includes(requestId)));
+  for (const doc of docs) {
+    await updateTask(doc.id, {
+      spec_gate: {
+        kind: 'spec-change',
+        reason: `spec-change request ${requestId} was ${mode}: ${reason}. A new request or a person's decision is needed.`,
+        next_actor: mode === 'rejected' ? 'human' : 'agent',
+      },
+    }, ctx).catch(() => undefined);
+  }
+}
+
+/** Withdraw a spec-change request (agent/author cancels it) without publishing a revision. */
+export async function withdrawSpecChangeRequest(
+  requestId: string,
+  reason: string,
+  ctx: TaskUpdateContext = {},
+): Promise<void> {
+  const task = await getTask(requestId);
+  if (!task || !isSpecChangeRequestTask(task.metadata)) throw new SpecChangeError(`task ${requestId} is not a spec-change request`);
+  if (task.metadata.spec_change_request.publishedRevisionId) {
+    throw new SpecChangeError(`spec-change request ${requestId} already has a published revision and cannot be withdrawn`);
+  }
+  if (!reason.trim()) throw new SpecChangeError('withdrawing a spec-change request needs a reason');
+  await closeTask(requestId, { resolution: 'cancelled', reason: `withdrawn: ${reason.trim()}` }, ctx);
+  await regateClosedRequestTasks(task.collection, requestId, 'withdrawn', reason.trim(), ctx);
+}
+
+/** Reject a spec-change request (a person/owner declines it) without publishing a revision. */
+export async function rejectSpecChangeRequest(
+  requestId: string,
+  reason: string,
+  ctx: TaskUpdateContext = {},
+): Promise<void> {
+  const task = await getTask(requestId);
+  if (!task || !isSpecChangeRequestTask(task.metadata)) throw new SpecChangeError(`task ${requestId} is not a spec-change request`);
+  if (task.metadata.spec_change_request.publishedRevisionId) {
+    throw new SpecChangeError(`spec-change request ${requestId} already has a published revision and cannot be rejected`);
+  }
+  if (!reason.trim()) throw new SpecChangeError('rejecting a spec-change request needs a reason');
+  await closeTask(requestId, { resolution: 'cancelled', reason: `rejected: ${reason.trim()}` }, ctx);
+  await regateClosedRequestTasks(task.collection, requestId, 'rejected', reason.trim(), ctx);
+}
+

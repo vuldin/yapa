@@ -107,6 +107,29 @@ describe('syncTargetKey', () => {
     expect(readCycleRecord()).toBeUndefined();
     expect(shouldRunCycle(1_000_001)).toBe(true);
   });
+
+  it('keeps hosts with different store paths separate in one shared health directory', () => {
+    const a = createConfig(env({ YAPA_LOCAL_STORE_PATH: '/hosts/a/store' }));
+    const b = createConfig(env({ YAPA_LOCAL_STORE_PATH: '/hosts/b/store' }));
+    expect(syncTargetKey(a)).not.toBe(syncTargetKey(b));
+
+    setConfig(a);
+    recordCycle({ startedAt: 1, finishedAt: 1_000_000, ok: true });
+    recordPull('project-x', 1_000_000);
+    expect(readCycleRecord(a)).toBeDefined();
+    expect(readCycleRecord(b)).toBeUndefined();
+    expect(shouldRunCycle(1_000_001, a)).toBe(false);
+    expect(shouldRunCycle(1_000_001, b)).toBe(true);
+    expect(shouldPull('project-x', 1_000_001, a)).toBe(false);
+    expect(shouldPull('project-x', 1_000_001, b)).toBe(true);
+
+    const releaseA = tryAcquireCycle({ now: 1000 }, a);
+    const releaseB = tryAcquireCycle({ now: 1000 }, b);
+    expect(releaseA).toBeTypeOf('function');
+    expect(releaseB).toBeTypeOf('function');
+    releaseA?.();
+    releaseB?.();
+  });
 });
 
 describe('shouldPull', () => {

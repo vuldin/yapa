@@ -32,7 +32,9 @@ When the user asks for a weekly review, or once a week, run
 metrics:
 
 1. **WIP and aging** — in-progress and verifying tasks by collection, and how
-   long they have been open.
+   long they have been open. If the collection has opt-in WIP caps
+   (\`YAPA_WIP_CAPS\`), note any stage at its cap and whether it is reducing
+   queueing or leaving work idle.
 2. **Throughput** — done resolutions in the window; cancellations, duplicates
    and superseded tasks are not done.
 3. **Lead and cycle time** — created → done and first start → done, with p50
@@ -41,7 +43,12 @@ metrics:
 5. **Rework** — reopened, duplicate and superseded rate.
 
 Check intake acceptance (accepted, refused and acceptance rate) as a secondary
-diagnostic. Then run the task-accuracy audit for each collection in scope
+diagnostic. Where a collection has an active project spec, note spec-gated
+tasks and their next actor from \`yapa_task_next\`'s skipped summary or
+\`yapa_task_list\`'s gate fields; gated work is waiting, not throughput. A pending task that needs
+a check is offered by \`yapa_task_next\` and checked when claimed; if the claim fails
+it becomes gated. Then run
+the task-accuracy audit for each collection in scope
 (\`yapa task audit --collection <collection> --md\`, or the \`yapa_task_audit\`
 tool) and include its drift counts and ids in the review. For every drift item,
 keep an open task or decision tracking the fix; do not clean tasks manually.
@@ -72,6 +79,7 @@ Repeat until step 1 finds nothing to do.
    - A refusal names the holder: it already tried the next task; never retry in a loop.
    - To verify rather than start, call \`yapa_task_next\` with \`queue: "verification"\` and \`claim: true\`; it offers unclaimed verifying tasks and claims one without leaving \`verifying\`.
 2. **Understand.** Read the task (\`yapa_task_list\` with its \`id\`) and any memories it links (\`memory_ids\`, recall by id). If the records don't settle how to do it and the choice is a person's, don't guess: call \`yapa_task_update\` with \`decision_needed\` (\`question\`, at least two \`options\`, your \`recommendation\`, the \`owner\` if one person decides). The task waits on that decision and comes back by itself once it is recorded. Tell the user if one is present, then go to step 1.
+   - If the task's spec check does not conform to the active project spec or its gate is unresolved, don't proceed: report the gate and do not bypass it. A \`human-decision\` gate waits on its named decision; a spec-change gate waits on its spec-change request; a \`spec-check\` or \`spec-clarity\` gate is refreshed by claiming a pending task (a claim that cannot admit the task leaves it proposed with its gate), so do not move a gated task to ready by hand. Do not mark a spec-change request done to clear it; a human-approved revision must be approved and published by a person, which agent tools cannot submit.
 3. **Do it**, following the project's own rules for code, tests, commits and pushes. A step only a person can take (sending a message to people, deleting, spending money, pushing where the project says only people push): create a task tagged \`needs-human\` (and \`needs:<user>\` when one person must) with the exact command or draft in its notes, and continue with what you can do.
 4. **Close and record**, in one call: \`yapa_task_complete\` with
    - \`learned\`: what the task produced, each with a \`kind\`: findings (results, root causes, traps), decisions made (\`status: accepted\`), limitations (with \`exit_criteria\`), questions for others (with \`owner\`), ideas;
@@ -140,6 +148,22 @@ starts \`proposed\`; do not claim or complete a proposed task. Accept it with
 as \`cancelled\` with a reason. If the scope needs a person's choice, record a
 needed decision instead of guessing.
 
+When the collection has an active project spec, the task also needs a current
+spec check that conforms to its active revision and no unresolved gate. YAPA
+records the check at creation. If a pending task's check is missing, stale or
+non-conforming, claiming it runs a fresh check; the claim proceeds only when
+the check conforms and the definition of ready is complete, and otherwise the
+task stays or returns to proposed with its gate. \`yapa_task_next\` surfaces pending
+tasks that need a check; a current conforming check is not re-run. \`yapa_task_list\`
+shows the check, gate and any spec-change request. A \`spec-check\` or
+\`spec-clarity\` gate on a pending task is retried by claiming it; a proposed
+task with such a gate must be accepted only after a conforming check, and the
+task tools cannot record that check for a proposed task. A
+\`human-decision\` gate waits on its named decision; a spec-change gate waits on
+its spec-change request. Do not bypass a gate by moving its task to ready. Do
+not mark a spec-change request done to clear it; a human-approved revision
+must be approved and published by a person, which agent tools cannot submit.
+
 ## Definition of done
 
 Work is done when its acceptance check passes, the relevant tests pass, review
@@ -161,12 +185,17 @@ gate.
 
 ## WIP caps
 
-No cap setting is implemented yet; per-collection/per-stage caps arrive with
-the WIP-cap work after the flow baseline. When they exist, they are opt-in per
-collection and per stage (\`in_progress\`, \`verifying\`), default off, and warn
-first. They count only the current user's live claims in that collection,
-never all users' claims; there is no cross-project in-progress cap. Do not
-treat a full cap as permission to skip verification or hide work.
+WIP caps are opt-in per collection and per stage (\`in_progress\`, \`verifying\`)
+through \`YAPA_WIP_CAPS\` (JSON, for example
+\`{"project-yapa":{"in_progress":2,"verifying":1}}\`), default off. They count
+only the current user's live claims in that collection, never other users'
+claims or blocked/program tasks; renewing or reclaiming a held task does not
+add a slot, and dependency cascade claims are refused when the stage is at
+cap. There is no
+cross-project in-progress cap. \`task_next\` omits work when a cap is full and
+says why. An explicit claim warns in the default \`YAPA_WIP_CAP_MODE=warn\`;
+\`YAPA_WIP_CAP_MODE=hard\` refuses it without taking a lease. Do not treat a
+full cap as permission to skip verification or hide work.
 
 ## Experiments and spikes
 

@@ -29,7 +29,9 @@ When the user asks for a weekly review, or once a week, run
 metrics:
 
 1. **WIP and aging** — in-progress and verifying tasks by collection, and how
-   long they have been open.
+   long they have been open. If the collection has opt-in WIP caps
+   (`YAPA_WIP_CAPS`), note any stage at its cap and whether it is reducing
+   queueing or leaving work idle.
 2. **Throughput** — done resolutions in the window; cancellations, duplicates
    and superseded tasks are not done.
 3. **Lead and cycle time** — created → done and first start → done, with p50
@@ -38,7 +40,12 @@ metrics:
 5. **Rework** — reopened, duplicate and superseded rate.
 
 Check intake acceptance (accepted, refused and acceptance rate) as a secondary
-diagnostic. Then run the task-accuracy audit for each collection in scope
+diagnostic. Where a collection has an active project spec, note spec-gated
+tasks and their next actor from `task_next`'s skipped summary or `task_list`'s
+gate fields; gated work is waiting, not throughput. A pending task that needs
+a check is offered by `task_next` and checked when claimed; if the claim fails
+it becomes gated. Then run the task-accuracy
+audit for each collection in scope
 (`yapa task audit --collection <collection> --md`, or the `task_audit` tool)
 and include its drift counts and ids in the review. For every drift item, keep
 an open task or decision tracking the fix; do not clean tasks manually. Save

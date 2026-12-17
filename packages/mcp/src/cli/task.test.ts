@@ -2,10 +2,19 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setConfig, createConfig, resetConfig, setStore, resetStore, createLocalStore, createTask, getTask, patchDocument } from '@yapa/core';
+import { setConfig, getConfig, createConfig, resetConfig, setStore, resetStore, createLocalStore, createTask as createTaskRaw, getTask, patchDocument } from '@yapa/core';
 import { runTask, taskOutputIsText } from './task.js';
 
 let dir: string;
+
+// These fixtures exercise the CLI task commands, not the intake gate; explicit statuses win.
+const createTask = (
+  title: string,
+  options: Parameters<typeof createTaskRaw>[1] = {},
+  requested?: string,
+) => createTaskRaw(title, {
+  status: 'pending', value: 'test value', acceptance: 'test acceptance', size_hint: 'small', ...options,
+}, requested);
 
 beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), 'yapa-task-cli-'));
@@ -45,10 +54,65 @@ describe('yapa task', () => {
     const empty = await runTask('next', ['--collection', C, '--queue', 'verification']);
     expect(empty.exit).toBe(0);
     expect(empty.text).toBe('nothing to verify');
+    const emptyClaim = await runTask('next', ['--collection', C, '--queue', 'verification', '--claim']);
+    expect(emptyClaim.exit).toBe(0);
+    expect(emptyClaim.text).toBe('nothing to verify');
 
     const bad = await runTask('next', ['--collection', C, '--queue', 'bogus']);
     expect(bad.exit).not.toBe(0);
     expect(bad.text).toContain('--queue must be ready or verification');
+  });
+
+  it('next --queue ready reports the ready label', async () => {
+    const C = 'project-cli-explicit-ready';
+    const id = await createTask('explicit ready queue item', {}, C);
+    const listed = await runTask('next', ['--collection', C, '--queue', 'ready']);
+    expect(listed.exit).toBe(0);
+    expect(listed.json.queue).toBe('ready');
+    expect(listed.text).toBe(`next: ${id} explicit ready queue item (1 ready)`);
+  });
+
+  it('does not hand a verifying task to a second session when another holds its claim', async () => {
+    const C = 'project-cli-verify-contended';
+    const id = await createTask('verify contended task', {
+      status: 'verifying',
+      value: 'the verification claim is exclusive',
+      acceptance: 'the second session is not given the task',
+      size_hint: 'small',
+    }, C);
+    const first = await runTask('next', ['--collection', C, '--queue', 'verification', '--claim', '--session', 's1']);
+    expect(first.exit).toBe(0);
+    expect((first.json.claimed as any)?.id).toBe(id);
+
+    const second = await runTask('next', ['--collection', C, '--queue', 'verification', '--claim', '--session', 's2']);
+    expect(second.exit).toBe(0);
+    expect(second.json.claimed).toBeNull();
+    expect(second.text).toBe('nothing to verify');
+    expect((second.json.skipped as any[]).find(item => item.id === id)?.reason)
+      .toMatch(/^claimed by you \(another session, s1\)/);
+    expect((await getTask(id))?.metadata.status).toBe('verifying');
+  });
+
+  it('refuses completion without evidence in strict verification mode', async () => {
+    const previous = getConfig();
+    setConfig({ ...previous, TASK_VERIFICATION_STRICT: true });
+    try {
+      const C = 'project-cli-strict';
+      const id = await createTask('strict CLI completion', {
+        value: 'strict mode refuses unverified completion',
+        acceptance: 'the refusal names the verifying lane and evidence',
+        size_hint: 'small',
+      }, C);
+      await runTask('claim', [id, '--session', 's-strict']);
+      const refused = await runTask('release', [id, '--status', 'complete', '--session', 's-strict']);
+      expect(refused.exit).not.toBe(0);
+      expect(refused.text).toMatch(/definition of done is missing/);
+      expect(refused.text).toMatch(/verifying with acceptance evidence/);
+      expect(refused.text).toMatch(/ask the user to change the YAPA_TASK_VERIFICATION_STRICT setting/);
+      expect((await getTask(id))?.metadata.status).toBe('in_progress');
+    } finally {
+      setConfig(previous);
+    }
   });
 
   it('shows experiment fields and records the outcome on completion', async () => {
@@ -284,6 +348,7 @@ describe('yapa task audit', () => {
   it('reports drift as JSON and renders markdown', async () => {
     const C = 'project-cli-audit';
     const legacy = await createTask('legacy without ready fields', {}, C);
+    await patchDocument(C, legacy, { value: null, acceptance: null, size_hint: null });
 
     const report = await runTask('audit', ['--collection', C]);
     expect(report.exit).toBe(0);

@@ -57,6 +57,7 @@ describe('the built DSH client bundle', () => {
     const panel = calls.find(call => call.options.name === 'conversation.session.panel.section');
     expect(typeof panel?.options.inject().taskActions.open).toBe('function');
     expect(typeof panel?.options.inject().taskActions.start).toBe('function');
+    expect(typeof panel?.options.inject().taskActions.decide).toBe('function');
     const dock = calls.find(call => call.options.name === 'conversation.input.dock');
     expect(dock?.options.id).toBe('yapa-task-card');
     expect(dock?.options.locale).toBe('yapa');

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setConfig, resetConfig, createConfig } from '../config.js';
 import { setStore, resetStore, createLocalStore, getDocumentsByFilter } from '../store/index.js';
-import { createTask } from './create.js';
+import { createTask as createTaskRaw } from './create.js';
 import { closeTask, completeTask, getTask, updateTask } from './update.js';
 import { listTasks } from './list.js';
 import { nextTasks } from './next.js';
@@ -14,6 +14,15 @@ import { taskResolution, taskStatusText, taskStatusLabel } from './status.js';
 
 let dir: string;
 const C = 'private-closed';
+
+// These fixtures exercise closed outcomes, not the intake gate.
+const createTask = (
+  title: string,
+  options: Parameters<typeof createTaskRaw>[1] = {},
+  requested?: string,
+) => createTaskRaw(title, {
+  status: 'pending', value: 'test value', acceptance: 'test acceptance', size_hint: 'small', ...options,
+}, requested);
 
 beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), 'yapa-closed-test-'));

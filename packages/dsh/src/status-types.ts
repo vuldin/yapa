@@ -25,6 +25,41 @@ export interface YapaTaskClaim {
   since?: number;
 }
 
+/** Recorded task spec check, bound to one project-spec revision. */
+export interface YapaTaskSpecCheck {
+  revision: string;
+  outcome: string;
+  clauses: string[];
+  rationale?: string;
+  assessor?: string;
+  /** Epoch ms. */
+  assessedAt?: number;
+}
+
+export type YapaTaskSpecGateKind = 'spec-check' | 'spec-change' | 'human-decision' | 'spec-clarity' | 'definition-of-ready';
+
+/** Why a task is deliberately outside the ready queue. */
+export interface YapaTaskSpecGate {
+  kind: YapaTaskSpecGateKind;
+  reason: string;
+  nextActor: 'agent' | 'human';
+  target?: string;
+}
+
+export interface YapaTaskSpecAdmission {
+  applicable: boolean;
+  ready: boolean;
+  revision?: string;
+  reason?: string;
+}
+
+export interface YapaTaskSpecChangeRequest {
+  revisionId: string;
+  clauses: string[];
+  publishedRevisionId?: string;
+  publishedAt?: number;
+}
+
 export interface YapaTaskView {
   id: string;
   title: string;
@@ -33,6 +68,24 @@ export interface YapaTaskView {
   /** Epoch ms. */
   dueDate?: number;
   claim?: YapaTaskClaim;
+  /** Definition of ready / specification details shown in the task card. */
+  value?: string;
+  acceptance?: string;
+  sizeHint?: string;
+  nonGoals?: string;
+  taskType?: string;
+  hypothesis?: string;
+  discardCriteria?: string;
+  /** Required readiness fields still missing for this proposed task. */
+  missingDefinitionOfReady?: string[];
+  /** The spec check recorded for admission, when one exists. */
+  specCheck?: YapaTaskSpecCheck;
+  /** The open admission gate, when the task has one. */
+  specGate?: YapaTaskSpecGate;
+  /** Whether the active spec admits the check, and against which revision. */
+  specAdmission?: YapaTaskSpecAdmission;
+  /** Internal gate request metadata, for the human approval card. */
+  specChangeRequest?: YapaTaskSpecChangeRequest;
   notes?: string;
   tags?: string[];
   dependsOn?: string[];
@@ -40,12 +93,17 @@ export interface YapaTaskView {
   waitsOn?: string[];
   createdBySession?: string;
   createdByActor?: string;
+  closedBySession?: string;
+  closedAt?: number;
+  resolution?: string;
   blockedReason?: string;
   /** Recurrence series details, when this task repeats. */
   recurrence?: { pattern: string; interval?: number; timezone?: string };
   reviewedAt?: number;
   verifiedCommit?: string;
   claimScope?: string[];
+  /** Direct workstream parent, when this task is one of its children. */
+  parentId?: string;
   durationMinutes?: number;
   createdAt?: number;
   updatedAt?: number;
@@ -120,15 +178,27 @@ export interface YapaFlowPortfolio {
   generatedAt: number;
   total: number;
   collections: YapaFlowPortfolioEntry[];
+  /** Collections whose flow report could not be read in this snapshot. */
+  failedCollections?: string[];
+  /** True when the collection list itself could not be read. */
+  unavailable?: boolean;
 }
 
 export interface YapaOpenTasks extends YapaTaskGroup {
-  /** Open tasks whose `created_by_session` is this Session. */
+  /** Open tasks whose `created_by_session` is this Session or one of its known lineage sessions. */
   openedBySession: YapaTaskGroup;
   /** Every other open task (including tasks without creator metadata). */
   other: YapaTaskGroup;
   /** Unclaimed tasks grouped by lifecycle state; omitted by older Hosts. */
   byState?: YapaTaskStateGroup[];
+}
+
+export interface YapaSessionLineage {
+  /** Session ids in this Session's known ancestry: itself, parents, and subagent descendants. */
+  sessions: string[];
+  /** Tasks created or closed by any session in the lineage, open and closed. */
+  total: number;
+  tasks: YapaTaskView[];
 }
 
 export interface YapaTaskStateGroup {
@@ -170,6 +240,8 @@ export interface YapaStatusSnapshot {
   /** Only this Session's claims; claims held by other Sessions are omitted. */
   claimed: YapaTaskGroup;
   open: YapaOpenTasks;
+  /** Tasks created/closed by this Session's parent/subagent lineage (when known). */
+  lineage?: YapaSessionLineage;
   /** The current collection's flow metrics (last seven days). */
   flow?: YapaFlowSummary;
   /** Read-only flow rows across local collections. */

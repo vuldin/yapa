@@ -3,14 +3,24 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setConfig, resetConfig, createConfig } from '../config.js';
-import { setStore, resetStore, createLocalStore, getDocumentsByIds } from '../store/index.js';
-import { createTask } from './create.js';
+import { setStore, resetStore, createLocalStore, getDocumentsByIds, patchDocument } from '../store/index.js';
+import { createTask as createTaskRaw } from './create.js';
 import { getTask, updateTask } from './update.js';
 import { addDependency, removeDependency } from './dependencies.js';
 import { deleteTask } from './delete.js';
 import { searchTasks } from './search.js';
+import { requireCoordination } from '../sync/coordination.js';
 
 let dir: string;
+
+// These fixtures exercise task lifecycle behavior, not the intake gate.
+const createTask = (
+  title: string,
+  options: Parameters<typeof createTaskRaw>[1] = {},
+  requested?: string,
+) => createTaskRaw(title, {
+  status: 'pending', value: 'test value', acceptance: 'test acceptance', size_hint: 'small', ...options,
+}, requested);
 
 beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), 'yapa-tasks-test-'));
@@ -141,6 +151,42 @@ describe('claiming a task', () => {
     expect((await getTask(blocker))?.metadata.status).toBe('in_progress');
     expect((await getTask(top))?.metadata.status).toBe('in_progress');
     expect(r.claimedDependencies).toBeUndefined();
+  });
+
+  it('reports a prerequisite whose claim is held by another session as busy', async () => {
+    const C = 'private-claim-cascade-busy';
+    const blocker = await createTask('busy prerequisite', {}, C);
+    const top = await createTask('dependent of busy prerequisite', {}, C);
+    await addDependency(top, blocker);
+    const coord = await requireCoordination();
+    await coord.leaseAcquire({ collection: C, key: blocker, session: 'other-session' });
+
+    const r = await updateTask(top, { status: 'in_progress' }, { session: 'sess-cascade' });
+
+    expect(r.claim).toMatchObject({ kind: 'granted' });
+    expect(r.claimedDependencies).toBeUndefined();
+    expect(r.dependencyClaimFailures).toEqual([
+      expect.objectContaining({ id: blocker, reason: 'busy' }),
+    ]);
+    expect((await getTask(blocker))?.metadata.status).toBe('pending');
+  });
+
+  it('reports a read-only prerequisite it could not claim', async () => {
+    const C = 'private-claim-cascade-readonly';
+    const blocker = await createTask('read-only prerequisite', {}, C);
+    const top = await createTask('dependent of read-only prerequisite', {}, C);
+    await addDependency(top, blocker);
+    await patchDocument(C, blocker, { read_only: true });
+
+    const r = await updateTask(top, { status: 'in_progress' }, { session: 'sess-cascade' });
+
+    expect(r.claim).toMatchObject({ kind: 'granted' });
+    expect(r.dependencyClaimFailures).toEqual([
+      expect.objectContaining({
+        id: blocker, reason: 'read-only', message: expect.stringMatching(/read-only/),
+      }),
+    ]);
+    expect((await getTask(blocker))?.metadata.status).toBe('pending');
   });
 
   it('ignores a dangling dependency id when claiming', async () => {

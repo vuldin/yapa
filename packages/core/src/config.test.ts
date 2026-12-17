@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { userInfo } from 'node:os';
+import { join } from 'node:path';
 import { createConfig } from './config.js';
 
 describe('createConfig', () => {
@@ -69,6 +70,31 @@ describe('createConfig', () => {
     expect(c).not.toHaveProperty('SYNC_MCP_TOKEN_CMD');
     expect(c).not.toHaveProperty('SYNC_MCP_TOOL');
   });
+
+  it('parses opt-in WIP caps per collection and stage, defaulting to warn mode', () => {
+    const off = createConfig({});
+    expect(off.WIP_CAPS).toEqual({});
+    expect(off.WIP_CAP_MODE).toBe('warn');
+
+    const c = createConfig({
+      YAPA_WIP_CAPS: JSON.stringify({
+        'project-yapa': { in_progress: 2, verifying: 1 },
+        'private-one': { in_progress: 0 },
+        'ignored-bad': { in_progress: -1, verifying: '1' },
+        'ignored-shape': 'nope',
+      }),
+      YAPA_WIP_CAP_MODE: 'HARD',
+    });
+    expect(c.WIP_CAPS).toEqual({
+      'project-yapa': { in_progress: 2, verifying: 1 },
+      'private-one': { in_progress: 0 },
+    });
+    expect(c.WIP_CAP_MODE).toBe('hard');
+
+    expect(createConfig({ YAPA_WIP_CAPS: 'not json' }).WIP_CAPS).toEqual({});
+    expect(createConfig({ YAPA_WIP_CAPS: '[]' }).WIP_CAPS).toEqual({});
+    expect(createConfig({ YAPA_WIP_CAP_MODE: 'unexpected' }).WIP_CAP_MODE).toBe('warn');
+  });
 });
 
 describe('remote name', () => {
@@ -89,6 +115,26 @@ describe('shared sync cycle', () => {
     expect(createConfig({ YAPA_SYNC_COORDINATE: 'false' }).SYNC_COORDINATE).toBe(false);
     expect(createConfig({}).HOOK_PULL_WINDOW_MS).toBe(30000);
     expect(createConfig({ YAPA_HOOK_PULL_WINDOW_MS: '0' }).HOOK_PULL_WINDOW_MS).toBe(0);
+  });
+});
+
+describe('impact test isolation', () => {
+  it('isolates the ledger in tests and uses the user ledger outside tests', () => {
+    const previous = process.env.VITEST;
+    try {
+      process.env.VITEST = '1';
+      const testConfig = createConfig({});
+      expect(testConfig.IMPACT_ENABLED).toBe(false);
+      expect(testConfig.IMPACT_DIR).toMatch(/yapa-test-impact-\d+$/);
+
+      delete process.env.VITEST;
+      const productionConfig = createConfig({});
+      expect(productionConfig.IMPACT_ENABLED).toBe(true);
+      expect(productionConfig.IMPACT_DIR.endsWith(join('.local', 'share', 'yapa', 'impact'))).toBe(true);
+    } finally {
+      if (previous === undefined) delete process.env.VITEST;
+      else process.env.VITEST = previous;
+    }
   });
 });
 

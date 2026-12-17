@@ -1,0 +1,177 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  createConfig,
+  createLocalStore,
+  createTaskWithMetadata,
+  getTask,
+  installBaselineProjectSpec,
+  listTasks,
+  publishHumanSpecChange,
+  resetConfig,
+  resetStore,
+  setConfig,
+  setHostLLMCaller,
+  setStore,
+} from '@yapa/core';
+import { registerTools } from './tools.js';
+
+let dir: string;
+const tools = new Map<string, { handler: (...a: any[]) => any }>();
+const call = (name: string, args: Record<string, any>) => tools.get(name)!.handler(args);
+const textOf = (result: any): string => result.content.map((block: any) => block.text).join('\n');
+
+const DOR = {
+  value: 'Why this matters',
+  acceptance: 'A check that proves it is done',
+  size_hint: '<= 1 day',
+};
+
+beforeAll(() => {
+  dir = mkdtempSync(join(tmpdir(), 'yapa-mcp-spec-tools-'));
+  setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'false' }));
+  setStore(createLocalStore(join(dir, 'store')));
+  const server: any = {
+    tool: (name: string, ...rest: any[]) => { tools.set(name, { handler: rest[rest.length - 1] }); },
+  };
+  registerTools(server);
+});
+
+afterAll(() => {
+  resetStore();
+  resetConfig();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+describe('MCP project spec tools', () => {
+  const project = 'private-spec-mcp-tools';
+  let revision: string;
+
+  beforeAll(async () => {
+    revision = (await installBaselineProjectSpec(project)).revision.id;
+  });
+
+  const check = (outcome: string, clauses = ['SCOPE-2']) => ({
+    revision,
+    outcome,
+    clauses,
+    rationale: 'The task was assessed against the active project spec.',
+    assessor: 'agent:test',
+    assessed_at: 1_800_000_000,
+  });
+
+  it('reads the active spec and clause metadata through the MCP tool', async () => {
+    expect(tools.has('project_spec')).toBe(true);
+    expect([...tools.keys()].some(name => /approve/i.test(name))).toBe(false);
+    const text = textOf(await call('project_spec', { collection: project }));
+    expect(text).toContain(`Revision: ${revision}`);
+    expect(text).toContain('**SCOPE-2** Spec silence is not permission [human-only]');
+    expect(text).toContain('The absence of a prohibition is not permission.');
+    expect(text).toContain('**Content:**');
+  });
+
+  it('carries a task created through MCP from a spec gate to admission after an approved revision', async () => {
+    const project = 'private-spec-mcp-lifecycle';
+    const installed = await installBaselineProjectSpec(project);
+    setHostLLMCaller(async (request) => {
+      if (request.purpose === 'task_spec_check') {
+        return JSON.stringify({
+          outcome: 'needs-spec-change',
+          clauses: ['SCOPE-2'],
+          rationale: 'This report needs a project-specific format clause first.',
+        });
+      }
+      return '';
+    });
+    try {
+      const created = textOf(await call('task_create', {
+        collection: project,
+        title: 'Add a project report',
+        status: 'pending',
+        ...DOR,
+      }));
+      expect(created).toContain('Add a project report');
+      const taskId = (await listTasks({ collection: project }))
+        .find(task => task.title === 'Add a project report')?.id;
+      expect(taskId).toBeTruthy();
+
+      const gated = await getTask(taskId!);
+      expect(gated?.metadata.status).toBe('proposed');
+      expect(gated?.metadata).toMatchObject({
+        spec_check: { revision: installed.revision.id, outcome: 'needs-spec-change' },
+      });
+      const requestId = gated?.metadata.spec_gate?.target as string;
+      expect(requestId).toBeTruthy();
+      expect(gated?.metadata.spec_gate).toMatchObject({ kind: 'spec-change', next_actor: 'agent' });
+
+      expect(installed.revision.content).toContain('## Project-specific clauses');
+      const content = installed.revision.content.replace(
+        '## Project-specific clauses',
+        '### REPORT-1 — Project report format {authority=human-only}\nProject reports use the team format.\n\n## Project-specific clauses',
+      );
+      expect(content).toContain('### REPORT-1');
+      setHostLLMCaller(undefined);
+      const published = await publishHumanSpecChange(requestId, {
+        content,
+        evidence: 'Owner approved the report clause in a test surface.',
+        approvedBy: 'owner',
+        channel: 'test-human',
+      }, {
+        assessmentCall: async () => JSON.stringify({
+          outcome: 'conforms',
+          clauses: ['SCOPE-2'],
+          rationale: 'The report is now covered by the approved clause.',
+        }),
+      });
+      expect(published.requestCompleted).toBe(true);
+
+      const admitted = await getTask(taskId!);
+      expect(admitted?.metadata).toMatchObject({
+        status: 'pending',
+        spec_check: { revision: published.revision.id, outcome: 'conforms' },
+      });
+      const detail = textOf(await call('task_list', { id: taskId! }));
+      expect(detail).toContain(`Spec revision: ${published.revision.id}`);
+      expect(detail).toContain('Spec check: conforms');
+      expect(textOf(await call('task_next', { collection: project }))).toContain(`**${taskId}**`);
+    } finally {
+      setHostLLMCaller(undefined);
+    }
+  });
+
+  it('shows ready, gated, and conflicting tasks consistently in list, detail and next', async () => {
+    const ready = await createTaskWithMetadata('Ready task', {
+      status: 'pending', ...DOR, spec_check: check('conforms'),
+    }, project);
+    const gated = await createTaskWithMetadata('Needs a spec change', {
+      status: 'pending', ...DOR, spec_check: check('needs-spec-change'),
+    }, project);
+    const conflict = await createTaskWithMetadata('Conflicts with the spec', {
+      status: 'pending', ...DOR, spec_check: check('conflict'),
+    }, project);
+
+    const detail = textOf(await call('task_list', { id: gated.id }));
+    expect(detail).toContain(`Spec revision: ${revision}`);
+    expect(detail).toContain('Spec check: needs-spec-change @ ' + revision);
+    expect(detail).toContain('Spec gate: spec-change → agent');
+    const requestDetail = textOf(await call('task_list', { id: gated.metadata.spec_gate.target }));
+    expect(requestDetail).toContain('Spec change request: clauses SCOPE-2');
+
+    const list = textOf(await call('task_list', { collection: project }));
+    expect(list).toContain(`[spec check needs-spec-change @ ${revision} (SCOPE-2); gate spec-change→agent ${gated.metadata.spec_gate.target}:`);
+    expect(list).toContain(`[spec check conforms @ ${revision} (SCOPE-2)]`);
+    expect(list).toContain('gate human-decision→human');
+    expect(list).toContain(conflict.id);
+    expect(list).toContain(ready.id);
+
+    const next = textOf(await call('task_next', { collection: project }));
+    expect(next).toContain(`**${ready.id}**`);
+    expect(next).toContain(`spec check conforms @ ${revision}`);
+    expect(next).toContain(`${gated.id}:`);
+    expect(next).toContain('gate spec-change→agent');
+    expect(next).toContain(`${conflict.id}:`);
+    expect(next).toContain('gate human-decision→human');
+  });
+});

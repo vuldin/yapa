@@ -141,6 +141,9 @@ export async function auditTaskBacklog(collection: string, options: TaskAuditOpt
   const duplicateGroups = [...titleGroups.values()].filter(g => g.ids.length > 1);
 
   const missingRefs: Array<{ id: string; field: 'depends_on' | 'blocks'; ref: string }> = [];
+  // Upcoming recurring occurrences are deliberately outside the open set
+  // (their due dates/links are not active yet), so their references are
+  // checked when the occurrence opens, not while it is parked.
   for (const t of open) {
     for (const field of ['depends_on', 'blocks'] as const) {
       for (const ref of metadataList(t.metadata[field])) {

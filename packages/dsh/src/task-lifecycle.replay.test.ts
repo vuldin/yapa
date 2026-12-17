@@ -13,7 +13,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  captureTurn, claimsFor, closeTask, createConfig, createLocalStore, createTaskWithMetadata,
+  captureTurn, claimsFor, closeTask, createConfig, createLocalStore, createTaskWithMetadata as createTaskWithMetadataRaw,
   getTask, listTasks, resetConfig, resetStore, setConfig, setStore,
 } from '@yapa/core';
 import { TaskSupervisor } from './task-supervisor.js';
@@ -21,6 +21,15 @@ import { TaskSupervisor } from './task-supervisor.js';
 let dir: string;
 const COLLECTION = 'project-replay';
 const SID = 'sess-replay';
+
+// These fixtures replay historical agent-created ready tasks, not the intake gate.
+const createTaskWithMetadata = (
+  title: string,
+  options: Parameters<typeof createTaskWithMetadataRaw>[1] = {},
+  requested?: string,
+) => createTaskWithMetadataRaw(title, {
+  status: 'pending', value: 'test value', acceptance: 'test acceptance', size_hint: 'small', ...options,
+}, requested);
 
 beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), 'yapa-replay-'));

@@ -1,0 +1,429 @@
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createConfig, resetConfig, setConfig } from '../config.js';
+import { createLocalStore, getDocumentsByIds, getDocumentsByFilter, resetStore, setStore } from '../store/index.js';
+import { installBaselineProjectSpec, type ProjectSpecRevision } from '../specs/store.js';
+import type { TaskSpecCheck, TaskSpecCheckOutcome } from '../specs/admission.js';
+import { createTask, createTaskWithMetadata } from './create.js';
+import { completeTask, getTask } from './update.js';
+import { nextTasks } from './next.js';
+import { applyWorkItems } from './supervise.js';
+import { ensureWorkstreamFlow } from '../flows/workstream.js';
+import { setHostLLMCaller } from '../curation/provider.js';
+import { captureTurn, type CaptureDeps } from '../curation/capture.js';
+
+let root: string;
+
+beforeAll(() => {
+  root = mkdtempSync(join(tmpdir(), 'yapa-spec-creation-'));
+  setConfig(createConfig({
+    YAPA_USERNAME: 'tester',
+    YAPA_SYNC_ENABLED: 'false',
+    YAPA_LOCAL_STORE_PATH: join(root, 'store'),
+    YAPA_LOCAL_COORD_DIR: join(root, 'coord'),
+  }));
+  setStore(createLocalStore(join(root, 'store')));
+});
+
+afterAll(() => {
+  resetStore();
+  resetConfig();
+  rmSync(root, { recursive: true, force: true });
+});
+
+const dor = {
+  value: 'The task is worth doing',
+  acceptance: 'The task outcome is checked',
+  size_hint: '<= 1 day',
+};
+
+function check(
+  revision: ProjectSpecRevision,
+  outcome: TaskSpecCheckOutcome = 'conforms',
+  clauses: string[] = ['SCOPE-2'],
+): TaskSpecCheck {
+  return {
+    revision: revision.id,
+    outcome,
+    clauses,
+    rationale: `Assessment for ${outcome}.`,
+    assessor: 'agent:test',
+    assessed_at: 1_800_000_000,
+  };
+}
+
+function model(outcome: string, clauses: string[] = ['SCOPE-2'], rationale = `Assessment for ${outcome}.`) {
+  return async () => JSON.stringify({ outcome, clauses, rationale });
+}
+
+async function install(project: string): Promise<ProjectSpecRevision> {
+  return (await installBaselineProjectSpec(project)).revision;
+}
+
+describe('task creation spec admission', () => {
+  it('auto-readies a task with a conforming automatic check and records the check', async () => {
+    const project = 'private-spec-create-auto';
+    const revision = await install(project);
+    let seen: any;
+    const id = await createTask('Add an optional flag to an existing command', { ...dor }, project, {
+      specAssessmentCall: async (request) => {
+        seen = request;
+        return model('conforms')();
+      },
+    });
+    const made = await getTask(id);
+    expect(made?.metadata).toMatchObject({
+      status: 'pending',
+      spec_check: {
+        revision: revision.id,
+        outcome: 'conforms',
+        clauses: ['SCOPE-2'],
+        assessor: 'aux-llm',
+      },
+    });
+    expect(made?.metadata.spec_gate).toBeUndefined();
+    expect(seen.purpose).toBe('task_spec_check');
+    expect(seen.messages[1].content).toContain('Add an optional flag to an existing command');
+    expect((await nextTasks({ collection: project })).ready.map(task => task.id)).toContain(id);
+  });
+
+  it('uses a supplied current check without calling the model', async () => {
+    const project = 'private-spec-create-supplied';
+    const revision = await install(project);
+    let called = 0;
+    const made = await createTaskWithMetadata('Carry a precomputed check', {
+      status: 'pending',
+      ...dor,
+      spec_check: check(revision),
+    }, project, {
+      specAssessmentCall: async () => {
+        called++;
+        return JSON.stringify({ outcome: 'conforms', clauses: ['SCOPE-2'], rationale: 'Should not run.' });
+      },
+    });
+    expect(called).toBe(0);
+    expect(made.metadata).toMatchObject({ status: 'pending', spec_check: { outcome: 'conforms' } });
+  });
+
+  it('gates needs-spec-change and auto-amendable tasks behind one reusable spec-change task', async () => {
+    const project = 'private-spec-create-change';
+    const revision = await install(project);
+    const first = await createTaskWithMetadata('Store a new data category', {
+      ...dor,
+      spec_check: check(revision, 'needs-spec-change'),
+    }, project);
+    const second = await createTaskWithMetadata('Expose the new data category through a flag', {
+      ...dor,
+      spec_check: check(revision, 'auto-amendable'),
+    }, project);
+
+    expect(first.metadata).toMatchObject({
+      status: 'proposed',
+      spec_check: { outcome: 'needs-spec-change' },
+      spec_gate: { kind: 'spec-change', next_actor: 'agent' },
+    });
+    expect(second.metadata).toMatchObject({
+      status: 'proposed',
+      spec_check: { outcome: 'auto-amendable' },
+      spec_gate: { kind: 'spec-change', next_actor: 'agent' },
+    });
+    const firstGate = first.metadata.spec_gate.target;
+    expect(second.metadata.spec_gate.target).toBe(firstGate);
+    expect(first.metadata.depends_on).toContain(firstGate);
+    expect(second.metadata.depends_on).toContain(firstGate);
+
+    const gateTasks = (await getDocumentsByFilter(project, { type: 'task' }, 1000))
+      .filter(doc => doc.metadata.spec_change_request);
+    expect(gateTasks).toHaveLength(1);
+    expect(gateTasks[0]).toMatchObject({
+      id: firstGate,
+      metadata: {
+        status: 'pending',
+        spec_change_request: { revisionId: revision.id, clauses: ['SCOPE-2'] },
+      },
+    });
+    const queue = await nextTasks({ collection: project });
+    expect(queue.ready.map(task => task.id)).toContain(firstGate);
+    expect(queue.ready.map(task => task.id)).not.toContain(first.id);
+    expect(queue.ready.map(task => task.id)).not.toContain(second.id);
+  });
+
+  it('routes a conflicting task to a named human decision record', async () => {
+    const project = 'private-spec-create-conflict';
+    const revision = await install(project);
+    let waits: string[] | undefined;
+    const made = await createTaskWithMetadata('Remove a protected guarantee', {
+      ...dor,
+      waits_on: ['existing-wait'],
+      spec_check: check(revision, 'conflict', ['SAFETY-1']),
+    }, project);
+    expect(made.metadata).toMatchObject({
+      status: 'proposed',
+      spec_check: { outcome: 'conflict', clauses: ['SAFETY-1'] },
+      spec_gate: { kind: 'human-decision', next_actor: 'human' },
+    });
+    const decisionId = made.metadata.spec_gate.target as string;
+    expect(decisionId).toBeTruthy();
+    expect(made.metadata.waits_on).toEqual(expect.arrayContaining(['existing-wait', decisionId]));
+    waits = made.metadata.waits_on;
+    const [decision] = await getDocumentsByIds(project, [decisionId]);
+    expect(decision?.metadata).toMatchObject({
+      kind: 'decision',
+      status: 'needed',
+      owner: 'tester',
+    });
+    expect(decision?.metadata.options?.length).toBeGreaterThanOrEqual(2);
+    expect(decision?.content).toContain('Remove a protected guarantee');
+    if (!waits?.includes(decisionId)) throw new Error('decision was not linked to the task');
+  });
+
+  it('gates unclear and unavailable assessments with explicit next actors, never a fabricated conforming check', async () => {
+    const project = 'private-spec-create-clarity';
+    const revision = await install(project);
+    const unclear = await createTaskWithMetadata('Ambiguous new behavior', { ...dor }, project, {
+      specAssessmentCall: model('unclear'),
+    });
+    expect(unclear.metadata).toMatchObject({
+      status: 'proposed',
+      spec_check: { outcome: 'unclear' },
+      spec_gate: { kind: 'spec-clarity', next_actor: 'agent' },
+    });
+
+    const unavailable = await createTaskWithMetadata('A task with no usable model', { ...dor }, project, {
+      specAssessmentCall: async () => {
+        throw new Error('model down');
+      },
+    });
+    expect(unavailable.metadata).toMatchObject({
+      status: 'proposed',
+      spec_gate: { kind: 'spec-check', next_actor: 'agent' },
+    });
+    expect(unavailable.metadata.spec_check).toBeUndefined();
+    expect(String(unavailable.metadata.spec_gate.reason)).toContain('model down');
+
+    const malformed = await createTaskWithMetadata('A task with a malformed check', { ...dor }, project, {
+      specAssessmentCall: async () => 'not json',
+    });
+    expect(malformed.metadata).toMatchObject({
+      status: 'proposed',
+      spec_gate: { kind: 'spec-check', next_actor: 'agent' },
+    });
+    expect(malformed.metadata.spec_check).toBeUndefined();
+  });
+
+  it('exempts program parent trackers from spec admission', async () => {
+    const project = 'private-spec-create-program';
+    const revision = await install(project);
+    let assessed = 0;
+    const parent = await createTaskWithMetadata('Program exemption probe 724', {
+      status: 'pending',
+      program: true,
+      ...dor,
+    }, project, {
+      specAssessmentCall: async () => {
+        assessed++;
+        return model('conforms')();
+      },
+    });
+    expect(parent.created).toBe(true);
+    expect(assessed).toBe(0);
+    expect(parent.metadata).toMatchObject({ status: 'pending', program: true });
+    expect(parent.metadata.spec_check).toBeUndefined();
+    expect(parent.metadata.spec_gate).toBeUndefined();
+
+    // Control: the same pending task without the program marker is assessed.
+    const control = await createTaskWithMetadata('Program exemption control 724', {
+      status: 'pending',
+      ...dor,
+    }, project, {
+      specAssessmentCall: async () => {
+        assessed++;
+        return model('conforms')();
+      },
+    });
+    expect(control.created).toBe(true);
+    expect(assessed).toBe(1);
+    expect(control.metadata.spec_check).toMatchObject({ revision: revision.id, outcome: 'conforms' });
+  });
+
+  it('exempts a direct spec-change request task from spec admission', async () => {
+    const project = 'private-spec-create-change-exempt';
+    const revision = await install(project);
+    let assessed = 0;
+    const made = await createTaskWithMetadata('Spec change request exemption probe', {
+      status: 'pending',
+      ...dor,
+      spec_change_request: { revisionId: revision.id, clauses: ['SCOPE-2'] },
+    }, project, {
+      specAssessmentCall: async () => {
+        assessed++;
+        return model('conforms')();
+      },
+    });
+    expect(made.created).toBe(true);
+    expect(assessed).toBe(0);
+    expect(made.metadata).toMatchObject({
+      status: 'pending',
+      spec_change_request: { revisionId: revision.id, clauses: ['SCOPE-2'] },
+    });
+    expect(made.metadata.spec_check).toBeUndefined();
+    expect(made.metadata.spec_gate).toBeUndefined();
+  });
+
+  it('does not exempt a malformed spec-change request', async () => {
+    const project = 'private-spec-create-change-malformed';
+    const revision = await install(project);
+    let assessed = 0;
+    const made = await createTaskWithMetadata('Malformed spec-change exemption probe', {
+      status: 'pending',
+      ...dor,
+      spec_change_request: { revisionId: revision.id, clauses: [] },
+    }, project, {
+      specAssessmentCall: async () => {
+        assessed++;
+        return model('conforms')();
+      },
+    });
+    expect(made.created).toBe(true);
+    expect(assessed).toBe(1);
+    expect(made.metadata).toMatchObject({
+      status: 'pending',
+      spec_check: { revision: revision.id, outcome: 'conforms' },
+    });
+    expect(made.metadata.spec_gate).toBeUndefined();
+  });
+
+  it('applies admission to tasks captured from a turn', async () => {
+    const project = 'private-spec-create-capture';
+    const revision = await install(project);
+    setHostLLMCaller(async request => {
+      if (request.purpose === 'task_spec_check') {
+        return JSON.stringify({ outcome: 'conforms', clauses: ['SCOPE-2'], rationale: 'Fits.' });
+      }
+      if (request.purpose === 'proposed_task_ready_fields') {
+        return JSON.stringify({ value: 'Captured value', acceptance: 'Captured acceptance', size_hint: '<= 1 day' });
+      }
+      return '';
+    });
+    try {
+      const deps = {
+        followThrough: vi.fn(async () => ({ judged: 0, changes: [] })) as any,
+        extractTurn: vi.fn(async () => ({
+          memories: [],
+          tasks: [{ title: 'Captured follow-up work', requested: true, tags: [] }],
+        })) as any,
+        extractMemories: vi.fn(async () => []) as any,
+        log: vi.fn(),
+        record: vi.fn(),
+      } as CaptureDeps;
+      const captured = await captureTurn({
+        collection: project, sessionId: 'spec-capture-session', turn: 1,
+        userText: 'look at this', assistantText: 'We should follow this up.',
+      }, {
+        maxMemories: 3, maxSalience: 2, dedupeDistance: 0.25,
+        tasksEnabled: true, maxTasks: 5, taskDedupeDistance: 0.2,
+      }, deps);
+      expect(captured.tasks).toHaveLength(1);
+      const task = await getTask(captured.tasks![0].id);
+      expect(task?.metadata).toMatchObject({
+        status: 'pending',
+        spec_check: { revision: revision.id, outcome: 'conforms' },
+      });
+    } finally {
+      setHostLLMCaller(undefined);
+    }
+  });
+
+  it('applies the same admission to follow-ups, supervisor work and flow children', async () => {
+    const project = 'private-spec-create-paths';
+    const revision = await install(project);
+    const seen: string[] = [];
+    setHostLLMCaller(async request => {
+      seen.push(String(request.purpose));
+      if (request.purpose === 'task_spec_check') {
+        return JSON.stringify({ outcome: 'conforms', clauses: ['SCOPE-2'], rationale: 'Fits.' });
+      }
+      if (request.purpose === 'proposed_task_ready_fields') {
+        return JSON.stringify({ value: 'Follow-up value', acceptance: 'Follow-up acceptance', size_hint: '<= 1 day' });
+      }
+      return '';
+    });
+    try {
+      const parent = await createTaskWithMetadata('Deliver the feature', {
+        status: 'pending',
+        ...dor,
+        spec_check: check(revision),
+      }, project);
+      const completed = await completeTask(parent.id, undefined, {}, {
+        follow_ups: [{ title: 'Follow up on the feature', tags: ['auto'] }],
+      });
+      const followUp = await getTask(completed.recorded!.follow_ups[0]);
+      expect(followUp?.metadata).toMatchObject({
+        status: 'pending',
+        spec_check: { revision: revision.id, outcome: 'conforms' },
+      });
+
+      const supervised = await applyWorkItems(project, 'session-spec-creation', [{
+        title: 'Supervised planned work',
+        state: 'planned',
+        certain: false,
+        tags: [],
+      }]);
+      expect(supervised.created).toHaveLength(1);
+      expect((await getTask(supervised.created[0]))?.metadata).toMatchObject({
+        status: 'pending',
+        spec_check: { revision: revision.id, outcome: 'conforms' },
+      });
+
+      const flow = await ensureWorkstreamFlow({
+        collection: project,
+        title: 'Deliver through a workstream',
+        key: 'spec-creation-flow',
+        brief: { outcome: 'outcome', acceptance: 'acceptance', non_goals: 'none', constraints: 'repo', access: 'local', human_actions: 'none' },
+      });
+      for (const role of ['documentation', 'tests', 'verification'] as const) {
+        const child = await getTask(flow.final[role]!);
+        expect(child?.metadata).toMatchObject({
+          status: 'pending',
+          spec_check: { revision: revision.id, outcome: 'conforms' },
+        });
+      }
+      expect(seen.filter(purpose => purpose === 'task_spec_check').length).toBeGreaterThanOrEqual(5);
+    } finally {
+      setHostLLMCaller(undefined);
+    }
+  });
+
+  it('returns a duplicate before assessing, but does not reuse a completed task', async () => {
+    const project = 'private-spec-create-duplicate';
+    const revision = await install(project);
+    const original = await createTaskWithMetadata('Rotate the staging credential', {
+      ...dor,
+      spec_check: check(revision),
+    }, project);
+    let assessed = 0;
+    const duplicate = await createTaskWithMetadata('Rotate the staging credential', { ...dor }, project, {
+      specAssessmentCall: async () => {
+        assessed++;
+        return model('conforms')();
+      },
+    });
+    expect(duplicate).toMatchObject({ id: original.id, created: false, existing: { match: 'title' } });
+    expect(assessed).toBe(0);
+
+    await createTaskWithMetadata('Clean up the retired queue', {
+      status: 'complete',
+      resolution: 'cancelled',
+      close_reason: 'already done elsewhere',
+      ...dor,
+      spec_check: check(revision),
+    }, project);
+    const fresh = await createTaskWithMetadata('Clean up the retired queue', {
+      ...dor,
+      spec_check: check(revision),
+    }, project);
+    expect(fresh.created).toBe(true);
+  });
+});

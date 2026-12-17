@@ -204,7 +204,12 @@ describe('sweep safety', () => {
 describe('the findings backlog in task_next', () => {
   it('offers cleanup:findings beside ready tasks once the backlog reaches the threshold', async () => {
     const C = 'project-backlog';
-    const ready = await createTask('ship the importer', {}, C);
+    const ready = await createTask('ship the importer', {
+      status: 'pending',
+      value: 'The findings cleanup item is offered beside ready work',
+      acceptance: 'task_next lists the ready task and the findings cleanup item',
+      size_hint: 'small',
+    }, C);
     await finding(C, 'One old finding about the importer.');
     await finding(C, 'Two old findings about the importer.');
     let next = await nextTasks({ collection: C });

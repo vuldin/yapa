@@ -63,6 +63,8 @@ describe('DSH recall when the injected context is truncated', () => {
     };
     const first = await ask('where is the acme staging config?');
     expect(first).toContain('(truncated)');
+    expect(first.endsWith('_(truncated)_')).toBe(true);
+    expect(Buffer.byteLength(first, 'utf8')).toBeLessThanOrEqual(120);
     expect(first).not.toMatch(/\*\*mem-[a-z0-9-]+\*\*/);
     expect(await ask('where is the acme staging config?')).not.toContain('shown earlier in this session');
   });

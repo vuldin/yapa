@@ -1,27 +1,32 @@
 /** Browser half: the YAPA section in the DSH Session panel. */
-import type { YapaStatusSnapshot, YapaTaskView } from '../status-types.js';
+import type { YapaStatusSnapshot, YapaTaskGroup, YapaTaskView } from '../status-types.js';
 import {
   collectionView,
   flowProjectView,
   flowRows,
+  flowStaleLine,
   formatSince,
+  nestTasksByParent,
   priorityGlyph,
   showSyncRow,
   syncView,
   openGroupMore,
   taskMeta,
   taskIdColumnChars,
+  taskParentReference,
   taskUiEnabled,
   visibleOpenGroups,
   visibleOpenStates,
   versionView,
   type Tone,
+  type TaskTreeRow,
   type Translate,
 } from './format.js';
 import { en, NS, zh } from './locales.js';
 import { YapaSettings } from './settings.js';
 import {
   approvedTaskDetailLines,
+  taskFieldLabel,
   taskDetailLines,
   taskReviewPrompt,
   taskStartPrompt,
@@ -29,8 +34,10 @@ import {
 import {
   createTaskStartActions,
   taskCardAction,
+  taskDecisionErrorMessage,
   taskStartErrorMessage,
   taskReviewErrorMessage,
+  taskSpecApprovalErrorMessage,
   workspaceForSession,
   type TaskStartActions,
   type TaskStartRequest,
@@ -80,6 +87,8 @@ const CSS = `
 .yapa-subgroup { padding-top: 4px; }
 .yapa-task { display: flex; flex-direction: column; gap: 0; min-width: 0; min-height: 28px; padding: 4px 0; }
 .yapa-task-title { font: var(--dsw-font-xs-13); line-height: 17px; color: var(--dsw-alias-label-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.yapa-task-parent { font-size: 11px; line-height: 15px; color: var(--dsw-alias-label-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.yapa-task-children { margin-left: 10px; padding-left: 10px; border-left: 1px solid var(--dsw-alias-border-l2); }
 .yapa-task-meta-line { display: grid; grid-template-columns: 16px auto minmax(0, 1fr); align-items: center; gap: 4px 8px; min-width: 0; min-height: 17px; }
 .yapa-task-priority { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 17px; font-size: 12px; line-height: 17px; font-weight: 600; color: var(--dsw-alias-label-secondary); }
 .yapa-task-id { display: inline-block; min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 17px; color: var(--dsw-alias-label-secondary); white-space: nowrap; }
@@ -102,6 +111,10 @@ const CSS = `
 .yapa-task-approval-note { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 17px; }
 .yapa-task-approval-blocker { color: var(--dsw-alias-state-warn-primary); }
 .yapa-task-approval-error { margin: 0; color: var(--dsw-alias-state-error-primary); font-size: 12px; line-height: 17px; overflow-wrap: anywhere; }
+.yapa-task-approval-spec { display: flex; flex-direction: column; gap: 4px; font-size: 12px; line-height: 17px; }
+.yapa-task-approval-spec label { color: var(--dsw-alias-label-secondary); }
+.yapa-task-approval-spec textarea, .yapa-task-approval-spec input { width: 100%; box-sizing: border-box; padding: 6px 8px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font: inherit; font-size: 12px; }
+.yapa-task-approval-spec textarea { min-height: 120px; resize: vertical; white-space: pre-wrap; }
 .yapa-task-approval-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .yapa-task-approval-begin, .yapa-task-approval-cancel { min-height: 28px; padding: 4px 9px; border-radius: var(--dsw-radius-sm); font: inherit; font-size: 12px; cursor: pointer; }
 .yapa-task-approval-begin { border: 0; background: var(--dsw-alias-button-primary-fill); color: var(--dsw-alias-label-primary-foreground); }
@@ -218,6 +231,7 @@ export function YapaSection(props: YapaSectionProps): any {
   const [collapsedTaskStates, setCollapsedTaskStates] = React.useState({ proposed: true } as Record<string, boolean>);
   const [showFlow, setShowFlow] = React.useState(false);
   const [showProjects, setShowProjects] = React.useState(false);
+  const [showLineage, setShowLineage] = React.useState(false);
   const [opening, setOpening] = React.useState(false);
   const [taskError, setTaskError] = React.useState(null as string | null);
   const loadRef = React.useRef(null);
@@ -371,12 +385,39 @@ export function YapaSection(props: YapaSectionProps): any {
     ...snapshot.open.tasks,
     ...(snapshot.open.openedBySession?.tasks ?? []),
     ...(snapshot.open.other?.tasks ?? []),
+    ...(snapshot.lineage?.tasks ?? []),
   ]);
-  const taskNodes = (group: 'claimed' | 'open', tasks: YapaStatusSnapshot['claimed']['tasks']): any[] =>
-    tasks.flatMap(task => {
-      const claimMeta = group === 'claimed'
+  const panelTasks = new Map<string, YapaTaskView>();
+  const rememberTasks = (tasks: readonly YapaTaskView[] | undefined): void => {
+    for (const task of tasks ?? []) panelTasks.set(task.id, task);
+  };
+  rememberTasks(snapshot.claimed.tasks);
+  rememberTasks(snapshot.open.tasks);
+  rememberTasks(snapshot.open.openedBySession?.tasks);
+  rememberTasks(snapshot.open.other?.tasks);
+  for (const state of snapshot.open.byState ?? []) {
+    rememberTasks(state.openedBySession.tasks);
+    rememberTasks(state.other.tasks);
+  }
+  rememberTasks(snapshot.lineage?.tasks);
+  type TaskGroupKey = 'claimed' | 'open' | 'lineage' | 'parent';
+  const renderTaskTrees = (group: TaskGroupKey, roots: readonly TaskTreeRow[]): any[] => {
+    const renderNode = (node: TaskTreeRow, depth: number): any[] => {
+      const task = node.task;
+      const taskMetaText = group === 'claimed'
         ? taskMeta(task, group, now, locale, translate, { includePriority: false, includeId: false })
-        : '';
+        : group === 'lineage'
+          ? taskMeta(task, 'open', now, locale, translate, { includePriority: false, includeId: false })
+          : group === 'parent'
+            ? taskMeta(task, 'claimed', now, locale, translate, {
+              includePriority: false,
+              includeId: false,
+              includePendingStatus: true,
+            })
+            : '';
+      const parentRef = depth === 0
+        ? taskParentReference(task, panelTasks)
+        : undefined;
       const priorityLabel = task.priority
         ? translate('tasks.priorityAria', { label: translate(`priority.${task.priority}`) })
         : '';
@@ -389,10 +430,10 @@ export function YapaSection(props: YapaSectionProps): any {
           title: priorityLabel,
         }, priorityGlyph(task.priority))
         : h('span', { className: 'yapa-task-priority', key: 'priority', 'aria-hidden': true });
-      const tail = group === 'claimed' || canExpand
+      const tail = group === 'claimed' || group === 'lineage' || group === 'parent' || canExpand
         ? h('span', { className: 'yapa-task-actions', key: 'actions' }, [
-          group === 'claimed'
-            ? h('span', { className: 'yapa-task-claim', key: 'claim', title: claimMeta }, claimMeta)
+          group === 'claimed' || group === 'lineage' || group === 'parent'
+            ? h('span', { className: 'yapa-task-claim', key: 'claim', title: taskMetaText }, taskMetaText)
             : null,
           canExpand
             ? h('button', {
@@ -409,6 +450,13 @@ export function YapaSection(props: YapaSectionProps): any {
         : null;
       const row = h('div', { className: 'yapa-task', key: task.id, title: task.title }, [
         h('div', { className: 'yapa-task-title', key: 'title' }, task.title),
+        parentRef
+          ? h('div', {
+            className: 'yapa-task-parent',
+            key: 'parent',
+            title: parentRef,
+          }, translate('tasks.parentOf', { parent: parentRef }))
+          : null,
         h('div', { className: 'yapa-task-meta-line', key: 'meta-line' }, [
           priorityNode,
           h('span', {
@@ -420,8 +468,18 @@ export function YapaSection(props: YapaSectionProps): any {
           tail,
         ]),
       ]);
-      return [row];
-    });
+      const children = node.children.length
+        ? h('div', {
+          className: 'yapa-task-children',
+          key: `${task.id}-children`,
+        }, node.children.flatMap(child => renderNode(child, depth + 1)))
+        : null;
+      return children ? [row, children] : [row];
+    };
+    return roots.flatMap(node => renderNode(node, 0));
+  };
+  const taskNodes = (group: Exclude<TaskGroupKey, 'parent'>, tasks: YapaStatusSnapshot['claimed']['tasks']): any[] =>
+    renderTaskTrees(group, nestTasksByParent(tasks));
 
   const syncNode = h('div', { className: 'yapa-state', style: { color: toneColor(sync.tone) } }, [
     h('span', { className: 'yapa-dot', 'aria-hidden': true, key: 'dot' }),
@@ -464,6 +522,8 @@ export function YapaSection(props: YapaSectionProps): any {
       })),
       h('span', { key: 'label' }, translate('flow.heading', { days: snapshot.flow.windowDays })),
     ]));
+    const flowStale = flowStaleLine(snapshot.flow.generatedAt, now, locale, translate);
+    if (flowStale) nodes.push(h('div', { className: 'yapa-more', key: 'flow-stale' }, flowStale));
     if (showFlow) {
       for (const item of flowRows(snapshot.flow, translate)) {
         nodes.push(row(`flow-${item.key}`, item.label, line(item.value), item.detail));
@@ -498,6 +558,8 @@ export function YapaSection(props: YapaSectionProps): any {
       })),
       h('span', { key: 'label' }, translate('flow.projectsCount', { count: portfolioTotal })),
     ]));
+    const projectsStale = flowStaleLine(snapshot.portfolio!.generatedAt, now, locale, translate);
+    if (projectsStale) nodes.push(h('div', { className: 'yapa-more', key: 'projects-stale' }, projectsStale));
     if (showProjects) {
       for (const entry of portfolioEntries) {
         const view = flowProjectView(entry, translate);
@@ -516,17 +578,66 @@ export function YapaSection(props: YapaSectionProps): any {
     // Sessions. The panel only ever shows the claims held by this Session.
     const claimedTasks = snapshot.claimed.tasks.filter(task =>
       task.claim?.mine === true || task.claim?.kind === 'mine');
-    const claimedCount = claimedTasks.length;
-    const openCount = snapshot.open.total;
+    const claimedIds = new Set(claimedTasks.map(task => task.id));
+    const openHierarchyGroups: YapaTaskGroup[] = [];
+    if (snapshot.open.byState?.length) {
+      for (const state of snapshot.open.byState) {
+        openHierarchyGroups.push(state.openedBySession, state.other);
+      }
+    } else if (snapshot.open.openedBySession?.total || snapshot.open.other?.total) {
+      openHierarchyGroups.push(snapshot.open.openedBySession, snapshot.open.other);
+    } else {
+      openHierarchyGroups.push({ total: snapshot.open.tasks.length, tasks: snapshot.open.tasks });
+    }
+    const openVisibleIds = new Set<string>();
+    const openVisibleTasks: YapaTaskView[] = [];
+    for (const group of openHierarchyGroups) {
+      for (const task of group.tasks) {
+        if (claimedIds.has(task.id) || openVisibleIds.has(task.id)) continue;
+        openVisibleIds.add(task.id);
+        openVisibleTasks.push(task);
+      }
+    }
+    const hierarchyTasks = new Map<string, YapaTaskView>();
+    for (const task of claimedTasks) hierarchyTasks.set(task.id, task);
+    for (const task of openVisibleTasks) hierarchyTasks.set(task.id, task);
+    const hierarchyRoots = nestTasksByParent([...hierarchyTasks.values()])
+      .filter(root => root.children.length > 0);
+    const hierarchyTaskIds = new Set<string>();
+    const collectHierarchyIds = (nodes: readonly TaskTreeRow[]): void => {
+      for (const node of nodes) {
+        hierarchyTaskIds.add(node.task.id);
+        collectHierarchyIds(node.children);
+      }
+    };
+    collectHierarchyIds(hierarchyRoots);
+    const treeOpenCount = openVisibleTasks.filter(task => hierarchyTaskIds.has(task.id)).length;
+    const claimedTasksForPanel = claimedTasks.filter(task => !hierarchyTaskIds.has(task.id));
+    const claimedCount = claimedTasksForPanel.length;
+    const openCount = Math.max(0, snapshot.open.total - treeOpenCount);
+    const withoutTreeTasks = (group: YapaTaskGroup): YapaTaskGroup => {
+      const moved = group.tasks.reduce((count, task) => count + (hierarchyTaskIds.has(task.id) ? 1 : 0), 0);
+      return {
+        ...group,
+        tasks: group.tasks.filter(task => !hierarchyTaskIds.has(task.id)),
+        total: Math.max(0, group.total - moved),
+      };
+    };
     if (!snapshot.tasksKnown) {
       nodes.push(h('div', { className: 'yapa-group yapa-muted', key: 'tasks-unavailable' }, translate('tasks.unavailable')));
-    } else if (claimedCount === 0 && openCount === 0) {
+    } else if (claimedCount === 0 && openCount === 0 && hierarchyRoots.length === 0 && !(snapshot.lineage?.tasks?.length)) {
       nodes.push(h('div', { className: 'yapa-group yapa-muted', key: 'no-open' }, translate('tasks.noOpen')));
     } else {
+      if (hierarchyRoots.length > 0) {
+        nodes.push(h('div', { className: 'yapa-group', key: 'parent-heading' },
+          translate('tasks.parentCount', { count: hierarchyRoots.length })));
+        nodes.push(...renderTaskTrees('parent', hierarchyRoots));
+      }
+
       if (claimedCount > 0) {
         nodes.push(h('div', { className: 'yapa-group', key: 'claimed-heading' },
           translate('tasks.claimedCount', { count: claimedCount })));
-        nodes.push(...taskNodes('claimed', claimedTasks));
+        nodes.push(...taskNodes('claimed', claimedTasksForPanel));
       }
 
       if (openCount > 0) {
@@ -558,9 +669,13 @@ export function YapaSection(props: YapaSectionProps): any {
           const states = visibleOpenStates(snapshot.open);
           if (states) {
             for (const state of states.states) {
+              const opened = withoutTreeTasks(state.openedBySession);
+              const other = withoutTreeTasks(state.other);
+              const stateTotal = opened.total + other.total;
+              if (stateTotal <= 0) continue;
               const heading = state.headingKey
-                ? translate(state.headingKey, { count: state.total })
-                : `${state.key} (${state.total})`;
+                ? translate(state.headingKey, { count: stateTotal })
+                : `${state.key} (${stateTotal})`;
               const collapsed = collapsedTaskStates[state.key] === true;
               nodes.push(h('button', {
                 type: 'button',
@@ -588,8 +703,8 @@ export function YapaSection(props: YapaSectionProps): any {
               ]));
               if (collapsed) continue;
               const groups = [
-                { key: 'opened', heading: 'tasks.openedBySessionCount', moreKey: 'tasks.moreOpened', group: state.openedBySession },
-                { key: 'other', heading: 'tasks.otherOpenCount', moreKey: 'tasks.moreOtherOpen', group: state.other },
+                { key: 'opened', heading: 'tasks.openedBySessionCount', moreKey: 'tasks.moreOpened', group: opened },
+                { key: 'other', heading: 'tasks.otherOpenCount', moreKey: 'tasks.moreOtherOpen', group: other },
               ].filter(({ group }) => group.total > 0);
               for (const { key, heading: groupHeading, moreKey, group } of groups) {
                 if (state.headings) {
@@ -609,8 +724,12 @@ export function YapaSection(props: YapaSectionProps): any {
           } else {
             const visible = visibleOpenGroups(snapshot.open);
             if (visible) {
-              for (const { key, heading, moreKey, group } of visible.groups) {
-                if (visible.headings) {
+              const groups = visible.groups
+                .map(item => ({ ...item, group: withoutTreeTasks(item.group) }))
+                .filter(item => item.group.total > 0);
+              const headings = groups.length > 1;
+              for (const { key, heading, moreKey, group } of groups) {
+                if (headings) {
                   nodes.push(h('div', { className: 'yapa-group', key: `${key}-heading` },
                     translate(heading, { count: group.total })));
                 }
@@ -623,8 +742,9 @@ export function YapaSection(props: YapaSectionProps): any {
               }
             } else {
               // Older Host: no creator or state split available; keep the flat list.
-              nodes.push(...taskNodes('open', snapshot.open.tasks));
-              const more = openGroupMore({ total: openCount, tasks: snapshot.open.tasks });
+              const tasks = snapshot.open.tasks.filter(task => !hierarchyTaskIds.has(task.id));
+              nodes.push(...taskNodes('open', tasks));
+              const more = openGroupMore({ total: openCount, tasks });
               if (more > 0) {
                 nodes.push(h('div', { className: 'yapa-more', key: 'open-more' },
                   translate('tasks.moreOpen', { count: more })));
@@ -635,6 +755,35 @@ export function YapaSection(props: YapaSectionProps): any {
       } else {
         nodes.push(h('div', { className: 'yapa-group yapa-muted', key: 'no-open' }, translate('tasks.noOpen')));
       }
+    }
+
+    const lineageTasks = snapshot.lineage?.tasks ?? [];
+    if (lineageTasks.length > 0) {
+      nodes.push(h('button', {
+        type: 'button',
+        className: 'yapa-toggle',
+        key: 'lineage-toggle',
+        'aria-expanded': String(showLineage),
+        onClick: () => setShowLineage((open: boolean) => !open),
+      }, [
+        h('svg', {
+          className: 'yapa-chevron',
+          width: 16,
+          height: 16,
+          viewBox: '0 0 16 16',
+          fill: 'none',
+          'aria-hidden': true,
+          key: 'chevron',
+        }, h('path', {
+          d: showLineage ? 'M4 6l4 4 4-4' : 'M6 4l4 4-4 4',
+          stroke: 'currentColor',
+          strokeWidth: 1.5,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+        })),
+        h('span', { key: 'label' }, translate('tasks.lineageCount', { count: snapshot.lineage?.total ?? lineageTasks.length })),
+      ]));
+      if (showLineage) nodes.push(...taskNodes('lineage', lineageTasks));
     }
 
   }
@@ -670,10 +819,53 @@ export function YapaTaskDock(props: any): any {
   });
   const [busy, setBusy] = React.useState(null as string | null);
   const [error, setError] = React.useState(null as string | null);
+  const [specContent, setSpecContent] = React.useState('');
+  const [specEvidence, setSpecEvidence] = React.useState('');
+  const [specRevision, setSpecRevision] = React.useState(undefined as string | undefined);
+  const [specLoading, setSpecLoading] = React.useState(false);
+  const specApprovalAvailable = !!card?.task.specChangeRequest
+    && card.task.status !== 'complete'
+    && !card.task.specChangeRequest.publishedRevisionId;
 
   React.useEffect(() => {
     setError(null);
   }, [sessionId, card?.task.id]);
+
+  React.useEffect(() => {
+    if (!specApprovalAvailable || !card || !sessionId) {
+      setSpecContent('');
+      setSpecEvidence('');
+      setSpecRevision(undefined);
+      setSpecLoading(false);
+      return undefined;
+    }
+    const loadSpec = props.taskActions?.loadSpec;
+    if (typeof loadSpec !== 'function') {
+      setSpecLoading(false);
+      setError(translate('tasks.spec.unavailable'));
+      return undefined;
+    }
+    let alive = true;
+    setSpecLoading(true);
+    setError(null);
+    setSpecRevision(undefined);
+    setSpecEvidence(`Approved in DSH for spec-change request ${card.task.id}.`);
+    loadSpec(card.collection).then((spec: any) => {
+      if (!alive) return;
+      if (!spec) {
+        setSpecContent('');
+        setError(translate('tasks.spec.noSpec'));
+        return;
+      }
+      setSpecContent(typeof spec.content === 'string' ? spec.content : '');
+      setSpecRevision(typeof spec.revision === 'string' ? spec.revision : undefined);
+    }).catch(() => {
+      if (alive) setError(translate('tasks.spec.loadFailed'));
+    }).finally(() => {
+      if (alive) setSpecLoading(false);
+    });
+    return () => { alive = false; };
+  }, [sessionId, card?.task.id, card?.collection, specApprovalAvailable]);
 
   if (!sessionId || !card || !tasksEnabled) return null;
 
@@ -682,6 +874,19 @@ export function YapaTaskDock(props: any): any {
     originSessionTitle,
   });
   const action = taskCardAction(card.task);
+  const specBlocked = (action === 'review' || action === 'blocked') && card.task.specAdmission?.ready === false;
+  const specCheckOnStart = action === 'start'
+    && card.task.specAdmission?.ready === false
+    && card.task.specGate?.nextActor === 'agent';
+  const missingReady = action === 'review' ? (card.task.missingDefinitionOfReady ?? []) : [];
+  const missingReadyLabels = missingReady.map(field => taskFieldLabel(field, translate));
+  const specBlockedText = specBlocked && card.task.specGate
+    ? translate('tasks.review.specBlocked', {
+      gate: card.task.specGate.kind,
+      reason: card.task.specGate.reason,
+      actor: card.task.specGate.nextActor,
+    })
+    : undefined;
   const runAction = (kind: 'start' | 'review', target: 'current' | 'new'): void => {
     if (busy) return;
     const actions = props.taskActions;
@@ -714,32 +919,110 @@ export function YapaTaskDock(props: any): any {
       setBusy(null);
     });
   };
+  const runDecision = (decision: 'accept' | 'reject'): void => {
+    if (busy) return;
+    const actions = props.taskActions;
+    if (!actions || typeof actions.decide !== 'function') {
+      setError(translate('tasks.start.unavailable'));
+      return;
+    }
+    setBusy(decision);
+    setError(null);
+    actions.decide({
+      taskId: card.task.id,
+      collection: card.collection,
+      currentSessionId: sessionId,
+      decision,
+    }).then(() => {
+      clearTaskCard(sessionId);
+      notifyTaskStatusChanged();
+    }).catch((actionError: unknown) => {
+      setError(taskDecisionErrorMessage(actionError, translate));
+    }).finally(() => {
+      setBusy(null);
+    });
+  };
+  const runSpecApproval = (): void => {
+    if (busy) return;
+    const actions = props.taskActions;
+    if (!actions || typeof actions.approveSpec !== 'function') {
+      setError(translate('tasks.spec.unavailable'));
+      return;
+    }
+    if (!specRevision) {
+      setError(translate('tasks.spec.loadFailed'));
+      return;
+    }
+    if (!specContent.trim() || !specEvidence.trim()) {
+      setError(translate('tasks.spec.required'));
+      return;
+    }
+    setBusy('approve-spec');
+    setError(null);
+    actions.approveSpec({
+      taskId: card.task.id,
+      collection: card.collection,
+      expectedRevision: specRevision,
+      content: specContent,
+      evidence: specEvidence.trim(),
+    }).then(() => {
+      clearTaskCard(sessionId);
+      notifyTaskStatusChanged();
+    }).catch((actionError: unknown) => {
+      setError(taskSpecApprovalErrorMessage(actionError, translate));
+    }).finally(() => {
+      setBusy(null);
+    });
+  };
   const dismiss = (): void => {
     if (busy) return;
     clearTaskCard(sessionId);
   };
 
-  const headingKey = action === 'review'
-    ? 'tasks.review.question'
-    : action === 'start'
-      ? 'tasks.start.question'
-      : card.task.status === 'verifying'
-        ? 'tasks.start.notStartable'
-        : 'tasks.card.heading';
-  const noteKey = action === 'review'
-    ? 'tasks.review.note'
-    : action === 'start'
-      ? 'tasks.start.actionNote'
-      : card.task.status === 'verifying'
-        ? 'tasks.start.verifying'
-        : undefined;
+  const headingKey = action === 'spec'
+    ? 'tasks.spec.heading'
+    : action === 'review'
+      ? 'tasks.review.question'
+      : action === 'blocked'
+        ? 'tasks.card.blockedHeading'
+        : action === 'start'
+          ? 'tasks.start.question'
+          : card.task.status === 'verifying'
+            ? 'tasks.start.notStartable'
+            : 'tasks.card.heading';
+  const noteKey = action === 'spec'
+    ? 'tasks.spec.note'
+    : action === 'review'
+      ? 'tasks.review.note'
+      : action === 'start'
+        ? 'tasks.start.actionNote'
+        : card.task.status === 'verifying'
+          ? 'tasks.start.verifying'
+          : undefined;
   const actionButtons: any[] = [];
   if (action === 'review') {
+    if (!specBlocked) {
+      actionButtons.push(h('button', {
+        type: 'button',
+        key: 'accept',
+        className: 'yapa-task-approval-begin',
+        disabled: busy !== null || missingReady.length > 0,
+        title: missingReady.length > 0 ? translate('tasks.review.notReady') : undefined,
+        onClick: () => runDecision('accept'),
+      }, translate(busy === 'accept' ? 'tasks.review.accepting' : 'tasks.review.accept')));
+    }
     actionButtons.push(
       h('button', {
         type: 'button',
+        key: 'reject',
+        className: 'yapa-task-approval-cancel',
+        disabled: busy !== null,
+        onClick: () => runDecision('reject'),
+      }, translate(busy === 'reject' ? 'tasks.review.rejecting' : 'tasks.review.reject')),
+      h('button', {
+        type: 'button',
         key: 'review-here',
-        className: 'yapa-task-approval-begin',
+        className: 'yapa-task-approval-cancel',
         disabled: busy !== null,
         onClick: () => runAction('review', 'current'),
       }, translate(busy === 'review-current' ? 'tasks.review.starting' : 'tasks.review.here')),
@@ -750,6 +1033,16 @@ export function YapaTaskDock(props: any): any {
         disabled: busy !== null,
         onClick: () => runAction('review', 'new'),
       }, translate(busy === 'review-new' ? 'tasks.review.starting' : 'tasks.review.new')),
+    );
+  } else if (action === 'spec') {
+    actionButtons.push(
+      h('button', {
+        type: 'button',
+        key: 'approve-spec',
+        className: 'yapa-task-approval-begin',
+        disabled: busy !== null || specLoading || !specRevision || !specContent.trim() || !specEvidence.trim(),
+        onClick: runSpecApproval,
+      }, translate(busy === 'approve-spec' ? 'tasks.spec.approving' : 'tasks.spec.approve')),
     );
   } else if (action === 'start') {
     actionButtons.push(
@@ -775,7 +1068,11 @@ export function YapaTaskDock(props: any): any {
     className: 'yapa-task-approval-cancel',
     disabled: busy !== null,
     onClick: dismiss,
-  }, translate('tasks.start.cancel')));
+  }, translate(action === 'review'
+    ? 'tasks.review.close'
+    : action === 'spec'
+      ? 'tasks.spec.close'
+      : 'tasks.start.cancel')));
 
   const style = h('style', { key: 'style' }, CSS);
   const cardNode = h('section', {
@@ -794,6 +1091,35 @@ export function YapaTaskDock(props: any): any {
         h('dt', { key: `${line.key}-label` }, line.label),
         h('dd', { key: `${line.key}-value` }, line.value),
       ])),
+    action === 'spec'
+      ? h('div', { className: 'yapa-task-approval-spec', key: 'spec-form' }, [
+        specLoading
+          ? h('p', { className: 'yapa-task-approval-note', key: 'spec-loading' }, translate('tasks.spec.loading'))
+          : null,
+        specRevision
+          ? h('p', { className: 'yapa-task-approval-note', key: 'spec-revision' }, `${translate('tasks.detail.specRevision')}: ${specRevision}`)
+          : null,
+        h('label', { key: 'content-label', htmlFor: `yapa-spec-content-${sessionId}` }, translate('tasks.spec.contentLabel')),
+        h('textarea', {
+          id: `yapa-spec-content-${sessionId}`,
+          key: 'spec-content',
+          value: specContent,
+          rows: 8,
+          disabled: busy !== null || specLoading,
+          onChange: (event: any) => setSpecContent(String(event?.target?.value ?? '')),
+        }),
+        h('label', { key: 'evidence-label', htmlFor: `yapa-spec-evidence-${sessionId}` }, translate('tasks.spec.evidenceLabel')),
+        h('input', {
+          id: `yapa-spec-evidence-${sessionId}`,
+          key: 'spec-evidence',
+          type: 'text',
+          value: specEvidence,
+          maxLength: 2000,
+          disabled: busy !== null || specLoading,
+          onChange: (event: any) => setSpecEvidence(String(event?.target?.value ?? '')),
+        }),
+      ])
+      : null,
     noteKey
       ? h('p', {
         className: action === 'none' && card.task.status === 'verifying'
@@ -801,6 +1127,24 @@ export function YapaTaskDock(props: any): any {
           : 'yapa-task-approval-note',
         key: 'note',
       }, translate(noteKey))
+      : null,
+    specBlockedText
+      ? h('p', {
+        className: 'yapa-task-approval-note yapa-task-approval-blocker',
+        key: 'spec-blocked',
+      }, specBlockedText)
+      : null,
+    specCheckOnStart
+      ? h('p', {
+        className: 'yapa-task-approval-note',
+        key: 'spec-check-on-start',
+      }, translate('tasks.start.specCheck'))
+      : null,
+    missingReady.length > 0
+      ? h('p', {
+        className: 'yapa-task-approval-note yapa-task-approval-blocker',
+        key: 'missing-ready',
+      }, translate('tasks.review.needsDor', { fields: missingReadyLabels.join(', ') }))
       : null,
     error
       ? h('p', { className: 'yapa-task-approval-error', key: 'error', role: 'alert' }, error)

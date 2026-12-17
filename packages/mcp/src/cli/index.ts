@@ -6,7 +6,7 @@ import { setImpactContext } from '@yapa/core';
 import { YAPA_VERSION } from '../version.js';
 
 const USAGE =
-  'Usage: yapa hook <session-start|user-prompt-submit|stop|post-compact|session-end>\n' +
+  'Usage: yapa hook <session-start|user-prompt-submit|post-tool-use|stop|post-compact|session-end>\n' +
   '         (reads Claude Code hook JSON from stdin)\n' +
   '       yapa hooks install [--settings <path>]    add YAPA hooks to Claude Code settings\n' +
   '       yapa hooks uninstall [--settings <path>]  remove them\n' +
@@ -16,6 +16,7 @@ const USAGE =
   '       yapa statusline show                      print the status line segment now\n' +
   '       yapa coord <command> [options]            leases and counters on the remote database (yapa coord help)\n' +
   '       yapa task <command> [options]             list, pick, claim and release tasks (yapa task help)\n' +
+  '       yapa spec show [--collection C]           read the active project spec revision, clauses and content\n' +
   '       yapa memory <command> [options]           list, put and update typed memories (yapa memory help)\n' +
   '       yapa waiting [--for U | --everyone]       decisions, questions and steps waiting on a person\n' +
   '       yapa capture status [--days N]            whether the per-turn capture is working (counts, failures, last error,\n' +
@@ -24,7 +25,8 @@ const USAGE =
   '       yapa sync repush [--collection C] [--dry-run] [--allow-unharvested]  push everything of yours again (a new remote)\n' +
   '       yapa scope [--cwd DIR] [--text]           the collection YAPA uses for a folder\n' +
   '       yapa scope <command> [options]            list and change the folder rules: project roots, customers, mappings (yapa scope help)\n' +
-  '       yapa impact [--since 30d] [--until 7d] [--features] [--md|--json]  what YAPA cost and did (tokens, memories, tasks) from the local impact ledger\n' +
+  '       yapa impact [--since 30d] [--until 7d] [--digest] [--features] [--md|--json]  what YAPA cost and did (tokens, memories, tasks) from the local impact ledger\n' +
+  '       yapa impact backfill [--dry-run]  reconstruct pre-ledger memory/task events from existing store timestamps (opt-in, idempotent)\n' +
   '       yapa usage  [--since 30d] [--until 7d] [--md|--json]  which settings and tools are used, and which available ones are never used\n' +
   '       yapa flow [--since 30d] [--until 7d] [--collection C] [--md|--json]  WIP, aging, throughput, lead/cycle time and rework\n';
 
@@ -83,6 +85,8 @@ async function runHook(name: string): Promise<void> {
       return hooks.sessionStart(input);
     case 'user-prompt-submit':
       return hooks.userPromptSubmit(input);
+    case 'post-tool-use':
+      return hooks.postToolUse(input);
     case 'stop':
       return hooks.stop(input);
     case 'post-compact':
@@ -237,6 +241,17 @@ async function main(): Promise<void> {
     process.stdout.write((taskOutputIsText(sub, rest) ? r.text : JSON.stringify(r.json)) + '\n');
     await exitAfterFlush(r.exit);
   }
+  if (command === 'spec') {
+    const { runSpec, SPEC_USAGE } = await import('./spec.js');
+    if (!sub || sub === 'help' || rest.includes('--help')) {
+      process.stderr.write(SPEC_USAGE);
+      process.exit(sub ? 0 : 2);
+    }
+    adoptCliEnv(process.cwd());
+    const r = await runSpec(sub, rest);
+    process.stdout.write((rest.includes('--text') ? r.text : JSON.stringify(r.json)) + '\n');
+    await exitAfterFlush(r.exit);
+  }
   if (command === 'memory' || command === 'waiting') {
     if (command === 'memory' && (!sub || sub === 'help' || rest.includes('--help'))) {
       const { MEMORY_USAGE } = await import('./memory.js');
@@ -284,14 +299,18 @@ async function main(): Promise<void> {
   }
   if (command === 'impact' || command === 'usage') {
     adoptCliEnv(process.cwd());
-    const { runImpact, IMPACT_USAGE, wantsJson } = await import('./impact.js');
+    const { runImpact, runImpactBackfill, IMPACT_USAGE, wantsJson } = await import('./impact.js');
     const args = [sub, ...rest].filter((a): a is string => a !== undefined);
     if (command === 'usage' && !args.includes('--features') && !args.includes('--usage')) args.unshift('--features');
     if (sub === 'help' || args.includes('--help')) {
       process.stderr.write(IMPACT_USAGE);
       await exitAfterFlush(sub ? 0 : 2);
     }
-    const r = runImpact(args, Date.now());
+    const wantsBackfill = args[0] === 'backfill'
+      || (args.includes('--backfill') && args.every(a => ['--backfill', '--dry-run', '--md', '--json'].includes(a)));
+    const r = wantsBackfill
+      ? await runImpactBackfill(args[0] === 'backfill' ? args.slice(1) : args)
+      : runImpact(args, Date.now());
     if (r.exit !== 0) {
       process.stderr.write(r.text + '\n');
       await exitAfterFlush(r.exit);

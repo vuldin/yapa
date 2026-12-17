@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createConfig, resetConfig, setConfig } from '../config.js';
-import { createLocalStore, patchDocument, resetStore, setStore } from '../store/index.js';
+import { addDocument, createLocalStore, patchDocument, resetStore, setStore } from '../store/index.js';
 import { createTaskWithMetadata } from './create.js';
 import { auditTaskBacklog, formatTaskAudit } from './audit.js';
 
@@ -40,7 +40,9 @@ describe('task accuracy audit', () => {
     const C = 'private-audit-drift';
     const now = Math.floor(Date.now() / 1000);
 
-    const legacy = await createTaskWithMetadata('legacy pending task', {}, C);
+    const legacy = await createTaskWithMetadata('legacy pending task', { ...DOR }, C);
+    // A legacy pending task written before the intake gate lacks its definition of ready.
+    await patchDocument(C, legacy.id, { value: null, acceptance: null, size_hint: null });
     const clean = await createTaskWithMetadata('clean ready task', { ...DOR, reviewed_at: now }, C);
     const dupA = await createTaskWithMetadata('Duplicate Work', { ...DOR, reviewed_at: now }, C, { allowDuplicate: true });
     const dupB = await createTaskWithMetadata('duplicate   work', { ...DOR, reviewed_at: now }, C, { allowDuplicate: true });
@@ -125,13 +127,71 @@ describe('task accuracy audit', () => {
   it('excludes recurring occurrences that have not opened yet', async () => {
     const C = 'private-audit-upcoming';
     const now = Math.floor(Date.now() / 1000);
-    await createTaskWithMetadata('renew the domain', {
-      ...DOR, reviewed_at: now, recurrence_pattern: 'yearly', due_date: now + 90 * 86400,
-    }, C);
+    // The future occurrence lacks DoR and is old enough to be overdue; it must
+    // still be excluded from the open set and drift. Keeping it in the global
+    // task map lets another task reference it without a false dangling ref.
+    await addDocument(C, 'future-renewal', 'renew the domain', {
+      type: 'task', id: 'future-renewal', status: 'pending',
+      is_recurring: true, recurrence_pattern: 'yearly', recurrence_tz: 'UTC', lead_days: 30,
+      due_date: now + 90 * 86400, opens_at: now + 60 * 86400,
+      created_at: now - 30 * 86400, updated_at: now - 30 * 86400,
+    });
+    const waiting = await createTaskWithMetadata('review the renewal', {
+      ...DOR, reviewed_at: now, depends_on: ['future-renewal'],
+    }, C, { allowDuplicate: true });
 
     const report = await auditTaskBacklog(C, { now });
-    expect(report.open.total).toBe(0);
+    expect(report.open.total).toBe(1);
+    expect(report.open.by_status).toEqual({ proposed: 0, pending: 1, in_progress: 0, verifying: 0, blocked: 0 });
+    expect(report.drift.missing_definition_of_ready).toEqual({ count: 0, ids: [] });
+    expect(report.drift.review_overdue).toEqual({ count: 0, ids: [] });
+    expect(report.drift.missing_task_refs).toEqual({ count: 0, items: [] });
     expect(report.needs_attention).toBe(false);
+    expect(waiting.metadata.depends_on).toEqual(['future-renewal']);
+  });
+
+  it('excludes a reviewed-but-stale upcoming recurring occurrence from open and drift', async () => {
+    const C = 'private-audit-upcoming-reviewed';
+    const now = Math.floor(Date.now() / 1000);
+    await addDocument(C, 'future-reviewed', 'stale review but not open yet', {
+      type: 'task', id: 'future-reviewed', status: 'pending',
+      is_recurring: true, recurrence_pattern: 'yearly', recurrence_tz: 'UTC', lead_days: 30,
+      due_date: now + 90 * 86400, opens_at: now + 60 * 86400,
+      created_at: now - 30 * 86400, updated_at: now - 30 * 86400, reviewed_at: now - 30 * 86400,
+      value: 'v', acceptance: 'a', size_hint: 'small',
+    });
+
+    const report = await auditTaskBacklog(C, { now });
+
+    expect(report.open.total).toBe(0);
+    expect(report.drift.review_overdue).toEqual({ count: 0, ids: [] });
+    expect(report.drift.missing_definition_of_ready).toEqual({ count: 0, ids: [] });
+    expect(report.needs_attention).toBe(false);
+  });
+
+  it('checks an upcoming occurrence\'s dangling reference only after it opens', async () => {
+    const C = 'private-audit-upcoming-refs';
+    const now = Math.floor(Date.now() / 1000);
+    await addDocument(C, 'future-broken', 'future work with a dangling reference', {
+      type: 'task', id: 'future-broken', status: 'pending',
+      is_recurring: true, recurrence_pattern: 'yearly', recurrence_tz: 'UTC', lead_days: 30,
+      due_date: now + 90 * 86400, opens_at: now + 60 * 86400,
+      created_at: now, updated_at: now, reviewed_at: now,
+      value: 'v', acceptance: 'a', size_hint: 'small',
+      depends_on: ['ghost-upcoming'],
+    });
+
+    const before = await auditTaskBacklog(C, { now });
+    expect(before.open.total).toBe(0);
+    expect(before.drift.missing_task_refs).toEqual({ count: 0, items: [] });
+    expect(before.needs_attention).toBe(false);
+
+    const after = await auditTaskBacklog(C, { now: now + 61 * 86400 });
+    expect(after.open.total).toBe(1);
+    expect(after.drift.missing_task_refs).toEqual({
+      count: 1,
+      items: [{ id: 'future-broken', field: 'depends_on', ref: 'ghost-upcoming' }],
+    });
   });
 
   it('counts a reviewed_at older than the cutoff even when the task was created recently', async () => {
@@ -141,6 +201,30 @@ describe('task accuracy audit', () => {
 
     const report = await auditTaskBacklog(C, { now });
     expect(report.drift.review_overdue.ids).toContain(id);
+  });
+
+  it('uses reviewed_at before created/updated fallbacks and applies the fallback only when never reviewed', async () => {
+    const C = 'private-audit-review-fallback';
+    const now = Math.floor(Date.now() / 1000);
+    const staleReviewed = await createTaskWithMetadata('stale review with no created_at', {
+      ...DOR, reviewed_at: now - 30 * 86400,
+    }, C, { allowDuplicate: true });
+    await patchDocument(C, staleReviewed.id, { created_at: null, updated_at: now });
+
+    const freshReviewed = await createTaskWithMetadata('fresh review on an old task', {
+      ...DOR, reviewed_at: now,
+    }, C, { allowDuplicate: true });
+    await patchDocument(C, freshReviewed.id, {
+      created_at: now - 30 * 86400, updated_at: now - 30 * 86400,
+    });
+
+    const neverReviewed = await createTaskWithMetadata('legacy never-reviewed task', { ...DOR }, C, { allowDuplicate: true });
+    await patchDocument(C, neverReviewed.id, { created_at: null, updated_at: now - 30 * 86400, reviewed_at: null });
+
+    const report = await auditTaskBacklog(C, { now });
+    expect(report.drift.review_overdue.ids).toContain(staleReviewed.id);
+    expect(report.drift.review_overdue.ids).not.toContain(freshReviewed.id);
+    expect(report.drift.review_overdue.ids).toContain(neverReviewed.id);
   });
 
   it('surfaces a read failure in the audited collection', async () => {

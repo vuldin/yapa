@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
-import { createConfig, createLocalStore, createTask, editScopeSettings, ensureWorkstreamFlow, resetConfig, resetStore, setConfig, setStore, storeMemory, updateTask } from '@yapa/core';
+import { addDocument, createConfig, createLocalStore, createTask as createTaskRaw, editScopeSettings, ensureWorkstreamFlow, getActiveProjectSpec, projectSpecHeadDocumentId, resetConfig, resetStore, setConfig, setStore, storeMemory, updateTask } from '@yapa/core';
 import { registerInjector } from './injector.js';
 import { isDshDefaultWorkspace } from './scope.js';
 import { resolveConfig } from './config.js';
@@ -12,6 +12,15 @@ const heartbeatIfDue = vi.hoisted(() => vi.fn(async () => 0));
 vi.mock('@yapa/core', async importOriginal => ({ ...(await importOriginal<any>()), heartbeatIfDue }));
 
 let dir: string;
+
+// These fixtures exercise injection, not the intake gate.
+const createTask = (
+  title: string,
+  options: Parameters<typeof createTaskRaw>[1] = {},
+  requested?: string,
+) => createTaskRaw(title, {
+  status: 'pending', value: 'test value', acceptance: 'test acceptance', size_hint: 'small', ...options,
+}, requested);
 let preStep: (event: any, next: () => Promise<any>) => Promise<any>;
 let injectTasks = false;
 let activeTaskId: string | undefined;
@@ -58,6 +67,30 @@ describe('the DSH injector', () => {
     const agent = { id: 'agent-auto', session: { id: 's-auto', header: { cwd } } };
     expect(await scopeLine(agent, 'what should this workspace remember?')).toBe('**Scope:** `project-yapa`');
     expect(JSON.parse(readFileSync(join(dir, 'scope.json'), 'utf8')).collection_map[cwd]).toBe('project-yapa');
+    expect((await getActiveProjectSpec('project-yapa'))?.sequence).toBe(1);
+  });
+
+  it('warns but still injects context when project spec provisioning fails', async () => {
+    const cwd = join(dir, 'projects', 'broken-spec');
+    const project = 'project-broken-spec';
+    await addDocument(project, projectSpecHeadDocumentId(project), `Project specification for ${project}`, {
+      type: 'project_spec',
+      project,
+      active_revision_id: 'missing-revision',
+      active_revision_sequence: 1,
+      active_revision_hash: 'a'.repeat(64),
+      created_at: 100,
+      updated_at: 100,
+    });
+    const write = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const agent = { id: 'agent-broken-spec', session: { id: 's-broken-spec', header: { cwd } } };
+      expect(await scopeLine(agent, 'what should this workspace remember?')).toBe('**Scope:** `project-broken-spec`');
+      expect(write.mock.calls.map(call => String(call[0])).join(''))
+        .toContain('[yapa] could not ensure a project spec for project-broken-spec:');
+    } finally {
+      write.mockRestore();
+    }
   });
 
   it('maps the DSH default workspace to global, not project-default-workspace', async () => {
@@ -173,6 +206,11 @@ describe('the DSH injector', () => {
       const body = injected?.content.map((c: any) => c.text).join('') ?? '';
       expect(body).toContain('phase: clarify');
       expect(body).toContain('Clarification needed');
+      expect(body).toContain('Part of generating the parent task');
+      expect(body).toContain('"Clarify injected"');
+      expect(body).toContain('outcome: "v"');
+      expect(body).toContain('acceptance: "a"');
+      expect(body).toContain('non-goals: "none"');
       expect(body).toContain('What constraints or invariants must hold');
     } finally {
       activeFlow = undefined;
@@ -188,7 +226,9 @@ describe('the DSH injector', () => {
       collection,
       typed: { kind: 'decision', status: 'needed', owner: 'tester', options: ['keep', 'drop'] },
     });
-    const actionId = await createTask('Person-only waiting step', { tags: ['needs-human'] }, collection);
+    const actionId = await createTask('Person-only waiting step', {
+      tags: ['needs-human'], waits_on: [decisionId],
+    }, collection);
     const blockedId = await createTask('Blocked waiting step', {
       status: 'pending', value: 'test', acceptance: 'test', size_hint: '<= 1 day',
     }, collection);
@@ -205,7 +245,38 @@ describe('the DSH injector', () => {
     expect(body).toContain('**' + decisionId + '**');
     expect(body).not.toContain('## Open tasks');
     expect(body).not.toContain(actionId);
+    expect(body).not.toContain('waiting:');
     expect(body).not.toContain(blockedId);
+  });
+
+  it('injects the waiting summary once per agent id', async () => {
+    injectTasks = false;
+    const cwd = join(dir, 'projects', 'waiting-once');
+    const collection = 'project-waiting-once';
+    const { ids: [decisionId] } = await storeMemory('Decide the one-shot waiting path', {
+      collection,
+      typed: { kind: 'decision', status: 'needed', owner: 'tester', options: ['keep', 'drop'] },
+    });
+    const prompt = createUserMessage({ content: [{ type: 'text', text: 'what is waiting?' }], source: { kind: 'user' } as any });
+    const call = async (agent: any) => {
+      const decision = await preStep(
+        { agent, messages: [prompt], signal: new AbortController().signal },
+        async () => ({ kind: 'enter', messages: [prompt] }),
+      );
+      const injected = decision.messages.find((m: any) => m.source?.kind === 'yapa');
+      return injected?.content.map((c: any) => c.text).join('') ?? '';
+    };
+    const agent = { id: 'agent-waiting-once', session: { id: 's-waiting-once', header: { cwd } } };
+
+    const first = await call(agent);
+    expect(first).toContain('## Waiting on you');
+    expect(first).toContain('**' + decisionId + '**');
+    const second = await call(agent);
+    expect(second).not.toContain('## Waiting on you');
+
+    const otherAgent = { id: 'agent-waiting-once-other', session: { id: 's-waiting-once-other', header: { cwd } } };
+    const other = await call(otherAgent);
+    expect(other).toContain('## Waiting on you');
   });
 
   it('includes task actions and blocked tasks in waiting when tasks are injected', async () => {

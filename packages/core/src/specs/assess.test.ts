@@ -1,0 +1,161 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createConfig, resetConfig, setConfig } from '../config.js';
+import { createLocalStore, resetStore, setStore } from '../store/index.js';
+import { assessTaskSpec, SPEC_ASSESSMENT_SYSTEM_PROMPT } from './assess.js';
+import { TASK_SPEC_CHECK_OUTCOMES, type TaskSpecCheck, type TaskSpecCheckOutcome } from './admission.js';
+import { installBaselineProjectSpec, listProjectSpecRevisions, type ProjectSpecRevision } from './store.js';
+
+let root: string;
+let spec: ProjectSpecRevision;
+
+beforeAll(async () => {
+  root = mkdtempSync(join(tmpdir(), 'yapa-spec-assess-'));
+  setConfig(createConfig({
+    YAPA_USERNAME: 'tester',
+    YAPA_SYNC_ENABLED: 'false',
+    YAPA_LOCAL_STORE_PATH: join(root, 'store'),
+    YAPA_LOCAL_COORD_DIR: join(root, 'coord'),
+  }));
+  setStore(createLocalStore(join(root, 'store')));
+  spec = (await installBaselineProjectSpec('private-spec-assess')).revision;
+});
+
+afterAll(() => {
+  resetStore();
+  resetConfig();
+  rmSync(root, { recursive: true, force: true });
+});
+
+const check = (outcome: TaskSpecCheckOutcome = 'conforms', overrides: Partial<TaskSpecCheck> = {}): TaskSpecCheck => ({
+  revision: spec.id,
+  outcome,
+  clauses: ['SCOPE-2'],
+  rationale: 'The task stays inside the specified behavior.',
+  assessor: 'agent:tester',
+  assessed_at: 1_800_000_000,
+  ...overrides,
+});
+
+const input = { collection: 'private-spec-assess', title: 'Add an optional flag to an existing command' };
+
+describe('automatic spec assessment', () => {
+  it('returns no check when the project has no spec and does not call the model', async () => {
+    let called = 0;
+    const result = await assessTaskSpec({ ...input, collection: 'private-spec-assess-none' }, {
+      call: async () => { called++; return '{}'; },
+    });
+    expect(result).toEqual({ applicable: false });
+    expect(called).toBe(0);
+  });
+
+  it('parses each valid model outcome into a revision-bound check', async () => {
+    for (const outcome of TASK_SPEC_CHECK_OUTCOMES) {
+      let seen: any;
+      const result = await assessTaskSpec(input, {
+        assessor: 'agent:tester',
+        now: 1_800_000_000,
+        call: async (options) => {
+          seen = options;
+          return JSON.stringify({ outcome, clauses: ['SCOPE-2'], rationale: `Assessment for ${outcome}.` });
+        },
+      });
+      expect(result).toMatchObject({
+        applicable: true,
+        revisionId: spec.id,
+        check: {
+          revision: spec.id, outcome, clauses: ['SCOPE-2'], rationale: `Assessment for ${outcome}.`,
+          assessor: 'agent:tester', assessed_at: 1_800_000_000,
+        },
+      });
+      expect(seen.messages[0].content).toBe(SPEC_ASSESSMENT_SYSTEM_PROMPT);
+      expect(seen.messages[1].content).toContain('Add an optional flag to an existing command');
+      expect(seen.messages[1].content).toContain(spec.id);
+      expect(seen.messages[1].content).toContain('SCOPE-2');
+      expect(seen.purpose).toBe('task_spec_check');
+    }
+  });
+
+  it('accepts a caller-supplied current check without calling the model', async () => {
+    let called = 0;
+    const supplied = check('conflict');
+    const result = await assessTaskSpec({ ...input, check: supplied }, {
+      call: async () => { called++; return '{"outcome":"conforms"}'; },
+    });
+    expect(result).toEqual({ applicable: true, revisionId: spec.id, check: supplied });
+    expect(called).toBe(0);
+  });
+
+  it('treats a null supplied check as absent and uses the model with default assessor/time', async () => {
+    let called = 0;
+    const before = Math.floor(Date.now() / 1000);
+    const result = await assessTaskSpec({ ...input, check: null }, {
+      call: async () => {
+        called++;
+        return JSON.stringify({ outcome: 'conforms', clauses: ['SCOPE-2'], rationale: 'Fits.' });
+      },
+    });
+    expect(called).toBe(1);
+    expect(result.check).toMatchObject({ outcome: 'conforms', assessor: 'aux-llm' });
+    expect(result.check?.assessed_at).toBeGreaterThanOrEqual(before);
+    expect(Number.isFinite(result.check?.assessed_at)).toBe(true);
+  });
+
+  it('uses the default timeout for a non-positive timeout override', async () => {
+    const result = await assessTaskSpec(input, {
+      timeoutMs: 0,
+      call: async () => JSON.stringify({ outcome: 'conforms', clauses: ['SCOPE-2'], rationale: 'Fits.' }),
+    });
+    expect(result.check).toMatchObject({ outcome: 'conforms' });
+  });
+
+  it('rejects caller-supplied stale or unknown-clause checks into a spec-check gate', async () => {
+    const stale = await assessTaskSpec({ ...input, check: check('conforms', { revision: 'rev-old' }) }, {
+      call: async () => { throw new Error('should not be called'); },
+    });
+    expect(stale).toMatchObject({ applicable: true, gate: 'spec-check' });
+    expect(stale.check).toBeUndefined();
+    const unknown = await assessTaskSpec({ ...input, check: check('conforms', { clauses: ['NO-SUCH-CLAUSE'] }) }, {
+      call: async () => { throw new Error('should not be called'); },
+    });
+    expect(unknown).toMatchObject({ applicable: true, gate: 'spec-check' });
+    expect(unknown.reason).toContain('NO-SUCH-CLAUSE');
+  });
+
+  it('never turns malformed, invalid or unknown-clause model output into a check', async () => {
+    for (const raw of [
+      'not json',
+      JSON.stringify({ outcome: 'probably', clauses: ['SCOPE-2'], rationale: 'x' }),
+      JSON.stringify({ outcome: 'conforms', clauses: [], rationale: 'x' }),
+      JSON.stringify({ outcome: 'conforms', clauses: ['NO-SUCH-CLAUSE'], rationale: 'x' }),
+      JSON.stringify({ outcome: 'conforms', clauses: ['SCOPE-2'], rationale: '' }),
+    ]) {
+      const result = await assessTaskSpec(input, { call: async () => raw });
+      expect(result).toMatchObject({ applicable: true, gate: 'spec-check' });
+      expect(result.check).toBeUndefined();
+    }
+  });
+
+  it('reports a spec-check gate when the model throws or times out', async () => {
+    const failed = await assessTaskSpec(input, { call: async () => { throw new Error('model down'); } });
+    expect(failed).toMatchObject({ applicable: true, gate: 'spec-check' });
+    expect(failed.reason).toContain('model down');
+    expect(failed.check).toBeUndefined();
+
+    const timedOut = await assessTaskSpec(input, {
+      timeoutMs: 5,
+      call: async () => new Promise<string>(() => {}),
+    });
+    expect(timedOut).toMatchObject({ applicable: true, gate: 'spec-check' });
+    expect(timedOut.reason).toMatch(/timed out|no text/);
+    expect(timedOut.check).toBeUndefined();
+  });
+
+  it('is read-only: assessment does not publish a revision or alter spec history', async () => {
+    const before = await listProjectSpecRevisions('private-spec-assess');
+    await assessTaskSpec(input, { call: async () => JSON.stringify({ outcome: 'conforms', clauses: ['SCOPE-2'], rationale: 'Fits.' }) });
+    expect(await listProjectSpecRevisions('private-spec-assess')).toEqual(before);
+  });
+});

@@ -5,6 +5,7 @@ import {
   extractTurn,
   EXTRACTOR_PROMPT_VERSION,
   EXTRACTOR_SYSTEM_PROMPT,
+  OPEN_TASK_PROMPT_LIMIT,
   parseExtractorResponse,
   parseExtractorTurn,
 } from './extractor.js';
@@ -318,11 +319,47 @@ describe('extractTurn work items', () => {
     expect(prompt).toContain('ALL OPEN TASKS IN THIS COLLECTION');
     expect(prompt).toContain('- acme-10 [pending] This session task');
     expect(prompt).toContain('- acme-12 [proposed] Fix FlowRouter.activateFlow treating thrown getTask as missing');
+    expect(prompt).not.toContain('more open task');
     expect(EXTRACTOR_SYSTEM_PROMPT).toContain('ALL OPEN TASKS IN THIS COLLECTION');
+    expect(EXTRACTOR_SYSTEM_PROMPT).toContain('may be capped with a note about omitted tasks');
   });
 
-  it('pins the v11 prompt change', () => {
-    expect(EXTRACTOR_PROMPT_VERSION).toBe('v11');
+  it('caps open collection tasks and reports the omitted count', () => {
+    const total = OPEN_TASK_PROMPT_LIMIT + 7;
+    const prompt = buildExtractorUserPrompt({
+      collection: 'project-acme',
+      userText: 'find the duplicate',
+      assistantText: 'Checked.',
+      workContext: {
+        openTasks: Array.from({ length: total }, (_, i) => ({
+          id: `acme-${i}`, title: `Open task ${i}`, status: 'pending',
+        })),
+      },
+    });
+    expect(prompt).toContain('- acme-0 [pending] Open task 0');
+    expect(prompt).toContain(`- acme-${OPEN_TASK_PROMPT_LIMIT - 1} [pending] Open task ${OPEN_TASK_PROMPT_LIMIT - 1}`);
+    expect(prompt).not.toContain(`- acme-${OPEN_TASK_PROMPT_LIMIT} [pending]`);
+    expect(prompt.match(/^- acme-\d+ \[pending\]/gm)).toHaveLength(OPEN_TASK_PROMPT_LIMIT);
+    expect(prompt).toContain(`7 more open tasks not shown here; duplicate checks still cover them.`);
+  });
+
+  it('does not emit an overflow note at exactly the open-task cap', () => {
+    const prompt = buildExtractorUserPrompt({
+      collection: 'project-acme',
+      userText: 'check the cap boundary',
+      assistantText: 'Done.',
+      workContext: {
+        openTasks: Array.from({ length: OPEN_TASK_PROMPT_LIMIT }, (_, i) => ({
+          id: `acme-${i}`, title: `Open task ${i}`, status: 'pending',
+        })),
+      },
+    });
+    expect(prompt.match(/^- acme-\d+ \[pending\]/gm)).toHaveLength(OPEN_TASK_PROMPT_LIMIT);
+    expect(prompt).not.toContain('more open task');
+  });
+
+  it('pins the v12 prompt change', () => {
+    expect(EXTRACTOR_PROMPT_VERSION).toBe('v12');
     expect(EXTRACTOR_SYSTEM_PROMPT).toContain('definition-of-ready fields for planned or in-progress work');
     expect(EXTRACTOR_SYSTEM_PROMPT).not.toContain('The caller dedupes against existing open tasks; do not repeat a task already visible in the turn.');
   });

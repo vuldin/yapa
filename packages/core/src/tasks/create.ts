@@ -1,13 +1,13 @@
 import { getConfig } from '../config.js';
 import { addDocument, getOrCreateCollection, getDocumentsByFilter, getDocumentsByIds, listCollections } from '../store/index.js';
-import { getSyncBackend, isSyncConfigured, resolveSyncUsername } from '../sync/backend.js';
+import { getSyncBackend, isSyncConfigured } from '../sync/backend.js';
 import { resolveWriteCollection } from '../sync/sentinel.js';
 import { coordinatedLocally, localCoordination } from '../sync/coordination.js';
 import { withDocLock } from '../doc-lock.js';
 import { checkInterval, checkLeadDays, DEFAULT_LEAD_DAYS, isRecurrencePattern, localZone, opensAt, RecurrenceError, RECURRENCE_PATTERNS, todayDue, type RecurrencePattern } from './recurrence.js';
 import {
   EXPERIMENT_OUTCOMES, TASK_RESOLUTIONS, TASK_TYPES, TaskDefinitionOfReadyError, TaskExperimentError, TaskResolutionError,
-  missingDefinitionOfReady, missingExperimentDefinition, isProgramTask, type ExperimentOutcome, type TaskResolution, type TaskType,
+  missingDefinitionOfReady, missingExperimentDefinition, isProgramTask, isTaskClosed, type ExperimentOutcome, type TaskResolution, type TaskType,
   TASK_FLOW_KINDS, TASK_FLOW_PHASES, TASK_FLOW_ROLES, TaskFlowError,
   type TaskFlowKind, type TaskFlowPhase, type TaskFlowRole,
 } from './status.js';
@@ -15,6 +15,9 @@ import { findDuplicateTask } from './duplicates.js';
 import { completeProposedReadyFields } from './ready-fields.js';
 import { recordImpact } from '../impact/ledger.js';
 import type { FlowBrief } from '../flows/brief.js';
+import { isSpecExemptTask, taskSpecAdmission, type SpecChangeRequest, type TaskAdmissionGate, type TaskSpecCheck } from '../specs/admission.js';
+import { assessTaskSpec, type SpecAssessmentOptions } from '../specs/assess.js';
+import { storeMemory } from '../memory/store.js';
 
 /** Who is creating the task, for the impact ledger (never used for behavior). */
 function taskSource(options: TaskOptions, opts: CreateTaskOptions): string {
@@ -106,6 +109,12 @@ export interface TaskOptions {
   memory_ids?: string[];
   /** Decisions or tasks this task waits on. */
   waits_on?: string[];
+  /** Recorded spec check against the project's active spec revision. */
+  spec_check?: TaskSpecCheck;
+  /** Recorded gate keeping a proposed task out of the ready queue. */
+  spec_gate?: TaskAdmissionGate;
+  /** Internal marker: this task asks for a project-spec revision rather than delivery work. */
+  spec_change_request?: SpecChangeRequest;
   /** Who created it, for the audit trail (the DSH agent session, supervisor, capture, ...). */
   created_by_session?: string;
   created_by_actor?: string;
@@ -145,6 +154,8 @@ export interface CreateTaskOptions {
   allowDuplicate?: boolean;
   /** Cosine distance override; default CAPTURE_TASK_DEDUPE_DISTANCE. */
   dedupeDistance?: number;
+  /** Override the auxiliary-model route used for a task's automatic spec check (tests/host wiring). */
+  specAssessmentCall?: SpecAssessmentOptions['call'];
 }
 
 /** The per-collection lock that makes dedupe + write one step across sessions/processes. */
@@ -164,14 +175,6 @@ const PRIORITY_SALIENCE: Record<string, number> = {
  * only costs another timeout).
  */
 export async function getNextTaskId(floor = 0, localOnly = false): Promise<string> {
-  // With the remote database, ids must carry the server-assigned username
-  // (from the Google account); learn it first, bounded like the remote max.
-  if (isSyncConfigured() && !localOnly) {
-    await Promise.race([
-      resolveSyncUsername(),
-      new Promise<void>(resolve => setTimeout(resolve, 3000).unref()),
-    ]).catch(() => undefined);
-  }
   const collections = await listCollections();
   let maxId = floor;
 
@@ -260,6 +263,249 @@ export async function freshTaskId(localOnly = false): Promise<string> {
   return id;
 }
 
+function specClauseKey(clauses: string[]): string {
+  return [...new Set(clauses.map(value => value.trim()).filter(Boolean))].sort().join(', ');
+}
+
+function sameSpecChangeRequest(metadata: Record<string, any>, revisionId: string, key: string): boolean {
+  const request = metadata.spec_change_request;
+  if (!request || typeof request !== 'object') return false;
+  return request.revisionId === revisionId && specClauseKey(Array.isArray(request.clauses) ? request.clauses : []) === key;
+}
+
+/**
+ * Find the open spec-change task for this revision and clause set, or create
+ * one. Reuse is what keeps a dozen tasks with the same missing permission
+ * pointing at one spec change instead of minting a dozen identical gates.
+ */
+export async function ensureSpecChangeTask(
+  collection: string,
+  triggerTitle: string,
+  revisionId: string,
+  clauses: string[],
+  rationale: string,
+): Promise<string> {
+  const normalized = [...new Set(clauses.map(value => value.trim()).filter(Boolean))].sort();
+  const key = specClauseKey(normalized);
+  return withDocLock(collection, TASK_CREATE_LOCK, async () => {
+    const open = (await getDocumentsByFilter(collection, { type: 'task' }, 5000))
+      .filter(d => d.metadata.archived !== true && !isTaskClosed(d.metadata));
+    const existing = open.find(d => sameSpecChangeRequest(d.metadata, revisionId, key));
+    if (existing) return existing.id;
+    const made = await createTaskWithMetadata(
+      `Revise project spec: ${normalized.join(', ')}`,
+      {
+        status: 'pending',
+        priority: 'high',
+        tags: ['spec-change', 'spec'],
+        value: `Tasks cannot be admitted against active spec revision ${revisionId} until clause(s) ${normalized.join(', ')} are revised.`,
+        acceptance: 'A new project spec revision resolves these clauses, is approved and active, and the waiting tasks are re-checked.',
+        non_goals: 'Do not implement the waiting delivery work as part of the spec change.',
+        size_hint: '<= 1 day',
+        notes: `Raised while checking: ${triggerTitle}\n\nSpec check: ${rationale}`,
+        spec_change_request: { revisionId, clauses: normalized },
+        created_by_actor: 'spec-admission',
+      },
+      collection,
+      { allowDuplicate: true, exactCollection: true },
+    );
+    return made.id;
+  });
+}
+
+/** A human decision memory that holds a conflicting task until a person decides. */
+async function createSpecConflictDecision(
+  collection: string,
+  taskTitle: string,
+  revisionId: string,
+  clauses: string[],
+  rationale: string,
+): Promise<string> {
+  const title = taskTitle.length > 200 ? `${taskTitle.slice(0, 199)}…` : taskTitle;
+  const stored = await storeMemory(
+    `A spec check for "${title}" conflicts with project spec revision ${revisionId} (clauses: ${clauses.join(', ')}).\n\n${rationale}\n\nDecide whether to reject or reshape the task, or revise the spec to permit it.`,
+    {
+      collection,
+      tags: ['spec-conflict'],
+      typed: {
+        kind: 'decision',
+        status: 'needed',
+        owner: getConfig().USERNAME,
+        options: ['Reject or reshape the task', 'Revise the spec to permit it'],
+      },
+    },
+  );
+  return stored.ids[0];
+}
+
+/**
+ * Run the shared spec admission for one new task. A conforming check with a
+ * complete definition of ready makes the task ready (unless it was explicitly
+ * created already started); anything else is recorded as proposed with a
+ * typed gate and its next actor. The caller supplies the already-collected
+ * task description, so every creation path gets the same treatment.
+ */
+async function admitNewTask(
+  title: string,
+  options: TaskOptions,
+  collection: string,
+  requestedStatus: TaskStatus,
+  call: SpecAssessmentOptions['call'] | undefined,
+): Promise<TaskOptions> {
+  if (isSpecExemptTask(options) || requestedStatus === 'blocked' || requestedStatus === 'complete') return options;
+
+  let assessment;
+  try {
+    assessment = await assessTaskSpec(
+      {
+        collection,
+        title,
+        notes: options.notes,
+        value: options.value,
+        acceptance: options.acceptance,
+        non_goals: options.non_goals,
+        tags: options.tags,
+        priority: options.priority,
+        task_type: options.task_type,
+        check: options.spec_check,
+      },
+      call ? { call } : {},
+    );
+  } catch (e) {
+    const reason = e instanceof Error ? e.message : String(e);
+    return {
+      ...options,
+      status: 'proposed',
+      spec_gate: {
+        kind: 'spec-check',
+        reason: `the project spec could not be read while admitting this task: ${reason}`,
+        next_actor: 'agent',
+      },
+    };
+  }
+
+  if (!assessment.applicable) return options;
+
+  if (assessment.check?.outcome === 'conforms') {
+    const missing = missingDefinitionOfReady(options as Record<string, any>);
+    if (!missing.length) {
+      const { spec_gate: _oldGate, ...rest } = options;
+      return {
+        ...rest,
+        spec_check: assessment.check,
+        status: requestedStatus === 'proposed' || requestedStatus === 'pending' ? 'pending' : requestedStatus,
+      };
+    }
+    return {
+      ...options,
+      status: 'proposed',
+      spec_check: assessment.check,
+      spec_gate: {
+        kind: 'definition-of-ready',
+        reason: `missing definition of ready: ${missing.join(', ')}`,
+        next_actor: 'agent',
+      },
+    };
+  }
+
+  const check = assessment.check;
+  const clauses = check?.clauses ?? [];
+  let gate = assessment.gate;
+  let gateReason = assessment.reason;
+  if (check && check.outcome !== 'conforms') {
+    try {
+      const admission = await taskSpecAdmission(collection, { spec_check: check });
+      gate = admission.gate;
+      gateReason = admission.reason ?? gateReason;
+    } catch (e) {
+      gate = 'spec-check';
+      gateReason = `the project spec could not be read while gating this task: ${e instanceof Error ? e.message : String(e)}`;
+    }
+  }
+  const base: TaskOptions = {
+    ...options,
+    status: 'proposed',
+    ...(check ? { spec_check: check } : {}),
+  };
+
+  if (gate === 'spec-change' && check) {
+    try {
+      const gateId = await ensureSpecChangeTask(collection, title, check.revision, clauses, check.rationale);
+      return {
+        ...base,
+        depends_on: [...new Set([...(options.depends_on ?? []), gateId])],
+        spec_gate: {
+          kind: 'spec-change',
+          reason: gateReason ?? check.rationale,
+          next_actor: 'agent',
+          target: gateId,
+        },
+      };
+    } catch (e) {
+      const reason = e instanceof Error ? e.message : String(e);
+      return {
+        ...base,
+        spec_gate: {
+          kind: 'spec-change',
+          reason: `${gateReason ?? check.rationale} (the spec-change task could not be created: ${reason})`,
+          next_actor: 'agent',
+        },
+      };
+    }
+  }
+
+  if (gate === 'human-decision' && check) {
+    try {
+      const decisionId = await createSpecConflictDecision(collection, title, check.revision, clauses, check.rationale);
+      return {
+        ...base,
+        waits_on: [...new Set([...(options.waits_on ?? []), decisionId])],
+        spec_gate: {
+          kind: 'human-decision',
+          reason: gateReason ?? check.rationale,
+          next_actor: 'human',
+          target: decisionId,
+        },
+      };
+    } catch (e) {
+      const reason = e instanceof Error ? e.message : String(e);
+      return {
+        ...base,
+        spec_gate: {
+          kind: 'human-decision',
+          reason: `${gateReason ?? check.rationale} (the decision record could not be stored: ${reason})`,
+          next_actor: 'human',
+        },
+      };
+    }
+  }
+
+  const kind = gate === 'spec-clarity' ? 'spec-clarity' : 'spec-check';
+  return {
+    ...base,
+    spec_gate: {
+      kind,
+      reason: gateReason ?? check?.rationale ?? 'spec admission is required',
+      next_actor: 'agent',
+    },
+  };
+}
+
+/**
+ * Resolve spec admission for an existing task as if it were being created.
+ * Exported for the claim-time preflight: it returns the same status, check,
+ * gate and linked ids without writing the task.
+ */
+export async function resolveTaskAdmission(
+  title: string,
+  options: TaskOptions,
+  collection: string,
+  requestedStatus: TaskStatus,
+  call?: SpecAssessmentOptions['call'],
+): Promise<TaskOptions> {
+  return admitNewTask(title, options, collection, requestedStatus, call);
+}
+
 /** Create a new task. Returns the task ID. */
 export async function createTask(
   title: string,
@@ -282,6 +528,10 @@ export async function createTaskWithMetadata(
   requested: string = 'global',
   opts: CreateTaskOptions = {},
 ): Promise<CreatedTaskResult> {
+  // Omitting status is intake, not a way around it: every create that does not
+  // explicitly ask for a status lands in proposed, with its definition of ready
+  // filled below. Ready statuses must be asked for explicitly and pass the gate.
+  if (options.status === undefined) options = { ...options, status: 'proposed' };
   if (options.is_recurring === false && options.recurrence_pattern !== undefined) {
     throw new RecurrenceError('is_recurring false contradicts recurrence_pattern: leave one of them out');
   }
@@ -320,9 +570,7 @@ export async function createTaskWithMetadata(
     throw new TaskExperimentError(`outcome must be one of ${EXPERIMENT_OUTCOMES.join(', ')}`);
   }
   // Creating a task ready is accepting it into the ready queue; that is only
-  // allowed with the definition-of-ready fields. The ordinary no-status
-  // create remains the legacy explicit-ready path for callers that predate
-  // the intake gate.
+  // allowed with the definition-of-ready fields.
   if (options.status === 'pending' || options.status === 'in_progress' || options.status === 'verifying') {
     const missing = missingDefinitionOfReady(options as Record<string, any>);
     if (missing.length) throw new TaskDefinitionOfReadyError(missing);
@@ -369,6 +617,33 @@ export async function createTaskWithMetadata(
   const dedupe = !opts.id && !opts.exactCollection && opts.allowDuplicate !== true
     && options.status !== 'complete' && options.resolution === undefined;
 
+  // Find a duplicate before asking the auxiliary model or creating a gate:
+  // returning the existing task is not a new task, and must not mint a
+  // second spec-change task or decision along the way. The final duplicate
+  // check inside the lock remains the authoritative one.
+  const requestedStatus = options.status ?? 'proposed';
+  let earlyDuplicate: CreatedTaskResult | undefined;
+  if (dedupe) {
+    const duplicate = await findDuplicateTask(collection, title, { distance: opts.dedupeDistance });
+    if (duplicate) {
+      earlyDuplicate = {
+        id: duplicate.id,
+        collection,
+        metadata: duplicate.metadata,
+        created: false,
+        existing: {
+          id: duplicate.id,
+          title: duplicate.title,
+          match: duplicate.match,
+          ...(duplicate.distance !== undefined ? { distance: duplicate.distance } : {}),
+        },
+      };
+    }
+  }
+  if (!earlyDuplicate) {
+    options = await admitNewTask(title, options, collection, requestedStatus, opts.specAssessmentCall);
+  }
+
   const create = async (): Promise<CreatedTaskResult> => {
     if (dedupe) {
       const duplicate = await findDuplicateTask(collection, title, { distance: opts.dedupeDistance });
@@ -402,7 +677,7 @@ export async function createTaskWithMetadata(
 
   // Duplicate check and creation are one step: two sessions creating the same
   // work cannot both pass the check. (Forced/successor creates skip this lock.)
-  const result = dedupe ? await withDocLock(collection, TASK_CREATE_LOCK, create) : await create();
+  const result = earlyDuplicate ?? (dedupe ? await withDocLock(collection, TASK_CREATE_LOCK, create) : await create());
   if (!result.created) {
     recordImpact({ kind: 'task.deduped', collection, source: taskSource(options, opts) });
   } else {
@@ -466,7 +741,7 @@ async function writeTask(collection: string, id: string, title: string, options:
     title,
     notes: options.notes ?? '',
     tags: options.tags ?? [],
-    status: options.status ?? 'pending',
+    status: options.status ?? 'proposed',
     priority: options.priority ?? 'medium',
     ...(options.task_type !== undefined ? { task_type: options.task_type } : {}),
     ...(options.program ? { program: true } : {}),
@@ -497,6 +772,9 @@ async function writeTask(collection: string, id: string, title: string, options:
     blocks: options.blocks ?? [],
     ...(options.memory_ids?.length ? { memory_ids: options.memory_ids } : {}),
     ...(options.waits_on?.length ? { waits_on: options.waits_on } : {}),
+    ...(options.spec_check ? { spec_check: options.spec_check } : {}),
+    ...(options.spec_gate ? { spec_gate: options.spec_gate } : {}),
+    ...(options.spec_change_request ? { spec_change_request: options.spec_change_request } : {}),
     ...(options.claim_scope?.length ? { claim_scope: options.claim_scope } : {}),
     is_recurring: recurring,
     created_at: now,

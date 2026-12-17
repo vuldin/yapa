@@ -4,7 +4,8 @@ import { withDocLock } from '../doc-lock.js';
 import { listCollections, getDocumentsByFilter, getDocumentsByIds, updateDocument, addDocument, deleteDocument, patchDocument, type DocumentResult } from '../store/index.js';
 import { generateEmbedding } from '../embeddings.js';
 
-import { getSyncBackend, isCycleFatal, noteSyncError, resolveSyncUsername, UnsupportedByRemoteError, type SyncBackend, type UpsertDoc, type UpsertOutcome } from './backend.js';
+import { getSyncBackend, isCycleFatal, noteSyncError, UnsupportedByRemoteError, type SyncBackend, type UpsertDoc, type UpsertOutcome } from './backend.js';
+import { redactSyncError } from './health.js';
 import { getPendingDeletes, clearPendingDeletes, getPendingPurges, clearPendingPurges } from './deletes.js';
 import { addSyncSubscriptions, getSyncSubscriptions, updateSyncSubscriptions, getUnfollowedCollections } from './sentinel.js';
 import { getDeviceId } from './device.js';
@@ -123,7 +124,6 @@ export function pushDocsNow(collection: string, ids: string[]): Promise<{ pushed
     if (!ids.length || !isSyncable(collection)) return out;
     const backend = await getSyncBackend();
     if (!backend) return out;
-    await resolveSyncUsername();
     const docs = await heldForRepush(backend, (await normalizeSummaries(collection, await getDocumentsByIds(collection, ids))).filter(isPushable), collection);
     const stats = emptyPushStats();
     const batch: Array<{ doc: DocumentResult; upsert: UpsertDoc }> = [];
@@ -159,8 +159,6 @@ async function pushAll(): Promise<PushStats> {
   const stats = emptyPushStats();
   const backend = await getSyncBackend();
   if (!backend) return stats;
-  // Owner checks, origin_user and task renames use the remote's name for us.
-  await resolveSyncUsername();
 
   // Step 0: purges first (a purged id must not be pushed again by step 3).
   try {
@@ -178,7 +176,7 @@ async function pushAll(): Promise<PushStats> {
             process.stderr.write(`[yapa-sync] Purge of ${[...retry].join(', ')} failed for now; kept queued for the next push\n`);
           }
           for (const r of results) {
-            if (r.status === 'error' && r.permanent) process.stderr.write(`[yapa-sync] Purge of ${r.id} refused: ${r.code}: ${r.message}\n`);
+            if (r.status === 'error' && r.permanent) process.stderr.write(`[yapa-sync] Purge of ${r.id} refused: ${r.code}: ${redactSyncError(r.message)}\n`);
             // The id is now someone else's live document: only our deleted copies went.
             if (r.status === 'purged_copies') process.stderr.write(`[yapa-sync] Purged your deleted copies of ${r.id}; the id now belongs to another user's document, which stays\n`);
           }
@@ -195,7 +193,7 @@ async function pushAll(): Promise<PushStats> {
       await clearPendingPurges(done);
     }
   } catch (e) {
-    process.stderr.write(`[yapa-sync] Purge error: ${e}\n`);
+    process.stderr.write(`[yapa-sync] Purge error: ${redactSyncError(`${e}`)}\n`);
     noteSyncError(e);
     stats.errors++;
     if (isCycleFatal(e)) return stats;
@@ -211,7 +209,7 @@ async function pushAll(): Promise<PushStats> {
       await clearPendingDeletes(pendingDeletes);
     }
   } catch (e) {
-    process.stderr.write(`[yapa-sync] Delete propagation error: ${e}\n`);
+    process.stderr.write(`[yapa-sync] Delete propagation error: ${redactSyncError(`${e}`)}\n`);
     noteSyncError(e);
     stats.errors++;
     if (isCycleFatal(e)) return stats;
@@ -228,7 +226,7 @@ async function pushAll(): Promise<PushStats> {
     try {
       stats.retracted += await retractSharedCopies(backend, collection.name);
     } catch (e) {
-      process.stderr.write(`[yapa-sync] Private-copy check failed for ${collection.name}: ${e}\n`);
+      process.stderr.write(`[yapa-sync] Private-copy check failed for ${collection.name}: ${redactSyncError(`${e}`)}\n`);
       noteSyncError(e);
       stats.errors++;
       if (isCycleFatal(e)) return stats;
@@ -259,7 +257,7 @@ async function pushAll(): Promise<PushStats> {
         try {
           batch.push({ doc, upsert: await toUpsert(collection.name, doc) });
         } catch (e) {
-          process.stderr.write(`[yapa-sync] Push error for ${doc.id}: ${e}\n`);
+          process.stderr.write(`[yapa-sync] Push error for ${doc.id}: ${redactSyncError(`${e}`)}\n`);
           stats.errors++;
         }
       }
@@ -268,7 +266,7 @@ async function pushAll(): Promise<PushStats> {
 
       if (stats.pushed + stats.linked > before) pushedCollections.push(collection.name);
     } catch (e) {
-      process.stderr.write(`[yapa-sync] Push error for collection ${collection.name}: ${e}\n`);
+      process.stderr.write(`[yapa-sync] Push error for collection ${collection.name}: ${redactSyncError(`${e}`)}\n`);
       noteSyncError(e);
       stats.errors++;
       if (isCycleFatal(e)) break;
@@ -282,7 +280,7 @@ async function pushAll(): Promise<PushStats> {
       const unfollowed = await getUnfollowedCollections();
       await addSyncSubscriptions(pushedCollections.filter(c => !unfollowed.has(c)));
     } catch (e) {
-      process.stderr.write(`[yapa-sync] Auto-subscribe error: ${e}\n`);
+      process.stderr.write(`[yapa-sync] Auto-subscribe error: ${redactSyncError(`${e}`)}\n`);
     }
   }
 
@@ -341,12 +339,12 @@ async function pushBatch(
         await markRejected(collection, doc, outcome.code, outcome.message);
         stats.rejected++;
       } else {
-        process.stderr.write(`[yapa-sync] Push error for ${doc.id}: ${outcome.code}: ${outcome.message}\n`);
+        process.stderr.write(`[yapa-sync] Push error for ${doc.id}: ${outcome.code}: ${redactSyncError(outcome.message)}\n`);
         noteSyncError(`${doc.id}: ${outcome.code}: ${outcome.message}`);
         stats.errors++;
       }
     } catch (e) {
-      process.stderr.write(`[yapa-sync] Push error for ${doc.id}: ${e}\n`);
+      process.stderr.write(`[yapa-sync] Push error for ${doc.id}: ${redactSyncError(`${e}`)}\n`);
       stats.errors++;
     }
   }
@@ -372,7 +370,7 @@ async function applyPushed(
     await backend.addRelatedIds(match.id, [doc.id]);
     await backend.addRelatedIds(doc.id, [match.id]);
   } catch (e) {
-    process.stderr.write(`[yapa-sync] Link error for ${doc.id} -> ${match.id}: ${e}\n`);
+    process.stderr.write(`[yapa-sync] Link error for ${doc.id} -> ${match.id}: ${redactSyncError(`${e}`)}\n`);
   }
   await writeIfUnchanged(collection, doc, cur => {
     const related = Array.isArray(cur.related_ids) ? [...cur.related_ids] : [];
@@ -388,10 +386,10 @@ async function markRejected(collection: string, doc: DocumentResult, code: strin
     ...cur,
     is_synced: false,
     sync_rejected: code,
-    sync_rejected_message: message.slice(0, 300),
+    sync_rejected_message: redactSyncError(message).slice(0, 300),
     sync_rejected_fp: syncFingerprint(doc),
   }));
-  process.stderr.write(`[yapa-sync] Not syncing ${doc.id} (${collection}): ${code}: ${message}. It stays local and is retried after it changes.\n`);
+  process.stderr.write(`[yapa-sync] Not syncing ${doc.id} (${collection}): ${code}: ${redactSyncError(message)}. It stays local and is retried after it changes.\n`);
 }
 
 /**
@@ -468,10 +466,10 @@ async function relinkOccurrences(collection: string, oldId: string, newId: strin
     try {
       for (const d of (await getDocumentsByFilter(collection, { type: 'task', [key]: oldId }, 100_000)).filter(x => ours(x.metadata))) {
         await withDocLock(collection, d.id, () => patchDocument(collection, d.id, { [key]: newId, is_synced: false, updated_at: Math.floor(Date.now() / 1000) }))
-          .catch(e => process.stderr.write(`[yapa-sync] Could not point ${d.id}'s ${key} at ${newId} (was ${oldId}): ${e}\n`));
+          .catch(e => process.stderr.write(`[yapa-sync] Could not point ${d.id}'s ${key} at ${newId} (was ${oldId}): ${redactSyncError(`${e}`)}\n`));
       }
     } catch (e) {
-      process.stderr.write(`[yapa-sync] Could not find tasks whose ${key} is ${oldId} after renaming it to ${newId}: ${e}\n`);
+      process.stderr.write(`[yapa-sync] Could not find tasks whose ${key} is ${oldId} after renaming it to ${newId}: ${redactSyncError(`${e}`)}\n`);
     }
   }
 }

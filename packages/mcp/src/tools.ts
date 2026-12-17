@@ -6,6 +6,7 @@ import { counterNext, EXIT, leaseAcquire, leaseHeartbeat, leaseList, leaseReleas
 
 import {
   getConfig,
+  CHARS_PER_TOKEN,
   DISPOSITIONS,
   KIND_STATUSES,
   MEMORY_KINDS,
@@ -19,16 +20,19 @@ import {
   requestDecision,
   validateLearned,
   claimNote,
+  currentSession,
   claimsFor,
   describeClaim,
   nextTasks,
   TaskClaimedError,
+  TaskWipCapError,
   TaskDefinitionOfDoneError,
   TaskDefinitionOfReadyError,
   TaskExperimentError,
   TaskDependencyError,
   TaskFlowError,
   TaskIntakeError,
+  TaskSpecAdmissionError,
   TaskResolutionError,
   type Lease,
   addDependency,
@@ -62,6 +66,11 @@ import {
   addSyncSubscriptions,
   removeSyncSubscriptions,
   getTask,
+  getActiveProjectSpec,
+  getProjectSpecHead,
+  projectSpecReadView,
+  taskSpecSurfaceView,
+  type TaskSpecSurfaceView,
   recordLastWrite,
   taskStatusText,
   janitorSweep,
@@ -85,8 +94,6 @@ import {
   listTrash,
   purgeDocuments,
   stillQueuedForPurge,
-  remoteDataRules,
-  describeDataRules,
   restoreDeleted,
   removeReport,
   resolveWriteCollection,
@@ -95,6 +102,7 @@ import {
   sessionFolder,
   detectCollection,
   ensureAutoScope,
+  ensureProjectSpec,
   runScopeAction,
   KEPT_AS_NOTE_REASON,
   RecordsElsewhereError,
@@ -136,6 +144,21 @@ export const SYNC_ON_WRITE_TOOLS = new Set([
   'task_remove_dependency', 'collection_merge', 'trash',
 ]);
 
+function resultChars(result: unknown): number {
+  if (typeof result === 'string') return result.length;
+  if (!result || typeof result !== 'object') return 0;
+  const content = (result as { content?: unknown }).content;
+  if (typeof content === 'string') return content.length;
+  if (!Array.isArray(content)) return 0;
+  let chars = 0;
+  for (const block of content) {
+    if (block && typeof block === 'object' && typeof (block as { text?: unknown }).text === 'string') {
+      chars += (block as { text: string }).text.length;
+    }
+  }
+  return chars;
+}
+
 /**
  * Wrap `server.tool` so every write tool schedules a debounced sync after its
  * handler resolves. One seam instead of a call in every handler's return paths.
@@ -149,6 +172,20 @@ export function withSyncOnWrite(server: McpServer, onRegister?: (name: string) =
       rest[rest.length - 1] = async (...args: any[]) => {
         const result = await handler(...args);
         recordImpact({ kind: 'tool.called', tool: name });
+        const chars = resultChars(result);
+        if (chars > 0) {
+          const input = args[0] && typeof args[0] === 'object' ? args[0] as Record<string, unknown> : undefined;
+          const collection = typeof input?.collection === 'string' ? input.collection : undefined;
+          const session = currentSession();
+          recordImpact({
+            kind: 'context.injected',
+            ...(session ? { session } : {}),
+            ...(collection ? { collection } : {}),
+            form: 'tool_result',
+            chars,
+            tokens_est: Math.round(chars / CHARS_PER_TOKEN),
+          });
+        }
         if (SYNC_ON_WRITE_TOOLS.has(name)) scheduleSyncSoon();
         return result;
       };
@@ -201,17 +238,64 @@ const CLOSE_PARAMS = {
 /** Where a write from this session lands; a new shared collection only from a folder that may create one. */
 const writeTarget = (name: string) => resolveWriteCollection(name, { folder: sessionFolder() });
 
+/** Compact spec facts for one task in task-list/queue output. */
+function taskSpecBrief(view: TaskSpecSurfaceView | undefined): string {
+  if (!view) return '';
+  const parts: string[] = [];
+  if (view.check) {
+    parts.push(`spec check ${view.check.outcome} @ ${view.check.revision} (${view.check.clauses.join(', ')})`);
+  } else if (view.applicable && !view.ready) {
+    parts.push('spec check missing');
+  } else if (view.applicable) {
+    parts.push('spec check none');
+  }
+  if (view.gate) {
+    const reason = view.gate.reason.length > 160 ? `${view.gate.reason.slice(0, 159)}…` : view.gate.reason;
+    parts.push(`gate ${view.gate.kind}→${view.gate.next_actor}${view.gate.target ? ` ${view.gate.target}` : ''}: ${reason}`);
+  }
+  return parts.length ? ` [${parts.join('; ')}]` : '';
+}
+
+/** Full, human-readable spec facts for a task detail. */
+function taskSpecDetailLines(view: TaskSpecSurfaceView | undefined): string[] {
+  if (!view) return [];
+  const lines: string[] = [];
+  if (view.revision) lines.push(`Spec revision: ${view.revision}`);
+  if (view.check) {
+    lines.push(`Spec check: ${view.check.outcome} @ ${view.check.revision}; clauses: ${view.check.clauses.join(', ')}`
+      + (view.check.rationale ? ` — ${view.check.rationale}` : ''));
+  } else if (view.applicable) {
+    lines.push(`Spec check: none${view.reason ? ` — ${view.reason}` : ''}`);
+  }
+  if (view.gate) {
+    lines.push(`Spec gate: ${view.gate.kind} → ${view.gate.next_actor}${view.gate.target ? ` (${view.gate.target})` : ''}: ${view.gate.reason}`);
+  }
+  return lines;
+}
+
+function taskSpecChangeRequestLines(metadata: Record<string, any>): string[] {
+  const request = metadata.spec_change_request;
+  if (!request || typeof request !== 'object' || Array.isArray(request)) return [];
+  const clauses = Array.isArray(request.clauses) ? request.clauses.filter((id: unknown) => typeof id === 'string') : [];
+  const lines = [`Spec change request: clauses ${clauses.join(', ') || '(none)'} against revision ${typeof request.revisionId === 'string' ? request.revisionId : '(unknown)'}`];
+  if (typeof request.publishedRevisionId === 'string') lines.push(`Published as revision: ${request.publishedRevisionId}`);
+  return lines;
+}
+
+
 const checkFollowUps = (followUps: Array<{ title: string; collection?: string }> | undefined) => checkFollowUpCollections(followUps, sessionFolder());
 
 /** The collection this session works in, for a write that names none. */
 async function sessionCollection(): Promise<string> {
   const folder = sessionFolder();
   await ensureAutoScope(folder).catch(() => undefined);
-  return (await detectCollection(folder)).collection;
+  const detection = await detectCollection(folder);
+  if (!detection.ambiguous?.length) await ensureProjectSpec(detection.collection);
+  return detection.collection;
 }
 
 function typedError(e: unknown) {
-  if (e instanceof TypedMemoryError || e instanceof MemoryNotFoundError || e instanceof RecordsElsewhereError || e instanceof RecurrenceError || e instanceof TaskResolutionError || e instanceof TaskDefinitionOfDoneError || e instanceof TaskDefinitionOfReadyError || e instanceof TaskExperimentError || e instanceof TaskIntakeError || e instanceof TaskDependencyError || e instanceof TaskFlowError) {
+  if (e instanceof TaskWipCapError || e instanceof TypedMemoryError || e instanceof MemoryNotFoundError || e instanceof RecordsElsewhereError || e instanceof RecurrenceError || e instanceof TaskResolutionError || e instanceof TaskDefinitionOfDoneError || e instanceof TaskDefinitionOfReadyError || e instanceof TaskExperimentError || e instanceof TaskIntakeError || e instanceof TaskDependencyError || e instanceof TaskFlowError || e instanceof TaskSpecAdmissionError) {
     return { content: [{ type: 'text' as const, text: e.message }], isError: true };
   }
   throw e;
@@ -533,6 +617,48 @@ export function registerTools(server: McpServer): void {
     },
   );
 
+  server.tool(
+    'project_spec',
+    'Read the active project spec revision for a collection: its revision identity and provenance, every clause with authority and body, and the full spec content. This is the spec task admission is checked against. Read-only.',
+    {
+      collection: z.string().optional().describe('Collection whose active spec to read (default: this session\'s collection)'),
+    },
+    async ({ collection }) => {
+      try {
+        const target = collection ?? await sessionCollection();
+        const revision = await getActiveProjectSpec(target);
+        if (!revision) {
+          return { content: [{ type: 'text' as const, text: `No project spec is installed for ${target}; task spec admission is inactive until one is provisioned.` }] };
+        }
+        const spec = projectSpecReadView(target, revision);
+        const lines = [
+          `**Project spec for ${spec.project}**`,
+          `Revision: ${spec.revision} (sequence ${spec.sequence})`,
+          `Origin: ${spec.origin} | Authority: ${spec.authorityBasis}`,
+          ...(spec.parentRevisionId ? [`Parent: ${spec.parentRevisionId}`] : []),
+          ...(spec.evidence ? [`Evidence: ${spec.evidence}`] : []),
+          ...(spec.requestId ? [`Resolved request: ${spec.requestId}`] : []),
+          ...(spec.approvalId ? [`Human approval: ${spec.approvalId}`] : []),
+          ...(spec.delegationClauses?.length ? [`Delegated clauses: ${spec.delegationClauses.join(', ')}`] : []),
+          '',
+          '**Clauses:**',
+          ...spec.clauses.flatMap(clause => [
+            `- **${clause.id}** ${clause.title} [${clause.authority}]`,
+            ...(clause.body ? [`  ${clause.body.replace(/\n/g, '\n  ')}`] : []),
+          ]),
+          '',
+          '**Content:**',
+          '```markdown',
+          spec.content,
+          '```',
+        ];
+        return { content: [{ type: 'text' as const, text: lines.join('\n') }] };
+      } catch (e) {
+        return typedError(e);
+      }
+    },
+  );
+
   // --- Tasks ---
   server.tool(
     'task_create',
@@ -565,12 +691,14 @@ export function registerTools(server: McpServer): void {
     async ({ title, status, priority, due, tags, notes, value, acceptance, non_goals, size_hint, task_type, program, hypothesis, discard_criteria, customer, project, collection, is_recurring, recurrence_pattern, recurrence_interval, lead_days, claim_scope, allow_duplicate }) => {
       const due_date = due ? parseRelativeDate(due) ?? undefined : undefined;
       const target = await writeTarget(collection ?? await sessionCollection());
+      const session = currentSession();
       let made;
       try {
         made = await createTaskWithMetadata(title, {
           status: status ?? 'proposed',
           priority, due_date, tags, notes, value, acceptance, non_goals, size_hint, task_type, program, hypothesis, discard_criteria,
           customer, project, is_recurring, recurrence_pattern, recurrence_interval, lead_days, claim_scope,
+          ...(session ? { created_by_session: session } : {}),
           created_by_actor: 'agent',
         }, target.collection, { allowDuplicate: allow_duplicate === true });
       } catch (e) {
@@ -610,10 +738,15 @@ export function registerTools(server: McpServer): void {
         if (!task) {
           return { content: [{ type: 'text' as const, text: `Task ${id} not found.` }] };
         }
+        const activeSpec = await getActiveProjectSpec(task.collection).catch(() => null);
+        const specHead = activeSpec ? await getProjectSpecHead(task.collection).catch(() => null) : null;
+        const specView = taskSpecSurfaceView(task.metadata, activeSpec, { headCreatedAt: specHead?.createdAt });
         const lines = [
           `**${task.id}**: ${task.title}`,
           `Status: ${taskStatusText(task.metadata.status, task.metadata.resolution)} | Priority: ${task.metadata.priority}`,
           `Collection: ${task.collection}`,
+          ...taskSpecDetailLines(specView),
+          ...taskSpecChangeRequestLines(task.metadata),
         ];
         if (task.metadata.due_date) lines.push(`Due: ${formatTaskDate(task.metadata.due_date)}`);
         if (task.metadata.value) lines.push(`Value: ${task.metadata.value}`);
@@ -668,8 +801,22 @@ export function registerTools(server: McpServer): void {
       const SHOWN = 100;
       const shown = tasks.slice(0, SHOWN);
       const claims = await claimsByCollection(shown.filter(t => t.metadata.status !== 'complete').map(t => t.collection));
+      const specByCollection = new Map<string, Awaited<ReturnType<typeof getActiveProjectSpec>>>();
+      const specHeadByCollection = new Map<string, Awaited<ReturnType<typeof getProjectSpecHead>>>();
+      await Promise.all([...new Set(shown.map(t => t.collection))].map(async (name) => {
+        const [spec, head] = await Promise.all([
+          getActiveProjectSpec(name).catch(() => null),
+          getProjectSpecHead(name).catch(() => null),
+        ]);
+        specByCollection.set(name, spec);
+        specHeadByCollection.set(name, head);
+      }));
       const lines = shown.map(t => {
+        const specView = taskSpecSurfaceView(t.metadata, specByCollection.get(t.collection), {
+          headCreatedAt: specHeadByCollection.get(t.collection)?.createdAt,
+        });
         let line = `- **${t.id}** [${taskStatusText(t.metadata.status, t.metadata.resolution)}] ${t.metadata.priority} | ${t.title}`;
+        line += taskSpecBrief(specView);
         if (t.metadata.task_type === 'experiment') line += ' (experiment)';
         const held = t.metadata.status === 'complete' ? '' : claimNote(t, claims.get(t.collection));
         if (held) line += ` (${held})`;
@@ -701,7 +848,7 @@ export function registerTools(server: McpServer): void {
 
   server.tool(
     'task_update',
-    'Update task fields (title, status, priority, notes, definition-of-ready fields, due, tags), or set, change or stop recurrence. Accept a proposed task by setting status pending with value, acceptance and size_hint. Move finished work to status verifying (claims it and counts as WIP), then include evidence to complete. status complete completes the task as task_complete does (a recurring one gets its next occurrence); setting status pending/in_progress/blocked on a closed task reopens it',
+    'Update task fields (title, status, priority, notes, definition-of-ready fields, due, tags), or set, change or stop recurrence. Accept a proposed task by setting status pending with value, acceptance and size_hint. On a project with an active spec, claiming a pending task whose check is missing, stale or non-conforming runs a fresh check first; the claim is refused when it cannot admit the task. Move finished work to status verifying (claims it and counts as WIP), then include evidence to complete. status complete completes the task as task_complete does (a recurring one gets its next occurrence); setting status pending/in_progress/blocked on a closed task reopens it',
     {
       id: z.string().describe('Task ID'),
       title: z.string().trim().min(1).optional().describe('New task title (rename)'),
@@ -784,19 +931,21 @@ export function registerTools(server: McpServer): void {
         validateLearned(learned);
         let decision: string | undefined;
         let r;
+        const session = currentSession();
+        const actionCtx = { reclaim, actor: 'agent' as const, ...(session ? { session } : {}) };
         if (decision_needed) {
           const { status: _s, ...rest } = updates;
-          const d = await requestDecision(id, decision_needed, { reclaim, actor: 'agent' }, rest);
+          const d = await requestDecision(id, decision_needed, actionCtx, rest);
           decision = d.decision;
           r = d;
         } else if (status === 'complete') {
           // A completion, the other fields written with it: a recurring task's series goes on.
           const { status: _s, duration_minutes: minutes, ...rest } = updates;
-          const c = await completeTask(id, minutes, { reclaim, actor: 'agent' }, { learned, follow_ups }, rest);
+          const c = await completeTask(id, minutes, actionCtx, { learned, follow_ups }, rest);
           recordLastWrite(c.collection);
           return { content: [{ type: 'text' as const, text: completedText(id, c, { durationMinutes: minutes, seriesChanged: changesSeries }) }] };
         } else {
-          r = await updateTask(id, updates, { reclaim, actor: 'agent' });
+          r = await updateTask(id, updates, actionCtx);
         }
         const taskCollection = r.collection;
         recordLastWrite(taskCollection);
@@ -808,6 +957,9 @@ export function registerTools(server: McpServer): void {
         if (decision) text += `\nRecorded decision ${decision} (needed${decision_needed!.owner ? `, for ${decision_needed!.owner}` : ''}); ${r.id} is pending and waits on it. Tell the user, then take other work.`;
         const claim = r.claim ? describeClaim(r.claim) : '';
         if (claim) text += `\n${claim}`;
+        for (const f of r.dependencyClaimFailures ?? []) {
+          text += `\nCould not claim direct blocking task ${f.id} (${f.reason}): ${f.message}`;
+        }
         const release = releaseText(r.release);
         if (release) text += `\n${release}`;
         const rec = closeText({ recorded });
@@ -840,7 +992,8 @@ export function registerTools(server: McpServer): void {
       }
       let result;
       try {
-        result = await completeTask(id, durationMinutes, { actor: 'agent' }, { learned, follow_ups }, {
+        const session = currentSession();
+        result = await completeTask(id, durationMinutes, { actor: 'agent', ...(session ? { session } : {}) }, { learned, follow_ups }, {
           ...(evidence !== undefined ? { evidence } : {}),
           ...(outcome !== undefined ? { outcome } : {}),
         });
@@ -866,10 +1019,11 @@ export function registerTools(server: McpServer): void {
     async ({ id, resolution, duplicate_of, superseded_by, reason, learned, follow_ups }) => {
       await checkFollowUps(follow_ups);
       try {
+        const session = currentSession();
         const result = await closeTask(
           id,
           { resolution, reason, duplicate_of, superseded_by },
-          { actor: 'agent' },
+          { actor: 'agent', ...(session ? { session } : {}) },
           { learned, follow_ups },
         );
         recordLastWrite(result.collection!);
@@ -882,7 +1036,7 @@ export function registerTools(server: McpServer): void {
 
   server.tool(
     'task_next',
-    'The ready queue for a collection: pending tasks whose dependencies are complete, that wait on no open decision, need no person (needs-human) and that nobody has claimed, best first (priority, due date, how many tasks each unblocks, age; tasks near live claims last), with the reason each other open task was skipped. queue: "verification" reads the separate verification queue of unclaimed verifying tasks. claim: true also claims the first task, trying the next one if someone else got it first.',
+    'The ready queue for a collection: pending tasks whose dependencies are complete, that wait on no open decision, need no person (needs-human) and that nobody has claimed, best first (priority, due date, how many tasks each unblocks, age; tasks near live claims last), with the reason each other open task was skipped. Pending tasks whose spec check is missing, stale or non-conforming are offered and the claim runs a fresh check; tasks behind a human-next spec gate are skipped. A configured WIP cap omits work from a full stage and says why. queue: "verification" reads the separate verification queue of unclaimed verifying tasks. claim: true also claims the first task, trying the next one if someone else got it first.',
     {
       collection: z.string().describe('Collection to pick from'),
       queue: z.enum(['ready', 'verification']).optional().describe('Queue to read: ready (default) or verification'),
@@ -891,7 +1045,7 @@ export function registerTools(server: McpServer): void {
       claim: z.boolean().optional().describe('Claim the first ready task (or, with none ready, the first cleanup item)'),
       auto_only: z.boolean().optional().describe('Only tasks tagged auto (for unattended work)'),
       include_cleanup: z.boolean().optional().describe('List cleanup items even when tasks are ready'),
-      limit: z.number().int().min(1).max(50).optional().describe('Ready tasks to show (default 5)'),
+      limit: z.number().int().min(1).max(50).optional().describe('Ready tasks to show (default 5). Display-only: the whole queue is evaluated (including claim selection and the remaining count), and this caps only the rendered ready rows.'),
     },
     async ({ collection, queue, tags, exclude_tags, claim, auto_only, include_cleanup, limit }) => {
       const r = await nextTasks({ collection, queue, tags, excludeTags: exclude_tags, claim, autoOnly: auto_only, includeCleanup: include_cleanup });
@@ -899,6 +1053,7 @@ export function registerTools(server: McpServer): void {
       const lines: string[] = [];
       const verification = r.queue === 'verification';
       if (!r.claimsKnown) lines.push('_Claims could not be read (offline or unavailable): teammates may already be on some of these._');
+      if (r.wipCap) lines.push(`_WIP cap reached for ${r.wipCap.stage} in ${r.wipCap.collection}: ${r.wipCap.count}/${r.wipCap.limit} live claim(s) for ${r.wipCap.user} (${r.wipCap.mode} mode); work over the cap is omitted._`);
       if (claim) {
         if (!r.claimed) lines.push(verification ? 'Nothing to verify.' : 'Nothing ready to claim.');
         else lines.push(describeClaim(r.claimed) || `Claimed ${r.claimed.id} (local collection: no claim needed).`);
@@ -912,6 +1067,7 @@ export function registerTools(server: McpServer): void {
           if (t.unblocks) line += ` (unblocks ${t.unblocks})`;
           if (t.lapsed) line += ' (was in_progress; its claim lapsed)';
           if (t.near.length) line += ` (near live work: ${t.near.join(', ')})`;
+          line += taskSpecBrief(t.spec);
           lines.push(line);
         }
         if (r.ready.length > shown.length) lines.push(`- _…${r.ready.length - shown.length} more_`);
@@ -924,7 +1080,7 @@ export function registerTools(server: McpServer): void {
       }
       if (r.skipped.length) {
         lines.push('', '**Skipped:**');
-        for (const s of r.skipped.slice(0, 15)) lines.push(`- ${s.id}: ${s.reason}`);
+        for (const s of r.skipped.slice(0, 15)) lines.push(`- ${s.id}: ${s.reason}${taskSpecBrief(s.spec)}`);
         if (r.skipped.length > 15) lines.push(`- _…${r.skipped.length - 15} more_`);
       }
       return { content: [{ type: 'text' as const, text: lines.join('\n').trim() }] };
@@ -938,7 +1094,7 @@ export function registerTools(server: McpServer): void {
       id: z.string().describe('Task ID to delete'),
     },
     async ({ id }) => {
-      const collection = await deleteTask(id);
+      const collection = await deleteTask(id, currentSession());
       recordLastWrite(collection);
       return {
         content: [{ type: 'text' as const, text: `Deleted task ${id} from collection "${collection}"` }],
@@ -1171,7 +1327,6 @@ export function registerTools(server: McpServer): void {
           if (t.remoteUnavailable) lines.push(`Your deleted documents on the remote database: unknown (${t.remoteUnavailable}).`);
           else {
             lines.push(t.remote.length ? `**Your deleted documents on the remote database** (${t.remote.length}, restorable):` : 'You have no deleted documents on the remote database.');
-            if (t.rules) lines.push(`The remote database's rules: ${describeDataRules(t.rules)}.`);
             for (const d of t.remote.slice(0, 50)) lines.push(`- ${d.id} [${d.collection}] ${d.reason === 'retract' ? 'moved into a private collection' : 'deleted'} ${when(d.deleted_at)}: ${d.content.slice(0, 100).replace(/\s+/g, ' ')}`);
           }
           return text(lines.join('\n').trim());
@@ -1199,10 +1354,8 @@ export function registerTools(server: McpServer): void {
         if (r.queued.length) await syncCycle().catch(() => undefined);
         const waiting = r.queued.length ? await stillQueuedForPurge(r.queued) : [];
         const sent = r.queued.filter(x => !waiting.includes(x));
-        const keepsContent = sent.length ? (await remoteDataRules())?.erasure === 'none' : false;
         const parts = [
-          sent.length && keepsContent ? `Removed here and deleted on the remote database: ${sent.join(', ')}. That service can't erase, so the content stays on it, hidden from everyone; ask its administrators to remove it for good.` : '',
-          sent.length && !keepsContent ? `Purged here and on the remote database: ${sent.join(', ')}. Teammates' copies are dropped on their next pull, and these ids can't be written again. (A remote database without purge deletes them instead, restorable there for its retention period.)` : '',
+          sent.length ? `Purged here and on the remote database: ${sent.join(', ')}. Teammates' copies are dropped on their next pull, and these ids can't be written again.` : '',
           waiting.length ? `Purged here; the remote database couldn't purge yet: ${waiting.join(', ')}. It stays queued and is retried on every sync.` : '',
           r.local.length ? `Removed for good (it never left this machine): ${r.local.join(', ')}.` : '',
           r.refused.length ? `Not yours, not purged: ${r.refused.map(x => `${x.id} (${x.owner})`).join(', ')}. Ask the owner to purge it.` : '',

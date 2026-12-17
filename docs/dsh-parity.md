@@ -11,6 +11,8 @@ a documentation preference.
 | Capability | Claude Code | DSH bundle | Status |
 |---|---|---|---|
 | Tools | MCP server (`mcp__yapa__*`) | `ctx.tools.register`, `yapa_*` names | Parity (names differ by prefix only) |
+| Project specs and task admission | Auto-provisioned baseline; `project_spec` tool, spec check/gate fields in task tools, `yapa spec show` CLI | Auto-provisioned baseline; `yapa_project_spec` tool, spec check/gate fields in task tools, status and task cards; human approval card | Read/admission parity; DSH adds the human-only approval surface |
+| Human spec approval | No agent approval tool | Authenticated DSH Web route from a spec-change request task card | Deliberate DSH-only human surface; reading specs is available in both hosts, approving is not |
 | Always-on rules | MCP server instructions + `CLAUDE.md` block | `systemPrompt.section` order 190 | Parity |
 | Prompt recall | `UserPromptSubmit` hook | `agent/pre-step` injector, `source: {kind:'yapa', form:'recall'}` | Parity |
 | Session start | `SessionStart` hook | first `agent/pre-step` per scope | Parity |
@@ -19,7 +21,7 @@ a documentation preference.
 | Session end | `SessionEnd` hook → journal | `session/disposed` → journal | Parity |
 | Skills | `/yapa:standup`, `/yapa:work`, `/yapa:statusline`, `/yapa:ready-done` | `yapa-standup`, `yapa-work`, `yapa-ready-done` (plus `yapa-reconcile`) | No statusline skill: the Session panel section is automatic |
 | Status / health | `yapa statusline …` | YAPA section in the DSH Session panel (Host `/api/yapa.status` + Client section) | Information parity, different surface: version, sync (when configured), scope, release hint |
-| Session tasks | not in Claude Code UI | this session's claimed tasks, open tasks behind a toggle grouped by whether this session opened them, in the same Session panel section | Other sessions' claims are not listed; open tasks are unclaimed open work, up to 12 rows per group |
+| Session tasks | not in Claude Code UI | this session's claimed tasks, open tasks behind a toggle grouped by whether this session opened them, in the same Session panel section | Other sessions' claims are not listed; open tasks are unclaimed open work, up to 12 rows per group plus any rows needed to keep a visible parent tree whole |
 | Flow metrics | `yapa flow` CLI | Last-seven-day flow in the Session panel plus a read-only cross-project portfolio | Visibility only; no cross-project cap; reuses the core flow report |
 | Sync | background cycle + prompt-hook pull | background cycle; `yapa_sync` | Parity except the per-prompt pull (DSH pulls in its 5-minute cycle) |
 | `yapa scope` | CLI + MCP scope tool | `yapa_scope` | Parity |
@@ -32,7 +34,7 @@ a documentation preference.
 | Automatic findings sweep | MCP background timer | `ctx.interval` (lifecycle) | Parity: conservative, daily, one run per machine |
 | Automatic compaction | MCP background timer | `ctx.interval` (lifecycle) | Parity: daily, one group, recoverable |
 | Tasks from capture | extractor + `capture` | extractor + `capture` | Parity: same policy, dedupe and cap |
-| Task supervisor (auto create/claim/close) | not yet | DSH plugin (`tasksEnabled`, default on) | DSH-first: the work-item extraction and application live in core; Claude Code hooks do not pass tool/todo context or apply work items yet |
+| Task supervisor (auto create/claim/close) | `UserPromptSubmit` + `PostToolUse` + `Stop` + `SessionEnd` hooks | DSH plugin (`tasksEnabled`, default on) | Parity for session-task adoption/claim, todo and tool context, work-item application and session-end release. Claude Code has no goal or DSH flow-router signal; flow adoption uses a named workstream parent or the primary task's parent |
 | Task-backlog reconciliation | `cleanup:reconcile` cleanup item; no scheduled audit | `cleanup:reconcile` + `cleanup_key`, `reviewed`/`verified_commit`, `yapa-reconcile` skill, weekly per-workspace schedule (when `tasksEnabled`) which starts with a task-accuracy audit | DSH-first: review metadata, cleanup item and audit are core; Claude Code has the item, `task_audit` and the standup audit step, but no scheduled reconciliation/audit yet |
 | Task-accuracy audit | `task_audit` tool + `yapa task audit` CLI | `yapa_task_audit` tool | Parity (new in this change) |
 | `yapa sync repush` | CLI | `yapa_sync` action `repush` | Parity (new in this change) |
@@ -133,12 +135,32 @@ a documentation preference.
   open-task list grouped by opener. `yapa_status` and `yapa_capture_status` remain the detailed
   tool surfaces. Every task row has one **Expand** control. Expanding opens a
   full-width task card above the composer in the current Session with the
-  task's current details. A ready task offers **Start here** and **Start in new
-  session**, claiming it for the chosen Session before sending the work prompt;
-  a proposed task offers **Review here** and **Review in new session** for the
-  guided acceptance review. A new Session is opened in the same workspace only
-  when a new-session action is chosen. Verifying and claimed tasks show details
-  only; **Dismiss** closes the card.
+  task's current details, including its definition-of-ready and experiment
+  fields, any fields still missing for readiness, the active spec revision,
+  the task's spec check, its admission gate and next actor, and any
+  spec-change request. A ready task offers **Start here** and **Start in new
+  session**, claiming it for the chosen Session before sending the work
+  prompt. A proposed task offers **Move to ready** (acceptance in one decision
+  when its current spec check conforms and its definition of ready is
+  complete; new proposals get suggested value, acceptance and size_hint at
+  creation, while legacy proposals missing fields show them; when a spec gate
+  blocks admission, the gate and reason are shown instead), **Reject** (closes
+  it as cancelled with the standard review reason), **Close**, and **Edit in
+  session** / **Edit in new session** (a refinement prompt that fills missing
+  details while keeping the task proposed and does not ask for acceptance or
+  start work). A pending task whose check is missing, stale or non-conforming
+  still offers Start when its gate is agent-side; the claim attempt runs a
+  fresh check and refuses the start when the task cannot be admitted. A pending
+  task behind a human-next spec gate is not offered a start action. A spec-change request task
+  shows a human-only approval form that loads the active spec and requires the
+  expected revision and evidence; the card does not offer an ordinary start
+  action, and no agent tool exposes that approval. A new Session is opened in the same
+  workspace only when a new-session action is chosen. Verifying and claimed
+  tasks show details only; **Close/Dismiss** closes the card.
+  Workstream children sharing a claimed or
+  lifecycle group are indented under their parent; children shown in another
+  section carry an **Under …** parent reference. Every parent and child remains
+  individually expandable.
 - **A linked local bundle does not hot-reload after its `dist` changes.**
   `install_bundle` applied the first time (`application: applied`), but after
   rebuilding the linked checkout, `set_plugin` on `include:yapa` returned
@@ -199,6 +221,9 @@ a documentation preference.
 - **Aux-LLM routing is the harness's.** Claude Code falls back to
   `claude -p --model haiku`; DSH routes through `ctx.llm` (or the configured
   default model). This is the intended platform difference.
+- **Human spec approval is a DSH Web surface.** The authenticated task-card
+  route is the human-only approval path; MCP and DSH agent tools can read
+  specs and task checks but cannot approve a human-approved revision.
 
 ## 7. Registry submission (awesome-dsh-plugin)
 

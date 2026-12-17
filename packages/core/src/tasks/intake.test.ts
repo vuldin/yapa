@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { createConfig, resetConfig, setConfig } from '../config.js';
 import { readImpactEvents } from '../impact/index.js';
 import { createLocalStore, patchDocument, resetStore, setStore } from '../store/index.js';
-import { createTask } from './create.js';
+import { createTask, createTaskWithMetadata } from './create.js';
 import { nextTasks } from './next.js';
 import { TaskDefinitionOfReadyError, TaskIntakeError } from './status.js';
 import { closeTask, completeTask, getTask, updateTask } from './update.js';
@@ -110,5 +110,27 @@ describe('intake gate', () => {
       size_hint: 'small',
     }, C);
     expect((await getTask(id))?.metadata.status).toBe('pending');
+  });
+
+  it('defaults an omitted status to proposed intake instead of pending', async () => {
+    const made = await createTaskWithMetadata('status omitted intake item', {}, C);
+    expect(made.created).toBe(true);
+    expect(made.metadata.status).toBe('proposed');
+    expect(made.metadata.value).toBeTruthy();
+    expect(made.metadata.acceptance).toBeTruthy();
+    expect(made.metadata.size_hint).toBeTruthy();
+    expect((await getTask(made.id))?.metadata.status).toBe('proposed');
+    expect((await nextTasks({ collection: C })).ready.map(t => t.id)).not.toContain(made.id);
+    await expect(updateTask(made.id, { status: 'in_progress' }, { actor: 'agent' })).rejects.toThrow(TaskIntakeError);
+
+    const specified = await createTaskWithMetadata('status omitted but specified', {
+      value: 'A complete definition of ready still waits for acceptance',
+      acceptance: 'The task stays proposed despite explicit ready fields',
+      size_hint: 'small',
+    }, C);
+    expect(specified.metadata.status).toBe('proposed');
+
+    const viaCreate = await createTask('status omitted via createTask', {}, C);
+    expect((await getTask(viaCreate))?.metadata.status).toBe('proposed');
   });
 });

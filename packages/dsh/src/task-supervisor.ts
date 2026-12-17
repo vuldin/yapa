@@ -216,7 +216,10 @@ export class TaskSupervisor {
     if (state.goal?.objective) ctx.goal = state.goal;
     if (state.todos.length) ctx.todos = state.todos;
     if (state.tools.length) ctx.tools = state.tools.slice(-40);
-    const flowParent = await this.findFlowParent(state).catch(() => null);
+    const flowHint = this.flowRouter?.flowForSession(state.sessionId)?.kind === 'workstream'
+      || !!state.primaryTaskId
+      || taskIdsInText(state.goal?.objective ?? '').length > 0;
+    const flowParent = flowHint ? await this.findFlowParent(state).catch(() => null) : null;
     if (flowParent) {
       const view = await getWorkstreamFlow(flowParent.id).catch(() => null);
       ctx.flow = {

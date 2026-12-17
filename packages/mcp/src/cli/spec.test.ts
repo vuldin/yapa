@@ -1,0 +1,98 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  createConfig,
+  createLocalStore,
+  createTaskWithMetadata,
+  installBaselineProjectSpec,
+  resetConfig,
+  resetStore,
+  setConfig,
+  setStore,
+} from '@yapa/core';
+import { runSpec } from './spec.js';
+import { runTask } from './task.js';
+
+let dir: string;
+
+const DOR = {
+  value: 'Why this matters',
+  acceptance: 'A check that proves it is done',
+  size_hint: '<= 1 day',
+};
+
+beforeAll(() => {
+  dir = mkdtempSync(join(tmpdir(), 'yapa-cli-spec-'));
+  setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'false' }));
+  setStore(createLocalStore(join(dir, 'store')));
+});
+
+afterAll(() => {
+  resetStore();
+  resetConfig();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+describe('yapa spec', () => {
+  const project = 'private-spec-cli';
+  let revision: string;
+
+  beforeAll(async () => {
+    revision = (await installBaselineProjectSpec(project)).revision.id;
+  });
+
+  const check = (outcome: string) => ({
+    revision,
+    outcome,
+    clauses: ['SCOPE-2'],
+    rationale: 'The task was assessed against the active project spec.',
+    assessor: 'agent:test',
+    assessed_at: 1_800_000_000,
+  });
+
+  it('shows the active spec revision, clauses and content', async () => {
+    const result = await runSpec('show', ['--collection', project]);
+    expect(result.exit).toBe(0);
+    expect(result.json).toMatchObject({
+      ok: true,
+      collection: project,
+      spec: {
+        revision,
+        clauses: expect.arrayContaining([
+          expect.objectContaining({ id: 'SCOPE-2', authority: 'human-only', body: expect.any(String) }),
+        ]),
+        content: expect.any(String),
+      },
+    });
+    expect(result.text).toContain(`Revision: ${revision}`);
+    expect(result.text).toContain('- SCOPE-2 Spec silence is not permission [human-only]');
+  });
+
+  it('shows a gated task with the same spec facts in task show and list', async () => {
+    const task = await createTaskWithMetadata('Needs a spec change', {
+      status: 'pending', ...DOR, spec_check: check('needs-spec-change'),
+    }, project);
+    const shown = await runTask('show', [task.id]);
+    expect(shown.exit).toBe(0);
+    expect(shown.json).toMatchObject({
+      ok: true,
+      task: {
+        id: task.id,
+        spec_check: { revision, outcome: 'needs-spec-change', clauses: ['SCOPE-2'] },
+        spec_gate: { kind: 'spec-change', next_actor: 'agent' },
+        spec_admission: { applicable: true, ready: false, revision },
+      },
+    });
+    expect(shown.text).toContain('Spec revision: ' + revision);
+    expect(shown.text).toContain('Spec check: needs-spec-change @ ' + revision);
+    expect(shown.text).toContain('Spec gate: spec-change → agent');
+    const listed = await runTask('list', ['--collection', project]);
+    const found = (listed.json.tasks as any[]).find(item => item.id === task.id);
+    expect(found).toMatchObject({
+      spec_check: { outcome: 'needs-spec-change' },
+      spec_gate: { kind: 'spec-change', next_actor: 'agent' },
+    });
+  });
+});

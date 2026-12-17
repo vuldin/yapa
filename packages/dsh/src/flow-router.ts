@@ -22,7 +22,7 @@ import type {} from '@deepseek-ai/dsh-tools';
 import {
   briefQuestionsFor, classifyFlowRequest, ensureChangeFlow, ensureWorkstreamFlow,
   extractFlowBriefAnswers, FLOW_BRIEF_FIELDS, getTask, getWorkstreamFlow, isTaskClosed,
-  isWorkstreamFlowParent, listTasks, taskIdsInText, updateWorkstreamBrief, workstreamParentsOfTask,
+  isWorkflowInstruction, isWorkstreamFlowParent, listTasks, taskIdsInText, updateWorkstreamBrief, workstreamParentsOfTask,
 } from '@yapa/core';
 import type { FlowBrief, FlowBriefField } from '@yapa/core';
 import type { ResolvedConfig } from './config.js';
@@ -59,6 +59,23 @@ function messageText(message: UserMessage): string {
     .filter((b): b is { type: 'text'; text: string } => (b as { type?: string }).type === 'text')
     .map(b => b.text)
     .join('\n');
+}
+
+function activeGoalObjective(ctx: Context, agent: Agent): string | undefined {
+  const context = ctx as unknown as {
+    get?: (name: string) => any;
+    reflect?: { get?: (name: string) => any };
+  };
+  try {
+    const goals = context.get?.('goals') ?? context.reflect?.get?.('goals');
+    const goal = goals?.get?.(agent);
+    return goal && goal.phase === 'active' && typeof goal.objective === 'string' && goal.objective.trim()
+      ? goal.objective.trim()
+      : undefined;
+  } catch {
+    log('could not read the active goal; routing without goal context');
+    return undefined;
+  }
 }
 
 function parseJsonValue(value: unknown): unknown {
@@ -213,7 +230,9 @@ function questionMatchesField(question: CardQuestion, field: FlowBriefField): bo
   if (id === field || id === `brief_${field}`) return true;
   if (!question.question) return false;
   const canonical = BRIEF_QUESTION_TEXT.get(field);
-  return !!canonical && normalizeQuestionText(question.question) === canonical;
+  // Live questions prefix the canonical question with the parent-task purpose
+  // and known plan details, so recognize the canonical question inside it.
+  return !!canonical && normalizeQuestionText(question.question).includes(canonical);
 }
 
 /** Keep only answers to questions that match the currently missing brief fields. */
@@ -622,6 +641,11 @@ export class FlowRouter implements FlowStateViewer {
     if (message?.id) this.markExamined(sessionId, message.id);
     for (const reply of replies) if (reply.id) this.markExamined(sessionId, reply.id);
     const text = message ? messageText(message).trim() : '';
+    const activeGoal = activeGoalObjective(this.ctx, agent);
+    const workflowRule = !!activeGoal && isWorkflowInstruction(text);
+    // A session rule without task ids cannot be a flow selection or a brief
+    // answer: leave the active flow untouched and do not classify it as work.
+    if (workflowRule && !taskIdsInText(text).length) return;
 
     // Timed-mode ask_user_question answers arrive as user messages with
     // source.kind user-question-reply; consume them as card answers and never
@@ -693,10 +717,14 @@ export class FlowRouter implements FlowStateViewer {
       await this.activateFlow(agent, active);
       active = this.active.get(sessionId);
     }
+    // Even a rule that mentions a task id is not new work unless it selected
+    // an existing flow above: keep the active flow and do not create a task.
+    if (workflowRule) return;
     const route = await classifyFlowRequest({
       prompt: text,
       collection,
       ...(active ? { activeFlow: `${active.kind} ${active.id}: ${active.title}` } : {}),
+      ...(activeGoal ? { activeGoal } : {}),
     });
     if (route.kind === 'answer') return;
 
@@ -757,8 +785,16 @@ export class FlowRouter implements FlowStateViewer {
    * pointer goal once the brief is complete.
    */
   private async activateFlow(agent: Agent, flow: ActiveFlow, opts: { resumePaused?: boolean } = {}): Promise<void> {
-    const parentTask = await getTask(flow.id).catch(() => null);
-    if (!parentTask || isTaskClosed(parentTask.metadata)) {
+    let parentTask;
+    let parentKnown = true;
+    try {
+      parentTask = await getTask(flow.id);
+    } catch {
+      // Unknown is not missing: a transient store error must not drop the
+      // flow and its activation state.
+      parentKnown = false;
+    }
+    if (parentKnown && (!parentTask || isTaskClosed(parentTask.metadata))) {
       this.active.delete(agent.id);
       this.activated.delete(agent.id);
       return;

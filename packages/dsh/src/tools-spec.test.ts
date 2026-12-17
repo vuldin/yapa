@@ -1,0 +1,118 @@
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  createConfig,
+  createLocalStore,
+  createTaskWithMetadata,
+  installBaselineProjectSpec,
+  resetConfig,
+  resetStore,
+  setConfig,
+  setStore,
+} from '@yapa/core';
+import { registerTools } from './tools.js';
+
+let dir: string;
+const tools = new Map<string, any>();
+const exec = { signal: new AbortController().signal } as any;
+const run = async (name: string, args: Record<string, any>) => {
+  const def = tools.get(name);
+  const value = await def.execute(args, exec);
+  return { value, text: def.output.render(args, value)[0].text as string };
+};
+
+const DOR = {
+  value: 'Why this matters',
+  acceptance: 'A check that proves it is done',
+  size_hint: '<= 1 day',
+};
+
+beforeAll(async () => {
+  dir = mkdtempSync(join(tmpdir(), 'yapa-dsh-spec-tools-'));
+  setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'false' }));
+  setStore(createLocalStore(join(dir, 'store')));
+  registerTools({ tools: { register: (def: any) => { tools.set(def.name, def); return () => {}; } } } as any);
+});
+
+afterAll(() => {
+  resetStore();
+  resetConfig();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+describe('DSH project spec tools', () => {
+  const project = 'private-spec-tools';
+  let revision: string;
+
+  beforeAll(async () => {
+    revision = (await installBaselineProjectSpec(project)).revision.id;
+  });
+
+  const check = (outcome: string, clauses = ['SCOPE-2']) => ({
+    revision,
+    outcome,
+    clauses,
+    rationale: 'The task was assessed against the active project spec.',
+    assessor: 'agent:test',
+    assessed_at: 1_800_000_000,
+  });
+
+  it('reads the active spec and clause metadata through the DSH tool', async () => {
+    expect(tools.has('yapa_project_spec')).toBe(true);
+    expect([...tools.keys()].some(name => /approve/i.test(name))).toBe(false);
+    const result = await run('yapa_project_spec', { collection: project });
+    expect(result.value.spec).toMatchObject({
+      revision,
+      clauses: expect.arrayContaining([
+        expect.objectContaining({ id: 'SCOPE-2', authority: 'human-only', body: expect.stringContaining('prohibition is not permission') }),
+      ]),
+    });
+    expect(result.text).toContain(`Revision: ${revision}`);
+    expect(result.text).toContain('**SCOPE-2**');
+    expect(result.text).toContain('**Content:**');
+  });
+
+  it('shows ready, gated, and conflicting tasks consistently in list, detail and next', async () => {
+    const ready = await createTaskWithMetadata('Ready task', {
+      status: 'pending', ...DOR, spec_check: check('conforms'),
+    }, project);
+    const gated = await createTaskWithMetadata('Needs a spec change', {
+      status: 'pending', ...DOR, spec_check: check('needs-spec-change'),
+    }, project);
+    const conflict = await createTaskWithMetadata('Conflicts with the spec', {
+      status: 'pending', ...DOR, spec_check: check('conflict'),
+    }, project);
+
+    const detail = await run('yapa_task_list', { id: gated.id });
+    expect(detail.value.tasks[0]).toMatchObject({
+      id: gated.id,
+      spec_check: { revision, outcome: 'needs-spec-change', clauses: ['SCOPE-2'] },
+      spec_gate: { kind: 'spec-change', next_actor: 'agent' },
+      spec_admission: { applicable: true, ready: false, revision },
+    });
+    expect(detail.text).toContain('Spec check: needs-spec-change');
+    expect(detail.text).toContain('Spec gate: spec-change → agent');
+
+    const list = await run('yapa_task_list', { collection: project });
+    const listed = new Map(list.value.tasks.map((task: any) => [task.id, task]));
+    expect(listed.get(ready.id)).toMatchObject({
+      spec_check: { outcome: 'conforms' },
+      spec_admission: { applicable: true, ready: true },
+    });
+    expect(listed.get(conflict.id)).toMatchObject({
+      spec_gate: { kind: 'human-decision', next_actor: 'human' },
+    });
+    expect(list.text).toContain('[spec check needs-spec-change');
+    expect(list.text).toContain('[gate human-decision→human');
+
+    const next = await run('yapa_task_next', { collection: project });
+    expect(next.value.summary).toContain(`**${ready.id}**`);
+    expect(next.value.summary).toContain(`spec check conforms @ ${revision}`);
+    expect(next.value.summary).toContain(`${gated.id}:`);
+    expect(next.value.summary).toContain('gate spec-change→agent');
+    expect(next.value.summary).toContain(`${conflict.id}:`);
+    expect(next.value.summary).toContain('gate human-decision→human');
+  });
+});

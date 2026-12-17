@@ -23,6 +23,7 @@ import {
   deleteTask,
   forgetMemory,
   getStore,
+  ensureProjectSpec,
   formatTaskDate,
   type RecurrencePattern,
   isRecurring,
@@ -42,6 +43,11 @@ import {
   listTasksCounted,
   type CompleteResult,
   getTask,
+  getActiveProjectSpec,
+  getProjectSpecHead,
+  projectSpecReadView,
+  taskSpecSurfaceView,
+  type TaskSpecSurfaceView,
   journalAppend,
   journalConsolidate,
   listCollections,
@@ -62,7 +68,6 @@ import {
   keepDeletedUpstream,
   listTrash,
   purgeDocuments,
-  describeDataRules,
   restoreDeleted,
   removeDependency,
   runDecaySweep,
@@ -152,8 +157,74 @@ const writeTarget = (name: string, exec: ExecLike) => resolveWriteCollection(nam
 const sessionCollection = async (exec: ExecLike): Promise<string> => {
   const folder = exec?.agent?.session.header.cwd;
   if (folder) await ensureSessionScope(folder).catch(() => undefined);
-  return (await detectCollection(folder)).collection;
+  const detection = await detectCollection(folder);
+  if (!detection.ambiguous?.length) await ensureProjectSpec(detection.collection);
+  return detection.collection;
 };
+
+/** Compact spec facts for a task row in the ready queue/list output. */
+function taskSpecBriefText(view: TaskSpecSurfaceView | undefined): string {
+  if (!view) return '';
+  const parts: string[] = [];
+  if (view.check) parts.push(`spec check ${view.check.outcome} @ ${view.check.revision} (${view.check.clauses.join(', ')})`);
+  else if (view.applicable && !view.ready) parts.push('spec check missing');
+  else if (view.applicable) parts.push('spec check none');
+  if (view.gate) {
+    const reason = view.gate.reason.length > 160 ? `${view.gate.reason.slice(0, 159)}…` : view.gate.reason;
+    parts.push(`gate ${view.gate.kind}→${view.gate.next_actor}${view.gate.target ? ` ${view.gate.target}` : ''}: ${reason}`);
+  }
+  return parts.length ? ` [${parts.join('; ')}]` : '';
+}
+
+/** Full spec facts for a single task detail. */
+function taskSpecDetailTextLines(view: TaskSpecSurfaceView | undefined): string[] {
+  if (!view) return [];
+  const lines: string[] = [];
+  if (view.revision) lines.push(`Spec revision: ${view.revision}`);
+  if (view.check) {
+    lines.push(`Spec check: ${view.check.outcome} @ ${view.check.revision}; clauses: ${view.check.clauses.join(', ')}`
+      + (view.check.rationale ? ` — ${view.check.rationale}` : ''));
+  } else if (view.applicable) {
+    lines.push(`Spec check: none${view.reason ? ` — ${view.reason}` : ''}`);
+  }
+  if (view.gate) {
+    lines.push(`Spec gate: ${view.gate.kind} → ${view.gate.next_actor}${view.gate.target ? ` (${view.gate.target})` : ''}: ${view.gate.reason}`);
+  }
+  return lines;
+}
+
+function taskSpecRequestTextLines(metadata: Record<string, any>): string[] {
+  const request = metadata.spec_change_request;
+  if (!request || typeof request !== 'object' || Array.isArray(request)) return [];
+  const clauses = Array.isArray(request.clauses) ? request.clauses.filter((id: unknown) => typeof id === 'string') : [];
+  const lines = [`Spec change request: clauses ${clauses.join(', ') || '(none)'} against revision ${typeof request.revisionId === 'string' ? request.revisionId : '(unknown)'}`];
+  if (typeof request.publishedRevisionId === 'string') lines.push(`Published as revision: ${request.publishedRevisionId}`);
+  return lines;
+}
+
+function projectSpecToolText(spec: ReturnType<typeof projectSpecReadView>): string {
+  return [
+    `**Project spec for ${spec.project}**`,
+    `Revision: ${spec.revision} (sequence ${spec.sequence})`,
+    `Origin: ${spec.origin} | Authority: ${spec.authorityBasis}`,
+    ...(spec.parentRevisionId ? [`Parent: ${spec.parentRevisionId}`] : []),
+    ...(spec.evidence ? [`Evidence: ${spec.evidence}`] : []),
+    ...(spec.requestId ? [`Resolved request: ${spec.requestId}`] : []),
+    ...(spec.approvalId ? [`Human approval: ${spec.approvalId}`] : []),
+    ...(spec.delegationClauses?.length ? [`Delegated clauses: ${spec.delegationClauses.join(', ')}`] : []),
+    '',
+    '**Clauses:**',
+    ...spec.clauses.flatMap(clause => [
+      `- **${clause.id}** ${clause.title} [${clause.authority}]`,
+      ...(clause.body ? [`  ${clause.body.replace(/\n/g, '\n  ')}`] : []),
+    ]),
+    '',
+    '**Content:**',
+    '```markdown',
+    spec.content,
+    '```',
+  ].join('\n');
+}
 
 const pickTyped = (args: Record<string, any>) =>
   Object.fromEntries(TYPED_KEYS.filter(k => args[k] !== undefined).map(k => [k, args[k]]));
@@ -171,6 +242,52 @@ const memoryItem = {
     distance: { type: 'number' },
     salience: { type: 'number' },
     label: { type: 'string' },
+  },
+} as const;
+
+const specCheckSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    revision: { type: 'string' },
+    outcome: { type: 'string' },
+    clauses: { type: 'array', items: { type: 'string' } },
+    rationale: { type: 'string' },
+    assessor: { type: 'string' },
+    assessed_at: { type: 'number' },
+  },
+} as const;
+
+const specGateSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    kind: { type: 'string' },
+    reason: { type: 'string' },
+    next_actor: { type: 'string' },
+    target: { type: 'string' },
+  },
+} as const;
+
+const specAdmissionSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    applicable: { type: 'boolean' },
+    ready: { type: 'boolean' },
+    revision: { type: 'string' },
+    reason: { type: 'string' },
+  },
+} as const;
+
+const specChangeRequestSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    revisionId: { type: 'string' },
+    clauses: { type: 'array', items: { type: 'string' } },
+    publishedRevisionId: { type: 'string' },
+    publishedAt: { type: 'number' },
   },
 } as const;
 
@@ -216,15 +333,19 @@ const taskItem = {
     close_reason: { type: 'string' },
     duplicate_of: { type: 'string' },
     superseded_by: { type: 'string' },
+    spec_check: specCheckSchema,
+    spec_gate: specGateSchema,
+    spec_admission: specAdmissionSchema,
+    spec_change_request: specChangeRequestSchema,
   },
 } as const;
 
 
 /** Full-detail projection (notes/dependencies) for single-task fetches. */
-function toTaskDetail(t: { id: string; title: string; collection: string; metadata: Record<string, any> }) {
+function toTaskDetail(t: { id: string; title: string; collection: string; metadata: Record<string, any> }, specView?: TaskSpecSurfaceView) {
   const series = seriesInfo(t.metadata, t.id);
   return {
-    ...toTaskItem(t),
+    ...toTaskItem(t, specView),
     ...(t.metadata.notes !== undefined && { notes: t.metadata.notes }),
     ...(metadataList(t.metadata.tags).length && { tags: metadataList(t.metadata.tags) }),
     ...(metadataList(t.metadata.depends_on).length && { depends_on: metadataList(t.metadata.depends_on) }),
@@ -237,7 +358,7 @@ function toTaskDetail(t: { id: string; title: string; collection: string; metada
 }
 
 /** Project a core task record onto the canonical task item. */
-function toTaskItem(t: { id: string; title: string; collection: string; metadata: Record<string, any> }) {
+function toTaskItem(t: { id: string; title: string; collection: string; metadata: Record<string, any> }, specView?: TaskSpecSurfaceView) {
   return {
     id: t.id,
     title: t.title,
@@ -268,6 +389,19 @@ function toTaskItem(t: { id: string; title: string; collection: string; metadata
     ...(t.metadata.close_reason && { close_reason: t.metadata.close_reason }),
     ...(t.metadata.duplicate_of && { duplicate_of: t.metadata.duplicate_of }),
     ...(t.metadata.superseded_by && { superseded_by: t.metadata.superseded_by }),
+    ...(specView ? {
+      ...(specView.check ? { spec_check: specView.check } : {}),
+      ...(specView.gate ? { spec_gate: specView.gate } : {}),
+      spec_admission: {
+        applicable: specView.applicable,
+        ready: specView.ready,
+        ...(specView.revision ? { revision: specView.revision } : {}),
+        ...(specView.reason ? { reason: specView.reason } : {}),
+      },
+    } : {}),
+    ...(t.metadata.spec_change_request && typeof t.metadata.spec_change_request === 'object'
+      ? { spec_change_request: t.metadata.spec_change_request }
+      : {}),
   };
 }
 
@@ -297,7 +431,8 @@ function completion(id: string, result: CompleteResult, seriesChanged = false) {
 
 export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (name: string) => void): void {
   const registerTool = (def: any) => {
-    if (!tasksEnabled && String(def?.name ?? '').startsWith('yapa_task_')) return;
+    const toolName = String(def?.name ?? '');
+    if (!tasksEnabled && (toolName.startsWith('yapa_task_') || toolName === 'yapa_project_spec')) return;
     if (typeof def?.name === 'string') onRegister?.(def.name);
     ctx.tools.register(def);
   };
@@ -617,7 +752,6 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
         const lines = [`Deleted by their owners, kept here: ${t.upstream.filter(c => !c.by_you).length}`];
         for (const c of t.upstream.slice(0, 50)) lines.push(`- ${c.id} [${c.collection}] deleted by ${c.by_you ? 'you on another machine' : c.deleted_by}: ${c.content.slice(0, 100).replace(/\s+/g, ' ')}`);
         lines.push(t.remoteUnavailable ? `Your deleted documents on the remote database: unknown (${t.remoteUnavailable})` : `Your deleted documents on the remote database: ${t.remote.length}`);
-        if (t.rules) lines.push(`The remote database's rules: ${describeDataRules(t.rules)}`);
         for (const d of t.remote.slice(0, 50)) lines.push(`- ${d.id} [${d.collection}]: ${d.content.slice(0, 100).replace(/\s+/g, ' ')}`);
         return { report: lines.join('\n') };
       }
@@ -859,6 +993,43 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
   //     schedule wakes; yapa tasks persist and sync) -------------------------
 
   registerTool(defineTool({
+    name: 'yapa_project_spec',
+    description: 'Read the active project spec revision for a collection: revision identity and provenance, every clause with authority and body, and the full content. This is the spec task admission is checked against. Read-only.',
+    parameters: {
+      collection: { type: 'string', description: 'Collection whose active spec to read (default: this session\'s collection)' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          summary: { type: 'string', required: true },
+          collection: { type: 'string' },
+          spec: openObject,
+        },
+      },
+      render: (_args, v) => text(v.summary),
+    },
+    async execute(args, exec) {
+      const collection = args.collection ?? await sessionCollection(exec);
+      const active = await getActiveProjectSpec(collection);
+      if (!active) {
+        return {
+          summary: `No project spec is installed for ${collection}; task spec admission is inactive until one is provisioned.`,
+          collection,
+        };
+      }
+      const spec = projectSpecReadView(collection, active);
+      return {
+        summary: projectSpecToolText(spec),
+        collection,
+        spec: spec as unknown as Record<string, any>,
+      };
+    },
+    presentCall: args => ({ card: 'generic', title: 'Read active project spec', kind: 'read' }),
+  }));
+
+  registerTool(defineTool({
     name: 'yapa_task_create',
     description:
       'Create a DURABLE task with title, priority, due date, tags, and collection. Survives '
@@ -1011,6 +1182,20 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
             `**${t.id}**: ${t.title}`,
             `Status: ${taskStatusText(t.status, t.resolution)} | Priority: ${t.priority ?? 'medium'}`,
             `Collection: ${t.collection}`,
+            ...(t.spec_admission?.revision ? [`Spec revision: ${t.spec_admission.revision}`] : []),
+            ...(t.spec_check
+              ? [`Spec check: ${t.spec_check.outcome} @ ${t.spec_check.revision}; clauses: ${(t.spec_check.clauses ?? []).join(', ')}`
+                + (t.spec_check.rationale ? ` — ${t.spec_check.rationale}` : '')]
+              : t.spec_admission?.applicable
+                ? [`Spec check: none${t.spec_admission.reason ? ` — ${t.spec_admission.reason}` : ''}`]
+                : []),
+            ...(t.spec_gate
+              ? [`Spec gate: ${t.spec_gate.kind} → ${t.spec_gate.next_actor}${t.spec_gate.target ? ` (${t.spec_gate.target})` : ''}: ${t.spec_gate.reason}`]
+              : []),
+            ...(t.spec_change_request
+              ? [`Spec change request: clauses ${(t.spec_change_request.clauses ?? []).join(', ') || '(none)'} against revision ${t.spec_change_request.revisionId ?? '(unknown)'}`,
+                ...(t.spec_change_request.publishedRevisionId ? [`Published as revision: ${t.spec_change_request.publishedRevisionId}`] : [])]
+              : []),
           ];
           if (t.value) lines.push(`Value: ${t.value}`);
           if (t.acceptance) lines.push(`Acceptance: ${t.acceptance}`);
@@ -1042,6 +1227,10 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
           if (t.task_type === 'experiment') line += ' (experiment)';
           if (t.upcoming) line += ` (${t.upcoming})`;
           else if (t.due_date) line += ` (due: ${formatTaskDate(t.due_date)})`;
+          if (t.spec_check) line += ` [spec check ${t.spec_check.outcome} @ ${t.spec_check.revision} (${(t.spec_check.clauses ?? []).join(', ')})]`;
+          else if (t.spec_admission?.applicable && t.spec_admission.ready === false) line += ' [spec check missing]';
+          else if (t.spec_admission?.applicable) line += ' [spec check none]';
+          if (t.spec_gate) line += ` [gate ${t.spec_gate.kind}→${t.spec_gate.next_actor}${t.spec_gate.target ? ` ${t.spec_gate.target}` : ''}]`;
           return `${line} [${t.collection}]`;
         }), ...(hidden ? [hidden] : [])].join('\n'));
       },
@@ -1050,7 +1239,16 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
     async execute(args) {
       if (args.id) {
         const task = await getTask(args.id);
-        return { tasks: task ? [toTaskDetail(task)] : [] };
+        if (!task) return { tasks: [] };
+        const [activeSpec, head] = await Promise.all([
+          getActiveProjectSpec(task.collection).catch(() => null),
+          getProjectSpecHead(task.collection).catch(() => null),
+        ]);
+        return {
+          tasks: [toTaskDetail(task, activeSpec
+            ? taskSpecSurfaceView(task.metadata, activeSpec, { headCreatedAt: head?.createdAt })
+            : undefined)],
+        };
       }
       const { tasks, upcomingHidden: hidden } = await listTasksCounted({
         status: args.status,
@@ -1061,7 +1259,22 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
         includeComplete: args.include_complete,
         includeUpcoming: args.include_upcoming,
       });
-      return { tasks: tasks.map(toTaskItem), ...(hidden && { upcoming_hidden: hidden }) };
+      const specs = new Map<string, Awaited<ReturnType<typeof getActiveProjectSpec>>>();
+      const heads = new Map<string, Awaited<ReturnType<typeof getProjectSpecHead>>>();
+      await Promise.all([...new Set(tasks.map(t => t.collection))].map(async (name) => {
+        const [spec, head] = await Promise.all([
+          getActiveProjectSpec(name).catch(() => null),
+          getProjectSpecHead(name).catch(() => null),
+        ]);
+        specs.set(name, spec);
+        heads.set(name, head);
+      }));
+      return {
+        tasks: tasks.map(t => toTaskItem(t, specs.get(t.collection)
+          ? taskSpecSurfaceView(t.metadata, specs.get(t.collection), { headCreatedAt: heads.get(t.collection)?.createdAt })
+          : undefined)),
+        ...(hidden && { upcoming_hidden: hidden }),
+      };
     },
     presentCall: args => ({
       card: 'generic',
@@ -1074,7 +1287,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
   registerTool(defineTool({
     name: 'yapa_task_update',
     description: 'Update durable task fields (title, status, priority, notes, definition-of-ready fields, due, tags, blocked reason), or set, change or stop recurrence. '
-      + 'Accept a proposed task by setting status pending with value, acceptance and size_hint. status complete completes the task as yapa_task_complete does (a recurring one gets its next occurrence); setting status pending/in_progress/blocked on a closed task reopens it and clears its closure.',
+      + 'Accept a proposed task by setting status pending with value, acceptance and size_hint. On a project with an active spec, claiming a pending task whose check is missing, stale or non-conforming runs a fresh check first; the claim is refused when it cannot admit the task. status complete completes the task as yapa_task_complete does (a recurring one gets its next occurrence); setting status pending/in_progress/blocked on a closed task reopens it and clears its closure.',
     parameters: {
       id: { type: 'string', required: true },
       title: { type: 'string', description: 'New task title (rename)' },
@@ -1192,9 +1405,15 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
         ? await recordForTask({ id: r.id, collection: r.collection! }, { learned: args.learned, follow_ups: args.follow_ups })
         : undefined;
       const baseClaim = r.claim ? describeClaim(r.claim) : '';
-      const claim = r.claimedDependencies?.length
-        ? `${baseClaim}${baseClaim ? ' ' : ''}Also claimed direct blocking task(s): ${r.claimedDependencies.join(', ')}.`
-        : baseClaim;
+      const claim = [
+        baseClaim,
+        r.claimedDependencies?.length
+          ? `Also claimed direct blocking task(s): ${r.claimedDependencies.join(', ')}.`
+          : '',
+        r.dependencyClaimFailures?.length
+          ? `Could not claim direct blocking task(s): ${r.dependencyClaimFailures.map(f => `${f.id} (${f.reason}: ${f.message})`).join('; ')}.`
+          : '',
+      ].filter(Boolean).join(' ');
       const rec = closeText({ recorded });
       const recurrence = changesSeries && r.metadata ? recurrenceLine(r.metadata) : '';
       return { id: r.id, ...(recurrence && { recurrence }), ...(claim && { claim }), ...(decision && { decision }), ...(rec && { recorded: rec }) };
@@ -1285,7 +1504,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
     description:
       'The ready queue for a collection: pending tasks whose dependencies are complete, that wait on no open decision, '
       + 'need no person (needs-human) and that nobody has claimed, best first, with why others were skipped and cleanup '
-      + 'items when nothing is ready. queue: "verification" reads the separate verification queue of unclaimed verifying tasks. '
+      + 'items when nothing is ready. Pending tasks whose spec check is missing, stale or non-conforming are offered and the claim runs a fresh check; tasks behind a human-next spec gate are skipped. queue: "verification" reads the separate verification queue of unclaimed verifying tasks. '
       + 'claim: true claims the first task (or cleanup item).',
     parameters: {
       collection: { type: 'string', required: true },
@@ -1320,6 +1539,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
       });
       const lines: string[] = [];
       const verification = r.queue === 'verification';
+      if (r.wipCap) lines.push(`_WIP cap reached for ${r.wipCap.stage} in ${r.wipCap.collection}: ${r.wipCap.count}/${r.wipCap.limit} live claim(s) for ${r.wipCap.user} (${r.wipCap.mode} mode); work over the cap is omitted._`);
       if (args.claim) {
         lines.push(r.claimed
           ? (describeClaim(r.claimed) || `Claimed ${r.claimed.id}.`)
@@ -1328,7 +1548,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
       if (!args.cleanup_key) {
         if (r.ready.length) {
           const shown = r.ready.slice(0, args.limit ?? 5);
-          lines.push('', verification ? '**Verification queue:**' : '**Ready:**', ...shown.map(t => `- **${t.id}** [${t.priority}] ${t.title}${t.unblocks ? ` (unblocks ${t.unblocks})` : ''}`));
+          lines.push('', verification ? '**Verification queue:**' : '**Ready:**', ...shown.map(t => `- **${t.id}** [${t.priority}] ${t.title}${t.unblocks ? ` (unblocks ${t.unblocks})` : ''}${taskSpecBriefText(t.spec)}`));
           if (r.ready.length > shown.length) lines.push(`- _…${r.ready.length - shown.length} more_`);
         } else if (!args.claim) lines.push(verification ? 'No verifying tasks.' : 'No ready tasks.');
       }
@@ -1338,7 +1558,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
           ...(c.task_ids?.length ? [`  - batch: ${c.task_ids.join(', ')}`] : []),
         ]));
       }
-      if (!args.cleanup_key && r.skipped.length) lines.push('', '**Skipped:**', ...r.skipped.slice(0, 15).map(x => `- ${x.id}: ${x.reason}`));
+      if (!args.cleanup_key && r.skipped.length) lines.push('', '**Skipped:**', ...r.skipped.slice(0, 15).map(x => `- ${x.id}: ${x.reason}${taskSpecBriefText(x.spec)}`));
       return { summary: lines.join('\n').trim(), ...(r.claimed ? { claimed: r.claimed.id } : {}) };
     },
     presentCall: args => ({ card: 'generic', title: `Next task in ${args.collection}`, kind: 'read' }),

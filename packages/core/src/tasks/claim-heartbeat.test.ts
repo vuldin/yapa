@@ -5,10 +5,19 @@ import { join } from 'node:path';
 import { setConfig, resetConfig, createConfig } from '../config.js';
 import { setStore, resetStore, createLocalStore, patchDocument } from '../store/index.js';
 import { heartbeatIfDue, localCoordination } from '../sync/coordination.js';
-import { createTask } from './create.js';
+import { createTask as createTaskRaw } from './create.js';
 import { getTask, updateTask } from './update.js';
 
 let dir: string;
+
+// These fixtures exercise claim heartbeats, not the intake gate.
+const createTask = (
+  title: string,
+  options: Parameters<typeof createTaskRaw>[1] = {},
+  requested?: string,
+) => createTaskRaw(title, {
+  status: 'pending', value: 'test value', acceptance: 'test acceptance', size_hint: 'small', ...options,
+}, requested);
 
 beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), 'yapa-claim-heartbeat-'));

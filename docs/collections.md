@@ -11,6 +11,8 @@ Everything YAPA stores, memories and tasks alike, lives in a collection:
 
 Any other name is shared too. Team-wide knowledge goes in a shared collection such as `project-cs-team`, not `global`.
 
+Every user-facing collection other than `global` also gets its own copy of YAPA's generic project specification the first time YAPA uses it. The specification and its approved revisions live in that collection and govern task admission for work there; see [Project specifications and task admission](tasks.md#project-specifications-and-task-admission).
+
 ## Folder rules
 
 Which collection a session uses is decided by its folder: the folder rules below, plus an automatic workspace scope in Claude Code and DSH. The rules live in one file on this machine, `~/.local/share/yapa/scope.json` (`YAPA_SCOPE_FILE`), shared by the Claude Code hooks and tools, the CLI and the DSH plugin. A change applies on the next hook or tool call, with no restart.

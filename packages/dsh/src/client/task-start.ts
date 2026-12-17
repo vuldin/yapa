@@ -32,19 +32,58 @@ export interface TaskSessionActionRequest {
 export type TaskStartRequest = TaskSessionActionRequest;
 export type TaskReviewRequest = TaskSessionActionRequest;
 
+export type TaskReviewDecision = 'accept' | 'reject';
+
+/** The active spec content the human approval card edits and previews. */
+export interface ActiveSpecView {
+  revision: string;
+  sequence?: number;
+  parentRevisionId?: string;
+  origin?: string;
+  authorityBasis?: string;
+  content: string;
+  clauses?: Array<{ id: string; title: string; authority: string; body: string }>;
+}
+
+export interface TaskSpecApprovalRequest {
+  taskId: string;
+  collection: string;
+  expectedRevision: string;
+  content: string;
+  evidence: string;
+}
+
+export interface TaskReviewDecisionRequest {
+  taskId: string;
+  collection: string;
+  currentSessionId: string;
+  decision: TaskReviewDecision;
+}
+
+export type TaskDecision = (input: TaskReviewDecisionRequest) => Promise<void>;
+
 export interface TaskStartActions {
   /** Show the task card in this Session; the card chooses whether the action runs here or in a new Session. */
   open(request: TaskOpenRequest): Promise<void>;
   /** Claim the task for the chosen Session, then send the approved work prompt. */
   start(request: TaskStartRequest): Promise<void>;
-  /** Explain the task and guide acceptance; never claims or moves it out of proposed. */
+  /** Let the user refine the task details in a session; never claims or moves it out of proposed. */
   review(request: TaskReviewRequest): Promise<void>;
+  /** Accept a proposed task into ready, or reject and close it as cancelled. */
+  decide(request: TaskReviewDecisionRequest): Promise<void>;
+  /** Read the active spec revision/content for the human approval card. */
+  loadSpec?(collection: string): Promise<ActiveSpecView | null>;
+  /** Publish a human-approved spec revision for a spec-change request task. */
+  approveSpec?(request: TaskSpecApprovalRequest): Promise<void>;
 }
 
 export interface TaskStartServices {
   sessions?: any;
   uiWorkspace?: any;
   claim?: TaskStartClaim;
+  decide?: TaskDecision;
+  loadSpec?: (collection: string) => Promise<ActiveSpecView | null>;
+  approveSpec?: (request: TaskSpecApprovalRequest) => Promise<void>;
 }
 
 export interface SessionWorkspace {
@@ -64,11 +103,17 @@ export function workspaceForSession(snapshot: any, sessionId: string | undefined
   };
 }
 
-export type TaskCardAction = 'review' | 'start' | 'none';
+export type TaskCardAction = 'review' | 'start' | 'spec' | 'blocked' | 'none';
 
 /** What the session task card can offer, from the task's state and claim. */
-export function taskCardAction(task: Pick<YapaTaskView, 'status' | 'claim'>): TaskCardAction {
+export function taskCardAction(task: Pick<YapaTaskView, 'status' | 'claim' | 'specChangeRequest' | 'specAdmission' | 'specGate'>): TaskCardAction {
+  if (task.status === 'complete') return 'none';
+  if (task.specChangeRequest) return task.specChangeRequest.publishedRevisionId ? 'none' : 'spec';
   if (task.status === 'proposed') return 'review';
+  if (task.status === 'pending' && task.specAdmission?.ready === false) {
+    // Claiming runs a fresh spec check; only a human-side gate still blocks start.
+    return task.specGate?.nextActor === 'agent' ? 'start' : 'blocked';
+  }
   if (task.status === 'verifying') return 'none';
   if (task.claim && task.claim.kind !== 'none') return 'none';
   return 'start';
@@ -99,6 +144,67 @@ async function claimTask(input: TaskStartClaimInput): Promise<void> {
     : typeof body?.error === 'string' && body.error
       ? body.error
       : 'Could not claim this task';
+  throw new TaskStartError(message, typeof body?.code === 'string' ? body.code : undefined);
+}
+
+async function decideTask(input: TaskReviewDecisionRequest): Promise<void> {
+  const response = await fetch('api/yapa.task-review', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({
+      taskId: input.taskId,
+      collection: input.collection,
+      decision: input.decision,
+      sessionId: input.currentSessionId,
+    }),
+  });
+  if (response.ok) return;
+  let body: any;
+  try {
+    body = await response.json();
+  } catch {
+    // A proxy or transport error may not have a JSON body.
+  }
+  const message = typeof body?.message === 'string' && body.message
+    ? body.message
+    : typeof body?.error === 'string' && body.error
+      ? body.error
+      : 'Could not update this task';
+  throw new TaskStartError(message, typeof body?.code === 'string' ? body.code : undefined);
+}
+
+async function loadActiveSpec(collection: string): Promise<ActiveSpecView | null> {
+  const response = await fetch(`api/yapa.spec?collection=${encodeURIComponent(collection)}`, {
+    headers: { accept: 'application/json' },
+  });
+  if (!response.ok) {
+    let body: any;
+    try { body = await response.json(); } catch { /* no JSON body */ }
+    throw new TaskStartError(
+      typeof body?.message === 'string' && body.message
+        ? body.message
+        : typeof body?.error === 'string' && body.error ? body.error : 'Could not read the active project spec',
+      typeof body?.code === 'string' ? body.code : undefined,
+    );
+  }
+  const body = await response.json() as { spec?: ActiveSpecView | null };
+  return body.spec ?? null;
+}
+
+async function approveSpecRequest(input: TaskSpecApprovalRequest): Promise<void> {
+  const response = await fetch('api/yapa.spec-approve', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify(input),
+  });
+  if (response.ok) return;
+  let body: any;
+  try { body = await response.json(); } catch { /* no JSON body */ }
+  const message = typeof body?.message === 'string' && body.message
+    ? body.message
+    : typeof body?.error === 'string' && body.error
+      ? body.error
+      : 'Could not approve this spec change';
   throw new TaskStartError(message, typeof body?.code === 'string' ? body.code : undefined);
 }
 
@@ -149,6 +255,9 @@ function openSession(services: TaskStartServices, sessionId: string): void {
 
 export function createTaskStartActions(services: TaskStartServices): TaskStartActions {
   const claim = services.claim ?? claimTask;
+  const applyDecision = services.decide ?? decideTask;
+  const readSpec = services.loadSpec ?? loadActiveSpec;
+  const applySpecApproval = services.approveSpec ?? approveSpecRequest;
   return {
     async open(request: TaskOpenRequest): Promise<void> {
       const collection = request.collection.trim();
@@ -184,6 +293,35 @@ export function createTaskStartActions(services: TaskStartServices): TaskStartAc
       await sendPrompt(services, target.sessionId, request.prompt, 'review');
       if (target.created) openSession(services, target.sessionId);
     },
+
+    async decide(request: TaskReviewDecisionRequest): Promise<void> {
+      const collection = request.collection.trim();
+      if (!collection) throw new Error('The task collection is unavailable');
+      if (!request.currentSessionId) throw new Error('The Session is unavailable');
+      if (request.decision !== 'accept' && request.decision !== 'reject') {
+        throw new Error('Unknown review decision');
+      }
+      await applyDecision({ ...request, collection });
+    },
+
+    async loadSpec(collection: string): Promise<ActiveSpecView | null> {
+      const name = collection.trim();
+      if (!name) throw new Error('The task collection is unavailable');
+      return readSpec(name);
+    },
+
+    async approveSpec(request: TaskSpecApprovalRequest): Promise<void> {
+      const collection = request.collection.trim();
+      const content = request.content.trim();
+      const evidence = request.evidence.trim();
+      if (!collection) throw new Error('The task collection is unavailable');
+      if (!request.taskId) throw new Error('The spec-change request is unavailable');
+      const expectedRevision = request.expectedRevision.trim();
+      if (!expectedRevision) throw new Error('Reload the task to read the active spec revision');
+      if (!content) throw new Error('The spec content is empty');
+      if (!evidence) throw new Error('Evidence is required to approve a spec change');
+      await applySpecApproval({ ...request, collection, expectedRevision, content, evidence });
+    },
   };
 }
 
@@ -195,6 +333,16 @@ export function taskStartErrorMessage(error: unknown, t: Translate): string {
 /** Turn a Host/client review failure into the message the card should show. */
 export function taskReviewErrorMessage(error: unknown, t: Translate): string {
   return taskActionErrorMessage(error, t, 'tasks.review.failed');
+}
+
+/** Turn a Host/client proposed-task decision failure into the message the card should show. */
+export function taskDecisionErrorMessage(error: unknown, t: Translate): string {
+  return taskActionErrorMessage(error, t, 'tasks.decision.failed');
+}
+
+/** Turn a human spec-approval failure into the card's message. */
+export function taskSpecApprovalErrorMessage(error: unknown, t: Translate): string {
+  return taskActionErrorMessage(error, t, 'tasks.spec.failed');
 }
 
 function taskActionErrorMessage(error: unknown, t: Translate, fallbackKey: string): string {

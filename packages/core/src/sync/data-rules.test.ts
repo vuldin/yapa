@@ -1,8 +1,7 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createConfig, resetConfig, setConfig } from '../config.js';
+import { describe, expect, it } from 'vitest';
 import { mergeReportLines, type MergeResult } from '../collections/manage.js';
 import {
-  describeDataRules, parseDataRules, REFERENCE_DATA_RULES, remoteDataRules, setSyncBackend, type DataRules, type SyncBackend,
+  describeDataRules, parseDataRules, REFERENCE_DATA_RULES,
 } from './backend.js';
 
 describe('parseDataRules', () => {
@@ -24,33 +23,6 @@ describe('parseDataRules', () => {
   it('describes each rule in plain words', () => {
     expect(describeDataRules(REFERENCE_DATA_RULES)).toBe('deleted documents restorable 30 days; retracted or purged content removed');
     expect(describeDataRules({ deletedRetentionDays: null, erasure: 'none' })).toMatch(/until purged; .*kept on the remote, hidden/);
-  });
-});
-
-describe('remoteDataRules', () => {
-  let asked = 0;
-  const rules: DataRules = { deletedRetentionDays: null, erasure: 'none' };
-  let cached: DataRules | undefined;
-
-  beforeAll(() => {
-    setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'true', YAPA_SYNC_DATABASE_URL: 'postgres://u:p@127.0.0.1:9/db' }));
-    setSyncBackend({
-      kind: 'postgres', target: 'stub',
-      dataRules: async () => { asked++; cached = rules; return rules; },
-      cachedDataRules: () => cached,
-    } as unknown as SyncBackend);
-  });
-  afterAll(() => {
-    setSyncBackend(undefined);
-    resetConfig();
-  });
-
-  it('asks the remote, and a cached-only lookup never does', async () => {
-    expect(await remoteDataRules({ cachedOnly: true })).toBeUndefined();
-    expect(asked).toBe(0);
-    expect(await remoteDataRules()).toEqual(rules);
-    expect(await remoteDataRules({ cachedOnly: true })).toEqual(rules);
-    expect(asked).toBe(1);
   });
 });
 
