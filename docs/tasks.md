@@ -188,12 +188,29 @@ the request workflow.
 Human-approved revisions require a separate approval record bound to the
 parent revision, content hash, request id and evidence, and record the
 approver and channel. A task status or memory cannot stand in for an
-approval. In DSH, a spec-change request task opens a human-only approval form
-in its task card: it loads the active spec, requires the revision the form was
-loaded against and evidence, and submits through an authenticated Web route.
-The route records the local YAPA user and the `dsh-web` channel, not values
-supplied by the agent. It is not an agent tool; MCP and DSH agent tools have no
-human approval operation.
+approval. In DSH a person approves a revision in one of two ways:
+
+- **In the approval prompt.** An agent proposes the complete revised spec with
+  `yapa_spec_publish` (request id, content, evidence). DSH then shows its
+  standard approval prompt, the one that gates file access and deletes, listing
+  the clauses the revision adds, changes and removes. Only an `allowed-once`
+  answer for that exact call publishes it, with the local YAPA user as approver
+  and the `dsh-approval-prompt` channel. The tool fails closed: it publishes
+  nothing unless YAPA saw the prompt for that call approved, and in a session
+  that never asks for approvals it refuses instead of running. An agent can
+  propose a revision but cannot answer the prompt.
+- **In the task card.** A spec-change request task opens an approval form: it
+  loads the active spec, requires the revision the form was loaded against and
+  evidence, and submits through an authenticated Web route that records the
+  local YAPA user and the `dsh-web` channel, not values supplied by a caller.
+
+Both paths are reachable only by the DSH owner: the Web route sits behind
+DSH's authentication (401 without credentials, 403 for non-owner peers), and
+an agent's sandboxed shell holds no owner credential. The limit: DSH cannot
+tell a person from another holder of the owner credential, and the approval
+prompt does not report who answered it, so an answerer configured to approve
+automatically counts as the person. MCP agent tools have no approval
+operation.
 
 Agents publish only through their authorized lanes. An `agent-delegated`
 revision may change existing clauses whose authority is `agent-delegated`

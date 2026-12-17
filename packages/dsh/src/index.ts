@@ -49,6 +49,7 @@ import { registerSettingsRoute } from './settings-route.js';
 import { registerTaskStartRoute } from './task-start-route.js';
 import { registerTaskReviewRoute } from './task-review-route.js';
 import { registerSpecRoute } from './spec-route.js';
+import { registerSpecPublish } from './spec-publish.js';
 import { registerImpact } from './impact.js';
 import { RULES_SECTION_NAME, RULES_SECTION_ORDER, rulesText } from './rules.js';
 
@@ -112,6 +113,7 @@ export function apply(ctx: Context, config: Config): void {
     registerTaskStartRoute(ctx);
     registerTaskReviewRoute(ctx);
     registerSpecRoute(ctx);
+    registerSpecPublish(ctx, name => toolNames.add(name));
   }
   registerImpact(ctx);
   recordActiveSettings(config);
