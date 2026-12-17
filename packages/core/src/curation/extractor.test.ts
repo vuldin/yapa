@@ -3,6 +3,7 @@ import {
   buildExtractorUserPrompt,
   extractMemories,
   extractTurn,
+  EXTRACTOR_PROMPT_VERSION,
   EXTRACTOR_SYSTEM_PROMPT,
   parseExtractorResponse,
   parseExtractorTurn,
@@ -260,6 +261,30 @@ describe('extractTurn work items', () => {
     });
     expect(prompt).toContain('PRIMARY SESSION TASK: acme-9 [pending] (CREATED THIS TURN) Follow up on the feed');
     expect(prompt).toContain('- acme-9 [pending] (PRIMARY) (CREATED THIS TURN) Follow up on the feed');
+  });
+
+  it('lists all open collection tasks across sessions for duplicate checks', () => {
+    const prompt = buildExtractorUserPrompt({
+      collection: 'project-acme',
+      userText: 'review the flow router',
+      assistantText: 'Found a bug in activateFlow.',
+      workContext: {
+        tasks: [{ id: 'acme-10', title: 'This session task', status: 'pending' }],
+        openTasks: [
+          { id: 'acme-10', title: 'This session task', status: 'pending' },
+          { id: 'acme-12', title: 'Fix FlowRouter.activateFlow treating thrown getTask as missing', status: 'proposed' },
+        ],
+      },
+    });
+    expect(prompt).toContain('ALL OPEN TASKS IN THIS COLLECTION');
+    expect(prompt).toContain('- acme-10 [pending] This session task');
+    expect(prompt).toContain('- acme-12 [proposed] Fix FlowRouter.activateFlow treating thrown getTask as missing');
+    expect(EXTRACTOR_SYSTEM_PROMPT).toContain('ALL OPEN TASKS IN THIS COLLECTION');
+  });
+
+  it('pins the v10 prompt change', () => {
+    expect(EXTRACTOR_PROMPT_VERSION).toBe('v10');
+    expect(EXTRACTOR_SYSTEM_PROMPT).not.toContain('The caller dedupes against existing open tasks; do not repeat a task already visible in the turn.');
   });
 
   it('returns work items from the same single LLM call and clamps them', async () => {

@@ -27,6 +27,7 @@ import {
 import { resolveConflict } from './resolver.js';
 import { candidateStoreOptions, decideCandidate } from './candidates.js';
 import { createTask } from '../tasks/create.js';
+import { listTasks } from '../tasks/list.js';
 import { getTask } from '../tasks/update.js';
 import { duplicateTaskInNeighbors, findReferencedTask, normalizeTaskTitle } from '../tasks/duplicates.js';
 import { applyWorkItems, type WorkApplyResult } from '../tasks/supervise.js';
@@ -252,11 +253,23 @@ async function runCapture(
     ? `Recorded from last turn: ${settled.map(c => `${c.kind} ${c.id} ${c.status}${c.note ? ` (${c.note})` : ''}`).join('; ')}`
     : undefined;
 
+  let openTasks: ExtractorWorkContext['openTasks'];
+  if (options.tasksEnabled || options.trackWork) {
+    const tasks = await listTasks({ collection, includeComplete: false, includeUpcoming: true }).catch(e => {
+      d.log(`Could not read open tasks for extraction in ${collection}: ${e}`);
+      return [];
+    });
+    openTasks = tasks.map(t => ({ id: t.id, title: t.title, status: String(t.metadata.status ?? 'pending') }));
+  }
+  const workContext = openTasks?.length
+    ? { ...(input.workContext ?? {}), openTasks }
+    : input.workContext;
+
   const extractInput = {
     collection,
     userText: input.userText.slice(0, MAX_EXTRACT_CHARS),
     assistantText: input.assistantText.slice(0, MAX_EXTRACT_CHARS),
-    ...(input.workContext ? { workContext: input.workContext } : {}),
+    ...(workContext ? { workContext } : {}),
   };
   let candidates: ExtractedMemory[] = [];
   let taskCandidates: ExtractedTask[] = [];
