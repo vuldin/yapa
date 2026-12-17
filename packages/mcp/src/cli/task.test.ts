@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setConfig, createConfig, resetConfig, setStore, resetStore, createLocalStore, createTask, getTask } from '@yapa/core';
+import { setConfig, createConfig, resetConfig, setStore, resetStore, createLocalStore, createTask, getTask, patchDocument } from '@yapa/core';
 import { runTask, taskOutputIsText } from './task.js';
 
 let dir: string;
@@ -238,12 +238,20 @@ describe('yapa task release from a folder outside every project root', () => {
 describe('yapa task intake', () => {
   it('accepts a proposed task only with the definition-of-ready flags', async () => {
     const id = await createTask('intake via cli', { status: 'proposed' }, 'project-cli');
-    const refused = await runTask('release', [id, '--status', 'pending']);
+    expect((await getTask(id))?.metadata).toMatchObject({ status: 'proposed' });
+    for (const key of ['value', 'acceptance', 'size_hint']) expect(String((await getTask(id))?.metadata[key])).toBeTruthy();
+    const ready = await runTask('release', [id, '--status', 'pending']);
+    expect(ready.exit).toBe(0);
+    expect((await getTask(id))?.metadata.status).toBe('pending');
+
+    const legacy = await createTask('legacy intake via cli', { status: 'proposed' }, 'project-cli');
+    await patchDocument('project-cli', legacy, { value: null, acceptance: null, size_hint: null });
+    const refused = await runTask('release', [legacy, '--status', 'pending']);
     expect(refused.exit).not.toBe(0);
     expect(refused.text).toMatch(/definition of ready/);
-    const accepted = await runTask('release', [id, '--status', 'pending', '--value', 'worth doing', '--acceptance', 'the check passes', '--size-hint', 'small']);
+    const accepted = await runTask('release', [legacy, '--status', 'pending', '--value', 'worth doing', '--acceptance', 'the check passes', '--size-hint', 'small']);
     expect(accepted.exit).toBe(0);
-    expect((await getTask(id))?.metadata).toMatchObject({ status: 'pending', value: 'worth doing', acceptance: 'the check passes', size_hint: 'small' });
+    expect((await getTask(legacy))?.metadata).toMatchObject({ status: 'pending', value: 'worth doing', acceptance: 'the check passes', size_hint: 'small' });
   });
 });
 

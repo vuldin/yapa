@@ -24,7 +24,9 @@ afterAll(async () => {
 
 describe('a re-keyed occurrence keeps its successor', () => {
   it('rekeyTask points the successor\'s links and series at the new id, and completing again finds it', async () => {
-    const id = await createTask('file the expense report', { recurrence_pattern: 'monthly' }, C);
+    const id = await createTask('file the expense report', {
+      recurrence_pattern: 'monthly', status: 'pending', value: 'test value', acceptance: 'test acceptance', size_hint: 'small',
+    }, C);
     const next = (await completeTask(id)).regeneratedId!;
     const [doc] = await getDocumentsByIds(C, [id]);
     const moved = await rekeyTask(C, doc);
@@ -42,7 +44,9 @@ describe('a re-keyed occurrence keeps its successor', () => {
   });
 
   it('relinks only this device\'s own tasks: a pulled task naming the old id keeps it', async () => {
-    const id = await createTask('water the office plants', { recurrence_pattern: 'weekly' }, C);
+    const id = await createTask('water the office plants', {
+      recurrence_pattern: 'weekly', status: 'pending', value: 'test value', acceptance: 'test acceptance', size_hint: 'small',
+    }, C);
     const ours = (await completeTask(id)).regeneratedId!;
     // A teammate's task, pulled, whose predecessor is the remote task that really has this id.
     await addDocument(C, 'mate-5', 'their own series', {

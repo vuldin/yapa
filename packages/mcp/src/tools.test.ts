@@ -9,7 +9,7 @@ vi.mock('@yapa/core', async importOriginal => ({ ...(await importOriginal<any>()
 
 import {
   createConfig, createLocalStore, createNewCollection, createTask, ensureWorkstreamFlow, getTask, listCollections,
-  readImpactEvents, readLastWrite, resetConfig, resetStore, setConfig, setStore, claimsFor, updateTask,
+  patchDocument, readImpactEvents, readLastWrite, resetConfig, resetStore, setConfig, setStore, claimsFor, updateTask,
 } from '@yapa/core';
 import { withSyncOnWrite, SYNC_ON_WRITE_TOOLS, registerTools } from './tools.js';
 
@@ -449,20 +449,30 @@ describe('registered tools over the local store', () => {
     expect((await call('task_list', { collection: C })).content[0].text.match(/tester-\d+/g)).toHaveLength(2);
   });
 
-  it('task_create starts proposed and accepts only with the definition of ready', async () => {
+  it('task_create starts proposed with filled ready fields and legacy proposals still need them', async () => {
     const C = 'private-mcp-intake';
     const made = await call('task_create', { title: 'unready idea', collection: C });
     expect(made.content[0].text).toContain('[proposed]');
     expect(made.content[0].text).toContain('Proposed intake');
     const id = made.content[0].text.match(/(tester-\d+)/)[1];
-    const refused = await call('task_update', { id, status: 'pending' });
+    const created = await getTask(id);
+    expect(created?.metadata).toMatchObject({ status: 'proposed' });
+    for (const key of ['value', 'acceptance', 'size_hint']) expect(String(created?.metadata[key])).toBeTruthy();
+    const accepted = await call('task_update', { id, status: 'pending' });
+    expect(accepted.isError).not.toBe(true);
+    expect((await getTask(id))?.metadata.status).toBe('pending');
+
+    const legacy = await call('task_create', { title: 'legacy unready idea', collection: C });
+    const legacyId = legacy.content[0].text.match(/(tester-\d+)/)[1];
+    await patchDocument(C, legacyId, { value: null, acceptance: null, size_hint: null });
+    const refused = await call('task_update', { id: legacyId, status: 'pending' });
     expect(refused.isError).toBe(true);
     expect(refused.content[0].text).toMatch(/definition of ready/);
-    const accepted = await call('task_update', {
-      id, status: 'pending', value: 'worth doing', acceptance: 'the check passes', size_hint: 'small',
+    const acceptedLegacy = await call('task_update', {
+      id: legacyId, status: 'pending', value: 'worth doing', acceptance: 'the check passes', size_hint: 'small',
     });
-    expect(accepted.isError).not.toBe(true);
-    expect((await getTask(id))?.metadata).toMatchObject({ status: 'pending', value: 'worth doing', size_hint: 'small' });
+    expect(acceptedLegacy.isError).not.toBe(true);
+    expect((await getTask(legacyId))?.metadata).toMatchObject({ status: 'pending', value: 'worth doing', size_hint: 'small' });
   });
 
   it('task_complete records evidence after verifying, and warns without evidence', async () => {

@@ -27,6 +27,7 @@ import {
 import { resolveConflict } from './resolver.js';
 import { candidateStoreOptions, decideCandidate } from './candidates.js';
 import { createTask } from '../tasks/create.js';
+import { fillReadyFieldsDeterministic } from '../tasks/ready-fields.js';
 import { listTasks } from '../tasks/list.js';
 import { getTask } from '../tasks/update.js';
 import { duplicateTaskInNeighbors, findReferencedTask, normalizeTaskTitle } from '../tasks/duplicates.js';
@@ -155,12 +156,33 @@ async function createCapturedTasks(
       `Discovered by capture from session ${opts.sessionId}, turn ${opts.turn}.`,
       opts.sourceMemoryIds.length ? `Source memory: ${opts.sourceMemoryIds[0]}.` : undefined,
     ].filter(Boolean).join('\n\n');
+    const ready = fillReadyFieldsDeterministic({
+      title: task.title,
+      notes,
+      value: task.value,
+      acceptance: task.acceptance,
+      size_hint: task.size_hint,
+      non_goals: task.non_goals,
+      task_type: task.task_type,
+      hypothesis: task.hypothesis,
+      discard_criteria: task.discard_criteria,
+    });
+    const readyFields = {
+      value: ready.value,
+      acceptance: ready.acceptance,
+      size_hint: ready.size_hint,
+      ...(ready.non_goals ? { non_goals: ready.non_goals } : {}),
+      ...(task.task_type ? { task_type: task.task_type } : {}),
+      ...(ready.hypothesis ? { hypothesis: ready.hypothesis } : {}),
+      ...(ready.discard_criteria ? { discard_criteria: ready.discard_criteria } : {}),
+    };
     try {
       const id = await d.createTask(task.title, {
         status: 'proposed',
         ...(task.priority ? { priority: task.priority } : {}),
         tags,
         notes,
+        ...readyFields,
         ...(opts.sourceMemoryIds.length ? { memory_ids: opts.sourceMemoryIds } : {}),
         created_by_session: opts.sessionId,
         created_by_actor: 'capture',

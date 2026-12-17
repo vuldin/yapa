@@ -30,7 +30,7 @@ weekly reconciliation schedules; see [Automatic task supervision](tasks.md#autom
 
 - **Findings sweep** (daily, on): closes only the open findings the curation model calls progress notes or superseded by a newer memory. `keep` findings are left alone. `capture status` reports the last run.
 - **Auto-compaction** (daily, on): when a collection is over `YAPA_COMPACTION_THRESHOLD`, the aux model writes a rolling summary for one suggested group and its members are archived behind it (recoverable with `memory_update` `restore: true`). Typed, pinned, read-only and unharvested memories are never folded.
-- **Tasks from capture** (on): the turn extractor also returns concrete follow-ups. Explicit requests/commitments become `auto` tasks; observed defects and ideas become `needs-human` tasks. The extractor sees every open task in the collection (including other sessions'), so it can skip duplicate follow-ups; the shared creation guard still dedupes by similarity. At most `YAPA_CAPTURE_MAX_TASKS` are created per turn (overflow is kept as a backlog note).
+- **Tasks from capture** (on): the turn extractor also returns concrete follow-ups with suggested `value`, `acceptance` and `size_hint` (and experiment fields when relevant). Explicit requests/commitments become `auto` tasks; observed defects and ideas become `needs-human` tasks. The extractor sees every open task in the collection (including other sessions'), so it can skip duplicate follow-ups; the shared creation guard still dedupes by similarity. At most `YAPA_CAPTURE_MAX_TASKS` are created per turn (overflow is kept as a backlog note).
 
 ## Environment variables
 

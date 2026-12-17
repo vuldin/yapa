@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createConfig, resetConfig, setConfig } from '../config.js';
 import { readImpactEvents } from '../impact/index.js';
-import { createLocalStore, resetStore, setStore } from '../store/index.js';
+import { createLocalStore, patchDocument, resetStore, setStore } from '../store/index.js';
 import { createTask } from './create.js';
 import { nextTasks } from './next.js';
 import { TaskDefinitionOfReadyError, TaskIntakeError } from './status.js';
@@ -37,6 +37,8 @@ afterAll(() => {
 describe('intake gate', () => {
   it('keeps proposed tasks out of the ready queue until accepted with the definition of ready', async () => {
     const id = await createTask('proposed intake item', { status: 'proposed' }, C);
+    // A legacy/manual proposal without the creation-time definition of ready.
+    await patchDocument(C, id, { value: null, acceptance: null, size_hint: null });
     const before = await nextTasks({ collection: C });
     expect(before.ready.map(t => t.id)).not.toContain(id);
     expect(before.skipped.find(s => s.id === id)?.reason).toContain('proposed');

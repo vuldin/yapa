@@ -53,7 +53,8 @@ unblock and close flow events and provides `yapa flow` (see
 outside the ready queue: capture, planned supervisor work items and follow-ups
 start there, while supervisor-recorded work already underway or done is claimed
 or closed directly. Acceptance into `pending` requires the definition-of-ready
-fields.
+fields; new proposed tasks arrive with suggested fields for human verification
+instead of empty ones.
 Closure resolution is `done`, `cancelled`, `duplicate` or `superseded`; a
 refusal is a cancellation with a reason. Since Phase 3, `verifying` is a
 claimed WIP stage and completion carries acceptance evidence through the
@@ -153,7 +154,10 @@ The definition of ready is enforced when a task is explicitly created ready
 and at the proposed → ready transition. Ordinary task tools cannot claim or
 complete a proposed task as done; the session supervisor may claim or close
 one when recording session work already underway or done, without inventing
-missing definition-of-ready fields. Refusal remains a close as cancelled with
+missing definition-of-ready fields. Newly created proposed tasks are filled
+with suggested definition-of-ready fields at creation (auxiliary LLM with a
+deterministic fallback), preserving any explicit values; the person reviews
+them in the task card and accepts or rejects. Refusal remains a close as cancelled with
 a reason. Keep it small: these fields are the refusal and verification
 contract, not a second PRD system. Project-level conventions (tests, review,
 docs, release) remain in the repo rules and are referenced by the definition

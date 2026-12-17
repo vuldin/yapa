@@ -34,6 +34,7 @@ export * from './sync/repush-hold.js';
 
 // Tasks.
 export * from './tasks/create.js';
+export * from './tasks/ready-fields.js';
 export * from './tasks/status.js';
 export * from './tasks/duplicates.js';
 export * from './tasks/supervise.js';

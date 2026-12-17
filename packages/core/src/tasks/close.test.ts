@@ -49,6 +49,9 @@ describe('completeTask with what was learned', () => {
     expect(follow?.metadata.status).toBe('proposed');
     expect(follow?.metadata.notes).toBe(`From ${id}.`);
     expect(follow?.metadata.priority).toBe('high');
+    for (const key of ['value', 'acceptance', 'size_hint']) {
+      expect(String(follow?.metadata[key])).toBeTruthy();
+    }
   });
 
   it('nudges when nothing was recorded, and not when a memory already names the task', async () => {

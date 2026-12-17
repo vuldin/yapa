@@ -15,7 +15,7 @@
 
 import { callCurationLLM } from './provider.js';
 
-export const EXTRACTOR_PROMPT_VERSION = 'v10';
+export const EXTRACTOR_PROMPT_VERSION = 'v11';
 
 export const EXTRACTOR_SYSTEM_PROMPT = `You are a memory extractor for a long-term memory system. Given ONE conversation turn — the user's message and the assistant's response — decide whether anything said is worth storing in long-term memory, and extract it.
 
@@ -56,6 +56,13 @@ TASKS (separate from memories)
 Return 0 to 5 concrete follow-up tasks when the turn identifies work that should be done later: a defect to fix, a check to add, a cleanup, or a decision that needs follow-up. Do not create a task for work the assistant already did in this turn, for status updates, for plans that were only discussed without becoming work, or for work already visible as done.
 - title: imperative and specific ("Fix task_list wording when only completed tasks exist").
 - notes: two or three sentences. Say why the task is needed (the concrete problem or decision that prompted it), the key context or constraints for acting on it, and what completion looks like. Do not merely restate the title.
+- value: the concrete problem or why the task is worth doing (1-2 sentences).
+- acceptance: the check that proves the work is done (1-2 sentences).
+- size_hint: a small estimate, e.g. "<= 0.5 day" or "<= 1 day".
+- non_goals (optional): explicit exclusions when useful.
+- task_type (optional): "experiment" for a timeboxed spike; then also include hypothesis and discard_criteria.
+- hypothesis (experiment only): what the spike tests.
+- discard_criteria (experiment only): when to stop or reject it.
 - priority: "critical" | "high" | "medium" | "low" (default "medium").
 - tags: 1-4 short lowercase tags.
 - requested: true when the person asked for it or explicitly committed to it; false when the assistant merely surfaced an observed defect, idea, or risk.
@@ -72,6 +79,7 @@ Also return 0 to 6 significant work items from this turn: deliverables the assis
 - task_id: only when the id appears under SESSION TASKS and the work updates that task; omit for new work.
 - Task bookkeeping is not completion evidence: creating a task, editing its notes, tags or dependencies, or linking tasks does not finish it. Do not mark such a task done or certain for that; a task created this turn is still open until its actual work is done.
 - evidence: a short fact, result or quote from the turn supporting the state.
+- value, acceptance, size_hint (and non_goals when useful): definition-of-ready fields for planned or in-progress work, when the turn gives enough context to suggest them.
 - priority: "critical" | "high" | "medium" | "low" (optional).
 - tags: 1-4 short lowercase tags.
 - flow_required: when the context names an ACTIVE WORKSTREAM FLOW, true only if this work item is required to satisfy that flow parent's outcome/acceptance; false or omit for optional work. Never invent an active flow when none is shown.
@@ -106,6 +114,13 @@ Return valid JSON only. No commentary. No markdown fences. An object with three 
     {
       "title": "<imperative, specific>",
       "notes": "<context to act later>",
+      "value": "<why this is worth doing>",
+      "acceptance": "<the check that proves it is done>",
+      "size_hint": "<= 1 day",
+      "non_goals": "<optional exclusions>",
+      "task_type": "experiment" (optional),
+      "hypothesis": "<experiment only>",
+      "discard_criteria": "<experiment only>",
       "priority": "critical" | "high" | "medium" | "low" (optional),
       "tags": ["<tag>"],
       "requested": true | false,
@@ -116,6 +131,10 @@ Return valid JSON only. No commentary. No markdown fences. An object with three 
     {
       "title": "<imperative, specific>",
       "notes": "<context to act later>",
+      "value": "<why this is worth doing, optional>",
+      "acceptance": "<the check that proves it is done, optional>",
+      "size_hint": "<= 1 day" (optional),
+      "non_goals": "<optional exclusions>",
       "state": "done" | "in_progress" | "planned",
       "certain": true | false,
       "priority": "critical" | "high" | "medium" | "low" (optional),
@@ -167,6 +186,13 @@ export interface ExtractedMemory {
 export interface ExtractedTask {
   title: string;
   notes?: string;
+  value?: string;
+  acceptance?: string;
+  size_hint?: string;
+  non_goals?: string;
+  task_type?: 'task' | 'experiment';
+  hypothesis?: string;
+  discard_criteria?: string;
   priority?: 'critical' | 'high' | 'medium' | 'low';
   tags: string[];
   /** The person asked for/committed to it; false for an observed defect or idea. */
@@ -181,6 +207,10 @@ export type ExtractedWorkState = 'done' | 'in_progress' | 'planned';
 export interface ExtractedWork {
   title: string;
   notes?: string;
+  value?: string;
+  acceptance?: string;
+  size_hint?: string;
+  non_goals?: string;
   state: ExtractedWorkState;
   certain: boolean;
   priority?: 'critical' | 'high' | 'medium' | 'low';
@@ -208,6 +238,10 @@ export interface ExtractTurnResult {
 
 const EXTRACTED_KINDS = ['finding', 'decision', 'limitation', 'question', 'idea'] as const;
 const TASK_PRIORITIES = ['critical', 'high', 'medium', 'low'] as const;
+
+function optionalText(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
 
 export interface ExtractOptions {
   /** Optional injected LLM call for testing. */
@@ -488,6 +522,13 @@ export function parseExtractorTurn(
     const notes = typeof (entry as any).notes === 'string' && (entry as any).notes.trim()
       ? (entry as any).notes.trim()
       : undefined;
+    const value = optionalText((entry as any).value);
+    const acceptance = optionalText((entry as any).acceptance);
+    const sizeHint = optionalText((entry as any).size_hint);
+    const nonGoals = optionalText((entry as any).non_goals);
+    const taskType = (entry as any).task_type === 'experiment' ? 'experiment' : (entry as any).task_type === 'task' ? 'task' : undefined;
+    const hypothesis = optionalText((entry as any).hypothesis);
+    const discardCriteria = optionalText((entry as any).discard_criteria);
     tasks.push({
       title,
       tags,
@@ -495,6 +536,13 @@ export function parseExtractorTurn(
       ...((entry as any).flow_required === true ? { flow_required: true } : {}),
       ...(priority ? { priority } : {}),
       ...(notes ? { notes } : {}),
+      ...(value ? { value } : {}),
+      ...(acceptance ? { acceptance } : {}),
+      ...(sizeHint ? { size_hint: sizeHint } : {}),
+      ...(nonGoals ? { non_goals: nonGoals } : {}),
+      ...(taskType ? { task_type: taskType } : {}),
+      ...(hypothesis ? { hypothesis } : {}),
+      ...(discardCriteria ? { discard_criteria: discardCriteria } : {}),
     });
   }
   const WORK_STATES: readonly ExtractedWorkState[] = ['done', 'in_progress', 'planned'];
@@ -518,6 +566,10 @@ export function parseExtractorTurn(
     const evidence = typeof (entry as any).evidence === 'string' && (entry as any).evidence.trim()
       ? (entry as any).evidence.trim()
       : undefined;
+    const value = optionalText((entry as any).value);
+    const acceptance = optionalText((entry as any).acceptance);
+    const sizeHint = optionalText((entry as any).size_hint);
+    const nonGoals = optionalText((entry as any).non_goals);
     const taskId = typeof (entry as any).task_id === 'string' && (entry as any).task_id.trim()
       ? (entry as any).task_id.trim()
       : undefined;
@@ -530,6 +582,10 @@ export function parseExtractorTurn(
       ...((entry as any).flow_required === true ? { flow_required: true } : {}),
       ...(priority ? { priority } : {}),
       ...(notes ? { notes } : {}),
+      ...(value ? { value } : {}),
+      ...(acceptance ? { acceptance } : {}),
+      ...(sizeHint ? { size_hint: sizeHint } : {}),
+      ...(nonGoals ? { non_goals: nonGoals } : {}),
       ...(evidence ? { evidence } : {}),
       ...(taskId ? { task_id: taskId } : {}),
     });

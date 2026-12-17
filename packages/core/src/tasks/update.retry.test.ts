@@ -32,8 +32,14 @@ vi.mock('../store/index.js', async importOriginal => {
 
 import { setConfig, resetConfig, createConfig } from '../config.js';
 import { setStore, resetStore, createLocalStore, addDocument, deleteDocument, getDocumentsByFilter, getDocumentsByIds } from '../store/index.js';
-import { createTask } from './create.js';
+import { createTask as createTaskRaw } from './create.js';
 import { completeTask, getTask, updateTask } from './update.js';
+
+const createTask = (
+  title: string,
+  options: Parameters<typeof createTaskRaw>[1] = {},
+  requested?: string,
+) => createTaskRaw(title, { status: 'pending', value: 'test value', acceptance: 'test acceptance', size_hint: 'small', ...options }, requested);
 
 let dir: string;
 const C = 'private-retry';

@@ -12,6 +12,7 @@ import {
   type TaskFlowKind, type TaskFlowPhase, type TaskFlowRole,
 } from './status.js';
 import { findDuplicateTask } from './duplicates.js';
+import { completeProposedReadyFields } from './ready-fields.js';
 import { recordImpact } from '../impact/ledger.js';
 import type { FlowBrief } from '../flows/brief.js';
 
@@ -334,6 +335,34 @@ export async function createTaskWithMetadata(
   }
   if ((options.duplicate_of || options.superseded_by) && options.status !== 'complete') throw new TaskResolutionError('duplicate_of/superseded_by require a closed task');
   if ((options.duplicate_of || options.superseded_by) && !options.resolution) throw new TaskResolutionError('duplicate_of/superseded_by need a resolution');
+  // Proposed intake must carry a complete, reviewable definition of ready so
+  // the card can accept it in one step. Existing fields win; missing ones are
+  // suggested by the auxiliary LLM where available, then filled
+  // deterministically so creation never blocks on the model.
+  if (options.status === 'proposed') {
+    const fields = await completeProposedReadyFields({
+      title,
+      notes: options.notes,
+      priority: options.priority,
+      tags: options.tags,
+      task_type: options.task_type,
+      value: options.value,
+      acceptance: options.acceptance,
+      size_hint: options.size_hint,
+      non_goals: options.non_goals,
+      hypothesis: options.hypothesis,
+      discard_criteria: options.discard_criteria,
+    });
+    options = {
+      ...options,
+      value: fields.value,
+      acceptance: fields.acceptance,
+      size_hint: fields.size_hint,
+      ...(fields.non_goals ? { non_goals: fields.non_goals } : {}),
+      ...(fields.hypothesis ? { hypothesis: fields.hypothesis } : {}),
+      ...(fields.discard_criteria ? { discard_criteria: fields.discard_criteria } : {}),
+    };
+  }
   // A collection merged away here is followed, never recreated (exactCollection: written where asked, as a successor is).
   const { collection } = opts.exactCollection ? { collection: requested } : await resolveWriteCollection(requested);
   await getOrCreateCollection(collection);

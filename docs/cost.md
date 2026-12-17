@@ -96,9 +96,17 @@ run). Both are bounded and fail-open; a collection with nothing to judge
 costs nothing.
 
 Tasks from capture do **not** add an aux call: the extractor's existing
-per-turn call now also returns task candidates. The only new work is local
-dedupe (one similarity search per candidate) and task writes, so the extra
-cost is negligible compared with the capture call itself.
+per-turn call now also returns task candidates and suggested definition-of-ready
+fields. The only new work is local dedupe (one similarity search per candidate)
+and task writes, so the extra cost is negligible compared with the capture call
+itself.
+
+Other creation paths that produce a proposed task without its definition-of-ready
+fields (`task_create`/`yapa_task_create`, supervisor follow-ups, legacy recurring
+successors) make one small auxiliary call for the missing value, acceptance and
+size_hint (and experiment fields when relevant). It is bounded by a 5-second
+timeout and falls back deterministically when no route is available, so task
+creation never waits indefinitely or fails on the model.
 
 ## Semantic search and MiniLM
 
