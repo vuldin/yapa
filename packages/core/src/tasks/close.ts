@@ -196,6 +196,22 @@ export async function openWaits(metadata: Record<string, any>, collection?: stri
   return out;
 }
 
+/**
+ * Whether a person has settled the typed memory `id` (a decision accepted or
+ * rejected, a question answered…), following supersedes like openWaits. Unlike
+ * openWaits, a memory that can't be found counts as NOT settled: a missing
+ * record (not pulled yet, or deleted) must never stand in for a person's answer.
+ */
+export async function isMemorySettled(id: string, collection?: string): Promise<boolean> {
+  let current = id;
+  let found = await findMemory(current, collection);
+  for (let hops = 0; found?.metadata.archived === true && found.metadata.superseded_by && hops < 5; hops++) {
+    current = String(found.metadata.superseded_by);
+    found = await findMemory(current, found.collection);
+  }
+  return !!found && !!found.metadata.kind && !isOpenTyped(found.metadata);
+}
+
 export const describeWaits = (w: OpenWait[]) =>
   `waiting on ${w.map(x => `${x.kind} ${x.id} (${x.status}${x.owner ? `, for ${x.owner}` : ''})`).join(', ')}`;
 

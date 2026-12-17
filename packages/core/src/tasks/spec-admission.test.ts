@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { createConfig, resetConfig, setConfig } from '../config.js';
 import { addDocument, createLocalStore, patchDocument, resetStore, setStore } from '../store/index.js';
 import { storeMemory } from '../memory/store.js';
+import { updateMemory } from '../memory/update.js';
 import { DEFAULT_PROJECT_SPEC } from '../specs/baseline.js';
 import {
   getProjectSpecHead,
@@ -141,6 +142,45 @@ describe('task spec admission enforcement', () => {
       code: 'task_spec_admission', gate: 'spec-change',
     });
     expect((await getTask(task.id))?.metadata.status).toBe('proposed');
+  });
+
+  it('keeps refusing a conflicted task while its decision is open, and re-checks it once a person settles it (CONFLICT-1)', async () => {
+    const project = 'private-spec-gate-conflict-resolved';
+    const revision = await install(project);
+    setHostLLMCaller(model('conflict'));
+    const task = await propose(project, 'Deny tools without a claim by default');
+    const gated = (await getTask(task.id))!.metadata;
+    const gate = typeof gated.spec_gate === 'string' ? JSON.parse(gated.spec_gate) : gated.spec_gate;
+    expect(gate).toMatchObject({ kind: 'human-decision', next_actor: 'human' });
+    const decision = gate.target as string;
+    expect(decision).toBeTruthy();
+
+    // Still needed: refused with its gate, and the model is not asked again.
+    setHostLLMCaller(async () => { throw new Error('the model must not be called while the decision is open'); });
+    await expect(updateTask(task.id, { status: 'pending' })).rejects.toMatchObject({
+      code: 'task_spec_admission', gate: 'human-decision',
+    });
+
+    // The person reshapes the task and settles the decision: accepting re-checks it.
+    await updateMemory(decision, { status: 'accepted', note: 'Reshape: warn first, deny opt-in.' }, project);
+    setHostLLMCaller(model('conforms'));
+    await updateTask(task.id, { title: 'Warn on tools without a claim; deny only when opted in' });
+    await updateTask(task.id, { status: 'pending' });
+    const after = (await getTask(task.id))!.metadata;
+    expect(after).toMatchObject({ status: 'pending', spec_check: { revision: revision.id, outcome: 'conforms' } });
+    expect(String(after.waits_on ?? '')).not.toContain(decision);
+  });
+
+  it('does not treat a missing decision record as settled', async () => {
+    const project = 'private-spec-gate-conflict-missing';
+    await install(project);
+    setHostLLMCaller(model('conflict'));
+    const task = await propose(project, 'Another conflicting proposal');
+    const raw = (await getTask(task.id))!.metadata.spec_gate;
+    const gate = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    await patchDocument(project, task.id, { spec_gate: JSON.stringify({ ...gate, target: 'mem-does-not-exist' }) });
+    setHostLLMCaller(async () => { throw new Error('the model must not be called'); });
+    await expect(updateTask(task.id, { status: 'pending' })).rejects.toMatchObject({ gate: 'human-decision' });
   });
 
   it('records the gate and keeps a proposed task out of ready when acceptance assessment does not conform', async () => {

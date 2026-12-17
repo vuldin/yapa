@@ -1,5 +1,5 @@
 import { getConfig } from '../config.js';
-import { captureNudge, recordForTask, validateLearned, type FollowUp, type LearnedItem, type Recorded } from './close.js';
+import { captureNudge, isMemorySettled, recordForTask, validateLearned, type FollowUp, type LearnedItem, type Recorded } from './close.js';
 import { getDocumentsByFilter, getDocumentsByIds, listCollections, addDocument, metadataDelta, patchDocument } from '../store/index.js';
 import { fromChroma } from '../metadata-adapter.js';
 import { withDocLock } from '../doc-lock.js';
@@ -168,7 +168,7 @@ async function preparePendingTaskForClaim(task: TaskResult, updates: TaskUpdates
   if (admission.ready && !missing.length && !metadata.spec_gate && !specChanged) return task;
 
   const surface = taskSpecSurfaceView(metadata, active);
-  if (surface.gate?.next_actor === 'human') {
+  if (surface.gate?.next_actor === 'human' && !await humanGateSettled(task)) {
     throw admissionFailure(surface.gate, metadata);
   }
 
@@ -227,7 +227,25 @@ async function needsAcceptanceAssessment(task: TaskResult, updates: TaskUpdates)
     || SPEC_ASSESSMENT_UPDATE_FIELDS.some(key => updates[key] !== undefined);
   if (specChanged) return true;
   const check = task.metadata.spec_check;
-  return check == null || !validateTaskSpecCheck(check, active).valid;
+  if (check == null || !validateTaskSpecCheck(check, active).valid) return true;
+  // A person settled the decision a conflict gate waited on (CONFLICT-1: reject,
+  // reshape or revise): the recorded check describes the task as it was, so
+  // judge it again rather than refusing it forever.
+  return humanGateSettled(task);
+}
+
+/**
+ * Whether the task's human-decision gate points at a decision a person has
+ * since settled. A gate without a target, or whose decision is still open or
+ * can't be found, is not settled.
+ */
+async function humanGateSettled(task: TaskResult): Promise<boolean> {
+  let gate = task.metadata.spec_gate as TaskAdmissionGate | string | undefined;
+  if (typeof gate === 'string') {
+    try { gate = JSON.parse(gate) as TaskAdmissionGate; } catch { return false; }
+  }
+  if (!gate || gate.kind !== 'human-decision' || !gate.target) return false;
+  return isMemorySettled(gate.target, task.collection).catch(() => false);
 }
 
 /** Keep both sides of the spec-change request dependency in sync after a claim-time refresh. */

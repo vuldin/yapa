@@ -122,7 +122,13 @@ different gates and next actors:
 - a missing, malformed or stale check gets a `spec-check` gate;
 - `auto-amendable` and `needs-spec-change` get a `spec-change` gate and point
   at a spec-change request task;
-- `conflict` gets a `human-decision` gate and waits on a named decision;
+- `conflict` gets a `human-decision` gate and waits on a named decision. While
+  the decision is open, accepting or claiming the task is refused without
+  re-running the check. Once a person settles it (accepted, rejected or
+  answered), typically after reshaping the task, the next accept or claim
+  judges the task again against the active spec: a conforming result admits
+  it, another conflict records a new decision. A decision record that can't be
+  found does not count as settled;
 - `unclear` gets a `spec-clarity` gate for refining the task or spec;
 - a proposed task with incomplete definition-of-ready gets a
   `definition-of-ready` gate.
