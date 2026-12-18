@@ -246,6 +246,18 @@ export function syncView(
   locale: string,
   t: Translate,
 ): SyncView {
+  const view = syncStateView(sync, now, locale, t);
+  // Named remotes (multi-remote design, vuldin-845): every one is listed by name.
+  const names = Array.isArray(sync.remotes) ? sync.remotes.map(r => r.name).filter(Boolean) : [];
+  return names.length ? { ...view, text: `${names.join(', ')} · ${view.text}` } : view;
+}
+
+function syncStateView(
+  sync: YapaStatusSnapshot['sync'],
+  now: number,
+  locale: string,
+  t: Translate,
+): SyncView {
   const push = sync.unpushed ? t('sync.toPush', { count: sync.unpushed }) : undefined;
   const withPush = (text: string) => push ? `${text} · ${push}` : text;
   const since = sync.since ? formatSince(sync.since, now, locale) : '';

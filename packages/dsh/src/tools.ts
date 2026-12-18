@@ -8,6 +8,7 @@
  *
  * @module yapa/tools
  */
+import { fenceTool, readScope } from './tool-fence.js';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import { defineTool } from '@deepseek-ai/dsh-tools';
@@ -99,6 +100,7 @@ import {
   type MergeResult,
   type TaskResolution,
   assertSessionMayRead,
+  sessionReadable,
 } from '@yapa/core';
 
 const text = (t: string): ContentBlock[] => [{ type: 'text', text: t }];
@@ -166,15 +168,6 @@ const sessionCollection = async (exec: ExecLike): Promise<string> => {
   return detection.collection;
 };
 
-/**
- * The scope a read is fenced by (memory/session-fence.ts): the session folder's
- * collection. Without a session folder there is nothing to judge, so no fence.
- */
-const readScope = async (exec: ExecLike): Promise<string | undefined> => {
-  const folder = exec?.agent?.session.header.cwd;
-  if (!folder) return undefined;
-  return (await detectCollection(folder).catch(() => undefined))?.collection;
-};
 
 /** Compact spec facts for a task row in the ready queue/list output. */
 function taskSpecBriefText(view: TaskSpecSurfaceView | undefined): string {
@@ -459,7 +452,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
     const toolName = String(def?.name ?? '');
     if (!tasksEnabled && (toolName.startsWith('yapa_task_') || toolName === 'yapa_project_spec')) return;
     if (typeof def?.name === 'string') onRegister?.(def.name);
-    ctx.tools.register(def);
+    ctx.tools.register(fenceTool(def));
   };
   // --- Status -------------------------------------------------------------
 
@@ -1767,18 +1760,25 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
               },
             },
           },
+          hidden: { type: 'integer' },
         },
       },
-      render: (_args, v) => v.collections.length === 0
-        ? text('No collections found.')
-        : text(v.collections.map(c => `- **${c.name}**: ${c.documentCount} documents`).join('\n')),
+      render: (_args, v) => {
+        const lines = v.collections.map(c => `- **${c.name}**: ${c.documentCount} documents`);
+        if (v.hidden) lines.push(`- _${v.hidden} personal or local-only collection(s), not listed in this shared scope_`);
+        return text(lines.length ? lines.join('\n') : 'No collections found.');
+      },
     },
     isConcurrencySafe: () => true,
-    async execute() {
+    async execute(_args, exec) {
       // The tool's output schema exposes name + documentCount; the internal
       // collection id must not leak into the validated result.
+      const all = await listCollectionsWithCounts();
+      // A session linked to the remote does not see local-only collection names (YAPA-DATA-1).
+      const shown = sessionReadable(await readScope(exec), all);
       return {
-        collections: (await listCollectionsWithCounts()).map(({ name, documentCount }) => ({ name, documentCount })),
+        collections: shown.map(({ name, documentCount }) => ({ name, documentCount })),
+        ...(all.length > shown.length ? { hidden: all.length - shown.length } : {}),
       };
     },
     presentCall: () => ({ card: 'generic', title: 'List collections', kind: 'search' }),
@@ -1795,10 +1795,11 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
       + '`show` lists them and what they mean for this session\'s folder. Change them ONLY when the user explicitly asks; never '
       + 'to get past a refused write. Changes apply right away.',
     parameters: {
-      action: { type: 'string', required: true, enum: ['show', 'add_root', 'remove_root', 'add_customer', 'remove_customer', 'map', 'unmap', 'add_records_elsewhere', 'remove_records_elsewhere'] },
+      action: { type: 'string', required: true, enum: ['show', 'add_root', 'remove_root', 'add_customer', 'remove_customer', 'map', 'unmap', 'add_records_elsewhere', 'remove_records_elsewhere', 'assign_remote', 'unassign_remote'] },
       dir: { type: 'string', description: 'Folder for add_root/remove_root/map/unmap (absolute, ~, or relative to this session\'s folder)' },
       name: { type: 'string', description: 'Customer folder name for add_customer/remove_customer' },
-      collection: { type: 'string', description: 'Collection for map, add_records_elsewhere and remove_records_elsewhere' },
+      collection: { type: 'string', description: 'Collection for map, add_records_elsewhere, remove_records_elsewhere, assign_remote and unassign_remote' },
+      remote: { type: 'string', description: 'Remote name for assign_remote: the shared collection then syncs only to that remote' },
     },
     output: {
       schema: {

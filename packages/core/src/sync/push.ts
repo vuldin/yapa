@@ -11,6 +11,7 @@ import { addSyncSubscriptions, getSyncSubscriptions, updateSyncSubscriptions, ge
 import { getDeviceId } from './device.js';
 
 import { isSyncableCollection as isSyncable, isDeletedUpstream, isReadOnlyDoc } from './syncable.js';
+import { foreignHome, syncsHere, withCollectionRemote } from './remotes.js';
 import { HARVEST_DEVICE_KEY, isSessionSummary, normalizeSummaries } from '../memory/summaries.js';
 import { heldForRepush, HELD_REASON_KEY, HELD_SINCE_KEY, SEEN_ON_REMOTE_KEY } from './repush-hold.js';
 
@@ -119,9 +120,10 @@ function serialized<T>(fn: () => Promise<T>): Promise<T> {
  * reached the remote, and old -> new for tasks re-keyed on the way.
  */
 export function pushDocsNow(collection: string, ids: string[]): Promise<{ pushed: string[]; renamed: Record<string, string>; errors: number }> {
-  return serialized(async () => {
+  // With several remotes: to the remote this collection is assigned to, only.
+  return withCollectionRemote(collection, () => serialized(async () => {
     const out = { pushed: [] as string[], renamed: {} as Record<string, string>, errors: 0 };
-    if (!ids.length || !isSyncable(collection)) return out;
+    if (!ids.length || !syncsHere(collection) || await foreignHome(collection)) return out;
     const backend = await getSyncBackend();
     if (!backend) return out;
     const docs = await heldForRepush(backend, (await normalizeSummaries(collection, await getDocumentsByIds(collection, ids))).filter(isPushable), collection);
@@ -152,7 +154,7 @@ export function pushDocsNow(collection: string, ids: string[]): Promise<{ pushed
       }
     }
     return out;
-  });
+  }));
 }
 
 async function pushAll(): Promise<PushStats> {
@@ -237,7 +239,15 @@ async function pushAll(): Promise<PushStats> {
   const pushedCollections: string[] = [];
 
   for (const collection of collections) {
-    if (!isSyncable(collection.name)) continue;
+    // With several remotes, only the collections assigned to this one.
+    if (!syncsHere(collection.name)) continue;
+    // Another remote this machine knows claims it: never push it here.
+    const owner = await foreignHome(collection.name);
+    if (owner) {
+      process.stderr.write(`[yapa-sync] ${collection.name} belongs to the remote ${owner}, not ${getConfig().SYNC_REMOTE}: not pushed; check its assignment (scope collection_remotes)\n`);
+      stats.rejected++;
+      continue;
+    }
 
     try {
       // Filter before capping: docs that never push (summaries, refused ones)
@@ -399,7 +409,7 @@ async function markRejected(collection: string, doc: DocumentResult, code: strin
 export async function countUnpushed(): Promise<number> {
   let n = 0;
   for (const col of await listCollections()) {
-    if (!isSyncable(col.name)) continue;
+    if (!syncsHere(col.name)) continue;
     const docs = await normalizeSummaries(col.name, await getDocumentsByFilter(col.name, { is_synced: false }, 100_000).catch(() => []));
     for (const d of docs) if (isPushable(d)) n++;
   }

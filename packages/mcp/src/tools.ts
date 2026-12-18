@@ -136,11 +136,16 @@ import {
   isWorkstreamFlowParent,
   SessionFenceError,
   assertSessionMayRead,
+  assertToolMayTouch,
+  sessionReadable,
   describeChildClosure,
   demotionLine,
   demotionSweep,
   outdatedLabelFor,
   TaskParentClaimError,
+  remoteStatusLines,
+  isMe,
+  unassignedLine,
 } from '@yapa/core';
 
 // Tools whose writes should reach the shared remote within seconds instead of
@@ -177,6 +182,13 @@ export function withSyncOnWrite(server: McpServer, onRegister?: (name: string) =
     const handler = rest[rest.length - 1];
     if (typeof handler === 'function') {
       rest[rest.length - 1] = async (...args: any[]) => {
+        // The session read fence (core memory/session-fence.ts): refused before the tool runs.
+        try {
+          await assertToolMayTouch(name, args[0] && typeof args[0] === 'object' ? args[0] : undefined, await readScope(), currentSession());
+        } catch (e) {
+          if (e instanceof SessionFenceError) return typedError(e);
+          throw e;
+        }
         const result = await handler(...args);
         recordImpact({ kind: 'tool.called', tool: name });
         const chars = resultChars(result);
@@ -807,7 +819,7 @@ export function registerTools(server: McpServer): void {
         }
         if (task.metadata.completed_at) lines.push(`Completed: ${formatTaskDate(task.metadata.completed_at)}`);
         if (task.metadata.duration_minutes != null) lines.push(`Effort: ${formatDuration(task.metadata.duration_minutes)}`);
-        if (task.metadata.origin_user && task.metadata.origin_user !== getConfig().USERNAME) lines.push(`Owner: ${task.metadata.origin_user}`);
+        if (task.metadata.origin_user && !isMe(task.metadata.origin_user)) lines.push(`Owner: ${task.metadata.origin_user}`);
         const held = claimNote(task, await claimsFor(task.collection));
         if (held) lines.push(`Claim: ${held}`);
         if (task.metadata.notes) lines.push(`Notes: ${task.metadata.notes}`);
@@ -856,7 +868,7 @@ export function registerTools(server: McpServer): void {
         if (upcoming) line += ` (${upcoming})`;
         else if (t.metadata.due_date) line += ` (due: ${formatTaskDate(t.metadata.due_date)})`;
         if (t.metadata.duration_minutes != null) line += ` (effort: ${formatDuration(t.metadata.duration_minutes)})`;
-        if (t.metadata.origin_user && t.metadata.origin_user !== getConfig().USERNAME) line += ` (by ${t.metadata.origin_user})`;
+        if (t.metadata.origin_user && !isMe(t.metadata.origin_user)) line += ` (by ${t.metadata.origin_user})`;
         line += ` [${t.collection}]`;
         return line;
       });
@@ -1263,14 +1275,16 @@ export function registerTools(server: McpServer): void {
     'List all collections with document counts',
     {},
     async () => {
-      const collections = await listCollectionsWithCounts();
-      if (collections.length === 0) {
+      const all = await listCollectionsWithCounts();
+      // A session linked to the remote does not see local-only collection names (YAPA-DATA-1).
+      const collections = sessionReadable(await readScope(), all);
+      const hidden = all.length - collections.length;
+      if (collections.length === 0 && !hidden) {
         return { content: [{ type: 'text' as const, text: 'No collections found.' }] };
       }
-      const text = collections.map(c =>
-        `- **${c.name}**: ${c.documentCount} documents`
-      ).join('\n');
-      return { content: [{ type: 'text' as const, text }] };
+      const lines = collections.map(c => `- **${c.name}**: ${c.documentCount} documents`);
+      if (hidden) lines.push(`- _${hidden} personal or local-only collection(s), not listed in this shared scope_`);
+      return { content: [{ type: 'text' as const, text: lines.join('\n') }] };
     },
   );
 
@@ -1278,10 +1292,11 @@ export function registerTools(server: McpServer): void {
     'scope',
     'This machine\'s folder rules, kept in one file in YAPA\'s state folder: project roots (folders whose subfolders are projects, with project-/customer- collections, and the only folders a session may create a NEW shared collection from), customer folder names, folder → collection mappings (checked first; how a folder gets a private-* collection), and collections that keep their records elsewhere (the project\'s own files hold its findings, decisions and questions: there only what it publishes with an external ref is typed, and the rest is stored as notes). `show` lists them and what they mean for this session\'s folder. Change them ONLY when the user explicitly asks (for example "allow ~/work to hold shared projects"); never to get past a refused write. Changes apply right away.',
     {
-      action: z.enum(['show', 'add_root', 'remove_root', 'add_customer', 'remove_customer', 'map', 'unmap', 'add_records_elsewhere', 'remove_records_elsewhere']),
+      action: z.enum(['show', 'add_root', 'remove_root', 'add_customer', 'remove_customer', 'map', 'unmap', 'add_records_elsewhere', 'remove_records_elsewhere', 'assign_remote', 'unassign_remote']),
       dir: z.string().optional().describe('Folder for add_root/remove_root/map/unmap (absolute, ~, or relative to this session\'s folder)'),
       name: z.string().optional().describe('Customer folder name for add_customer/remove_customer'),
-      collection: z.string().optional().describe('Collection for map, add_records_elsewhere and remove_records_elsewhere'),
+      collection: z.string().optional().describe('Collection for map, add_records_elsewhere, remove_records_elsewhere, assign_remote and unassign_remote'),
+      remote: z.string().optional().describe('Remote name for assign_remote: the shared collection then syncs only to that remote'),
     },
     async (args) => {
       const r = await runScopeAction(args, sessionFolder());
@@ -1430,12 +1445,20 @@ export function registerTools(server: McpServer): void {
       } catch (e) {
         return text(`Sync is misconfigured: ${e instanceof Error ? e.message : e}`);
       }
-      if (!backend) return text('Remote sync is enabled but has no target. Set the `sync_database_url` option (YAPA_SYNC_DATABASE_URL).');
+      const remoteLines = remoteStatusLines(getConfig());
+      const unassigned = await unassignedLine(getConfig()).catch(() => undefined);
+      if (unassigned) remoteLines.push(unassigned);
+      // Several remotes: the process has no backend of its own; a cycle runs each remote's.
+      if (!backend && getConfig().SYNC_ROUTED && action === 'now') {
+        const stats = await syncCycle().catch(() => null);
+        return text(stats ? `Sync cycle completed on every remote. ${formatSyncStats(stats)}` : `Sync did not run.\n${remoteLines.join('\n')}`);
+      }
+      if (!backend) return text(remoteLines.length ? remoteLines.join('\n') : 'Remote sync is enabled but has no target. Set the `sync_database_url` option (YAPA_SYNC_DATABASE_URL).');
       const remoteCollections = () => backend.collections();
 
       switch (action) {
         case 'status': {
-          const lines = [`Sync: **enabled** (interval: ${SYNC_INTERVAL_MS / 1000}s)`];
+          const lines = [`Sync: **enabled** (interval: ${SYNC_INTERVAL_MS / 1000}s)`, ...remoteLines];
           try {
             lines.push(...await backend.describe());
           } catch (e) {

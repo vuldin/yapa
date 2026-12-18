@@ -127,7 +127,8 @@ describe('registered tools over the local store', () => {
     // A store of its own: the shared fixture store's folder also holds scope.json, which a search of every collection would read.
     setStore(createLocalStore(join(dir, 'fence-store')));
     await call('memory_store', { content: 'the acme gateway listens on port 7443', collection: 'project-acme' });
-    await call('memory_store', { content: 'my personal gateway note: port 7443 at home', collection: 'global' });
+    const storedPersonal = (await call('memory_store', { content: 'my personal gateway note: port 7443 at home', collection: 'global' })).content[0].text as string;
+    const personalId = /(mem-[a-z0-9-]+)/.exec(storedPersonal)?.[1];
     await call('memory_store', { content: 'a private gateway note on port 7443', collection: 'private-fencenotes' });
     const refusal = async (name: string, args: Record<string, any>) => {
       try {
@@ -153,6 +154,17 @@ describe('registered tools over the local store', () => {
           expect(await refusal(name, args), `${name} ${collection}`).toMatch(/does not read it here/);
         }
       }
+      // By id and by scan (vuldin-854): refused before the tool runs.
+      expect(personalId).toBeTruthy();
+      for (const [name, args] of [
+        ['memory_update', { id: personalId, note: 'x' }],
+        ['memory_forget', { id: personalId }],
+      ] as const) {
+        expect(await refusal(name, args), name).toMatch(/is in a personal or local-only collection/);
+      }
+      const cols = (await call('collection_list', {})).content[0].text as string;
+      expect(cols).not.toContain('**global**');
+      expect(cols).toMatch(/personal or local-only collection\(s\), not listed/);
       const all = (await call('memory_recall', { query: 'gateway port 7443', n_results: 20 })).content[0].text as string;
       expect(all).toContain('(project-acme,');
       expect(all).not.toContain('(global,');

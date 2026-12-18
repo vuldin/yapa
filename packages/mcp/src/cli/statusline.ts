@@ -363,6 +363,16 @@ export function captureFailingAt(path: string, now: number): boolean {
   return bad >= 2 && bad > good;
 }
 
+/** The named remotes core lists in sync-remotes.json (names only); none when absent. */
+export function readRemoteNames(path: string): string[] {
+  try {
+    const v = JSON.parse(readFileSync(path, 'utf-8'));
+    return Array.isArray(v?.remotes) ? v.remotes.filter((n: unknown): n is string => typeof n === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(n)) : [];
+  } catch {
+    return [];
+  }
+}
+
 export function readHealth(path: string): HealthRecord | undefined {
   try {
     const h = JSON.parse(readFileSync(path, 'utf-8'));
@@ -554,8 +564,13 @@ export async function main(args: string[], self: string): Promise<void> {
   // The collection last written to; before any write, the one the hooks detected.
   const collection = last?.collection ?? readSessionScope(sessionsDir, ids);
   const color = !process.env.NO_COLOR;
-  process.stdout.write(renderSegment(readHealth(healthPath), Date.now(), {
-    color, remote: argValue(args, '--remote') ?? argValue(args, '--label'), update, collection, session,
+  // Named remotes (sync-remotes.json): each has its own record; one that is
+  // not healthy is the one shown, and every remote is named.
+  const named = readRemoteNames(join(dirname(healthPath), 'sync-remotes.json'));
+  const records = named.map(name => ({ name, health: readHealth(join(dirname(healthPath), `sync-health-${name.toLowerCase()}.json`)) }));
+  const shown = records.find(r => r.health?.status !== 'ok') ?? records[0];
+  process.stdout.write(renderSegment(shown ? shown.health : readHealth(healthPath), Date.now(), {
+    color, remote: records.length ? named.join(', ') : argValue(args, '--remote') ?? argValue(args, '--label'), update, collection, session,
     captureFailing: captureFailingAt(join(dirname(healthPath), 'capture-health.json'), Date.now()),
   }) + '\n');
 }

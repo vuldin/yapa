@@ -24,6 +24,7 @@ export const SCOPE_USAGE =
   '       yapa scope add-customer NAME | remove-customer NAME\n' +
   '       yapa scope map DIR COLLECTION | unmap DIR\n' +
   '       yapa scope records-elsewhere add COLLECTION | records-elsewhere remove COLLECTION\n' +
+  '       yapa scope assign-remote COLLECTION REMOTE | unassign-remote COLLECTION\n' +
   'Subcommands print text; --json prints the resulting file as JSON.\n' +
   'Project roots are folders whose subfolders are projects; new shared collections are only created from sessions under one.\n' +
   'A collection that keeps its records elsewhere has its findings, decisions and questions in the project\'s own files:\n' +
@@ -32,6 +33,7 @@ export const SCOPE_USAGE =
 const ACTIONS: Record<string, ScopeAction> = {
   list: 'show', 'add-root': 'add_root', 'remove-root': 'remove_root', 'add-customer': 'add_customer',
   'remove-customer': 'remove_customer', map: 'map', unmap: 'unmap',
+  'assign-remote': 'assign_remote', 'unassign-remote': 'unassign_remote',
 };
 
 export async function runScope(args: string[], cwdDefault = process.cwd()): Promise<ScopeResult> {
@@ -51,7 +53,8 @@ export async function runScope(args: string[], cwdDefault = process.cwd()): Prom
       const r = await runScopeAction({
         action,
         ...(action === 'add_customer' || action === 'remove_customer' ? { name: positional[0] }
-          : action === 'add_records_elsewhere' || action === 'remove_records_elsewhere' ? { collection: positional[0] } : { dir: positional[0] }),
+          : action === 'add_records_elsewhere' || action === 'remove_records_elsewhere' || action === 'unassign_remote' ? { collection: positional[0] }
+          : action === 'assign_remote' ? { collection: positional[0], remote: positional[1] } : { dir: positional[0] }),
         ...(action === 'map' ? { collection: positional[1] } : {}),
       }, folder);
       return { json: { ok: true, file: getConfig().SCOPE_FILE, ...readScopeSettings({ strict: true }) }, text: r.text, exit: 0 };

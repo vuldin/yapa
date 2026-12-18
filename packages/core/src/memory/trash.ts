@@ -9,6 +9,7 @@
  *
  * @module @yapa/core/memory/trash
  */
+import { isMe } from '../sync/backend.js';
 import { getConfig } from '../config.js';
 import { withDocLock } from '../doc-lock.js';
 import { deleteDocument, getDocumentsByFilter, getDocumentsByIds, listCollections } from '../store/index.js';
@@ -48,7 +49,7 @@ function toCopy(collection: string, d: { id: string; content: string; metadata: 
     deleted_by: String(d.metadata.deleted_upstream_by ?? ''), deleted_at: at,
     reason: String(d.metadata.deleted_upstream_reason ?? 'delete'),
     expires_at: at + getConfig().DELETED_RETENTION_DAYS * DAY,
-    by_you: String(d.metadata.deleted_upstream_by ?? '') === getConfig().USERNAME,
+    by_you: isMe(String(d.metadata.deleted_upstream_by ?? '')),
   };
 }
 

@@ -9,7 +9,7 @@ import { redactSyncError } from './health.js';
 import {
   addRemoteRelatedIds, checkRemoteHealth, closePool, deleteRemoteDocuments, findSimilarRemote, getRemoteCollections,
   getRemoteCollectionsByIds, getRemoteCollectionsForUser, getRemoteCreatedAt, getRemoteDocsSince, getRemoteMaxTaskNumber,
-  getRemoteOwnersByIds, getSyncTlsMode, upsertRemoteDocument,
+  getRemoteOwnersByIds, getSyncTlsMode, upsertRemoteDocument, remoteHomeId, remoteHomesHere, claimRemoteHomes,
 } from './postgres.js';
 import { ensureVectorIndex, migrateSchema } from './schema.js';
 import { createPostgresCoordination, ensureCoordinationSchema } from './postgres-coordination.js';
@@ -25,6 +25,11 @@ export class PostgresBackend implements SyncBackend {
   readonly kind = 'postgres' as const;
   readonly capabilities = { deletionsFeed: false };
   readonly coordination: Coordination = createPostgresCoordination();
+  readonly homes = {
+    remoteId: () => remoteHomeId(),
+    homesHere: (collections: string[]) => remoteHomesHere(collections),
+    claim: (collections: string[]) => claimRemoteHomes(collections, getConfig().USERNAME),
+  };
 
   get target(): string {
     return getConfig().SYNC_DATABASE_URL.replace(/:[^:@/]*@/, ':***@');

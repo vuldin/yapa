@@ -4,6 +4,7 @@ import { isReadOnlyDoc } from '../sync/syncable.js';
 import { getConfig } from '../config.js';
 import { isSyncableCollection } from '../sync/syncable.js';
 import { isRemoteLinked } from '../sync/backend.js';
+import { domainOf } from '../sync/remotes.js';
 import { touchDocument, type LifecycleMetadata } from '../lifecycle.js';
 import { assertSessionMayRead, sessionMayRead } from './session-fence.js';
 import {
@@ -70,9 +71,10 @@ export interface RecallOptions {
  */
 export function isFenced(collection: string | undefined, scope?: string): boolean {
   if (!collection) return false;
+  // A scope on a remote draws only on collections on that same remote.
+  if (scope && isRemoteLinked(scope)) return domainOf(collection) !== domainOf(scope);
   if (isSyncableCollection(collection)) return false;
-  if (collection !== 'global') return true;
-  return !!scope && isRemoteLinked(scope);
+  return collection !== 'global';
 }
 
 export interface RecallResult {

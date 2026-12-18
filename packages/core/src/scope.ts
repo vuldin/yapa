@@ -153,7 +153,7 @@ export async function isDetectionStale(d: CollectionDetection): Promise<boolean>
 }
 
 export type ScopeAction = 'show' | 'add_root' | 'remove_root' | 'add_customer' | 'remove_customer' | 'map' | 'unmap'
-  | 'add_records_elsewhere' | 'remove_records_elsewhere';
+  | 'add_records_elsewhere' | 'remove_records_elsewhere' | 'assign_remote' | 'unassign_remote';
 
 /**
  * The scope tools' shared body (MCP `scope`, DSH `yapa_scope`, `yapa scope`):
@@ -161,7 +161,7 @@ export type ScopeAction = 'show' | 'add_root' | 'remove_root' | 'add_customer' |
  * Folders resolve against `folder`.
  */
 export async function runScopeAction(
-  a: { action: ScopeAction; dir?: string; name?: string; collection?: string },
+  a: { action: ScopeAction; dir?: string; name?: string; collection?: string; remote?: string },
   folder: string,
 ): Promise<{ ok: boolean; text: string }> {
   if (a.action === 'show') {
@@ -182,7 +182,11 @@ export async function runScopeAction(
     return v;
   };
   let merged: { collection: string; redirectedFrom?: string } | undefined;
-  const edit: ScopeEdit = a.action === 'add_customer' || a.action === 'remove_customer'
+  const edit: ScopeEdit = a.action === 'assign_remote'
+    ? { op: 'assign_remote', collection: need(a.collection, 'a collection'), remote: need(a.remote, 'a remote name (remote)') }
+    : a.action === 'unassign_remote'
+    ? { op: 'unassign_remote', collection: need(a.collection, 'a collection') }
+    : a.action === 'add_customer' || a.action === 'remove_customer'
     ? { op: a.action, name: need(a.name, 'a folder name (name)') }
     : a.action === 'add_records_elsewhere' || a.action === 'remove_records_elsewhere'
       ? { op: a.action, collection: a.action === 'add_records_elsewhere' ? (merged = resolveCollectionRedirect(need(a.collection, 'a collection').trim(), await getCollectionRedirects())).collection : need(a.collection, 'a collection') }
@@ -212,6 +216,8 @@ export async function runScopeAction(
       `${target} already keeps its records elsewhere.`,
     ],
     remove_records_elsewhere: [`${target} no longer keeps its records elsewhere: typed memories are stored there as usual.`, `${target} was not marked as keeping its records elsewhere.`],
+    assign_remote: [`${target} now syncs to ${edit.op === 'assign_remote' ? edit.remote.trim() : ''} (from the next sync, or the next session start).`, `${target} already syncs to ${edit.op === 'assign_remote' ? edit.remote.trim() : ''}.`],
+    unassign_remote: [`${target} has no remote now: with several remotes it stays on this machine until assigned again.`, `${target} had no remote assigned.`],
   };
   const lines = [done[a.action][r.changed ? 0 : 1]];
   if (merged?.redirectedFrom) lines.unshift(`${merged.redirectedFrom} was merged into ${merged.collection} on this machine, so ${merged.collection} is the one marked.`);

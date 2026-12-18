@@ -47,8 +47,12 @@ import {
   harvestReviewLine,
   consolidateStaleDrafts,
   type CollectionDetection,
+  isAnySyncConfigured,
+  isMe,
+  withCollectionRemote,
   isSyncableCollection,
   isRemoteLinked,
+  domainOf,
   currentSession,
   claimNote,
   localClaimsFor,
@@ -64,6 +68,7 @@ import {
   waitingOn,
   waitingLine,
   includesUser,
+  includesMe,
   fenceWaiting,
   heldKeys,
   noteInstalledVersion,
@@ -166,7 +171,7 @@ function scopeLine(d: CollectionDetection): string {
 /** ", by <user>" for items a teammate wrote; empty for your own. ("from" is reserved for collections.) */
 export function attribution(metadata: Record<string, any>): string {
   const who = metadata?.origin_user;
-  return who && who !== getConfig().USERNAME ? `, by ${who}` : '';
+  return who && !isMe(who) ? `, by ${who}` : '';
 }
 
 function withTimeout<T>(work: Promise<T>, ms: number): Promise<T | undefined> {
@@ -183,7 +188,13 @@ const HEALTH_FRESH_MS = 10 * 60_000;
  * last ten minutes.
  */
 export async function pushWritten(collection: string, ids: string[] | undefined, timeoutMs = HOOK_PUSH_TIMEOUT_MS): Promise<void> {
-  if (!ids?.length || !isSyncConfigured(getConfig()) || !isSyncableCollection(collection)) return;
+  if (!ids?.length || !isAnySyncConfigured(getConfig()) || !isSyncableCollection(collection)) return;
+  // With several remotes, under the config of the remote this collection syncs to.
+  return withCollectionRemote(collection, () => pushWrittenHere(collection, ids, timeoutMs));
+}
+
+async function pushWrittenHere(collection: string, ids: string[], timeoutMs: number): Promise<void> {
+  if (!isSyncConfigured(getConfig())) return;
   const health = readSyncHealth();
   if (health && Date.now() - health.at < HEALTH_FRESH_MS && health.status === 'unreachable') return;
   try {
@@ -201,6 +212,11 @@ export async function pushWritten(collection: string, ids: string[] | undefined,
  * unreachable remote only costs HOOK_PULL_TIMEOUT_MS.
  */
 export async function freshenFromRemote(collection: string, opts: { gate?: boolean } = {}): Promise<number> {
+  // With several remotes, under the config of the remote this collection syncs to.
+  return withCollectionRemote(collection, () => freshenHere(collection, opts));
+}
+
+async function freshenHere(collection: string, opts: { gate?: boolean }): Promise<number> {
   const config = getConfig();
   if (!isSyncConfigured(config)) return 0;
   // global/private-*/local-* never sync: skip the sign-in and the request.
@@ -781,7 +797,7 @@ async function findCompactionCandidates(scope: string): Promise<string[]> {
   const out: string[] = [];
   for (const c of cols) {
     // A scope linked to the remote never sees local-only collection names (YAPA-DATA-1).
-    if (linked && !isSyncableCollection(c.name)) continue;
+    if (linked && domainOf(c.name) !== domainOf(scope)) continue;
     const size = await collectionSize(c.name).catch(() => 0);
     if (size >= getConfig().COMPACTION_THRESHOLD) out.push(`${c.name} (${size})`);
   }
@@ -804,7 +820,7 @@ export async function waitingLines(user: string, budgetMs = 2000, collection = '
     if (!all) return [];
     const { waiting: w, hidden } = fenceWaiting(all, collection);
     const items = [...w.decisions, ...w.questions, ...w.actions, ...w.blocked];
-    const mine = items.filter(i => includesUser(i.for, user));
+    const mine = items.filter(i => includesUser(i.for, user) || (isMe(user) && includesMe(i.for)));
     const anyone = items.filter(i => i.for.length === 0).length;
     if (!mine.length && !anyone && !hidden) return [];
     const out = ['', '## Waiting on you'];

@@ -10,6 +10,7 @@
  *
  * @module yapa/tools-maintenance
  */
+import { fenceTool } from './tool-fence.js';
 import { readFileSync, writeFileSync } from 'node:fs';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
@@ -112,7 +113,7 @@ export function registerMaintenanceTools(
 ): void {
   const reg = (def: Parameters<Context['tools']['register']>[0]): void => {
     onRegister?.(def.name);
-    ctx.tools.register(def);
+    ctx.tools.register(fenceTool(def));
   };
 
   // --- Capture health ---------------------------------------------------------

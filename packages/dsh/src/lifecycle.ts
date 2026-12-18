@@ -21,6 +21,7 @@ import {
   shouldRunDecay,
   startSync,
   isSyncConfigured,
+  isAnySyncConfigured,
   stopSync,
   startUpdateChecks,
   stopUpdateChecks,
@@ -160,10 +161,10 @@ export function registerLifecycle(ctx: Context, getResolved: () => ResolvedConfi
   // change sync fields restart the loop (see index.ts watch handler).
   const syncCtl = { active: false };
   const applySyncState = (cfg: ResolvedConfig['core']) => {
-    if (isSyncConfigured(cfg) && !syncCtl.active) {
+    if (isAnySyncConfigured(cfg) && !syncCtl.active) {
       startSync().catch(e => log(`Sync startup error: ${e}`));
       syncCtl.active = true;
-    } else if (!isSyncConfigured(cfg) && syncCtl.active) {
+    } else if (!isAnySyncConfigured(cfg) && syncCtl.active) {
       stopSync();
       syncCtl.active = false;
     }

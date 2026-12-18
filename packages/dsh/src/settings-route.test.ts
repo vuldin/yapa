@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createConfig, readImpactEvents, resetConfig, setConfig } from '@yapa/core';
@@ -12,7 +12,19 @@ import {
   registerSettingsRoute,
 } from './settings-route.js';
 
-function harness(config: Record<string, unknown>, override: Record<string, unknown> = {}) {
+/** A fake Host credential store: values by reference name. */
+function store(initial: Record<string, string> = {}) {
+  const refs: Record<string, string> = { ...initial };
+  return {
+    refs,
+    resolve: async (ref: string) => (refs[ref] ? { value: refs[ref], source: 'store' } : undefined),
+    describe: async (ref: string) => ({ configured: !!refs[ref], ...(refs[ref] ? { source: 'store' } : {}), writable: true }),
+    set: async (ref: string, value: string) => { refs[ref] = value; },
+    unset: async (ref: string) => { delete refs[ref]; },
+  };
+}
+
+function harness(config: Record<string, unknown>, override: Record<string, unknown> = {}, credentials = store()) {
   const entry = { id: 'include:yapa' };
   let current = { ...config };
   let user = { ...override };
@@ -32,11 +44,14 @@ function harness(config: Record<string, unknown>, override: Record<string, unkno
     fiber: { entry },
     get: (name: string) => name === 'configEditor' ? editor : undefined,
   };
-  registerSettingsRoute(ctx, () => current);
+  let changes = 0;
+  registerSettingsRoute(ctx, () => current, { credentials, secretChanged: () => { changes += 1; } });
   return {
     route: routes[SETTINGS_PATH],
     current: () => current,
     edits: () => editCalled,
+    credentials,
+    secretChanges: () => changes,
   };
 }
 
@@ -230,5 +245,91 @@ describe('YAPA settings route', () => {
     }));
     expect(write.status).toBe(503);
     expect(route).toBeDefined();
+  });
+
+  describe('the sync URL lives in the credential store (vuldin-752)', () => {
+    const post = (route: any, ops: unknown[]) => route.fetch(new Request(`http://localhost${SETTINGS_PATH}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ops }),
+    }));
+
+    it('stores a URL entered on the page and leaves the row alone', async () => {
+      const h = harness({ syncEnabled: true });
+      const response = await post(h.route, [{ op: 'set', path: ['syncDatabaseUrl'], value: 'postgres://u:pw@home:5433/yapa' }]);
+      expect(response.status).toBe(200);
+      expect(h.credentials.refs.YAPA_SYNC_DATABASE_URL).toBe('postgres://u:pw@home:5433/yapa');
+      expect(h.edits()).toBe(0);
+      expect(h.current()).toEqual({ syncEnabled: true });
+      expect(h.secretChanges()).toBe(1);
+      const body = await response.json() as any;
+      expect(body.configured.syncDatabaseUrl).toBe(true);
+      expect(body.sources.syncDatabaseUrl).toBe('store');
+      expect(JSON.stringify(body)).not.toContain('pw@home');
+    });
+
+    it('a URL saved alongside other fields edits the row without the URL', async () => {
+      const h = harness({ syncEnabled: false, syncDatabaseUrl: 'postgres://old:pw@host/db' });
+      await post(h.route, [
+        { op: 'set', path: ['syncEnabled'], value: true },
+        { op: 'set', path: ['syncDatabaseUrl'], value: 'postgres://new:pw@host/db' },
+      ]);
+      expect(h.edits()).toBe(1);
+      expect(h.current()).toEqual({ syncEnabled: true });
+      expect(h.credentials.refs.YAPA_SYNC_DATABASE_URL).toBe('postgres://new:pw@host/db');
+    });
+
+    it('clearing removes the stored URL', async () => {
+      const h = harness({}, {}, store({ YAPA_SYNC_DATABASE_URL: 'postgres://u:pw@h/db' }));
+      const read = await (await h.route.fetch(new Request(`http://localhost${SETTINGS_PATH}`))).json() as any;
+      expect(read.configured.syncDatabaseUrl).toBe(true);
+      expect(JSON.stringify(read)).not.toContain('pw@h');
+      await post(h.route, [{ op: 'unset', path: ['syncDatabaseUrl'] }]);
+      expect(h.credentials.refs.YAPA_SYNC_DATABASE_URL).toBeUndefined();
+      expect(h.secretChanges()).toBe(1);
+    });
+
+    it('refuses to save the URL when there is no credential store, without writing the row', async () => {
+      const entry = { id: 'include:yapa' };
+      let edited = false;
+      const ctx: any = {
+        connection: { fetch: { register: (value: any) => { ctx.route = value; } } },
+        inject: (_d: string[], cb: (c: any) => void) => cb(ctx),
+        fiber: { entry },
+        get: (n: string) => n === 'configEditor' ? { configuration: () => [], edit: async () => { edited = true; } } : undefined,
+      };
+      registerSettingsRoute(ctx, () => ({}));
+      const response = await post(ctx.route, [{ op: 'set', path: ['syncDatabaseUrl'], value: 'postgres://u:pw@h/db' }]);
+      expect(response.status).toBe(400);
+      expect(edited).toBe(false);
+    });
+  });
+
+  it('lists named remotes with a write-only URL field each, kept in the credential store (vuldin-862)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'yapa-settings-remotes-'));
+    writeFileSync(join(dir, 'scope.json'), JSON.stringify({ remotes: [{ name: 'home', username: 'alex' }, { name: 'work', username: 'alexw' }] }));
+    setConfig(createConfig({ YAPA_USERNAME: 'alex', YAPA_SCOPE_FILE: join(dir, 'scope.json') }));
+    try {
+      const h = harness({}, {}, store({ YAPA_REMOTE_HOME_DATABASE_URL: 'postgres://u:pw@home/yapa' }));
+      const read = await (await h.route.fetch(new Request(`http://localhost${SETTINGS_PATH}`))).json() as any;
+      expect(read.remotes).toEqual([{ name: 'home', username: 'alex' }, { name: 'work', username: 'alexw' }]);
+      expect(read.configured['remote:home']).toBe(true);
+      expect(read.sources['remote:home']).toBe('store');
+      expect(read.configured['remote:work']).toBe(false);
+      expect(JSON.stringify(read)).not.toContain('pw@home');
+      const post = (ops: unknown[]) => h.route.fetch(new Request(`http://localhost${SETTINGS_PATH}`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ops }),
+      }));
+      expect((await post([{ op: 'set', path: ['remote:work'], value: 'postgres://u:pw@work/yapa' }])).status).toBe(200);
+      expect(h.credentials.refs.YAPA_REMOTE_WORK_DATABASE_URL).toBe('postgres://u:pw@work/yapa');
+      expect(h.edits()).toBe(0);
+      expect(h.secretChanges()).toBe(1);
+      expect((await post([{ op: 'set', path: ['remote:nope'], value: 'postgres://x' }])).status).toBe(400);
+      await post([{ op: 'unset', path: ['remote:home'] }]);
+      expect(h.credentials.refs.YAPA_REMOTE_HOME_DATABASE_URL).toBeUndefined();
+    } finally {
+      resetConfig();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

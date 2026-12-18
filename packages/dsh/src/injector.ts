@@ -59,8 +59,10 @@ import {
   staleFindings,
   waitingLine,
   includesUser,
+  includesMe,
   fenceWaiting,
   isRemoteLinked,
+  domainOf,
   isSyncableCollection,
   shownKey,
   shownEarlierLine,
@@ -242,7 +244,7 @@ export function registerInjector(
           // In a shared scope, private-*/local-* items are only counted; with sync configured, global items too.
           const { waiting: w, hidden } = fenceWaiting(all, collection);
           const items = [...w.decisions, ...w.questions, ...w.actions, ...w.blocked];
-          const mine = items.filter(i => includesUser(i.for, me));
+          const mine = items.filter(i => includesUser(i.for, me) || includesMe(i.for));
           const anyone = items.filter(i => i.for.length === 0).length;
           if (mine.length || anyone || hidden) {
             for (const i of mine.slice(0, 8)) waitingLines.push(waitingLine(i, { collection: true }));
@@ -336,7 +338,7 @@ export function registerInjector(
         const linked = isRemoteLinked(collection);
         for (const c of await listCollections().catch(() => [])) {
           // A scope linked to the remote never sees local-only collection names (YAPA-DATA-1).
-          if (linked && !isSyncableCollection(c.name)) continue;
+          if (linked && domainOf(c.name) !== domainOf(collection)) continue;
           const size = await collectionSize(c.name).catch(() => 0);
           if (size >= threshold) candidates.push(`${c.name} (${size})`);
         }

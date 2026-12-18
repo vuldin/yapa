@@ -12,6 +12,7 @@ import { getLocalTombstones } from './deletes.js';
 import { getDeviceId } from './device.js';
 
 import { isDeletedUpstream, isSyncableCollection as isSyncable } from './syncable.js';
+import { claimForThisRemote, collectionRemote, syncsHere, withCollectionRemote } from './remotes.js';
 
 export interface PullStats {
   pulled: number;
@@ -63,7 +64,11 @@ export async function pullFromRemote(): Promise<PullStats> {
       // A collection merged away here stays away, even though the remote
       // still lists it for this user (teammates' rows, or rows not yet moved).
       const unfollowed = await getUnfollowedCollections();
-      const mine = (await backend.collectionsForUser()).filter(c => isSyncable(c) && !unfollowed.has(c));
+      const mine: string[] = [];
+      for (const c of await backend.collectionsForUser()) {
+        // With several remotes, a collection first seen here is this remote's.
+        if (isSyncable(c) && !unfollowed.has(c) && await claimForThisRemote(c)) mine.push(c);
+      }
       await addSyncSubscriptions(mine);
     } catch (e) {
       process.stderr.write(`[yapa-sync] Recovery subscribe failed: ${redactSyncError(`${e}`)}\n`);
@@ -85,15 +90,23 @@ export async function pullFromRemote(): Promise<PullStats> {
   const unfollowed = await getUnfollowedCollections();
   const pullCollectionNames: string[] = [];
   for (const col of collections) {
-    if (isSyncable(col.name) && !unfollowed.has(col.name)) pullCollectionNames.push(col.name);
+    if (syncsHere(col.name) && !unfollowed.has(col.name)) pullCollectionNames.push(col.name);
   }
 
   // Followed again after leaving it: from the start of its history.
   const pendingBackfills = (await getPendingBackfills()).filter(n => !unfollowed.has(n));
   const backfill = new Set<string>(pendingBackfills);
   const subscriptions = await getSyncSubscriptions();
+  // With several remotes, an unassigned subscription is claimed only by a
+  // remote that actually holds that collection.
+  let listed: Set<string> | undefined;
+  const remoteLists = async (name: string): Promise<boolean> => {
+    listed ??= new Set((await backend.collections().catch(() => [])).map(c => c.name));
+    return listed.has(name);
+  };
   for (const sub of subscriptions) {
-    if ((!localCollectionNames.has(sub) || backfill.has(sub)) && isSyncable(sub) && !unfollowed.has(sub)) {
+    if ((!localCollectionNames.has(sub) || backfill.has(sub)) && isSyncable(sub) && !unfollowed.has(sub)
+      && (!getConfig().SYNC_ROUTED || syncsHere(sub) || (await remoteLists(sub) && await claimForThisRemote(sub)))) {
       await getOrCreateCollection(sub);
       if (!pullCollectionNames.includes(sub)) pullCollectionNames.push(sub);
       backfill.add(sub);
@@ -142,7 +155,13 @@ export async function pullCollection(
     onFatal?: () => void;
   } = {},
 ): Promise<PullStats> {
-  if (!isSyncable(collectionName)) return stats;
+  // With several remotes: from the remote this collection is assigned to, only.
+  if (getConfig().SYNC_ROUTED && !getConfig().SYNC_REMOTE) {
+    // No remote: an unassigned collection doesn't sync (YAPA-DATA-1).
+    if (!collectionRemote(collectionName)?.databaseUrl) return stats;
+    return withCollectionRemote(collectionName, () => pullCollection(collectionName, since, stats, opts));
+  }
+  if (!syncsHere(collectionName)) return stats;
   const backend = await getSyncBackend();
   if (!backend) return stats;
   const failed = (what: string, e: unknown) => {
@@ -295,7 +314,7 @@ async function copiesElsewhere(id: string, except: string): Promise<Array<{ coll
   const out: Array<{ collection: string; dirty: boolean; metadata: Record<string, any> }> = [];
   for (const col of await listCollections()) {
     // A private copy is personal: a shared row moving never relocates it.
-    if (col.name === except || !isSyncable(col.name)) continue;
+    if (col.name === except || !syncsHere(col.name)) continue;
     const [doc] = await getDocumentsByIds(col.name, [id]).catch(() => []);
     if (doc) out.push({ collection: col.name, dirty: doc.metadata.is_synced === false, metadata: doc.metadata });
   }
