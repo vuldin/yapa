@@ -16,7 +16,7 @@ import { getActiveProjectSpec, publishProjectSpecRevision, recordHumanSpecApprov
 import { AGENT_SPEC_REVISION_ORIGINS, analyzeSpecRevision, assertAgentSpecRevisionAllowed, SpecChangeAuthorizationError, type SpecRevisionAnalysis } from './change-policy.js';
 import { assessTaskSpec, type SpecAssessmentOptions } from './assess.js';
 import {
-  evaluateTaskSpecAdmission, isSpecChangeRequestTask,
+  evaluateTaskSpecAdmission, isAdmittingTaskSpecOutcome, isSpecChangeRequestTask,
   type SpecChangeRequest, type TaskAdmissionGate, type TaskSpecCheck,
 } from './admission.js';
 import { ensureSpecChangeTask } from '../tasks/create.js';
@@ -287,8 +287,9 @@ async function recheckWaitingTasks(
     }
     const check = assessed.check;
     const missing = missingDefinitionOfReady(doc.metadata);
+    const admits = !!check && isAdmittingTaskSpecOutcome(check.outcome);
     try {
-      if (check?.outcome === 'conforms' && !missing.length) {
+      if (admits && !missing.length) {
         await updateTask(doc.id, {
           status: 'pending',
           spec_check: check,
@@ -297,7 +298,7 @@ async function recheckWaitingTasks(
         out.push({ taskId: doc.id, admitted: true, outcome: check.outcome });
         continue;
       }
-      if (check?.outcome === 'conforms') {
+      if (admits) {
         await updateTask(doc.id, {
           status: 'proposed',
           spec_check: check,
@@ -307,7 +308,7 @@ async function recheckWaitingTasks(
             next_actor: 'agent',
           },
         }, options.ctx);
-        out.push({ taskId: doc.id, admitted: false, outcome: check.outcome, reason: 'incomplete definition of ready' });
+        out.push({ taskId: doc.id, admitted: false, outcome: check?.outcome, reason: 'incomplete definition of ready' });
         continue;
       }
       const gate = gateFromAssessment(check, revision, { gate: assessed.gate, reason: assessed.reason });
@@ -613,4 +614,3 @@ export async function rejectSpecChangeRequest(
   await closeTask(requestId, { resolution: 'cancelled', reason: `rejected: ${reason.trim()}` }, ctx);
   await regateClosedRequestTasks(task.collection, requestId, 'rejected', reason.trim(), ctx);
 }
-

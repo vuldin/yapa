@@ -30,6 +30,8 @@ export interface YapaTaskSpecCheck {
   revision: string;
   outcome: string;
   clauses: string[];
+  /** Clause ids the task would add, change or remove, separate from the cited `clauses`. */
+  revise?: string[];
   rationale?: string;
   assessor?: string;
   /** Epoch ms. */

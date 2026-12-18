@@ -70,6 +70,7 @@ import {
   getProjectSpecHead,
   projectSpecReadView,
   taskSpecSurfaceView,
+  taskSpecOutcomeLabel,
   type TaskSpecSurfaceView,
   recordLastWrite,
   taskStatusText,
@@ -260,7 +261,7 @@ function taskSpecBrief(view: TaskSpecSurfaceView | undefined): string {
   if (!view) return '';
   const parts: string[] = [];
   if (view.check) {
-    parts.push(`spec check ${view.check.outcome} @ ${view.check.revision} (${view.check.clauses.join(', ')})`);
+    parts.push(`spec check ${taskSpecOutcomeLabel(view.check.outcome)} @ ${view.check.revision} (${view.check.clauses.join(', ')})`);
   } else if (view.applicable && !view.ready) {
     parts.push('spec check missing');
   } else if (view.applicable) {
@@ -279,7 +280,8 @@ function taskSpecDetailLines(view: TaskSpecSurfaceView | undefined): string[] {
   const lines: string[] = [];
   if (view.revision) lines.push(`Spec revision: ${view.revision}`);
   if (view.check) {
-    lines.push(`Spec check: ${view.check.outcome} @ ${view.check.revision}; clauses: ${view.check.clauses.join(', ')}`
+    lines.push(`Spec check: ${taskSpecOutcomeLabel(view.check.outcome)} @ ${view.check.revision}; clauses: ${view.check.clauses.join(', ')}`
+      + (view.check.revise?.length ? `; revise: ${view.check.revise.join(', ')}` : '')
       + (view.check.rationale ? ` — ${view.check.rationale}` : ''));
   } else if (view.applicable) {
     lines.push(`Spec check: none${view.reason ? ` — ${view.reason}` : ''}`);

@@ -107,6 +107,54 @@ describe('task creation spec admission', () => {
     expect(made.metadata).toMatchObject({ status: 'pending', spec_check: { outcome: 'conforms' } });
   });
 
+  it('admits a defect-fix check like conforms while a needs-spec-change task stays gated', async () => {
+    const project = 'private-spec-create-defect-fix';
+    const revision = await install(project);
+    const fix = await createTaskWithMetadata('Restore behavior an existing clause already requires', {
+      ...dor,
+      spec_check: check(revision, 'defect-fix', ['SCOPE-2']),
+    }, project);
+    expect(fix.metadata).toMatchObject({
+      status: 'pending',
+      spec_check: { revision: revision.id, outcome: 'defect-fix', clauses: ['SCOPE-2'] },
+    });
+    expect(fix.metadata.spec_gate).toBeUndefined();
+
+    const needs = await createTaskWithMetadata('Add a brand-new externally visible behavior', {
+      ...dor,
+      spec_check: check(revision, 'needs-spec-change', ['SCOPE-2']),
+    }, project);
+    expect(needs.metadata).toMatchObject({
+      status: 'proposed',
+      spec_check: { outcome: 'needs-spec-change' },
+      spec_gate: { kind: 'spec-change', next_actor: 'agent' },
+    });
+    expect(needs.metadata.spec_gate.target).toBeTruthy();
+
+    const queue = await nextTasks({ collection: project });
+    expect(queue.ready.map(task => task.id)).toContain(fix.id);
+    expect(queue.ready.map(task => task.id)).not.toContain(needs.id);
+  });
+
+  it('admits a defect-fix produced by the assessor without a gate', async () => {
+    const project = 'private-spec-create-defect-fix-model';
+    const revision = await install(project);
+    const id = await createTask('Fix behavior that contradicts an existing clause', { ...dor }, project, {
+      specAssessmentCall: async () => JSON.stringify({
+        outcome: 'defect-fix',
+        clauses: ['SCOPE-2'],
+        revise: [],
+        rationale: 'The fix restores what SCOPE-2 already requires.',
+      }),
+    });
+    const made = await getTask(id);
+    expect(made?.metadata).toMatchObject({
+      status: 'pending',
+      spec_check: { revision: revision.id, outcome: 'defect-fix', clauses: ['SCOPE-2'] },
+    });
+    expect(made?.metadata.spec_gate).toBeUndefined();
+  });
+
   it('gates needs-spec-change and auto-amendable tasks behind one reusable spec-change task', async () => {
     const project = 'private-spec-create-change';
     const revision = await install(project);

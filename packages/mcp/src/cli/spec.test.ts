@@ -95,4 +95,26 @@ describe('yapa spec', () => {
       spec_gate: { kind: 'spec-change', next_actor: 'agent' },
     });
   });
+
+  it('labels a defect-fix admission as a fix and shows its revise list', async () => {
+    const task = await createTaskWithMetadata('Restore the existing behavior', {
+      status: 'pending', ...DOR, spec_check: check('defect-fix'),
+    }, project);
+    const shown = await runTask('show', [task.id]);
+    expect(shown.exit).toBe(0);
+    expect(shown.text).toContain('Spec check: fix (defect-fix) @ ' + revision);
+    expect(shown.json).toMatchObject({
+      ok: true,
+      task: {
+        spec_check: { outcome: 'defect-fix' },
+        spec_admission: { applicable: true, ready: true, revision },
+      },
+    });
+    const revising = await createTaskWithMetadata('Add a revised behavior', {
+      status: 'pending', ...DOR, spec_check: { ...check('needs-spec-change'), revise: ['SCOPE-2'] },
+    }, project);
+    const revisingShown = await runTask('show', [revising.id]);
+    expect(revisingShown.text).toContain('Spec check: needs-spec-change @ ' + revision);
+    expect(revisingShown.text).toContain('; revise: SCOPE-2');
+  });
 });

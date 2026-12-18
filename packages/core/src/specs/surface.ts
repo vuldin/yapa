@@ -12,6 +12,7 @@ import {
   type TaskAdmissionGate,
   type TaskGateKind,
   type TaskSpecCheck,
+  type TaskSpecCheckOutcome,
 } from './admission.js';
 import { parseSpecDocument } from './format.js';
 import type { ProjectSpecRevision } from './store.js';
@@ -19,6 +20,11 @@ import type { ProjectSpecRevision } from './store.js';
 const TASK_GATE_KINDS: readonly TaskGateKind[] = [
   'spec-check', 'spec-change', 'human-decision', 'spec-clarity', 'definition-of-ready',
 ];
+
+/** How a check outcome is shown to people; a defect-fix admission is shown as a fix. */
+export function taskSpecOutcomeLabel(outcome: TaskSpecCheckOutcome | string | undefined): string {
+  return outcome === 'defect-fix' ? 'fix (defect-fix)' : (outcome ?? 'unknown');
+}
 
 /** A clause as shown to a reader: stable id, title, authority and its text. */
 export interface ProjectSpecClauseView {
@@ -97,6 +103,7 @@ function checkView(value: unknown): TaskSpecCheck | undefined {
     revision: value.revision,
     outcome: value.outcome,
     clauses: [...value.clauses],
+    ...(value.revise?.length ? { revise: [...value.revise] } : {}),
     rationale: value.rationale,
     assessor: value.assessor,
     assessed_at: value.assessed_at,

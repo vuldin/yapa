@@ -197,6 +197,30 @@ describe('task start details', () => {
     expect(byKey.specChangeRequest).not.toContain('published as');
   });
 
+  it('labels a defect-fix admission as a fix', () => {
+    const lines = taskDetailLines({
+      ...task,
+      status: 'pending',
+      specAdmission: { applicable: true, ready: true, revision: 'spec-rev-2' },
+      specCheck: {
+        revision: 'spec-rev-2', outcome: 'defect-fix', clauses: ['SCOPE-2'],
+        rationale: 'Restores what SCOPE-2 already requires.', assessor: 'agent:test', assessedAt: 1_800_000_000_000,
+      },
+    }, 'project-yapa', now, 'en', t);
+    const byKey = Object.fromEntries(lines.map(line => [line.key, line.value]));
+    expect(byKey.specCheck).toBe('fix (defect-fix) · spec-rev-2 · SCOPE-2 — Restores what SCOPE-2 already requires.');
+    const revising = taskDetailLines({
+      ...task,
+      status: 'proposed',
+      specCheck: {
+        revision: 'spec-rev-2', outcome: 'needs-spec-change', clauses: ['SCOPE-2'], revise: ['SCOPE-1'],
+        rationale: 'Needs a scope revision.', assessor: 'agent:test', assessedAt: 1_800_000_000_000,
+      },
+    }, 'project-yapa', now, 'en', t);
+    const revisingKey = Object.fromEntries(revising.map(line => [line.key, line.value]));
+    expect(revisingKey.specCheck).toBe('needs-spec-change · spec-rev-2 · SCOPE-2 · revise SCOPE-1 — Needs a scope revision.');
+  });
+
   it('shows a missing check, a conflict gate needing a person, and a published request', () => {
     const lines = taskDetailLines({
       ...task,

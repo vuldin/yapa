@@ -3,12 +3,18 @@ import { getActiveProjectSpec, type ProjectSpecRevision } from './store.js';
 /** What a spec check may conclude about a task. */
 export const TASK_SPEC_CHECK_OUTCOMES = [
   'conforms',
+  'defect-fix',
   'auto-amendable',
   'needs-spec-change',
   'conflict',
   'unclear',
 ] as const;
 export type TaskSpecCheckOutcome = (typeof TASK_SPEC_CHECK_OUTCOMES)[number];
+
+/** Outcomes that admit a task to ready without a spec gate. */
+export function isAdmittingTaskSpecOutcome(outcome: TaskSpecCheckOutcome): boolean {
+  return outcome === 'conforms' || outcome === 'defect-fix';
+}
 
 export const TASK_SPEC_GATES = ['spec-check', 'spec-change', 'human-decision', 'spec-clarity'] as const;
 export type TaskSpecGate = (typeof TASK_SPEC_GATES)[number];
@@ -44,7 +50,10 @@ export interface SpecChangeRequest {
 export interface TaskSpecCheck {
   revision: string;
   outcome: TaskSpecCheckOutcome;
+  /** Clause ids the check cites as its basis; for defect-fix, the clauses it restores. */
   clauses: string[];
+  /** Clause ids the task would add, change or remove; separate from the cited `clauses`. */
+  revise?: string[];
   rationale: string;
   assessor: string;
   assessed_at: number;
@@ -77,6 +86,8 @@ export function isTaskSpecCheck(value: unknown): value is TaskSpecCheck {
     && typeof c.outcome === 'string' && (TASK_SPEC_CHECK_OUTCOMES as readonly string[]).includes(c.outcome)
     && Array.isArray(c.clauses) && c.clauses.length > 0
     && c.clauses.every((id: unknown) => typeof id === 'string' && id.trim().length > 0)
+    && (c.revise === undefined
+      || (Array.isArray(c.revise) && c.revise.every((id: unknown) => typeof id === 'string' && id.trim().length > 0)))
     && typeof c.rationale === 'string' && c.rationale.trim().length > 0
     && typeof c.assessor === 'string' && c.assessor.trim().length > 0
     && typeof c.assessed_at === 'number' && Number.isFinite(c.assessed_at) && c.assessed_at > 0;
@@ -101,8 +112,9 @@ export function isSpecChangeRequestTask(metadata: Record<string, any> | undefine
 /**
  * Decide whether a task's recorded check admits it to ready under the active
  * project spec. Missing, malformed, stale, unknown-clause or non-conforming
- * checks all stay out of ready; only `conforms` admits. The caller must
- * separately enforce the definition of ready and unresolved work/decision gates.
+ * checks all stay out of ready; only `conforms` and `defect-fix` admit. The
+ * caller must separately enforce the definition of ready and unresolved
+ * work/decision gates.
  */
 export function evaluateTaskSpecAdmission(
   check: unknown,
@@ -132,6 +144,7 @@ export function evaluateTaskSpecAdmission(
   }
   switch (check.outcome) {
     case 'conforms':
+    case 'defect-fix':
       return { applicable: true, ready: true, outcome: check.outcome, revision };
     case 'auto-amendable':
       return {
@@ -175,6 +188,14 @@ export function validateTaskSpecCheck(
   const unknown = check.clauses.filter(id => !known.has(id));
   if (unknown.length) {
     return { valid: false, reason: `spec check cites unknown clause${unknown.length === 1 ? '' : 's'} ${unknown.join(', ')}` };
+  }
+  const revise = check.revise ?? [];
+  const unknownRevise = revise.filter(id => !known.has(id));
+  if (unknownRevise.length) {
+    return { valid: false, reason: `spec check revise list names unknown clause${unknownRevise.length === 1 ? '' : 's'} ${unknownRevise.join(', ')}` };
+  }
+  if (check.outcome === 'defect-fix' && revise.length) {
+    return { valid: false, reason: 'a defect-fix check cannot propose revising clauses (revise must be empty)' };
   }
   return { valid: true };
 }

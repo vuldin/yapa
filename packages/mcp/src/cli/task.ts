@@ -15,7 +15,7 @@ import {
   recordLastWrite, releaseTaskClaim, requestDecision, withDocLock, TaskClaimedError, TypedMemoryError, updateTask, validateLearned, checkFollowUpCollections, sessionFolder, SharedCollectionNotAllowedError, RecordsElsewhereError,
   TaskWipCapError,
   closeText, nextOccurrenceText, releaseText, listTasksCounted, metadataList, seriesInfo, taskStatusText,
-  auditTaskBacklog, formatTaskAudit, getActiveProjectSpec, getProjectSpecHead, taskSpecSurfaceView,
+  auditTaskBacklog, formatTaskAudit, getActiveProjectSpec, getProjectSpecHead, taskSpecOutcomeLabel, taskSpecSurfaceView,
   type ClaimResult, type DecisionNeeded, type FollowUp, type LearnedItem, type Lease, type TaskStatus,
 } from '@yapa/core';
 import { EXIT } from '../coord.js';
@@ -205,7 +205,8 @@ async function dispatch(sub: string | undefined, args: string[]): Promise<TaskCl
       const text = [
         `${t.id} [${taskStatusText(t.metadata.status, t.metadata.resolution)}] ${t.title}`,
         ...(spec.revision ? [`Spec revision: ${spec.revision}`] : []),
-        ...(spec.check ? [`Spec check: ${spec.check.outcome} @ ${spec.check.revision}; clauses: ${spec.check.clauses.join(', ')}`
+        ...(spec.check ? [`Spec check: ${taskSpecOutcomeLabel(spec.check.outcome)} @ ${spec.check.revision}; clauses: ${spec.check.clauses.join(', ')}`
+          + (spec.check.revise?.length ? `; revise: ${spec.check.revise.join(', ')}` : '')
           + (spec.check.rationale ? ` — ${spec.check.rationale}` : '')] : []),
         ...(!spec.check && spec.applicable ? [`Spec check: none${spec.reason ? ` — ${spec.reason}` : ''}`] : []),
         ...(spec.gate ? [`Spec gate: ${spec.gate.kind} → ${spec.gate.next_actor}${spec.gate.target ? ` (${spec.gate.target})` : ''}: ${spec.gate.reason}`] : []),

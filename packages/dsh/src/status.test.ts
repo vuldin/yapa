@@ -140,9 +140,10 @@ describe('task classification', () => {
     };
     const tasks = [
       task('ready', { status: 'pending', spec_check: { ...baseCheck, outcome: 'conforms' } }),
+      task('fix', { status: 'pending', spec_check: { ...baseCheck, outcome: 'defect-fix' } }),
       task('gated', {
         status: 'proposed',
-        spec_check: baseCheck,
+        spec_check: { ...baseCheck, revise: ['SCOPE-2'] },
         spec_gate: { kind: 'spec-change', reason: 'Revise SCOPE-2 first', next_actor: 'agent', target: 'request-1' },
       }),
       task('conflict', { status: 'proposed', spec_check: { ...baseCheck, outcome: 'conflict' } }),
@@ -160,9 +161,14 @@ describe('task classification', () => {
       },
       specAdmission: { applicable: true, ready: true, revision: 'spec-rev-2' },
     });
+    expect(byId.get('fix')).toMatchObject({
+      specCheck: { outcome: 'defect-fix' },
+      specAdmission: { applicable: true, ready: true, revision: 'spec-rev-2' },
+    });
     expect(byId.get('gated')?.specGate).toEqual({
       kind: 'spec-change', reason: 'Revise SCOPE-2 first', nextActor: 'agent', target: 'request-1',
     });
+    expect(byId.get('gated')?.specCheck).toMatchObject({ outcome: 'needs-spec-change', revise: ['SCOPE-2'] });
     expect(byId.get('gated')?.specAdmission).toMatchObject({ applicable: true, ready: false });
     expect(byId.get('conflict')?.specGate).toMatchObject({
       kind: 'human-decision', nextActor: 'human',

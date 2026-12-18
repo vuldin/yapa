@@ -145,8 +145,11 @@ describe('MCP project spec tools', () => {
     const ready = await createTaskWithMetadata('Ready task', {
       status: 'pending', ...DOR, spec_check: check('conforms'),
     }, project);
+    const fix = await createTaskWithMetadata('Restore the existing behavior', {
+      status: 'pending', ...DOR, spec_check: check('defect-fix'),
+    }, project);
     const gated = await createTaskWithMetadata('Needs a spec change', {
-      status: 'pending', ...DOR, spec_check: check('needs-spec-change'),
+      status: 'pending', ...DOR, spec_check: { ...check('needs-spec-change'), revise: ['SCOPE-2'] },
     }, project);
     const conflict = await createTaskWithMetadata('Conflicts with the spec', {
       status: 'pending', ...DOR, spec_check: check('conflict'),
@@ -155,13 +158,17 @@ describe('MCP project spec tools', () => {
     const detail = textOf(await call('task_list', { id: gated.id }));
     expect(detail).toContain(`Spec revision: ${revision}`);
     expect(detail).toContain('Spec check: needs-spec-change @ ' + revision);
+    expect(detail).toContain('; revise: SCOPE-2');
     expect(detail).toContain('Spec gate: spec-change → agent');
+    const fixDetail = textOf(await call('task_list', { id: fix.id }));
+    expect(fixDetail).toContain('Spec check: fix (defect-fix) @ ' + revision);
     const requestDetail = textOf(await call('task_list', { id: gated.metadata.spec_gate.target }));
     expect(requestDetail).toContain('Spec change request: clauses SCOPE-2');
 
     const list = textOf(await call('task_list', { collection: project }));
     expect(list).toContain(`[spec check needs-spec-change @ ${revision} (SCOPE-2); gate spec-change→agent ${gated.metadata.spec_gate.target}:`);
     expect(list).toContain(`[spec check conforms @ ${revision} (SCOPE-2)]`);
+    expect(list).toContain(`[spec check fix (defect-fix) @ ${revision} (SCOPE-2)]`);
     expect(list).toContain('gate human-decision→human');
     expect(list).toContain(conflict.id);
     expect(list).toContain(ready.id);
@@ -169,6 +176,8 @@ describe('MCP project spec tools', () => {
     const next = textOf(await call('task_next', { collection: project }));
     expect(next).toContain(`**${ready.id}**`);
     expect(next).toContain(`spec check conforms @ ${revision}`);
+    expect(next).toContain(`**${fix.id}**`);
+    expect(next).toContain(`spec check fix (defect-fix) @ ${revision}`);
     expect(next).toContain(`${gated.id}:`);
     expect(next).toContain('gate spec-change→agent');
     expect(next).toContain(`${conflict.id}:`);
