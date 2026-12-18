@@ -98,7 +98,7 @@ collection, capture health and a release hint. Opening or polling the panel
 refreshes the release check when the cached check is more than five minutes
 old, so a newer release appears on the version line as
 `v1.23.0 (v1.24.0 available)`. The section also lists the tasks claimed by
-this session, then every unclaimed open task in **Needs a person** (expanded)
+this session, then every unclaimed open task in **Needs a person** (collapsed)
 and **Other open tasks** (collapsed), paged 15 entries at a time; claims held
 by other sessions are not listed. It reads the same local files; the
 `yapa statusline` commands and the `statusline` / `status_label` options stay

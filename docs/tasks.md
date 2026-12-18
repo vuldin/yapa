@@ -652,10 +652,10 @@ The panel has one **Expand** control per task row, and the task card carries the
 The Session panel's task area shows, in order:
 
 1. **Claimed by this session**: this session's own claims.
-2. **Needs a person** (expanded): open tasks that are blocked, tagged `needs-human` or `needs:<user>`, waiting on an open decision or question, or behind a spec gate that waits on a person.
+2. **Needs a person** (collapsed): open tasks that are blocked, tagged `needs-human` or `needs:<user>`, waiting on an open decision or question, behind a spec gate that waits on a person, or an open spec-change request awaiting approval.
 3. **Other open tasks** (collapsed): every other unclaimed open task.
 
-The two lists hold every open task, ranked by priority, then due date, then age, and are the same in every session; the Host returns them 15 entries per page. A parent (program) task is one entry in Other open tasks, ranked by its own priority, while at least one of its children can be claimed; its children that don't need a person are listed under it. Otherwise its children stand on their own and the parent is left out, unless it has no visible child or itself needs a person (then it is listed alone, under Needs a person). A parent nested under another parent always has its own entry. A child shown without its parent carries an **Under …** reference. A child this session has claimed is listed under Claimed by this session, not in its parent's tree. Every parent and child has its own **Expand** action and task card.
+The two lists hold every open task, ranked by priority, then due date, then age, and are the same in every session; the Host returns them 15 entries per page. A parent (program) task is one entry in Other open tasks, ranked by its own priority, while at least one of its children can be claimed; its children that don't need a person are listed under it. Otherwise its children stand on their own and the parent is left out; a parent that itself needs a person is listed alone under Needs a person, and a parent with no visible or claimable child is left out. A parent nested under another parent always has its own entry. A child shown without its parent carries an **Under …** reference. A child this session has claimed is listed under Claimed by this session, not in its parent's tree. Every parent and child has its own **Expand** action and task card.
 
 ## Automatic task supervision
 

@@ -23,7 +23,7 @@ a documentation preference.
 | Integration lifecycle and merge gate | `task_integrate` runs the lifecycle for the session worktree, records merged PR/merge-commit evidence, or blocks with `needs-human`; completion refuses unmerged integration | `yapa_task_integrate` plus the same core policy, lifecycle guard and `needs-human` blocking | Parity; the baseline policy defaults to a human merge, while project-yapa's spec delegates gate-passing code merges to agents |
 | Skills | `/yapa:standup`, `/yapa:work`, `/yapa:statusline`, `/yapa:ready-done` | `yapa-standup`, `yapa-work`, `yapa-ready-done` (plus `yapa-reconcile`) | No statusline skill: the Session panel section is automatic |
 | Status / health | `yapa statusline …` | YAPA section in the DSH Session panel (Host `/api/yapa.status` + Client section) | Information parity, different surface: version, sync (when configured), scope, release hint |
-| Session tasks | not in Claude Code UI | this session's claimed tasks, then **Needs a person** (expanded) and **Other open tasks** (collapsed), in the same Session panel section | Other sessions' claims are not listed; the two lists hold every unclaimed open task, the same in every session, paged 15 entries at a time on the Host |
+| Session tasks | not in Claude Code UI | this session's claimed tasks, then **Needs a person** (collapsed) and **Other open tasks** (collapsed), in the same Session panel section | Other sessions' claims are not listed; the two lists hold every unclaimed open task, the same in every session, paged 15 entries at a time on the Host |
 | Flow metrics | `yapa flow` CLI | `yapa flow` CLI (the Session panel shows no flow rows) | Same core flow report |
 | Sync | background cycle + prompt-hook pull | background cycle; `yapa_sync` | Parity except the per-prompt pull (DSH pulls in its 5-minute cycle) |
 | `yapa scope` | CLI + MCP scope tool | `yapa_scope` | Parity |
@@ -135,7 +135,7 @@ a documentation preference.
   (`conversation.session.panel.section`, not the live-work
   `sessionPanelActivities` island). It shows version, sync (when configured),
   and collection health, plus the session's claimed tasks, then **Needs a
-  person** (expanded) and **Other open tasks** (collapsed). `yapa_status` and `yapa_capture_status` remain the detailed
+  person** (collapsed) and **Other open tasks** (collapsed). `yapa_status` and `yapa_capture_status` remain the detailed
   tool surfaces. Every task row has one **Expand** control. Expanding opens a
   full-width task card above the composer in the current Session with the
   task's current details, including its definition-of-ready and experiment

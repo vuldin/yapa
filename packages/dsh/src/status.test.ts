@@ -655,6 +655,30 @@ describe('status snapshot', () => {
     ]);
   });
 
+  it('puts open spec-change requests under Needs Human and hides a program parent with no open child', async () => {
+    const now = 1_000_000_000;
+    writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
+    mkdirSync(join(dir, 'projects', 'spec-lists'), { recursive: true });
+    const add = (id: string, extra: Record<string, unknown> = {}) =>
+      getStore().addDocument('project-spec-lists', id, id, {
+        type: 'task', status: 'pending', priority: 'medium', ...extra,
+      });
+    await add('request', {
+      tags: ['spec-change', 'spec'],
+      spec_change_request: { revisionId: 'spec-rev-1', clauses: ['SCOPE-2'] },
+    });
+    await add('childless-parent', { program: true, depends_on: ['done-child'] });
+    await add('done-child', { status: 'complete' });
+
+    const snapshot = await buildStatusSnapshot(
+      { sessions: { get: () => undefined } },
+      () => resolveConfig({}),
+      { sessionId: 'ds-spec-lists', cwd: join(dir, 'projects', 'spec-lists'), localUser: 'tester', now },
+    );
+    expect(snapshot.lists?.needsHuman.entries.map(entry => entry.task.id)).toEqual(['request']);
+    expect(snapshot.lists?.others.entries).toEqual([]);
+  });
+
   it('surfaces a signed-out state with the sign-in hint', async () => {
     const now = 1_000_000_000;
     writeFileSync(join(dir, 'sync-health.json'), JSON.stringify({

@@ -203,7 +203,7 @@ In any session:
 - Open the **Session panel** (its toggle is the first Session header utility).
   The **YAPA** section shows the version, sync (when configured),
   the session's collection, this session's claimed tasks, then **Needs a
-  person** (expanded) and **Other open tasks** (collapsed). With
+  person** (collapsed) and **Other open tasks** (collapsed). With
   `tasksEnabled: false` the task UI and the task card are hidden.
 - Destructive calls (`yapa_collection_delete`, `yapa_memory_forget`,
   `yapa_task_delete`) trigger
