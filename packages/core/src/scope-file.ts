@@ -57,6 +57,36 @@ export interface RemoteSpec {
   ca_cert?: string;
   /** Optional sync interval for this remote, in ms. */
   interval_ms?: number;
+  /**
+   * Folders whose projects sync to this remote: a folder under one of them is
+   * a project (project-<folder>, customer-<name>), like a top-level project
+   * root, and its shared collection is assigned to this remote.
+   */
+  project_roots?: string[];
+}
+
+/**
+ * Every project root: the top-level ones and each remote's. A folder under any
+ * of them is a project with a shared collection name.
+ */
+export function allProjectRoots(s: ScopeSettings): string[] {
+  return [...new Set([...s.project_roots, ...(s.remotes ?? []).flatMap(r => r.project_roots ?? [])])].sort();
+}
+
+/**
+ * The remote that owns `folder`: the innermost project root holding it, among
+ * all roots (the same root folder detection names the project from), when
+ * that root is a remote's. Undefined when no root holds it or the innermost
+ * one is a top-level root, which belongs to no remote.
+ */
+export function remoteForFolder(folder: string, s: ScopeSettings): string | undefined {
+  const owner = new Map<string, string>();
+  for (const r of s.remotes ?? []) for (const root of r.project_roots ?? []) owner.set(root, r.name);
+  let best: string | undefined;
+  for (const root of allProjectRoots(s)) {
+    if (pathWithin(folder, root) && (!best || root.length > best.length)) best = root;
+  }
+  return best ? owner.get(best) : undefined;
 }
 
 /** Remote name rule: it also names an environment variable and a file. */
@@ -118,10 +148,14 @@ function parse(text: string, file: string): ScopeSettings {
     }
     if (x.ca_cert !== undefined && typeof x.ca_cert !== 'string') throw new ScopeFileError(`${file}: remotes[${i}].ca_cert must be a path`);
     if (x.interval_ms !== undefined && (typeof x.interval_ms !== 'number' || !(x.interval_ms > 0))) throw new ScopeFileError(`${file}: remotes[${i}].interval_ms must be a positive number`);
+    if (x.project_roots !== undefined && (!Array.isArray(x.project_roots) || x.project_roots.some(v => typeof v !== 'string'))) {
+      throw new ScopeFileError(`${file}: remotes[${i}].project_roots must be a list of folders`);
+    }
     return {
       name: x.name, username: x.username,
       ...(x.ca_cert !== undefined ? { ca_cert: x.ca_cert as string } : {}),
       ...(x.interval_ms !== undefined ? { interval_ms: x.interval_ms as number } : {}),
+      ...(Array.isArray(x.project_roots) && x.project_roots.length ? { project_roots: x.project_roots as string[] } : {}),
     };
   });
   const routes = o.collection_remotes ?? {};
@@ -157,8 +191,21 @@ function normalize(s: ScopeSettings, file: string): ScopeSettings {
     const username = r.username.trim();
     if (!REMOTE_NAME_RE.test(name)) throw new ScopeFileError(`${file}: remote name "${r.name}" may use letters, digits, - and _ (up to 32)`);
     if (!username) throw new ScopeFileError(`${file}: remote "${name}" needs a username`);
-    return { ...r, name, username, ...(r.ca_cert !== undefined ? { ca_cert: abs(r.ca_cert, 'remotes.ca_cert') } : {}) };
+    const roots = r.project_roots?.length
+      ? { project_roots: [...new Set(r.project_roots.map(d => abs(d, 'remotes.project_roots')))].sort() }
+      : {};
+    const { project_roots: _drop, ...rest } = r;
+    return { ...rest, name, username, ...(r.ca_cert !== undefined ? { ca_cert: abs(r.ca_cert, 'remotes.ca_cert') } : {}), ...roots };
   });
+  // A root listed for two remotes would sync its projects to both.
+  const owner = new Map<string, string>();
+  for (const r of remotes) {
+    for (const root of r.project_roots ?? []) {
+      const other = owner.get(root);
+      if (other && other !== r.name) throw new ScopeFileError(`${file}: the project root ${root} is listed for both "${other}" and "${r.name}"; a folder's projects sync to one remote`);
+      owner.set(root, r.name);
+    }
+  }
   const collection_remotes: Record<string, string> = {};
   for (const [c, r] of Object.entries(s.collection_remotes ?? {})) {
     const name = c.trim();
@@ -186,7 +233,7 @@ const warned = new Set<string>();
 const copy = (s: ScopeSettings): ScopeSettings => ({
   project_roots: [...s.project_roots], customers: [...s.customers], collection_map: { ...s.collection_map },
   records_elsewhere: [...s.records_elsewhere],
-  ...(s.remotes ? { remotes: s.remotes.map(r => ({ ...r })) } : {}),
+  ...(s.remotes ? { remotes: s.remotes.map(r => ({ ...r, ...(r.project_roots ? { project_roots: [...r.project_roots] } : {}) })) } : {}),
   ...(s.collection_remotes ? { collection_remotes: { ...s.collection_remotes } } : {}),
 });
 
@@ -432,7 +479,7 @@ export async function ensureAutoScope(folder: string | undefined, opts: AutoScop
   if (!COLLECTION_NAME_RE.test(collection)) throw new ScopeFileError(`"${collection}" is not a valid collection name`);
   const covered = (s: ScopeSettings) => {
     const mapped = !!matchCollectionMap(dir, collectionMapEntries(s));
-    return explicit ? mapped : mapped || s.project_roots.some(r => pathWithin(dir, r));
+    return explicit ? mapped : mapped || allProjectRoots(s).some(r => pathWithin(dir, r));
   };
   const current = readScopeSettings({ file });
   if (covered(current)) return { changed: false, settings: current };
@@ -538,7 +585,7 @@ export class SharedCollectionNotAllowedError extends Error {
 export function mayCreateSharedFrom(folder: string, collection: string, s: ScopeSettings = readScopeSettings()): boolean {
   if (!isSyncableCollection(collection)) return true;
   const dir = path.resolve(folder);
-  if (s.project_roots.some(r => pathWithin(dir, r))) return true;
+  if (allProjectRoots(s).some(r => pathWithin(dir, r))) return true;
   if (matchCollectionMap(dir, collectionMapEntries(s)) === collection) return true;
   // A collection that is itself the target of a project scope on this machine
   // is a known collection, not an agent-invented one: another session may
@@ -556,7 +603,7 @@ export function formatScopeSettings(s: ScopeSettings, file: string = getConfig()
   for (const [dir, c] of map) lines.push(`  - ${dir} → ${c}${isSyncableCollection(c) ? ' (shared)' : ' (local only)'}`);
   lines.push(`- records_elsewhere: ${s.records_elsewhere.length ? `${s.records_elsewhere.join(', ')} (only what the project publishes with an external_ref is typed there; the rest is stored as notes)` : '(none)'}`);
   if (s.remotes?.length) {
-    lines.push(`- remotes: ${s.remotes.map(r => `${r.name} (as ${r.username})`).join(', ')}`);
+    lines.push(`- remotes: ${s.remotes.map(r => `${r.name} (as ${r.username}${r.project_roots?.length ? `; projects under ${r.project_roots.join(', ')}` : ''})`).join(', ')}`);
     const routes = Object.entries(s.collection_remotes ?? {});
     lines.push(`- collection_remotes:${routes.length ? '' : ' (none)'}`);
     for (const [c, r] of routes) lines.push(`  - ${c} → ${r}`);

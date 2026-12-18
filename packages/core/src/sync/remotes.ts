@@ -15,10 +15,10 @@
  * syncs nothing (YAPA-DATA-1: a shared collection with no assigned remote does
  * not sync) and says so in every remote's health record.
  */
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { getConfig, installConfigTransform, withConfig, type YapaConfig } from '../config.js';
-import { editScopeSettings, readScopeSettings, type RemoteSpec } from '../scope-file.js';
+import { allProjectRoots, editScopeSettings, readScopeSettings, remoteForFolder, scopeFileVersion, type RemoteSpec } from '../scope-file.js';
 import { isSyncableCollection } from './syncable.js';
 import { recordSyncHealth, readSyncHealth, type SyncHealth } from './health.js';
 
@@ -35,6 +35,8 @@ export interface Remote {
   urlEnv: string;
   /** This remote's health record ('' when health recording is off). */
   healthFile: string;
+  /** Folders whose projects sync to this remote (absolute). */
+  projectRoots: string[];
 }
 
 export interface RemoteResolution {
@@ -85,6 +87,7 @@ export function resolveRemotes(
         implicit: true,
         urlEnv: 'YAPA_SYNC_DATABASE_URL',
         healthFile: config.SYNC_HEALTH_FILE,
+        projectRoots: [],
       }],
       problems: [],
     };
@@ -112,6 +115,7 @@ export function resolveRemotes(
       implicit: false,
       urlEnv,
       healthFile: remoteHealthFile(spec.name, config.SYNC_HEALTH_FILE),
+      projectRoots: spec.project_roots ?? [],
     };
   });
   // A collection routed to a remote that isn't defined would silently never sync.
@@ -131,6 +135,60 @@ function readRoutes(config: YapaConfig): Record<string, string> {
   } catch {
     return {};
   }
+}
+
+/**
+ * Routing is by assignment (and project root) rather than "everything to the
+ * one remote" when there are several remotes, or when any remote lists the
+ * project roots whose projects sync to it.
+ */
+export function isRoutedSetup(remotes: Remote[]): boolean {
+  return remotes.length > 1 || remotes.some(r => r.projectRoots.length > 0);
+}
+
+/**
+ * The remote a collection's project folder assigns it to, before any explicit
+ * assignment is recorded: a folder mapped to it (collection_map), or its
+ * project folder under a remote's root (project-<x> / customer-<x> for
+ * <root>/<x>). Undefined when no remote's root holds it.
+ */
+const folderRemoteCache = new Map<string, { value: string | undefined; at: number }>();
+/** Folders on disk can change without the scope file changing: cached results expire. */
+const FOLDER_REMOTE_TTL_MS = 60_000;
+
+function remoteFromFolders(collection: string, config: YapaConfig): string | undefined {
+  // Per scope-file version: this runs for every collection a fence or a list
+  // looks at, and the folder check touches the disk.
+  const key = `${config.SCOPE_FILE}\u0000${scopeFileVersion(config.SCOPE_FILE)}\u0000${collection}`;
+  const hit = folderRemoteCache.get(key);
+  if (hit && Date.now() - hit.at < FOLDER_REMOTE_TTL_MS) return hit.value;
+  const value = remoteFromFoldersUncached(collection, config);
+  if (folderRemoteCache.size > 5000) folderRemoteCache.clear();
+  folderRemoteCache.set(key, { value, at: Date.now() });
+  return value;
+}
+
+function remoteFromFoldersUncached(collection: string, config: YapaConfig): string | undefined {
+  let s: ReturnType<typeof readScopeSettings>;
+  try {
+    s = readScopeSettings({ file: config.SCOPE_FILE });
+  } catch {
+    return undefined;
+  }
+  if (!s.remotes?.some(r => r.project_roots?.length)) return undefined;
+  // A folder the person mapped to this collection decides on its own.
+  const mapped = Object.entries(s.collection_map).filter(([, c]) => c === collection).map(([dir]) => dir);
+  if (mapped.length) {
+    const owners = new Set(mapped.map(dir => remoteForFolder(dir, s)));
+    return owners.size === 1 ? [...owners][0] : undefined;
+  }
+  // Otherwise a project folder of that name: only when exactly one root
+  // (top-level roots included) holds one, so a folder name nobody opted in
+  // through never routes a collection.
+  const m = /^(?:project|customer)-(.+)$/.exec(collection);
+  if (!m) return undefined;
+  const holders = allProjectRoots(s).filter(root => existsSync(join(root, m[1])));
+  return holders.length === 1 ? remoteForFolder(join(holders[0], m[1]), s) : undefined;
 }
 
 /**
@@ -165,8 +223,9 @@ export function collectionRemote(collection: string, config: YapaConfig = getCon
   } catch {
     return undefined;
   }
-  if (remotes.length <= 1) return remotes[0];
-  const name = readRoutes(config)[collection];
+  if (!isRoutedSetup(remotes)) return remotes[0];
+  // An explicit assignment wins; else the remote whose project root holds it.
+  const name = readRoutes(config)[collection] ?? remoteFromFolders(collection, config);
   return name ? remotes.find(r => r.name.toLowerCase() === name.toLowerCase()) : undefined;
 }
 
@@ -180,7 +239,7 @@ export function syncsHere(collection: string, config: YapaConfig = getConfig()):
   if (!isSyncableCollection(collection)) return false;
   if (!config.SYNC_ROUTED) return true;
   if (!config.SYNC_REMOTE) return false;
-  const name = readRoutes(config)[collection];
+  const name = readRoutes(config)[collection] ?? remoteFromFolders(collection, config);
   return !!name && name.toLowerCase() === config.SYNC_REMOTE.toLowerCase();
 }
 
@@ -194,7 +253,7 @@ export async function claimForThisRemote(collection: string, config: YapaConfig 
   if (!isSyncableCollection(collection)) return false;
   if (!config.SYNC_ROUTED) return true;
   if (!config.SYNC_REMOTE) return false;
-  const name = readRoutes(config)[collection];
+  const name = readRoutes(config)[collection] ?? remoteFromFolders(collection, config);
   if (name) return name.toLowerCase() === config.SYNC_REMOTE.toLowerCase();
   try {
     await editScopeSettings({ op: 'assign_remote', collection, remote: config.SYNC_REMOTE }, { file: config.SCOPE_FILE });
@@ -205,6 +264,44 @@ export async function claimForThisRemote(collection: string, config: YapaConfig 
     return false;
   }
 }
+
+/**
+ * Record a session folder's root-derived remote for its collection, once
+ * (collection_remotes), so the assignment survives a move of the folder and
+ * sync, which knows collections by name only, routes it. Nothing is recorded
+ * for a local-only collection, one already assigned, or a folder under no
+ * remote's root.
+ */
+export async function recordFolderRemote(folder: string, collection: string, config: YapaConfig = getConfig()): Promise<string | undefined> {
+  if (!isSyncableCollection(collection)) return undefined;
+  let s: ReturnType<typeof readScopeSettings>;
+  try {
+    s = readScopeSettings({ file: config.SCOPE_FILE });
+  } catch {
+    return undefined;
+  }
+  if (s.collection_remotes?.[collection]) return undefined;
+  const remote = remoteForFolder(folder, s);
+  if (!remote) return undefined;
+  // Folders mapped to this collection that disagree on its remote (one under
+  // another remote's root, or under none) leave it unassigned: no session
+  // decides for the others.
+  const mapped = Object.entries(s.collection_map).filter(([, c]) => c === collection).map(([dir]) => dir);
+  if (mapped.some(dir => remoteForFolder(dir, s) !== remote)) return undefined;
+  // A scope file that can't be written (read-only, locked) is not retried on
+  // every detection; the folder still routes the collection meanwhile.
+  const key = `${config.SCOPE_FILE}\u0000${scopeFileVersion(config.SCOPE_FILE)}\u0000${collection}`;
+  if (failedRecords.has(key)) return undefined;
+  try {
+    await editScopeSettings({ op: 'assign_remote', collection, remote }, { file: config.SCOPE_FILE });
+    return remote;
+  } catch {
+    failedRecords.add(key);
+    return undefined;
+  }
+}
+
+const failedRecords = new Set<string>();
 
 /** The configs of every remote to sync, one per remote with a URL; [] without sync. */
 export function remoteConfigs(base: YapaConfig = getConfig()): YapaConfig[] {
@@ -237,7 +334,21 @@ export function withCollectionRemote<T>(collection: string, fn: () => T, base: Y
  */
 export function domainOf(collection: string, config: YapaConfig = getConfig()): string {
   if (!config.SYNC_ENABLED) return '';
-  return collectionRemote(collection, config)?.name.toLowerCase() ?? '';
+  const remote = collectionRemote(collection, config)?.name.toLowerCase();
+  if (remote) return remote;
+  // Routed, and a shared collection with no remote yet: kept on its own, a
+  // domain of one, so nothing from any other collection reaches it before it
+  // is assigned (YAPA-DATA-1).
+  if (config.SYNC_ROUTED && isSyncableCollection(collection)) return `${UNASSIGNED}${collection}`;
+  return '';
+}
+
+/** Domain prefix of a shared collection with no remote: a domain of one. */
+export const UNASSIGNED = '?';
+
+/** Is `domain` an unassigned collection's own domain? */
+export function isUnassignedDomain(domain: string): boolean {
+  return domain.startsWith(UNASSIGNED);
 }
 
 /** Is this process routed across several remotes, outside any one remote's scope? */
@@ -361,8 +472,8 @@ export function applyRemotes(config: YapaConfig, env: Record<string, string | un
   const { remotes, problems } = resolution;
   writeRemotesIndex(config.SYNC_HEALTH_FILE, remotes.filter(r => !r.implicit).map(r => r.name));
   if (!problems.length) {
-    if (remotes.length > 1) {
-      // Several remotes: the process itself has no URL, so nothing outside a
+    if (isRoutedSetup(remotes)) {
+      // Several remotes, or roots that decide which projects sync: the process itself has no URL, so nothing outside a
       // remote's scope (withConfig) can reach any remote; each remote's sync
       // and each collection's operations run under that remote's config.
       return { ...config, SYNC_DATABASE_URL: '', SYNC_ROUTED: true, SYNC_REMOTE: '' };
@@ -441,7 +552,7 @@ export async function unassignedSharedCollections(config: YapaConfig = getConfig
 export async function unassignedLine(config: YapaConfig = getConfig()): Promise<string | undefined> {
   const names = await unassignedSharedCollections(config);
   if (!names.length) return undefined;
-  return `Not syncing (no remote assigned): ${names.join(', ')}. Assign one with the scope tool (action assign_remote, collection, remote) or \`yapa scope assign-remote COLLECTION REMOTE\`.`;
+  return `Not syncing (no remote assigned): ${names.join(', ')}. Put its folder under a remote's project root, or assign one with the scope tool (action assign_remote) or \`yapa scope assign-remote COLLECTION REMOTE\`.`;
 }
 
 installConfigTransform(config => applyRemotes(config));
