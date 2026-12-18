@@ -529,6 +529,19 @@ export async function buildStatusSnapshot(
         const mine = own ? allNamed.filter(r => r.name.toLowerCase() === own.name.toLowerCase()) : [];
         // A local-only or unassigned collection syncs nowhere: the row says so.
         sync = syncFor(mine, mine.some(r => r.configured));
+        // Its remote has no URL: it is not syncing, and the row says why
+        // instead of disappearing (vuldin-1048).
+        const unset = mine.find(r => !r.configured);
+        if (unset && !sync.configured) {
+          const message = `Remote ${unset.name} has no database URL: set ${unset.urlEnv} in YAPA settings.`;
+          sync = {
+            state: 'error',
+            configured: true,
+            visibleHealth: undefined,
+            message,
+            remotes: [{ name: unset.name, state: 'error', message }],
+          };
+        }
       }
       if (tasksEnabled) {
         let tasks: TaskListResult[] = [];

@@ -951,6 +951,16 @@ describe('sync row with several remotes (vuldin-1048)', () => {
     expect(loose.sync).toMatchObject({ state: 'disabled', configured: false });
   });
 
+  it('shows an error naming the setting when the collection\'s remote has no URL', async () => {
+    delete process.env.YAPA_REMOTE_WORK_DATABASE_URL;
+    const work = await snapshotFor(join(dir, 'work', 'healthedge'));
+    expect(work.sync).toMatchObject({
+      state: 'error', configured: true,
+      message: expect.stringContaining('YAPA_REMOTE_WORK_DATABASE_URL'),
+      remotes: [{ name: 'work', state: 'error' }],
+    });
+  });
+
   it('lists every remote while no session collection is known', async () => {
     const none = await snapshotFor(undefined);
     expect(none.sync.remotes?.map(r => r.name)).toEqual(['nas', 'work']);
