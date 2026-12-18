@@ -92,6 +92,26 @@ describe('recallMemory recall fence', () => {
     const everything = await recallMemory(q, { nResults: 20, boost: false });
     expect(everything.map(r => r.id)).toEqual(expect.arrayContaining([priv, loc]));
   });
+
+  it('a scope linked to the remote draws extras only from shared collections: never global, private-* or local-*', async () => {
+    const q = 'what port does the billing API use?';
+    const shared = (await storeMemory('The billing API listens on port 8443 behind the internal load balancer (globex copy)', { collection: 'project-globex', salience: 2 })).ids[0];
+    setConfig(createConfig({ YAPA_SYNC_ENABLED: 'true', YAPA_SYNC_DATABASE_URL: 'postgres://u@db.invalid:5432/yapa' }));
+    try {
+      const linked = await recallMemory(q, { collection: 'customer-acme', nResults: 1, crossCollection: 10, boost: false });
+      const extras = linked.filter(r => r.collection !== 'customer-acme');
+      expect(extras.map(r => r.id)).toContain(shared);
+      expect(extras.every(r => r.collection !== 'global' && !r.collection!.startsWith('private-') && !r.collection!.startsWith('local-'))).toBe(true);
+
+      // A scope that is not linked to the remote still draws on global.
+      const personal = await recallMemory(q, { collection: 'private-acme', nResults: 1, crossCollection: 10, boost: false });
+      expect(personal.some(r => r.collection === 'global')).toBe(true);
+      // Naming global, or no collection, still finds it.
+      expect((await recallMemory(q, { collection: 'global', nResults: 1, boost: false })).map(r => r.id)).toContain(portId);
+    } finally {
+      setConfig(createConfig({}));
+    }
+  });
 });
 
 describe('recall boost and concurrent edits', () => {

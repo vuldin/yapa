@@ -112,6 +112,18 @@ export class TaskDependencyError extends Error {
   }
 }
 
+/**
+ * A parent task (program or flow parent) was asked to be claimed. Parents are
+ * trackers: a session selects one as its scope and claims its children.
+ */
+export class TaskParentClaimError extends Error {
+  readonly code = 'task_parent_claim';
+  constructor(readonly id: string) {
+    super(`${id} is a parent task: it is not claimed as a work item. Select it as the session's scope instead (name it in the prompt, or pass parent: "${id}" to yapa_task_next) and claim its child tasks one at a time; several sessions may work its children at once. The parent completes when every child is closed.`);
+    this.name = 'TaskParentClaimError';
+  }
+}
+
 /** Required definition-of-ready fields that are absent or blank. */
 export function missingDefinitionOfReady(metadata: Record<string, any> | undefined | null): TaskDoRField[] {
   return TASK_DOR_FIELDS.filter((key) => typeof metadata?.[key] !== 'string' || !metadata[key].trim());

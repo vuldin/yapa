@@ -18,7 +18,7 @@ vi.mock('@yapa/core', async importOriginal => {
   return { ...actual, getTask: getTaskMocks.get };
 });
 
-import { FlowEnforcer } from './flow-enforcement.js';
+import { FlowEnforcer, MAX_FLOW_STEERS_PER_TURN } from './flow-enforcement.js';
 import { resolveConfig } from './config.js';
 
 let dir: string;
@@ -81,6 +81,26 @@ describe('DSH flow enforcement', () => {
     expect(await preExecute({ name: 'apply_patch', agent: { id: 'sess-a' } }, next)).toEqual({ kind: 'allow' });
   });
 
+  it('steers each session only to its own active child or to children no other session holds', async () => {
+    const C = 'private-enforce-shared';
+    const flow = await ensureWorkstreamFlow({ brief: BRIEF, collection: C, title: 'Shared flow', key: 'enforce-shared' });
+    const impl = await createTask('Implementation work', DOR, C);
+    await attachImplementationChild(flow.parentId, impl);
+    flows.set('sess-x', { kind: 'workstream', id: flow.parentId, title: flow.title });
+    flows.set('sess-y', { kind: 'workstream', id: flow.parentId, title: flow.title });
+    // sess-x holds the only ready child (the final children wait on it).
+    await updateTask(impl, { status: 'in_progress' }, { session: 'sess-x' });
+
+    const steerX = vi.fn();
+    await turnStopping({ agent: { id: 'sess-x', steer: steerX }, turn: 1, signal: new AbortController().signal });
+    expect(steerX.mock.calls[0][0].content[0].text).toMatch(new RegExp(`has active child ${impl}`));
+
+    // sess-y is not steered to sess-x's child, and nothing else is ready for it.
+    const steerY = vi.fn();
+    await turnStopping({ agent: { id: 'sess-y', steer: steerY }, turn: 1, signal: new AbortController().signal });
+    expect(steerY).not.toHaveBeenCalled();
+  });
+
   it('steers at most twice per turn back to a flow in plan, and resets on the next turn', async () => {
     const C = 'private-enforce-steer';
     const flow = await ensureWorkstreamFlow({ brief: BRIEF, collection: C, title: 'Steer flow', key: 'enforce-2' });
@@ -97,6 +117,34 @@ describe('DSH flow enforcement', () => {
 
     await turnStopping({ agent, turn: 2, signal });
     expect(steer).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps the per-turn steer bound when the same enforcer registers its serial listener twice', async () => {
+    const C = 'private-enforce-dup-listener';
+    const flow = await ensureWorkstreamFlow({ brief: BRIEF, collection: C, title: 'Duplicate listener flow', key: 'enforce-dupe' });
+    flows.set('sess-dupe', { kind: 'workstream', id: flow.parentId, title: flow.title });
+    const listeners: Array<(event: any) => Promise<void>> = [];
+    const ctx = {
+      on: (name: string, fn: any) => {
+        if (name === 'agent/turn-stopping') listeners.push(fn);
+        return () => {};
+      },
+    };
+    const enforcer = new FlowEnforcer(
+      ctx as any,
+      () => resolveConfig({ tasksEnabled: true }),
+      { flowForSession: id => flows.get(id) } as any,
+    );
+    enforcer.register();
+    enforcer.register();
+    expect(listeners).toHaveLength(2);
+
+    const steer = vi.fn();
+    const event = { agent: { id: 'sess-dupe', steer }, turn: 1, signal: new AbortController().signal };
+    for (let round = 0; round < 3; round++) {
+      for (const listener of listeners) await listener(event);
+    }
+    expect(steer).toHaveBeenCalledTimes(MAX_FLOW_STEERS_PER_TURN);
   });
 
   it('does not steer when there is no active workstream flow', async () => {
@@ -136,6 +184,14 @@ describe('DSH flow enforcement', () => {
     const steer = vi.fn();
     getTaskMocks.get.mockResolvedValueOnce(undefined);
     await turnStopping({ agent: { id: 'sess-missing', steer }, turn: 1, signal: new AbortController().signal });
+    expect(steer).not.toHaveBeenCalled();
+  });
+
+  it('does not steer when the routed workstream parent id has no task', async () => {
+    expect(await getTask('missing-flow-parent-id')).toBeNull();
+    flows.set('sess-missing-id', { kind: 'workstream', id: 'missing-flow-parent-id', title: 'Missing flow id' });
+    const steer = vi.fn();
+    await turnStopping({ agent: { id: 'sess-missing-id', steer }, turn: 1, signal: new AbortController().signal });
     expect(steer).not.toHaveBeenCalled();
   });
 

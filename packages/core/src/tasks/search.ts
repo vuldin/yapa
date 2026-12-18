@@ -1,4 +1,5 @@
 import { queryDocuments, listCollections, type Collection } from '../store/index.js';
+import { assertSessionMayRead, sessionReadable } from '../memory/session-fence.js';
 
 export interface TaskSearchResult {
   id: string;
@@ -11,11 +12,12 @@ export interface TaskSearchResult {
 /** Semantic search across tasks in all collections. */
 export async function searchTasks(
   query: string,
-  filters: { customer?: string; project?: string; collection?: string } = {},
+  filters: { customer?: string; project?: string; collection?: string; within?: string } = {},
 ): Promise<TaskSearchResult[]> {
+  assertSessionMayRead(filters.within, filters.collection);
   const collectionNames = filters.collection
     ? [filters.collection]
-    : (await listCollections()).map((c: Collection) => c.name);
+    : sessionReadable(filters.within, (await listCollections()).map((c: Collection) => c.name));
 
   const results: TaskSearchResult[] = [];
 

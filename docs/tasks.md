@@ -13,7 +13,7 @@ missing `value`, `acceptance` and `size_hint` (and `hypothesis` /
 `discard_criteria` for experiments) are filled at creation from auxiliary-LLM
 suggestions when that route is available, with a deterministic fallback that
 never blocks creation. Fields supplied by the caller or the turn extractor
-(prompt v11) are preserved. The task stays `proposed`; the person reviews the
+(prompt v12) are preserved. The task stays `proposed`; the person reviews the
 filled details in the task card (or `task_list`) and accepts it in one step.
 Proposals that already exist without these fields (legacy or manually written
 rows) keep showing them as missing and still require the definition of ready
@@ -30,23 +30,260 @@ of ready:
 
 Creating a task explicitly as ready (status `pending` in the task API or
 `task_create`) requires the same fields; a proposed task created without them
-gets suggestions filled in automatically as described above. To refuse a proposed task, close it as
+gets suggestions filled in automatically as described above. Omitting the
+status in the core task API also creates `proposed` intake, never a ready task.
+When the collection has an active project spec, the task also needs a current
+conforming spec check; its admission gate and next actor appear in the task
+card and task output. See
+[Project specifications and task admission](#project-specifications-and-task-admission).
+To refuse a proposed task, close it as
 `cancelled` with a reason; that is how the refusal is recorded instead of
 accepting or abandoning it. `yapa flow` reports accepted and refused intake
 outcomes.
 
-The session supervisor is the intake gate's exception when the current session
-is already working on or has already worked on a proposed task: it may claim
-the task when the work is underway, or close it as done when the turn's
-evidence confirms it finished, and it records the intake outcome. Planned work
-still starts and stays in intake. The supervisor does not invent missing
-definition-of-ready fields when it records completed or active session work;
-when it creates a new proposed task, the normal creation-time suggestions fill
-them, and these stay human-reviewable rather than accepted specifications.
+The session supervisor goes through the same intake gate as every other actor.
+When the current session is working on, or has finished, a proposed task it
+owns, the supervisor first accepts it into ready through the normal path
+(definition of ready and spec admission); only then does it claim it, or close
+it as done when the turn's evidence confirms it finished. When admission
+refuses (incomplete definition of ready, a spec gate, a human decision), the
+task stays proposed with its gate and the supervisor logs why; it never starts
+or completes work the spec did not admit. Planned work still starts and stays
+in intake. When the supervisor creates a new proposed task, the normal
+creation-time suggestions fill its definition of ready, and these stay
+reviewable rather than accepted specifications.
+
+Other paths that can produce ready work keep the same rule: flow tasks carry
+their route's value/acceptance/size; a recurring successor copies the
+occurrence's value/acceptance/non_goals/size, and a legacy series without those
+fields starts its next occurrence in intake with the creation-time suggestions;
+the session umbrella carries a minimal session definition of ready; and a task kept after upstream deletion
+is restored to pending only when its stored definition of ready is complete,
+otherwise to proposed. Completed session-work ledger entries also carry
+minimal provenance fields.
 
 The `yapa-ready-done` skill (`/yapa:ready-done` in Claude Code) walks through
 these readiness and done checks. The weekly review is the [Weekly flow-review
 checklist](flow-review-checklist.md), integrated into `yapa-standup`.
+
+## Project specifications and task admission
+
+YAPA gives every user-facing collection other than `global` its own project
+specification. The built-in baseline is generic: it supplies governance, protected commitments,
+human-only actions, change policy and verification expectations, while leaving
+the project's purpose, users, outcomes, scope, non-goals and specific
+commitments to project-specific clauses. The generic baseline is
+`packages/core/specs/default-project-spec.md`; project specs are copies of it,
+not edits to it. A proposed design for keeping baseline changes and a
+project's own spec changes apart is in [Spec targets](spec-targets.md).
+
+### Revisions and authority
+
+When YAPA first meets such a collection, it copies the generic baseline into
+that collection as revision 1 and makes that copy active. YAPA does not
+provision `global` or internal scopes, and skips an ambiguous scope rather
+than guessing. A project with no active spec has no spec admission and its
+tasks are not spec-checked.
+
+A spec is Markdown. A normative clause is a heading with a stable id and an
+authority marker, for example:
+
+```
+### SCOPE-2 — Spec silence is not permission {authority=human-only}
+```
+
+The authority marker says who may change that clause:
+
+- `human-only` — only a person may approve a change;
+- `agent-delegated` — a bounded class of changes explicitly delegated to
+  agents by a human-approved clause;
+- `editorial` / `generated` — explicitly designated non-normative or generated
+  content.
+
+Each change is an immutable revision with a parent. A revision records its
+sequence, content hash, clauses, origin, authority basis and evidence, plus
+the approval, delegation or spec-change request it resolves. The active head
+moves to the newest revision; older revisions stay for audit. Every spec
+check is bound to the exact revision it assessed.
+
+### Checks and admission
+
+When a task is created in a collection with an active spec, YAPA records a
+task spec check when a trustworthy assessment is available. The check has the
+project-spec revision, an outcome, the cited clause ids, a rationale, an
+assessor and the assessment time. The outcomes are:
+
+- **conforms** — the active spec permits the work;
+- **auto-amendable** — the work needs a change inside an explicit delegation;
+- **needs-spec-change** — the work needs a spec revision not yet recorded;
+- **conflict** — the work contradicts a protected clause or non-goal;
+- **unclear** — the spec does not let YAPA decide without guessing.
+
+Only a current `conforms` check admits a task to ready. Admission also needs a
+complete definition of ready and no unresolved gate. Different outcomes name
+different gates and next actors:
+
+- a missing, malformed or stale check gets a `spec-check` gate;
+- `auto-amendable` and `needs-spec-change` get a `spec-change` gate and point
+  at a spec-change request task;
+- `conflict` gets a `human-decision` gate and waits on a named decision. While
+  the decision is open, accepting or claiming the task is refused without
+  re-running the check. Once a person settles it (accepted, rejected or
+  answered), typically after reshaping the task, the next accept or claim
+  judges the task again against the active spec: a conforming result admits
+  it, another conflict records a new decision. A decision record that can't be
+  found does not count as settled;
+- `unclear` gets a `spec-clarity` gate for refining the task or spec;
+- a proposed task with incomplete definition-of-ready gets a
+  `definition-of-ready` gate.
+
+A check describes the task as it was worded when it was recorded: its title,
+value, acceptance, non-goals, notes, priority, type and tags. When any of
+them changes afterwards, in that call or a later one, the next accept or
+claim judges the task again. The same happens when the spec-change request a
+task waits on is closed without a revision (cancelled, duplicate or
+superseded), for example because the owner reshaped the task. A task that
+changed in neither way keeps its recorded check, and the model is not asked
+again.
+
+Program parents and spec-change request tasks are internal gates, so they are
+exempt from spec admission. Creation as a ready task goes through the same
+check: if the check does not conform, the task is stored as proposed with its
+gate. Moving a proposed task to ready requires a current conforming check.
+
+Claiming a pending task is the second admission checkpoint. When a task is
+about to be claimed (through `task_next`, a direct task update/claim, the DSH
+start card, or a supervisor claim), YAPA first checks whether it has a current
+conforming check. If the check is missing, stale or non-conforming, YAPA runs
+a fresh assessment against the active revision and the current task text,
+records the resulting check and gate, and proceeds with the claim only if the
+result conforms and the definition of ready is complete. A non-conforming or
+unavailable result refuses the claim and leaves the task proposed with its
+typed gate. A current conforming check is not assessed again.
+
+Publishing a revision makes earlier checks stale. Waiting tasks attached to
+the resolving request are rechecked immediately: a task whose check now
+conforms and whose definition of ready is complete is admitted; otherwise it
+stays or returns to proposed with a fresh check and gate. Other tasks holding
+checks against an older revision remain blocked by a spec-check gate until
+they are checked against the current revision. A pending task with a stale
+check is therefore reachable through the ready queue: its claim attempt runs
+the assessment before deciding whether it can start.
+
+Pending tasks created before the project spec was first provisioned are no
+longer grandfathered. The first claim attempt checks them; if no claim is
+attempted they stay unchecked. Their pre-spec creation history is informational
+only and does not admit them.
+
+Accepting a proposed task (`status: pending`) runs the same check when the
+task has no check for the active revision, its check is stale, or the same call
+changes its title, notes, value, acceptance, non-goals, priority, type or tags.
+A `spec-check` gate left by an unavailable assessment is therefore retried by
+accepting the task again; a `spec-clarity` gate clears when the task's content
+is refined in the accepting call. A current, valid check stands as recorded:
+a non-conforming one refuses with its own gate without calling the model. A
+check supplied by the caller is validated, not re-run.
+
+### Spec-change requests
+
+A request is an ordinary durable task with the internal spec-change-request
+role. YAPA creates or reuses one for the clause set and base revision when a
+task needs a spec change; a caller can create or link one explicitly. Waiting
+tasks depend on the request, and a request can collect several waiting tasks.
+The request itself is exempt from spec admission and can be claimed and worked
+like other work, but it can complete as done only after a revision that names
+it is published. Withdrawing or rejecting a request publishes nothing; its
+waiting tasks remain blocked, now with a gate that says the request was
+withdrawn or rejected and what is needed next.
+
+Publication records the request on the revision, completes the request with
+the publication evidence and rechecks the waiting tasks. The store also
+requires an open request whose base revision and clause scope cover the
+changed clauses for agent publications, so a direct store call cannot skip
+the request workflow.
+
+### Human approval and agent lanes
+
+Human-approved revisions require a separate approval record bound to the
+parent revision, content hash, request id and evidence, and record the
+approver and channel. A task status or memory cannot stand in for an
+approval. In DSH a person approves a revision in one of two ways:
+
+- **On the proposal card in the session.** An agent proposes the complete
+  revised spec with `yapa_spec_propose` (request id, content, evidence). That
+  publishes nothing: YAPA diffs it against the active revision it reads
+  itself, and the session shows a card above the message box with the
+  before/after diff (line numbers, added and removed lines, changed words
+  highlighted, unchanged stretches folded) and **Approve** and **Reject**
+  buttons. The `yapa_spec_propose` call in the transcript keeps the same diff.
+  Approve publishes the revision through an authenticated Web route that
+  records the local YAPA user and the `dsh-web` channel; Reject discards the
+  proposal. Either way the card then sends your decision to the session as
+  your message (`[YAPA spec card] I approved …` or `… I rejected …`), so the
+  agent learns it and continues without being told. Like the task card's form, no agent tool reaches that route. A
+  proposal is bound to the revision it was diffed against, its content and its
+  evidence: if the active spec moved since, or DSH restarted (proposals live in
+  the DSH process), Approve is refused and the agent proposes again. If the
+  person prefers DSH's approval prompt, the agent can instead call
+  `yapa_spec_publish` with the proposal id; that prompt only asks for approval
+  (target, proposal, clauses added, changed and removed) and points to the
+  card, and only an `allowed-once` answer for that exact call publishes it, on
+  the `dsh-approval-prompt` channel. It fails closed, and in a session that
+  never asks for approvals it refuses instead of running. An agent can propose
+  a revision but cannot approve it.
+- **In the task card.** A spec-change request task opens an approval form: it
+  loads the active spec, requires the revision the form was loaded against and
+  evidence, and submits through an authenticated Web route that records the
+  local YAPA user and the `dsh-web` channel, not values supplied by a caller.
+
+Both paths are reachable only by the DSH owner: the Web route sits behind
+DSH's authentication (401 without credentials, 403 for non-owner peers), and
+an agent's sandboxed shell holds no owner credential. The limit: DSH cannot
+tell a person from another holder of the owner credential, and the approval
+prompt does not report who answered it, so an answerer configured to approve
+automatically counts as the person. MCP agent tools have no approval
+operation.
+
+Agents publish only through their authorized lanes. An `agent-delegated`
+revision may change existing clauses whose authority is `agent-delegated`
+within their grant; `generated` and `editorial` revisions may change existing
+clauses carrying that authority. Agents may not add or remove clauses, retitle
+clauses, change authority markers, change text outside clauses, or change
+protected categories such as purpose, scope and non-goals, permissions,
+authority and approval rules, delegations, admission or conflicts. Evidence
+and the authorization basis are recorded on every revision.
+
+### Reading the spec and task state
+
+`project_spec` (MCP), `yapa_project_spec` (DSH) and
+`yapa spec show [--collection C]` (CLI) read the active revision with its
+clause ids, authorities, bodies and full content. `task_list` detail and rows,
+the `task_next` skip reasons, and the DSH task card show the spec revision,
+the task's check, the gate, its next actor and any spec-change request.
+
+In DSH, the YAPA section of the Session panel has a **Spec** row under
+**Collection** with an **Open** action. It opens the session collection's
+active spec above the composer, with its revision and clause count, and
+**Close** (or **Hide** on the row) to dismiss it. When the collection has no
+active spec, the row says so instead; when the spec can't be read, it names
+the failure. The row is not shown while the collection is ambiguous or
+unknown.
+
+The card has a **View / Edit** toggle (YAPA-SPECS-2). **View** renders the
+Markdown (headings, lists, emphasis, code; authority markers as badges).
+**Edit** shows the Markdown source; switching back to **View** previews the
+unsaved edit. **Save as new revision** is the person's approval of exactly
+that content: the Host's human-only route (`POST /api/yapa.spec-edit`, not an
+agent tool) opens or reuses the spec-change request for the clauses the edit
+touches and publishes a new human-approved revision whose parent is the
+revision the edit started from, recorded as approved by the local YAPA user
+via `dsh-web`. The earlier revision is kept, and waiting tasks are re-checked
+as with any revision. If the spec changed after editing began, the save is
+refused and the edit stays in the editor. **Discard changes**, **Close** and
+**Hide** ask before dropping an unsaved edit, and the page warns before it
+unloads with one. Claude Code, other MCP hosts and the CLI have no editor:
+they read the spec through `project_spec` / `yapa spec show` and change it
+through spec-change requests (a deliberate difference).
 
 ## Verification and definition of done
 
@@ -110,9 +347,13 @@ The task document also carries a shared claim's holder, session and expiry in it
 
 Completing, closing, blocking, resetting to pending or deleting the task releases the claim. Moving between `in_progress` and `verifying` keeps or renews the claim. The hooks renew this session's claims while it is active, and a claim lapses one TTL (2 h by default) after the session goes quiet. Its task then shows `no live claim` and is offered again by the ready or verification queue. If another session takes a claim over, the next prompt says so.
 
-Claiming a task also claims its **direct blocking tasks**: if A blocks B (B depends on A), claiming B claims A as well (both tasks show in the claim list). It never claims the tasks that depend on it, so working on a child does not claim its umbrella. A prerequisite that is already in progress, closed, missing, blocked, or claimed elsewhere is left alone. The cascade is direct only, not recursive, and comes from the task's `depends_on` list. The claim is the same lease a caller would get from claiming that prerequisite directly, so an ordinary refusal does not undo the successful claim on B.
+Claiming a task also claims its **direct blocking tasks**: if A blocks B (B depends on A), claiming B claims A as well (both tasks show in the claim list). It never claims the tasks that depend on it, so working on a child does not claim its umbrella. A prerequisite that is already in progress, closed, missing, blocked, claimed elsewhere, or a parent task is left alone. The cascade is direct only, not recursive, and comes from the task's `depends_on` list. The claim is the same lease a caller would get from claiming that prerequisite directly, so an ordinary refusal does not undo the successful claim on B.
 
-`task_next` is the ready queue: pending tasks whose dependencies are complete and that nobody holds, best first (priority, due date, how many tasks each unblocks, age). Proposed intake tasks are skipped until accepted; `verifying` tasks are skipped as awaiting acceptance evidence; tasks that wait on an open decision or need a person are skipped, and why is reported. `queue: "verification"` reads the separate verification queue of unclaimed `verifying` tasks instead. A task's `claim_scope` (soft scope such as `repo:infra`) ranks it last while something overlapping is claimed. Scripts get the same through `yapa task list|next|claim|release|show` (JSON output; exit 0 done, 3 refused, 4 not shared). To accept a proposed task from the CLI, use `yapa task release ID --status pending --value ... --acceptance ... --size-hint ...`. For resources that are not tasks, use bare leases (`lease` / `yapa coord`).
+A parent task is never claimed at all: see [Parent tasks are scopes, not claims](#parent-tasks-are-scopes-not-claims).
+
+Opt-in **WIP caps** can limit a collection's `in_progress` or `verifying` stage through `YAPA_WIP_CAPS` (for example `{"project-yapa":{"in_progress":2,"verifying":1}}`). A cap counts only the current user's live claims in that collection across sessions; other users' claims, blocked tasks and program parents do not count, and renewing or reclaiming a held task does not use another slot. `task_next` omits work when the cap is full and says why. An explicit claim still succeeds with a warning in the default `YAPA_WIP_CAP_MODE=warn`; `hard` refuses it before taking a lease. Dependency-cascade claims are subject to the same cap and do not overflow it even in warn mode. When live claims cannot be read (offline or unavailable), the cap cannot be counted and the claim proceeds as an explicitly reported unshared claim.
+
+`task_next` is the ready queue: pending tasks whose dependencies are complete and that nobody holds, best first (priority, due date, how many tasks each unblocks, age). `parent` scopes it to one parent task's children (in DSH a session that selected a parent is scoped to it by default; `parent: ""` reads the whole collection). Proposed intake tasks are skipped until accepted; pending tasks that need a spec check are offered, and the claim attempt runs the check; pending tasks behind a human-next spec gate, `verifying` tasks awaiting acceptance evidence, and tasks that wait on an open decision or need a person are skipped, and why is reported. `queue: "verification"` reads the separate verification queue of unclaimed `verifying` tasks instead. A task's `claim_scope` (soft scope such as `repo:infra`) ranks it last while something overlapping is claimed. The MCP and DSH tools' `limit` caps only the rendered ready rows; the full queue is still evaluated (including claim selection), and the "…N more" line counts what was hidden. Scripts get the same through `yapa task list|next|claim|release|show` (JSON output; exit 0 done, 3 refused, 4 not shared). To accept a proposed task from the CLI, use `yapa task release ID --status pending --value ... --acceptance ... --size-hint ...`. For resources that are not tasks, use bare leases (`lease` / `yapa coord`).
 
 **Direct Postgres coordinates too.** The direct PostgreSQL backend creates the same `leases`, `lease_log` and `counters` tables on first use, so claims and task-id allocation are coordinated across sessions and machines sharing that database. These tables are separate from the remote database's schema migrations; no remote database is required.
 
@@ -138,7 +379,9 @@ Use closing instead of deleting for anything that ended for a reason. `task_dele
 
 Every creation path — `task_create`/`yapa_task_create`, `task_complete` follow-ups, turn capture, and later the session supervisor — shares one duplicate check in core. Against the other **open** tasks in the same collection, a candidate matches when its normalized title is identical (case, punctuation and spacing ignored), or its title embedding is within `YAPA_CAPTURE_TASK_DEDUPE_DISTANCE` (default `0.05`) **and** the two titles share meaningful wording without differing numbers. The guard matters: "dep 0" and "dep 1", or "waits on (1)" and "(2)", have almost identical embeddings but are separate tasks; so are different cadence words and deliverables. Closed tasks never block new work, and archived copies are ignored.
 
-Turn capture also gives the extractor every open task in the collection, including tasks created by other sessions, so it can avoid paraphrased duplicates before asking the shared guard to create anything. The guard remains the final, conservative fallback for wording the extractor did not recognize as the same work.
+Turn capture also gives the extractor up to 100 open tasks in the collection, including tasks created by other sessions, with an explicit overflow note when more exist, so it can avoid paraphrased duplicates before asking the shared guard to create anything. The guard remains the final, conservative fallback for wording the extractor did not recognize as the same work.
+
+In DSH, capture in a subagent session does not create tasks. The subagent still captures memories; its deduplicated task candidates (up to the per-turn cap) are sent to the parent session as a YAPA notification with suggested definition-of-ready fields. The parent agent creates clear, acceptable candidates ready (`pending`) and leaves only genuinely uncertain ones proposed; it adds `needs-human` only when a person must act. Their provenance names the subagent, and tasks the parent creates are owned by the parent session.
 
 When it matches, the create returns the existing task (`created: false` in the DSH/MCP result and `existing` with its id/title/match) instead of writing a copy; the tool reply says the task already exists. Pass `allow_duplicate: true` to create a genuinely separate task anyway. The check and write happen under one per-collection lock, so two sessions or processes creating the same work at the same time get one task, not two. Capture uses the same decision function before applying its per-turn cap, so known duplicates do not consume its task budget.
 
@@ -159,6 +402,57 @@ Legacy tasks tagged `program` (from before the explicit marker) are treated
 as program parents too, including workstream flow reuse, final-child gating
 and the same plan/clarify handling as an explicit `program: true` parent.
 
+## Parent tasks are scopes, not claims
+
+A parent task (a program or flow parent, including a legacy task tagged
+`program`) is a tracker, not a work item. This is YAPA's default in every
+project; no project spec needs to restate it.
+
+- **Never claimed.** Setting a parent to `in_progress` or `verifying` is
+  refused with a message saying to select it as a scope instead, and nothing
+  is written. Claiming other work never claims a parent (the dependency
+  cascade skips parents), and selecting a parent claims none of its children.
+- **Selected as a scope.** A session selects a parent (in DSH, a prompt that
+  names it with a continuation cue such as "work on vuldin-269", or a new
+  workstream). In DSH this links the parent to the session's goal (the stable
+  pointer goal described below) and scopes the session's `yapa_task_next` to
+  the parent's children. With MCP tools and the CLI, pass `parent` /
+  `--parent` to `task_next`.
+- **Shared.** Selecting a parent is not exclusive. Several sessions may select
+  the same parent and work its children at the same time. Each child is
+  claimed on its own, one session per child, and each session's scoped queue
+  offers only the parent's open, workable children that no other session
+  holds. When work starts (a file-changing tool) under a parent scope, the
+  claim gate claims the next such child rather than the parent.
+- **Children cover the parent.** A parent's children are its direct
+  `depends_on` tasks, and together they must cover all of its acceptance, so
+  that "every child is closed" means "the parent is done". When a parent is
+  selected, the session is shown its acceptance and child count and asked to
+  add a child for any part no child covers; a parent with no children is
+  called out and never completes on its own.
+- **Continuing.** When a session completes or closes a child, the reply names
+  the next open child nobody holds. When the remaining children are held by
+  other sessions, or cannot be taken (blocked, needs a person, waiting on a
+  dependency), the reply lists them and says the parent is not finished; they
+  are not skipped silently.
+- **Completing.** When every child is closed, whichever session closes the
+  last one, the parent completes as done on its own. Each child completed as
+  done must carry recorded evidence (otherwise the parent stays open and the
+  reply names the children missing it), and at least one child must be done
+  (a parent whose children were all cancelled stays open). The parent's
+  evidence is the record of its children: each child's id, resolution and
+  evidence or close reason. Because a parent is never claimed, it has no
+  verification lane of its own; its children's verified evidence satisfies
+  strict verification. A parent that is itself a child completes its own
+  parent the same way.
+- **Goals end with the parent.** In DSH, every session whose goal points at
+  the parent completes that goal on its next step after the parent completes,
+  and its scope is released.
+
+Claude Code has no host goal API, so there the parent is the session's
+supervised task and scope (it is not claimed), and continuation is driven by
+the tool replies above rather than by a goal.
+
 ## Workstream flows
 
 Core can create and maintain a workstream flow so the parent/child structure
@@ -174,7 +468,11 @@ A new workstream starts in `clarify` instead when its brief is incomplete.
 The brief (`flow_brief`) records six fields: outcome, acceptance, non_goals,
 constraints, access and human-only actions. The flow router's classifier
 supplies what the request states; YAPA asks the user only for the missing
-fields in one concise batch (the injector lists the questions), and
+fields in one concise batch (the injector lists the questions). Each question
+states that it is part of generating the parent task and includes the parent's
+id/title and the plan details already known (outcome, acceptance, non-goals and
+any other collected brief fields), so the answer is given with the plan in
+view. Then
 `extractFlowBriefAnswers`/`updateWorkstreamBrief` merge the answers and move
 the flow to `plan` once all are present. Answers are consumed from either a
 normal direct message or an `ask_user_question` question card: a successful
@@ -184,7 +482,7 @@ consumed in the same way, and on the next pre-step the router also recovers an
 already-given card result or timed reply from the session history, so the user
 never has to answer the same clarification twice. Only cards whose question
 ids are the missing brief field names (the injector asks YAPA to use them) or
-whose question text matches YAPA's canonical brief questions are treated as
+whose question text contains YAPA's canonical brief question are treated as
 clarify answers; unrelated cards are ignored. Until then file/shell mutations
 are refused and implementation children cannot be attached. This keeps vague parent requests from turning into guessed,
 unfinishable work while still allowing a fully specified request to proceed
@@ -244,23 +542,24 @@ children and moves the flow to `execute` in one step. At turn end,
 twice per session turn, so the flow cannot loop forever.
 
 When a session works a workstream, its active flow parent is the canonical
-session task: the task supervisor adopts and claims that parent instead of
-creating a duplicate session umbrella. Claiming the parent uses the normal
-claim path, so its direct children are claimed with it.
+session task: the task supervisor adopts that parent as the session's scope
+instead of creating a duplicate session umbrella. It does not claim the
+parent; the session claims the parent's children one at a time.
 
 Choosing/working a flow parent (for example a prompt naming the parent with a
-continuation cue) or creating a workstream flow also claims the parent and
-arms a DSH goal whose objective is the stable pointer to that parent. An
+continuation cue) or creating a workstream flow selects the parent as the
+session's scope and arms a DSH goal whose objective is the stable pointer to
+that parent. An
 already active/armed goal for the same flow is reused, a disarmed same-flow
 goal is resumed, and a paused/blocked one resumes when the parent is selected.
 An unrelated active goal is never replaced (a notice says so); a completed
-goal can be replaced. A flow still in `clarify` claims its parent but waits to
-arm the goal until the brief is complete.
+goal can be replaced. A flow still in `clarify` waits to arm the goal until
+the brief is complete.
 
 Goal completion is gated as well: an `update_goal` with action `complete`
 whose current objective names a workstream parent (or one of its children) is
-refused while that parent or any required child is still open. Complete the
-flow parent with acceptance evidence first. A stable flow pointer that cannot
+refused while that parent or any required child is still open. Close the
+remaining children with evidence first; the parent completes with the last one. A stable flow pointer that cannot
 be resolved to its parent is refused rather than silently allowed.
 
 ## Ask classification and change flows
@@ -278,26 +577,36 @@ context). Classification failure fails open (the step proceeds with no flow),
 surfaces a visible flow notice, and a flow is never duplicated when the same
 prompt is processed again. After a restart the session's active flow is
 restored from its durable flow key, and the classifier receives it as context.
+Workflow and goal-policy instructions — rules for how to prioritize, pick,
+skip, claim, release or update tasks — are answers, not new deliverables. A
+conservative deterministic guard (`isWorkflowInstruction`) leaves them out of
+the classifier, and the flow router creates no task and keeps the current
+active flow unchanged. The classifier also receives an active goal's
+objective as context, and its prompt tells it that rules for carrying out the
+goal are not new tasks.
 
 ## Task notes
 
 A task title names the work; its notes must tell a future reader why the work exists. Task creation asks for the concrete problem or decision that prompted it, the context or constraints needed to act on it, and what done looks like (for example, the evidence to collect). Auto-capture gives the extractor the same guidance for extracted tasks and work items, and also links each captured task to the memories from that turn; the DSH task supervisor records the starting user request on an umbrella task.
 
-The Session panel's task card shows those notes, the origin session's title, readable titles and statuses for linked tasks/blockers, and the readable content of memories the task links to or waits on, not just ids, so a task can be understood without the conversation that created it.
+The Session panel's task card shows those notes, the definition-of-ready fields (value, acceptance, size_hint, non_goals), experiment fields (hypothesis, discard criteria), any fields still missing for a proposed task (normally none for newly created proposals), the origin session's title, readable titles and statuses for linked tasks/blockers, and the readable content of memories the task links to or waits on, not just ids, so a task can be understood and decided without the conversation that created it.
 
-The panel has one **Expand** control per task row, and the task card carries the actions. A proposed task offers **Review here** and **Review in new session**. The review agent explains what the task is, why it is needed, and what it covers; asks the user to accept or reject it; and, after acceptance, gathers the still-missing definition-of-ready answers (value, acceptance, size_hint; non_goals when relevant; experiment hypothesis and discard criteria) in one pass with a recommended answer for each. Confirmed answers are written to the task while it remains proposed, and the user can correct any of them later. The task moves to ready only after a final confirmation; an explicit rejection closes it as cancelled (the reason is optional), while an abandoned review leaves it proposed. The agent stops once the task is ready and does not start work.
+The panel has one **Expand** control per task row, and the task card carries the actions. It shows the active spec revision, the task's spec check, its gate and next actor, and any spec-change request. A proposed task can be moved directly from the card: **Move to ready** accepts it into `pending` in one decision when its current spec check conforms and its definition of ready is complete (missing fields are listed; when a spec gate blocks admission, the gate and reason are shown and this action is not offered), **Reject** closes it as cancelled with the reason "Rejected at task review", and **Close** dismisses the card without changing it. **Edit in session** and **Edit in new session** send a refinement prompt: the agent helps edit the task's details and fills missing or unclear definition-of-ready answers in one pass with a recommended answer for each, writes confirmed changes while keeping the task proposed, shows the updated details, and stops. It does not ask for acceptance or rejection, move the task to pending, or start work; the user makes that single decision from the card once the details are ready. A pending task whose check is missing, stale or non-conforming can still be started: the start attempt runs a fresh check and refuses it if the task cannot be admitted. A pending task behind a human-next spec gate is shown with that gate and is not offered a start action. A spec-change request task instead offers a human-only approval form that loads the active spec and requires the expected revision and evidence; the card does not offer an ordinary start action, and no agent tool can submit that approval.
 
-## Automatic task supervision (DSH)
+The Session panel shows a **Parent tasks** section with each visible parent and its visible open descendants in one hierarchy, whether those tasks are claimed, pending, blocked, or in different opener/lifecycle groups. Those rows carry their state and claim information and are not repeated in the claimed/open sections. A visible child whose parent is not shown stays in its normal section and shows an **Under …** reference. Every parent and child still has its own **Expand** action and task card.
 
-The DSH plugin runs a task supervisor for each session (when tasks are enabled: the `yapa` row's `tasksEnabled` setting, default on). It does not wait for the agent to remember the task tools:
+The open-group row cap keeps a visible parent tree whole within each leaf group: if a parent is among the rows shown, its children are included even when that adds rows beyond the cap, and a visible child keeps its parent in the capped list too.
 
-- **A session task exists.** The supervisor adopts the first task the agent creates in the session and claims it when real work starts (a mutating file tool, shell tool, todo or goal). After a process restart it first resumes the session's existing live claim: if exactly one in-progress task is still claimed by this session, that task becomes the session task again — no prompt wording needs to match it. Otherwise it adopts an existing open task from a direct human prompt only when either (a) the prompt names a task id together with a continuation cue such as continue/resume/work on, or (b) without an id, one task is a very strong semantic match — embedding distance under 0.35 and at least 0.20 ahead of the runner-up. A bare mention of a task id (for example, a question about it) is not adoption, and a prompt that names task ids is never matched semantically to some other task. If an active workstream flow parent exists (the flow router's active flow, a goal naming it, or the primary task's parent) it is adopted and claimed instead of creating a session umbrella (see [Workstream flows](#workstream-flows)). Otherwise, if there is no adopted or agent-created task, a todo list with at least one active (`in_progress`/`pending`) item or a created goal creates an umbrella/session task — titled from the goal or the first human prompt — and claims it. A fully completed todo list never starts a new umbrella after the agent's own task has closed. It never creates an umbrella merely from a mutating tool; a session with no plan still gets work-item tasks from turn capture.
+## Automatic task supervision
+
+Both hosts run a task supervisor for each session: the DSH plugin when tasks are enabled (the `yapa` row's `tasksEnabled` setting, default on), and the Claude Code hooks through `UserPromptSubmit`, `PostToolUse`, `Stop` and `SessionEnd`. It does not wait for the agent to remember the task tools:
+
+- **Claim before work.** Before a file-changing tool runs (edit, write, patch; not shell or read tools), YAPA claims the session's task through the normal path (intake, definition of ready and the claim-time spec check; nothing is bypassed): the session's primary task, its active workstream parent, a task its goal or the prompt names, or the task the agent created this turn. Creating a task is not starting it: a task is claimed when work starts on it, so follow-ups created after the work, or in an earlier turn, are never claimed by guess. In a project with an active spec, when no task can be claimed the tool still runs and its result carries one warning per turn saying why and naming any task the session created; a project listed in `YAPA_CLAIM_GATE_DENY` gets a denial instead, and `YAPA_CLAIM_GATE=off` turns the gate off ([Configuration](configuration.md)). In DSH this is a `tools/pre-execute` gate with the warning attached in `tools/post-execute`; in Claude Code a `PreToolUse` hook, with the warning in `PostToolUse`.
+- **A session task exists.** The first ready task the agent creates in a turn is the session's candidate; it becomes the session task when work starts in that turn (a file-changing tool, a todo list or a goal), not on creation, and it expires with the turn. After a process restart it first resumes the session's existing live claim: if exactly one in-progress task is still claimed by this session, that task becomes the session task again — no prompt wording needs to match it. Otherwise it adopts an existing open task from a direct human prompt only when either (a) the prompt names a task id together with a continuation cue such as continue/resume/work on, or (b) without an id, one task is a very strong semantic match — embedding distance under 0.35 and at least 0.20 ahead of the runner-up. A bare mention of a task id (for example, a question about it) is not adoption, and a prompt that names task ids is never matched semantically to some other task. If an active workstream flow parent exists (the flow router's active flow, a goal naming it, or the primary task's parent) it is adopted and claimed instead of creating a session umbrella (see [Workstream flows](#workstream-flows)). Otherwise, if there is no adopted or agent-created task, a todo list with at least one active (`in_progress`/`pending`) item or a created goal creates an umbrella/session task and claims it. It is titled from the goal, else the person's request, else the active todo item; a short status or acknowledgement message ("restarted DSH", "proceed") never names it. A fully completed todo list never starts a new umbrella after the agent's own task has closed. It never creates an umbrella merely from a mutating tool; a session with no plan still gets work-item tasks from turn capture.
 - **Real work is claimed.** The session's primary task is claimed for the session when work begins; a mutating tool, todo list, goal or agent task update is the signal, and a prompt-matched task is claimed as soon as the match is made. When the primary task is explicitly moved to a non-active status (pending/proposed/blocked/complete) or completed/closed/deleted through the task tools, the supervisor drops its in-memory primary, so a later work signal does not re-claim it. The current active task and its claim are injected into the next prompt's YAPA context.
-- **The ledger is filled from the turn.** The same per-turn auxiliary call that extracts memories and follow-ups now also returns work items: done, in progress or planned, with a certainty flag and a short evidence note. It receives the session's goal, latest todo list, this turn's tool activity, session-relevant tasks (ones it created plus the adopted primary), recently closed session tasks, and all open tasks in the collection (including other sessions' tasks) so it can avoid duplicate follow-ups across sessions. Closed tasks are marked `(CLOSED)` so the extractor treats them as already-recorded history and does not create a duplicate ledger task for the same work. The supervisor applies these in core:
-  - in-progress work on an owned pending or proposed task is claimed by the
-    session; new in-progress work is created and claimed immediately, while
-    planned work stays proposed in intake;
-  - work marked done **and certain** is closed as done, with the evidence recorded as the close reason; an owned proposed task can be closed this way when the session confirms it already happened, and completed work with no task becomes a closed ledger task (tagged `supervisor` and `ledger`);
+- **The ledger is filled from the turn.** The same per-turn auxiliary call that extracts memories and follow-ups now also returns work items: done, in progress or planned, with a certainty flag and a short evidence note. It receives the session's goal (in DSH), latest todo list, this turn's tool activity, session-relevant tasks (ones it created plus the adopted primary), recently closed session tasks, and all open tasks in the collection (including other sessions' tasks) so it can avoid duplicate follow-ups across sessions. Closed tasks are marked `(CLOSED)` so the extractor treats them as already-recorded history and does not create a duplicate ledger task for the same work. The supervisor applies these in core:
+  - in-progress work on an owned pending task is claimed by the session; an owned proposed task is first accepted through intake and spec admission and claimed only if admitted (otherwise it stays proposed with its gate); new in-progress work is created, accepted the same way and claimed, while planned work stays proposed in intake;
+  - work marked done **and certain** is closed as done, with the evidence recorded as the close reason; an owned proposed task is closed this way only after it is admitted, and completed work with no task becomes a closed ledger task (tagged `supervisor` and `ledger`);
   - work marked done without certainty stays open and claimed for verification, with a verification note;
   - planned work becomes a proposed intake task and is not claimed.
   It mutates tasks this session owns (`created_by_session`) and an existing task it explicitly adopted from the prompt (the matched primary), which is presented to the extractor as a session task; a matching task that was not adopted is left alone. It never deletes.
@@ -306,7 +615,9 @@ The DSH plugin runs a task supervisor for each session (when tasks are enabled: 
   An explicit `update_goal {action: complete}` is an intentional close: it closes the primary task, including one created in the same turn. It is a goal-completion signal, not creation bookkeeping.
 - **Session end releases claims.** When the session ends, tasks the supervisor (or this session) left in progress are returned to pending with a note that the session ended, and the claim is released. Unfinished work therefore stays in the ready queue (or in intake, if it was proposed) instead of dangling as `in_progress`.
 
-The supervisor fails open: capture and follow-up work continue when the aux call or a task write fails. Turn off tasks and the supervisor together with the DSH row's `tasksEnabled: false`; existing task data is preserved, and the task tools, skills and schedules are not advertised while it is off. Claude Code hooks do not pass tool/todo context or apply work items yet.
+In Claude Code, `PostToolUse` observes `TodoWrite`, mutating or shell tools, and YAPA task tools. A non-empty todo list with an active item creates and claims a supervisor umbrella when there is no primary task; an agent-created or selected task becomes the primary and is claimed on the next real work tool. `UserPromptSubmit` resumes a session's existing live claim, adopts a task named with a continuation cue or one strong semantic match, and injects the active task into the prompt context. The `Stop` hook passes the turn context (todos, this turn's tool activity, owned/primary/recently closed session tasks, and the active workstream flow when known) to the shared core capture, which adds all open collection tasks and applies the extractor's work items through `applyWorkItems`. `SessionEnd` releases the session's claims and returns unfinished supervisor-owned work to pending. There is no created-goal signal or active flow-router state in Claude Code; flow adoption uses a workstream parent named in the prompt or reached from the primary task.
+
+The supervisor fails open: capture and follow-up work continue when the aux call or a task write fails. Turn off tasks and the supervisor together with the DSH row's `tasksEnabled: false`; existing task data is preserved, and the task tools, skills and schedules are not advertised while it is off. In Claude Code, `YAPA_RESPONSE_CAPTURE=false` turns off turn extraction and work-item application; the prompt/tool/claim part of the supervisor still runs in the hooks.
 
 ## Task-backlog reconciliation
 
@@ -315,7 +626,7 @@ The supervisor reacts to work in a session; it does not audit old open tasks. Re
 - `task_next` offers a claimable `cleanup:reconcile` item when open tasks that are not claimed have never been reviewed, or were last reviewed more than `TASK_RECONCILE_AGE_DAYS` (default 14) days ago. This includes `in_progress` tasks whose claim has lapsed (the same lapsed rule `task_next` uses for the ready queue); a task with a live claim is left alone. The item carries a batch of up to `TASK_RECONCILE_BATCH` (default 10) task ids, oldest review first. The DSH `yapa_task_next` tool can target it with `cleanup_key: "cleanup:reconcile"`; without a key it is offered when nothing is ready, after triage.
 - The `yapa-reconcile` skill is the procedure: read each task, verify what actually happened in the code, tests and git history, close only with concrete evidence (`task_complete` for done, `task_close` with resolution + link/reason for duplicate/superseded/cancelled), and leave doubtful or waiting tasks open (recording a decision or `needs-human` when a person must act). A named task that is `in_progress` has a lapsed claim: a still-wanted task is returned to `pending` (releasing the stale claim) unless the update reports someone now holds it. When the run is an automated weekly audit or the user asks to drain the backlog, the skill repeats the claim for the next batch while one is offered, up to three batches per run.
 - Every inspected task is marked reviewed, including tasks left open: `yapa_task_update` with `reviewed: true` stores `reviewed_at` (epoch seconds) and an optional `verified_commit`. Recently reviewed tasks leave the candidate batch until they age out again. Never delete a task during reconciliation.
-- In DSH, when tasks are enabled, a direct human message in a project workspace with open tasks ensures a weekly schedule exists for that collection (`YAPA task reconciliation: <collection>`; Mondays 09:00 local, targeting a new session in that workspace). The scheduled prompt starts with a task-accuracy audit, then tells the fresh session to use the skill and drain up to three `cleanup:reconcile` batches (a session renews its own cleanup lease for the next batch), stopping when none remain. It saves the audit summary and what it closed or left tracked to `.cache/task-audit-<collection>-<date>.md`; an active schedule for the collection is reused, and its stored prompt is refreshed when the wording changes. Set `tasksEnabled: false` to turn task features off; existing YAPA schedules must be paused or removed manually, and without the schedule service only the claimable item and skill remain.
+- In DSH, when tasks are enabled, a direct human message in a project workspace with open tasks ensures a weekly schedule exists for that collection (`YAPA task reconciliation: <collection>`; Mondays 09:00 local, targeting a new session in that workspace). The scheduled prompt starts with a task-accuracy audit, then tells the fresh session to use the skill and drain up to three `cleanup:reconcile` batches (a session renews its own cleanup lease for the next batch, bounded by the lease's original TTL and heartbeat age, not extending its deadline), stopping when none remain. It saves the audit summary and what it closed or left tracked to `.cache/task-audit-<collection>-<date>.md`; an active schedule for the collection is reused, and its stored prompt is refreshed when the wording changes. Set `tasksEnabled: false` to turn task features off; existing YAPA schedules must be paused or removed manually, and without the schedule service only the claimable item and skill remain.
 
 ### Task-accuracy audit
 
@@ -328,7 +639,7 @@ The supervisor reacts to work in a session; it does not audit old open tasks. Re
 - open tasks whose `depends_on` or `blocks` names a task that does not exist;
 - decision-like titles (`Decide…`, `Choose…`, `Review whether…`) — a review hint to verify, not proof.
 
-The report lists the task ids behind every count; `needs_attention` is true when any drift class has an item (review hints are reported separately and do not set it). The weekly flow review runs the audit and saves its report, and the weekly DSH reconciliation session records `.cache/task-audit-<collection>-<date>.md`. Together they are the ongoing verification that automatic task maintenance is keeping the backlog accurate without manual cleanup.
+The report lists the task ids behind every count; `needs_attention` is true when any drift class has an item (review hints are reported separately and do not set it). Upcoming recurring occurrences that have not opened yet are outside the audited open set, so their readiness, review age and references are checked when they open rather than while they are parked; this also keeps a future occurrence from being reported as dangling before it is active. The weekly flow review runs the audit and saves its report, and the weekly DSH reconciliation session records `.cache/task-audit-<collection>-<date>.md`. Together they are the ongoing verification that automatic task maintenance is keeping the backlog accurate without manual cleanup.
 
 ## Recurring tasks
 
@@ -436,6 +747,6 @@ catches the same issue mentioned twice, so it becomes one task. Capture creates 
 is stored as a `capture-backlog` note instead of being silently dropped. Turn
 the behavior off with `YAPA_CAPTURE_TASKS_ENABLED=false` (DSH: `tasksEnabled: false`).
 
-`waiting` (and `yapa waiting`) lists everything waiting on people; session start lists what waits on you. An `owner` is matched to a YAPA user case-insensitively (an email address by the part before the `@`); an owner who is no YAPA user (a customer, another team) is someone to ask, so the item waits on whoever recorded it (`for josh, ask Dana`). Triage tags on tasks: `auto` (an unattended session may do all of it), `needs-human` (a step only a person takes), `needs:<user>`; `task_next` never offers `needs-human` tasks, and `auto_only` offers only `auto` ones. When nothing is ready it offers cleanup items (`cleanup:triage`, `cleanup:findings`, `cleanup:compaction`, `cleanup:reconcile`), each claimable like a task; `cleanup:findings` also shows beside ready tasks once a collection holds `FINDINGS_CLEANUP_THRESHOLD` (default 20) of your open findings older than two days with no disposition. `yapa memory sweep-findings --collection C --save FILE` lists the ones that are only progress notes or superseded by a newer finding, decision or limitation, and `--apply --from FILE` resolves exactly that list as no-action once you've checked it. The `/yapa:work` skill runs the loop: take the next task, do it, record what it produced, complete it, repeat; its `cleanup:reconcile` step uses the `yapa-reconcile` skill.
+`waiting` (and `yapa waiting`) lists everything waiting on people; session start lists what waits on you. An `owner` is matched to a YAPA user case-insensitively (an email address by the part before the `@`); an owner who is no YAPA user (a customer, another team) is someone to ask, so the item waits on whoever recorded it (`for josh, ask Dana`). Triage tags on tasks: `auto` (an unattended session may do all of it), `needs-human` (a step only a person takes), `needs:<user>`; `task_next` never offers `needs-human` tasks, and `auto_only` offers only `auto` ones. Program parents are trackers, not work, so they are not triaged. When nothing is ready it offers cleanup items (`cleanup:triage`, `cleanup:findings`, `cleanup:compaction`, `cleanup:reconcile`), each claimable like a task; `cleanup:findings` also shows beside ready tasks once a collection holds `FINDINGS_CLEANUP_THRESHOLD` (default 20) of your open findings older than two days with no disposition. `yapa memory sweep-findings --collection C --save FILE` lists the ones that are only progress notes or superseded by a newer finding, decision or limitation, and `--apply --from FILE` resolves exactly that list as no-action once you've checked it. The `/yapa:work` skill runs the loop: take the next task, do it, record what it produced, complete it, repeat; its `cleanup:reconcile` step uses the `yapa-reconcile` skill.
 
 Projects that keep their records elsewhere can publish the ones that matter to these views with `yapa memory put --ref <key>` (created once, updated in place afterwards); `yapa memory list` reads them back as JSON. Mark such a collection (`yapa scope records-elsewhere add C`) and only the published items are typed there; see [Projects with their own records](collections.md#projects-with-their-own-records).

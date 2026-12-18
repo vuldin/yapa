@@ -8,10 +8,19 @@ const { scheduleSyncSoon } = vi.hoisted(() => ({ scheduleSyncSoon: vi.fn() }));
 vi.mock('@yapa/core', async importOriginal => ({ ...(await importOriginal<any>()), scheduleSyncSoon }));
 
 import {
-  createConfig, createLocalStore, createNewCollection, createTask, ensureWorkstreamFlow, getTask, listCollections,
-  patchDocument, readImpactEvents, readLastWrite, resetConfig, resetStore, setConfig, setStore, claimsFor, updateTask,
+  createConfig, createLocalStore, createNewCollection, createTask as createTaskRaw, ensureWorkstreamFlow, getActiveProjectSpec, getCollectionCount, getConfig, getTask, listCollections, patchDocument,
+  readImpactEvents, readLastWrite, resetConfig, resetStore, setConfig, setStore, claimsFor, updateTask,
 } from '@yapa/core';
 import { withSyncOnWrite, SYNC_ON_WRITE_TOOLS, registerTools } from './tools.js';
+
+// These fixtures exercise tool behavior, not the intake gate.
+const createTask = (
+  title: string,
+  options: Parameters<typeof createTaskRaw>[1] = {},
+  requested?: string,
+) => createTaskRaw(title, {
+  status: 'pending', value: 'test value', acceptance: 'test acceptance', size_hint: 'small', ...options,
+}, requested);
 
 function fakeServer() {
   const handlers = new Map<string, (...a: any[]) => any>();
@@ -45,6 +54,26 @@ describe('withSyncOnWrite', () => {
       const events = readImpactEvents({ dir }).filter(e => e.kind === 'tool.called');
       expect(events).toHaveLength(1);
       expect(events[0]).toMatchObject({ kind: 'tool.called', tool: 'memory_recall' });
+    } finally {
+      resetConfig();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('records YAPA tool result payload size in the impact ledger', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'yapa-tool-impact-result-'));
+    setConfig(createConfig({ YAPA_IMPACT_ENABLED: 'true', YAPA_IMPACT_DIR: dir, YAPA_USERNAME: 'tester' }));
+    try {
+      const { server, handlers } = fakeServer();
+      withSyncOnWrite(server);
+      server.tool('memory_recall', 'desc', {}, async () => ({ content: [{ type: 'text', text: 'hello world' }] }));
+      await handlers.get('memory_recall')!({ collection: 'project-x' });
+      const events = readImpactEvents({ dir }).filter(e => e.kind === 'context.injected');
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({
+        kind: 'context.injected', form: 'tool_result', collection: 'project-x', chars: 11,
+        tokens_est: Math.round(11 / 2.34),
+      });
     } finally {
       resetConfig();
       await rm(dir, { recursive: true, force: true });
@@ -92,6 +121,46 @@ describe('registered tools over the local store', () => {
     await rm(dir, { recursive: true, force: true });
     resetStore();
     resetConfig();
+  });
+
+  it('a session linked to the remote refuses explicit reads of personal or local-only collections (vuldin-852)', async () => {
+    // A store of its own: the shared fixture store's folder also holds scope.json, which a search of every collection would read.
+    setStore(createLocalStore(join(dir, 'fence-store')));
+    await call('memory_store', { content: 'the acme gateway listens on port 7443', collection: 'project-acme' });
+    await call('memory_store', { content: 'my personal gateway note: port 7443 at home', collection: 'global' });
+    await call('memory_store', { content: 'a private gateway note on port 7443', collection: 'private-fencenotes' });
+    const refusal = async (name: string, args: Record<string, any>) => {
+      try {
+        const r = await call(name, args);
+        return r?.isError ? String(r.content?.[0]?.text ?? '') : '';
+      } catch (e) {
+        return (e as Error).message;
+      }
+    };
+    setConfig(createConfig({
+      YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'true', YAPA_SCOPE_FILE: join(dir, 'scope.json'),
+      YAPA_SYNC_DATABASE_URL: 'postgres://u@db.invalid:5432/yapa',
+    }));
+    try {
+      for (const collection of ['global', 'private-fencenotes']) {
+        for (const [name, args] of [
+          ['memory_recall', { query: 'gateway port', collection }],
+          ['memory_list', { collection }],
+          ['task_search', { query: 'gateway', collection }],
+          ['task_list', { collection }],
+          ['waiting', { collection }],
+        ] as const) {
+          expect(await refusal(name, args), `${name} ${collection}`).toMatch(/does not read it here/);
+        }
+      }
+      const all = (await call('memory_recall', { query: 'gateway port 7443', n_results: 20 })).content[0].text as string;
+      expect(all).toContain('(project-acme,');
+      expect(all).not.toContain('(global,');
+      expect(all).not.toContain('(private-fencenotes,');
+    } finally {
+      setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'true', YAPA_SCOPE_FILE: join(dir, 'scope.json') }));
+      setStore(createLocalStore(dir));
+    }
   });
 
   describe('a session outside every project root', () => {
@@ -179,6 +248,73 @@ describe('registered tools over the local store', () => {
   it('task_next reports an empty verification queue', async () => {
     const listed = await call('task_next', { collection: 'private-mcp-verify-empty', queue: 'verification' });
     expect(listed.content[0].text).toContain('No verifying tasks.');
+    const claimed = await call('task_next', {
+      collection: 'private-mcp-verify-empty', queue: 'verification', claim: true,
+    });
+    expect(claimed.content[0].text).toContain('Nothing to verify.');
+  });
+
+  it('task_next refuses a verifying claim already held by another session', async () => {
+    const C = 'private-mcp-verify-contended';
+    const id = await createTask('verify MCP contention', { ...ready, status: 'verifying' }, C);
+    const previous = process.env.YAPA_SESSION;
+    try {
+      process.env.YAPA_SESSION = 'mcp-verify-1';
+      const held = await call('task_next', { collection: C, queue: 'verification', claim: true });
+      expect(held.content[0].text).toContain(`Claimed ${id}`);
+      process.env.YAPA_SESSION = 'mcp-verify-2';
+      const refused = await call('task_next', { collection: C, queue: 'verification', claim: true });
+      expect(refused.content[0].text).toContain('Nothing to verify.');
+      expect(refused.content[0].text).toContain('claimed by you (another session, mcp-verify-1)');
+      expect((await getTask(id))?.metadata).toMatchObject({
+        status: 'verifying', claim: { session: 'mcp-verify-1' },
+      });
+    } finally {
+      if (previous === undefined) delete process.env.YAPA_SESSION;
+      else process.env.YAPA_SESSION = previous;
+    }
+  });
+
+  it('refuses unverified completion in strict mode and accepts the verifying lane with evidence', async () => {
+    const C = 'private-mcp-strict';
+    const previous = getConfig();
+    setConfig({ ...previous, TASK_VERIFICATION_STRICT: true });
+    try {
+      const made = await createReady({ title: 'verify strict MCP completion', collection: C });
+      const id = made.content[0].text.match(/(tester-\d+)/)![1];
+      await call('task_update', { id, status: 'in_progress' });
+      const refused = await call('task_complete', { id });
+      expect(refused.isError).toBe(true);
+      expect(refused.content[0].text).toMatch(/definition of done is missing/);
+      expect(refused.content[0].text).toMatch(/verifying with acceptance evidence/);
+      expect(refused.content[0].text).toMatch(/ask the user to change the YAPA_TASK_VERIFICATION_STRICT setting/);
+      expect((await getTask(id))?.metadata.status).toBe('in_progress');
+
+      await call('task_update', { id, status: 'verifying' });
+      const done = await call('task_complete', { id, evidence: 'tests pass' });
+      expect(done.isError).not.toBe(true);
+      expect((await getTask(id))?.metadata).toMatchObject({
+        status: 'complete', evidence: 'tests pass',
+      });
+    } finally {
+      setConfig(previous);
+    }
+  });
+
+  it('task_next treats limit as a display cap and reports the hidden ready count', async () => {
+    const C = 'private-mcp-limit';
+    const high = await createTask('limit high priority', { ...ready, priority: 'high' }, C);
+    const medium = await createTask('limit medium priority', { ...ready, priority: 'medium' }, C);
+    const low = await createTask('limit low priority', { ...ready, priority: 'low' }, C);
+    expect(tools.get('task_next')!.schema.limit.description).toMatch(/display-only/i);
+
+    const listed = await call('task_next', { collection: C, limit: 2 });
+    const text = listed.content[0].text as string;
+
+    expect(text).toContain(high);
+    expect(text).toContain(medium);
+    expect(text).not.toContain(low);
+    expect(text).toContain('- _…1 more_');
   });
 
   it('task_create and task_update carry experiment fields and completion requires an outcome', async () => {
@@ -203,14 +339,15 @@ describe('registered tools over the local store', () => {
     expect((await getTask(id))?.metadata).toMatchObject({ status: 'complete', outcome: 'adopt' });
   });
 
-  it('auto-creates a project scope for the session folder when no rule covers it', async () => {
+  it('auto-creates a private scope for the session folder when no rule covers it', async () => {
     const workspace = join(dir, 'workspaces', 'yapa');
     const saved = process.env.CLAUDE_PROJECT_DIR;
     process.env.CLAUDE_PROJECT_DIR = workspace;
     try {
       const stored = await call('memory_store', { content: 'the yapa workspace auto-scopes' });
       expect(stored.content[0].text).toMatch(/^Stored memory/);
-      expect((await listCollections()).map(c => c.name)).toContain('project-yapa');
+      expect((await listCollections()).map(c => c.name)).toContain('private-yapa');
+      expect((await getActiveProjectSpec('private-yapa'))?.sequence).toBe(1);
     } finally {
       if (saved === undefined) delete process.env.CLAUDE_PROJECT_DIR;
       else process.env.CLAUDE_PROJECT_DIR = saved;
@@ -401,15 +538,30 @@ describe('registered tools over the local store', () => {
     }
   });
 
+  it('task_create records the Claude Code session as the task creator', async () => {
+    const saved = process.env.CLAUDE_CODE_SESSION_ID;
+    process.env.CLAUDE_CODE_SESSION_ID = 'sess-create';
+    try {
+      const made = await call('task_create', { title: 'session-created task', collection: 'private-session-create' });
+      const id = made.content[0].text.match(/Created task ([^:]+):/)?.[1];
+      expect(id).toBeDefined();
+      expect((await getTask(id!))?.metadata.created_by_session).toBe('sess-create');
+    } finally {
+      if (saved === undefined) delete process.env.CLAUDE_CODE_SESSION_ID;
+      else process.env.CLAUDE_CODE_SESSION_ID = saved;
+    }
+  });
+
   it('collection_delete: for everyone needs confirm; here only refuses while your unpushed documents cannot be pushed', async () => {
     await expect(call('collection_delete', { name: 'project-acme', scope: 'everyone' })).rejects.toThrow(/for everyone removes your documents.*collection_merge/s);
     // No remote database here: the unpushed tasks can't reach the team copy, so a local delete would lose them.
     await expect(call('collection_delete', { name: 'project-acme' })).rejects.toThrow(/could not be pushed/);
     await createNewCollection('customer-into');
+    const before = await getCollectionCount('project-acme');
     const merged = await call('collection_merge', { from: 'project-acme', into: 'customer-into', dry_run: true });
-    expect(merged.content[0].text).toMatch(/^Dry run: would move 4 document/);
+    expect(merged.content[0].text).toMatch(new RegExp(`^Dry run: would move ${before} document`));
     const r = await call('collection_delete', { name: 'project-acme', scope: 'everyone', confirm: 'project-acme' });
-    expect(r.content[0].text).toMatch(/^Deleted "project-acme" \(4 documents\) here and, for everyone, your 4 documents/);
+    expect(r.content[0].text).toMatch(new RegExp(`^Deleted "project-acme" \\(${before} documents\\) here and, for everyone, your ${before} documents`));
     expect((await listCollections()).map(c => c.name)).not.toContain('project-acme');
   });
 
@@ -499,6 +651,7 @@ describe('registered tools over the local store', () => {
   it('task_audit reports drift classes with the task ids', async () => {
     const C = 'private-mcp-audit';
     const legacy = await createTask('legacy task without ready fields', {}, C);
+    await patchDocument(C, legacy, { value: null, acceptance: null, size_hint: null });
     const audit = await call('task_audit', { collection: C });
     expect(audit.content[0].text).toContain('### Task accuracy audit — private-mcp-audit');
     expect(audit.content[0].text).toContain('Needs attention: yes');

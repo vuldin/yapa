@@ -56,6 +56,7 @@ async function runAll(mode: string, n = 0): Promise<string[]> {
     YAPA_LOCAL_COORD_DIR: join(state, 'coord'),
     YAPA_LEASE_STATE_DIR: join(state, 'leases'),
     YAPA_DEVICE_ID: 'dev-test',
+    YAPA_IMPACT_ENABLED: 'false',
   };
   await Promise.all(Array.from({ length: PROCS }, () => new Promise<void>((resolve, reject) => {
     const p = spawn(process.execPath, [worker, mode, out, String(startAt), String(n)], { stdio: ['ignore', 'ignore', 'pipe'], env });

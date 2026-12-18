@@ -11,7 +11,7 @@ vi.mock('./postgres.js', () => ({ checkRemoteHealth: vi.fn(), closePool: vi.fn()
 vi.mock('./sentinel.js', () => ({ getSyncPullTimestamp: vi.fn(async () => 1_700_000_000) }));
 
 import { setConfig, resetConfig, createConfig } from '../config.js';
-import { scheduleSyncSoon, hasPendingSync, flushPendingSync, syncTick, getSyncState } from './index.js';
+import { scheduleSyncSoon, hasPendingSync, flushPendingSync, syncCycle, syncTick, getSyncState } from './index.js';
 import { recordCycle, tryAcquireCycle } from './shared-cycle.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -62,6 +62,23 @@ describe('flushPendingSync', () => {
   it('returns immediately with nothing pending', async () => {
     await flushPendingSync(1000);
     expect(pushToRemote).not.toHaveBeenCalled();
+  });
+});
+
+describe('syncCycle error redaction', () => {
+  it('redacts database URL credentials from stderr phase errors', async () => {
+    const url = 'postgres://user:password@db.example.com:5432/yapa';
+    pushToRemote.mockRejectedValueOnce(new Error(`connect failed ${url}`));
+    const write = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      await syncCycle();
+      const logged = write.mock.calls.map(call => String(call[0])).join('');
+      expect(logged).toContain('Push phase error');
+      expect(logged).toContain('postgres://***@db.example.com:5432/yapa');
+      expect(logged).not.toContain('password');
+    } finally {
+      write.mockRestore();
+    }
   });
 });
 

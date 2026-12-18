@@ -7,3 +7,5 @@
 export * from './ledger.js';
 export * from './report.js';
 export * from './flow.js';
+export * from './digest.js';
+export * from './backfill.js';

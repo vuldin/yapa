@@ -24,13 +24,14 @@ Set at install (`claude plugin install yapa@yapa --config key=value`, repeatable
 These run from the host's background timer, without an agent turn. Under DSH
 the auto-curation jobs are always on with the `YAPA_*` intervals and limits
 below. Tasks are switched by the single `tasksEnabled` row option (default on),
-which also controls the task tools, skills, supervisor, due-date reminders and
-weekly reconciliation schedules; see [Automatic task supervision](tasks.md#automatic-task-supervision-dsh) and [Task-backlog reconciliation](tasks.md#task-backlog-reconciliation). Capture task creation uses
+which also controls the task and project-spec tools, spec approval routes,
+skills, supervisor, due-date reminders and
+weekly reconciliation and impact-digest schedules; see [Automatic task supervision](tasks.md#automatic-task-supervision), [Task-backlog reconciliation](tasks.md#task-backlog-reconciliation) and [Impact measurement](impact.md#weekly-digest-and-release-over-release-flags). Capture task creation uses
 `YAPA_CAPTURE_MAX_TASKS` (default 5).
 
 - **Findings sweep** (daily, on): closes only the open findings the curation model calls progress notes or superseded by a newer memory. `keep` findings are left alone. `capture status` reports the last run.
 - **Auto-compaction** (daily, on): when a collection is over `YAPA_COMPACTION_THRESHOLD`, the aux model writes a rolling summary for one suggested group and its members are archived behind it (recoverable with `memory_update` `restore: true`). Typed, pinned, read-only and unharvested memories are never folded.
-- **Tasks from capture** (on): the turn extractor also returns concrete follow-ups with suggested `value`, `acceptance` and `size_hint` (and experiment fields when relevant). Explicit requests/commitments become `auto` tasks; observed defects and ideas become `needs-human` tasks. The extractor sees every open task in the collection (including other sessions'), so it can skip duplicate follow-ups; the shared creation guard still dedupes by similarity. At most `YAPA_CAPTURE_MAX_TASKS` are created per turn (overflow is kept as a backlog note).
+- **Tasks from capture** (on): the turn extractor also returns concrete follow-ups with suggested `value`, `acceptance` and `size_hint` (and experiment fields when relevant). Explicit requests/commitments become `auto` tasks; observed defects and ideas become `needs-human` tasks. The extractor sees up to 100 open tasks in the collection (including other sessions'), with an explicit overflow note when more exist, so it can skip duplicate follow-ups; the shared creation guard still dedupes by similarity. At most `YAPA_CAPTURE_MAX_TASKS` are created per turn (overflow is kept as a backlog note). In DSH, capture in a subagent session does not create tasks: its candidates (up to the same cap, without an automatic `needs-human` tag) are sent to the parent session as a YAPA notification with suggested definition-of-ready fields; the parent creates clear candidates ready (`pending`) and leaves only uncertain ones proposed, adding `needs-human` only when a person must act.
 
 ## Environment variables
 
@@ -67,6 +68,10 @@ Storage is always the embedded local store and embeddings always run in-process 
 | `YAPA_TASK_RECONCILE_BATCH` | Tasks named in one `cleanup:reconcile` batch | `10` |
 | `YAPA_TASK_VERIFICATION_STRICT` | Require a task to pass through `verifying` with acceptance `evidence` before completion; `false` warns instead of refusing | `false` |
 | `YAPA_TASK_DEPENDENCY_STRICT` | Refuse completing an ordinary task while its `depends_on` dependencies are open; `false` warns instead. Program/flow parents always refuse while required children are open | `false` |
+| `YAPA_WIP_CAPS` | Opt-in per-collection, per-stage WIP caps as JSON, for example `{"project-yapa":{"in_progress":2,"verifying":1}}`. Caps count only the current user's live claims in that collection; `task_next` omits work at a full cap and says why | `{}` (off) |
+| `YAPA_WIP_CAP_MODE` | What an explicit claim past a configured WIP cap does: `warn` claims with a warning, `hard` refuses before taking a lease | `warn` |
+| `YAPA_CLAIM_GATE` | Claim before work: before a file-changing tool runs, claim the session's task. `warn` lets the tool run with a warning when no task can be claimed (only in projects with an active spec); `off` disables it | `warn` |
+| `YAPA_CLAIM_GATE_DENY` | Collections that opted into denying file changes no task claim covers, comma-separated (`*` for all spec-governed projects); others warn | (empty) |
 | `YAPA_SYNC_SESSION_SUMMARIES` | Push raw session summaries to the sync remote. Off: they stay on this machine and only their harvested facts sync | `false` |
 | `YAPA_SYNC_ENABLED` | Enable remote sync | `false` |
 | `YAPA_SYNC_DATABASE_URL` | Direct PostgreSQL+pgvector connection string for team sync | _(none)_ |

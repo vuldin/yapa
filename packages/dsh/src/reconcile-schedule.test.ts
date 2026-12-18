@@ -79,6 +79,45 @@ describe('task reconciliation schedule', () => {
     }, 'session-a');
   });
 
+  it('treats an existing schedule as present when refresh fails, lacks an id, or cannot be edited', async () => {
+    const title = reconcileScheduleTitle('project-yapa');
+    const options = { collection: 'project-yapa', cwd: '/work/yapa', sessionId: 'session-a' };
+
+    const failing = {
+      list: vi.fn(async () => ({
+        items: [{ id: 'schedule-1', title, prompt: 'old prompt', status: 'active' }],
+        total: 1,
+      })),
+      create: vi.fn(async () => ({ id: 'schedule-2' })),
+      edit: vi.fn(async () => { throw new Error('edit refused'); }),
+    };
+    expect(await ensureTaskReconcileSchedule(failing, options)).toBe('exists');
+    expect(failing.create).not.toHaveBeenCalled();
+    expect(failing.edit).toHaveBeenCalledTimes(1);
+
+    const missingId = {
+      list: vi.fn(async () => ({
+        items: [{ title, prompt: 'old prompt', status: 'active' }],
+        total: 1,
+      })),
+      create: vi.fn(async () => ({ id: 'schedule-2' })),
+      edit: vi.fn(async () => ({ id: 'unused' })),
+    };
+    expect(await ensureTaskReconcileSchedule(missingId, options)).toBe('exists');
+    expect(missingId.create).not.toHaveBeenCalled();
+    expect(missingId.edit).not.toHaveBeenCalled();
+
+    const noEdit = {
+      list: vi.fn(async () => ({
+        items: [{ id: 'schedule-1', title, prompt: 'old prompt', status: 'active' }],
+        total: 1,
+      })),
+      create: vi.fn(async () => ({ id: 'schedule-2' })),
+    };
+    expect(await ensureTaskReconcileSchedule(noEdit, options)).toBe('exists');
+    expect(noEdit.create).not.toHaveBeenCalled();
+  });
+
   it('schedules once for a project workspace with open tasks after a human prompt', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'yapa-reconcile-schedule-'));
     const scope = join(dir, 'scope.json');

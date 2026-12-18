@@ -134,6 +134,16 @@ export interface RenderOptions {
   captureFailing?: boolean;
 }
 
+/** Credentials in a recorded sync error must never be shown in the status line. */
+function redactSyncMessage(text: string): string {
+  return text
+    .replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/\s@]+)@/g, '$1***@')
+    .replace(/(^|[\s("'=:,;[{])([^\s/@:]+):([^\s/@]+)@/g, '$1***@')
+    .replace(/([?&](?:password|pass|pwd)=)[^&\s]*/gi, '$1***')
+    .replace(/(\b(?:password|passwd|pwd)['"]?\s*[:=]\s*)(['"]?)([^\s,;'"&]+)\2/gi, '$1***')
+    .replace(/(\b(?:password|passwd|pwd)\s+)(?!(?:authentication|required|must|should|failed|missing|invalid|expired|for|is|was|policy|check|reset|rotation|changed|error|too|short|long)\b)(['"]?)([^\s,;'"&]+)\2/gi, '$1***');
+}
+
 /** The segment for `health` (undefined: no record yet). */
 export function renderSegment(health: HealthRecord | undefined, now: number, opts: RenderOptions = {}): string {
   const paint = (tone: Tone, text: string) => (opts.color ? `${ANSI[tone]}${text}${ANSI.reset}` : text);
@@ -167,7 +177,7 @@ export function renderSegment(health: HealthRecord | undefined, now: number, opt
     case 'unreachable':
       return state('yellow', `● offline${since}${push}`);
     case 'error': {
-      const why = health.message ? `: ${health.message.replace(/\s+/g, ' ').slice(0, 60)}` : '';
+      const why = health.message ? `: ${redactSyncMessage(health.message).replace(/\s+/g, ' ').slice(0, 60)}` : '';
       return state('yellow', `● sync error${since}${why}`);
     }
     case 'ok': {

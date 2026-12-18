@@ -1,9 +1,9 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setConfig, resetConfig, createConfig } from '../config.js';
-import { setStore, resetStore, createLocalStore } from '../store/index.js';
+import { setStore, resetStore, createLocalStore, getStore } from '../store/index.js';
 import { createTask, createTaskWithMetadata } from './create.js';
 import { getTask } from './update.js';
 import { listTasks } from './list.js';
@@ -74,6 +74,10 @@ describe('shared task creation dedupe', () => {
     expect(duplicateTaskInNeighbors([{ id: 'unrelated', content: 'weekly report', metadata: { status: 'pending' }, distance: 0 }], 'shared task', { distance: 0.2 })).toBeUndefined();
     // One shared word is not enough: most of the wording must agree.
     expect(duplicateTaskInNeighbors([{ id: 'timeout', content: 'timeout the deploy pipeline', metadata: { status: 'pending' }, distance: 0.01 }], 'repair the podcast feed timeout', { distance: 0.2 })).toBeUndefined();
+    // Partial wording overlap below the 0.6 Jaccard threshold is a separate task.
+    expect(duplicateTaskInNeighbors([
+      { id: 'tests', content: 'Add importer header validation tests', metadata: { status: 'pending' }, distance: 0.01 },
+    ], 'Fix importer header validation', { distance: 0.2 })).toBeUndefined();
   });
 
   it('does not dedupe explicit exactCollection writes', async () => {
@@ -81,6 +85,23 @@ describe('shared task creation dedupe', () => {
     const second = await createTaskWithMetadata('Exact target task', {}, C, { exactCollection: true });
     expect(second.created).toBe(true);
     expect(second.id).not.toBe(first.id);
+  });
+
+  it('finds an exact open title beyond the eight embedding neighbors', async () => {
+    const D = `private-dedupe-many-${Date.now()}`;
+    for (let i = 0; i < 9; i++) {
+      await createTaskWithMetadata(`Separate topic ${i} for the importer work`, {}, D, { allowDuplicate: true });
+    }
+    const target = await createTask('Exact title hidden behind the top eight', {}, D);
+    const spy = vi.spyOn(getStore(), 'queryDocuments').mockRejectedValueOnce(new Error('embedding unavailable'));
+    try {
+      const duplicate = await createTaskWithMetadata('Exact title hidden behind the top eight', {}, D);
+      expect(duplicate.created).toBe(false);
+      expect(duplicate.id).toBe(target);
+      expect(duplicate.existing).toMatchObject({ match: 'title', id: target });
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('serializes concurrent creation so two sessions cannot both create the same work', async () => {
@@ -107,6 +128,29 @@ describe('shared task creation dedupe', () => {
     const P = 'private-prompt-match-capture';
     const target = await createTask('Decide whether to hide or remove the Capture row in the DSH YAPA panel', {}, P);
     expect((await matchOpenTask(P, 'remove capture as recommended'))?.id).toBe(target);
+  });
+
+  it('matches a prompt in the 0.45-0.50 band that the old threshold missed', async () => {
+    const P = 'private-prompt-match-band';
+    const target = await createTask('Review the quarterly deployment checklist', {}, P);
+    const neighbor = [{
+      id: target,
+      content: 'Review the quarterly deployment checklist',
+      metadata: { status: 'pending' },
+      distance: 0.47,
+    }];
+    const first = vi.spyOn(getStore(), 'queryDocuments').mockResolvedValueOnce(neighbor as any);
+    try {
+      expect(await matchOpenTask(P, 'check the deployment checklist')).toMatchObject({ id: target, distance: 0.47 });
+    } finally {
+      first.mockRestore();
+    }
+    const second = vi.spyOn(getStore(), 'queryDocuments').mockResolvedValueOnce(neighbor as any);
+    try {
+      expect(await matchOpenTask(P, 'check the deployment checklist', { maxDistance: 0.45 })).toBeUndefined();
+    } finally {
+      second.mockRestore();
+    }
   });
 
   it('extracts task ids from text and ignores memory ids and version strings', () => {

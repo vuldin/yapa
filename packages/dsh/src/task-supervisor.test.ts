@@ -2,15 +2,30 @@ import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+const flowReads = vi.hoisted(() => ({ getWorkstreamFlow: vi.fn() }));
+vi.mock('@yapa/core', async importOriginal => {
+  const actual = await importOriginal<any>();
+  flowReads.getWorkstreamFlow.mockImplementation(actual.getWorkstreamFlow);
+  return { ...actual, getWorkstreamFlow: flowReads.getWorkstreamFlow };
+});
 import {
-  captureTurn, claimsFor, closeTask, createConfig, createLocalStore, createTaskWithMetadata, getTask, listTasks,
-  ensureWorkstreamFlow, resetConfig, resetStore, setConfig, setStore, updateTask,
+  captureTurn, claimsFor, closeTask, createConfig, createLocalStore, createTaskWithMetadata as createTaskWithMetadataRaw, getTask, listTasks,
+  editScopeSettings, ensureWorkstreamFlow, getConfig, installBaselineProjectSpec, resetConfig, resetStore, setConfig, setStore, updateTask,
 } from '@yapa/core';
-import { TaskSupervisor } from './task-supervisor.js';
+import { TaskSupervisor, looksLikeRequest } from './task-supervisor.js';
 import { taskReviewPrompt } from './client/task-details.js';
 
 let dir: string;
 let scopeFile: string;
+
+// These fixtures exercise supervision, not the intake gate; explicit statuses win.
+const createTaskWithMetadata = (
+  title: string,
+  options: Parameters<typeof createTaskWithMetadataRaw>[1] = {},
+  requested?: string,
+) => createTaskWithMetadataRaw(title, {
+  status: 'pending', value: 'test value', acceptance: 'test acceptance', size_hint: 'small', ...options,
+}, requested);
 
 beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), 'yapa-dsh-supervisor-'));
@@ -54,7 +69,16 @@ function setup(tasksEnabled = true, flowRouter?: { flowForSession: (sessionId: s
       agent: { id: sessionId, session: { header: { cwd } } },
     }, { isError: false, value });
   };
-  return { supervisor, fire, send, session, toolResult, cwdOf };
+  /** Run the tools/pre-execute waterfall for one call, then its post-execute (returns both decisions). */
+  const runTool = async (sessionId: string, cwd: string, name: string) => {
+    const exec = { name, token: Symbol(name), agent: { id: sessionId, session: { header: { cwd } } } };
+    let pre: any = { kind: 'allow' };
+    for (const fn of listeners.get('tools/pre-execute') ?? []) pre = await fn(exec, async () => ({ kind: 'allow' }));
+    let post: any = { kind: 'accept' };
+    if (pre.kind === 'allow') for (const fn of listeners.get('tools/post-execute') ?? []) post = await fn(exec, {}, async () => ({ kind: 'accept' }));
+    return { pre, post };
+  };
+  return { supervisor, fire, send, session, toolResult, cwdOf, runTool };
 }
 
 describe('DSH task supervisor', () => {
@@ -70,6 +94,76 @@ describe('DSH task supervisor', () => {
     await supervisor.whenIdle();
     expect(supervisor.activeTaskId('sess-tasks-off')).toBeUndefined();
     expect(await listTasks({ collection: 'project-tasks-off', includeComplete: true })).toEqual([]);
+  });
+
+  it('titles an umbrella from the active todo, not a short status message (vuldin-803)', async () => {
+    const { supervisor, send, session, cwdOf } = setup();
+    const cwd = cwdOf('umbrella-title');
+    const s = session('sess-title', cwd);
+    send(s, 'turn/start', { turn: 1 });
+    send(s, 'user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'restarted DSH' }] });
+    send(s, 'todo/write', { todos: [
+      { content: 'Verify the supervisor umbrella lands in the right collection', status: 'in_progress' },
+      { content: 'Record the evidence', status: 'pending' },
+    ] });
+    await supervisor.whenIdle();
+    const id = supervisor.activeTaskId('sess-title');
+    expect((await getTask(id!))?.title).toBe('Verify the supervisor umbrella lands in the right collection');
+  });
+
+  it('tells requests from status updates when naming tasks', () => {
+    expect(looksLikeRequest('restarted DSH')).toBe(false);
+    expect(looksLikeRequest('proceed')).toBe(false);
+    expect(looksLikeRequest('yes, go ahead with that')).toBe(false);
+    expect(looksLikeRequest('I restarted DSH just now')).toBe(false);
+    expect(looksLikeRequest('Deploy the podcast service')).toBe(true);
+    expect(looksLikeRequest('work on vuldin-783, vuldin-766, and vuldin-780')).toBe(true);
+    expect(looksLikeRequest('restart DSH and then verify that the umbrella lands in project-yapa with a claim')).toBe(true);
+  });
+
+  it('follows a folder remap made mid-session instead of the collection it saw first', async () => {
+    // vuldin-781: the first prompt resolved the folder to one collection and the
+    // supervisor cached it; after the person remapped the folder, the umbrella
+    // still went to the old (local-only, later deleted) collection.
+    const { supervisor, send, session, cwdOf } = setup();
+    const cwd = cwdOf('remap-before');
+    const s = session('sess-remap', cwd);
+    send(s, 'turn/start', { turn: 1 });
+    send(s, 'user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'Look around the project first' }] });
+    await supervisor.whenIdle();
+
+    await editScopeSettings({ op: 'map', dir: cwd, collection: 'private-remap-after' }, { file: scopeFile });
+    send(s, 'turn/start', { turn: 2 });
+    send(s, 'user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'Ship the remapped work' }] });
+    send(s, 'todo/write', { todos: [{ content: 'Do the remapped work', status: 'in_progress' }] });
+    await supervisor.whenIdle();
+
+    const id = supervisor.activeTaskId('sess-remap');
+    expect(id).toBeDefined();
+    expect((await getTask(id!))?.collection).toBe('private-remap-after');
+    expect(await listTasks({ collection: 'project-remap-before', includeComplete: true })).toEqual([]);
+  });
+
+  it('logs instead of silently skipping when its primary task cannot be claimed', async () => {
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const { supervisor, send, session, toolResult, cwdOf } = setup();
+      const cwd = cwdOf('primary-proposed');
+      const made = await createTaskWithMetadata('Gated work', {
+        status: 'proposed', created_by_session: 'sess-gated',
+        spec_gate: { kind: 'human-decision', reason: 'a person decides', next_actor: 'human' } as any,
+      }, 'project-primary-proposed');
+      const s = session('sess-gated', cwd);
+      send(s, 'turn/start', { turn: 1 });
+      send(s, 'user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'Work on the gated task' }] });
+      toolResult('sess-gated', cwd, 'yapa_task_update', { id: made.id, status: 'in_progress' }, { id: made.id });
+      send(s, 'tool/call', { name: 'edit', arguments: '{}' });
+      await supervisor.whenIdle();
+      expect((await getTask(made.id))?.metadata.status).toBe('proposed');
+      expect(stderr).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`not claiming ${made.id}: it is proposed behind a human-decision gate`)));
+    } finally {
+      stderr.mockRestore();
+    }
   });
 
   it('creates and claims an umbrella from a non-empty todo list', async () => {
@@ -99,7 +193,7 @@ describe('DSH task supervisor', () => {
     expect((await listTasks({ collection: task!.collection })).filter(t => t.title === 'Deploy the podcast service')).toHaveLength(1);
   });
 
-  it('adopts and claims an active flow parent from a goal signal instead of creating an umbrella', async () => {
+  it('adopts an active flow parent from a goal signal as the session scope, without claiming it or creating an umbrella', async () => {
     const cwd = join(dir, 'projects', 'flow-goal');
     mkdirSync(cwd, { recursive: true });
     const flow = await ensureWorkstreamFlow({ brief: BRIEF, collection: 'project-flow-goal', title: 'Goal-signal flow', key: 'sup-goal' });
@@ -111,11 +205,13 @@ describe('DSH task supervisor', () => {
     await supervisor.whenIdle();
     expect(supervisor.activeTaskId('sess-flow-goal')).toBe(flow.parentId);
     const parent = await getTask(flow.parentId);
-    expect(parent?.metadata).toMatchObject({ status: 'in_progress', claim: { session: 'sess-flow-goal' } });
+    // A parent is the session's scope, never its claim, and claims no children.
+    expect(parent?.metadata.status).toBe('pending');
+    expect(parent?.metadata.claim).toBeUndefined();
     const tasks = await listTasks({ collection: 'project-flow-goal', includeComplete: true });
     expect(tasks).toHaveLength(4);
     expect(tasks.filter(t => t.metadata.created_by_actor === 'supervisor')).toHaveLength(0);
-    expect(tasks.filter(t => Object.values(flow.final).includes(t.id)).every(t => t.metadata.status === 'in_progress')).toBe(true);
+    expect(tasks.filter(t => Object.values(flow.final).includes(t.id)).every(t => t.metadata.status === 'pending')).toBe(true);
   });
 
   it('adopts an active flow parent from a todo signal and from a work signal without creating umbrellas', async () => {
@@ -145,8 +241,8 @@ describe('DSH task supervisor', () => {
 
     expect(supervisor.activeTaskId('sess-flow-todo')).toBe(todoFlow.parentId);
     expect(supervisor.activeTaskId('sess-flow-work')).toBe(workFlow.parentId);
-    expect((await getTask(todoFlow.parentId))?.metadata.status).toBe('in_progress');
-    expect((await getTask(workFlow.parentId))?.metadata.status).toBe('in_progress');
+    expect((await getTask(todoFlow.parentId))?.metadata.status).toBe('pending');
+    expect((await getTask(workFlow.parentId))?.metadata.status).toBe('pending');
     expect((await listTasks({ collection: 'project-flow-todo', includeComplete: true }))
       .filter(t => t.metadata.created_by_actor === 'supervisor')).toHaveLength(0);
     expect((await listTasks({ collection: 'project-flow-work', includeComplete: true }))
@@ -178,21 +274,194 @@ describe('DSH task supervisor', () => {
     expect((await getTask(foreign.parentId))?.metadata.claim?.session).not.toBe('sess-flow-foreign');
   });
 
-  it('adopts an agent-created task and claims it on the next real work tool', async () => {
-    const { supervisor, toolResult, send, session, cwdOf } = setup();
+  it('falls back to an umbrella for a closed flow parent and for non-workstream or missing router state', async () => {
+    const closedCwd = join(dir, 'projects', 'flow-closed');
+    mkdirSync(closedCwd, { recursive: true });
+    const closedFlow = await ensureWorkstreamFlow({
+      brief: BRIEF, collection: 'project-flow-closed', title: 'Closed flow', key: 'sup-closed',
+    });
+    for (const id of [closedFlow.final.documentation!, closedFlow.final.tests!, closedFlow.final.verification!]) {
+      await updateTask(id, { status: 'complete' });
+    }
+    await updateTask(closedFlow.parentId, { status: 'complete' });
+    const { supervisor, send, session, toolResult, cwdOf } = setup();
+    const closedSid = 'sess-flow-closed';
+    send(session(closedSid, closedCwd), 'turn/start', { turn: 1 });
+    toolResult(closedSid, closedCwd, 'create_goal', { objective: `Complete YAPA flow ${closedFlow.parentId}` }, {});
+    await supervisor.whenIdle();
+    const closedPrimary = supervisor.activeTaskId(closedSid);
+    expect(closedPrimary).toBeDefined();
+    expect(closedPrimary).not.toBe(closedFlow.parentId);
+    expect((await getTask(closedPrimary!))?.metadata.created_by_actor).toBe('supervisor');
+
+    const routerCwd = cwdOf('flow-router-other');
+    const routerFlow = await ensureWorkstreamFlow({
+      brief: BRIEF, collection: 'project-flow-router-other', title: 'Router-other flow', key: 'sup-router-other',
+    });
+    const { supervisor: routerSupervisor, send: routerSend, session: routerSession, toolResult: routerResult } = setup(true, {
+      flowForSession: id => id === 'sess-flow-router-other'
+        ? { kind: 'other', id: routerFlow.parentId, title: routerFlow.title }
+        : undefined,
+    });
+    routerSend(routerSession('sess-flow-router-other', routerCwd), 'turn/start', { turn: 1 });
+    routerResult('sess-flow-router-other', routerCwd, 'create_goal', { objective: 'Ship a separate objective' }, {});
+    await routerSupervisor.whenIdle();
+    expect(routerSupervisor.activeTaskId('sess-flow-router-other')).toBeDefined();
+    expect(routerSupervisor.activeTaskId('sess-flow-router-other')).not.toBe(routerFlow.parentId);
+    expect((await getTask(routerSupervisor.activeTaskId('sess-flow-router-other')!))?.metadata.created_by_actor).toBe('supervisor');
+
+    const noFlowCwd = cwdOf('flow-no-router');
+    const { supervisor: noFlowSupervisor, toolResult: noFlowResult } = setup(true, { flowForSession: () => undefined });
+    noFlowResult('sess-flow-no-router', noFlowCwd, 'create_goal', { objective: 'Ship another objective' }, {});
+    await noFlowSupervisor.whenIdle();
+    expect(noFlowSupervisor.activeTaskId('sess-flow-no-router')).toBeDefined();
+    expect((await getTask(noFlowSupervisor.activeTaskId('sess-flow-no-router')!))?.metadata.created_by_actor).toBe('supervisor');
+  });
+
+  it('skips flow resolution in workContext when no router, goal or primary reference exists', async () => {
+    const flowForSession = vi.fn(() => undefined);
+    const { supervisor, send, session, cwdOf } = setup(true, { flowForSession });
+    const sid = 'sess-no-flow-scan';
+    const s = session(sid, cwdOf('no-flow-scan'));
+    send(s, 'turn/start', { turn: 1 });
+    send(s, 'todo/write', { todos: [{ content: 'Finished planning', status: 'completed' }] });
+    await supervisor.whenIdle();
+    flowReads.getWorkstreamFlow.mockClear();
+
+    const ctx = await supervisor.workContext(sid);
+
+    expect(ctx?.todos).toHaveLength(1);
+    expect(ctx?.flow).toBeUndefined();
+    expect(flowForSession).toHaveBeenCalledTimes(1);
+    expect(flowReads.getWorkstreamFlow).not.toHaveBeenCalled();
+  });
+
+  it('tracks primarySource flow across tool release, goal close and session disposal', async () => {
+    const releaseCwd = join(dir, 'projects', 'flow-source-release');
+    mkdirSync(releaseCwd, { recursive: true });
+    const releaseFlow = await ensureWorkstreamFlow({
+      brief: BRIEF, collection: 'project-flow-source-release', title: 'Release flow', key: 'sup-source-release',
+    });
+    const { supervisor, send, session, toolResult, fire } = setup();
+    const releaseSid = 'sess-flow-source-release';
+    send(session(releaseSid, releaseCwd), 'turn/start', { turn: 1 });
+    toolResult(releaseSid, releaseCwd, 'create_goal', { objective: `Complete YAPA flow ${releaseFlow.parentId}` }, {});
+    await supervisor.whenIdle();
+    expect(supervisor.activeTaskId(releaseSid)).toBe(releaseFlow.parentId);
+    expect((supervisor as any).states.get(releaseSid)?.primarySource).toBe('flow');
+    send(session(releaseSid, releaseCwd), 'tool/call', {
+      name: 'yapa_task_update',
+      arguments: JSON.stringify({ id: releaseFlow.parentId, status: 'pending' }),
+    });
+    expect(supervisor.activeTaskId(releaseSid)).toBeUndefined();
+    expect((supervisor as any).states.get(releaseSid)?.primarySource).toBeUndefined();
+
+    const disposeCwd = join(dir, 'projects', 'flow-source-dispose');
+    mkdirSync(disposeCwd, { recursive: true });
+    const disposeFlow = await ensureWorkstreamFlow({
+      brief: BRIEF, collection: 'project-flow-source-dispose', title: 'Dispose flow', key: 'sup-source-dispose',
+    });
+    const disposeSid = 'sess-flow-source-dispose';
+    send(session(disposeSid, disposeCwd), 'turn/start', { turn: 1 });
+    toolResult(disposeSid, disposeCwd, 'create_goal', { objective: `Complete YAPA flow ${disposeFlow.parentId}` }, {});
+    await supervisor.whenIdle();
+    expect((supervisor as any).states.get(disposeSid)?.primarySource).toBe('flow');
+    fire('session/disposed', session(disposeSid, disposeCwd));
+    await supervisor.whenIdle();
+    expect(supervisor.activeTaskId(disposeSid)).toBeUndefined();
+    expect((await getTask(disposeFlow.parentId))?.metadata.status).toBe('pending');
+
+    const closeCwd = join(dir, 'projects', 'flow-source-close');
+    mkdirSync(closeCwd, { recursive: true });
+    const closeFlow = await ensureWorkstreamFlow({
+      brief: BRIEF, collection: 'project-flow-source-close', title: 'Close flow', key: 'sup-source-close',
+    });
+    const closeSid = 'sess-flow-source-close';
+    send(session(closeSid, closeCwd), 'turn/start', { turn: 1 });
+    toolResult(closeSid, closeCwd, 'create_goal', { objective: `Complete YAPA flow ${closeFlow.parentId}` }, {});
+    await supervisor.whenIdle();
+    expect((supervisor as any).states.get(closeSid)?.primarySource).toBe('flow');
+    for (const id of [closeFlow.final.documentation!, closeFlow.final.tests!, closeFlow.final.verification!]) {
+      await updateTask(id, { status: 'complete' });
+    }
+    toolResult(closeSid, closeCwd, 'update_goal', { action: 'complete' }, {});
+    await supervisor.whenIdle();
+    expect(supervisor.activeTaskId(closeSid)).toBeUndefined();
+    expect((await getTask(closeFlow.parentId))?.metadata.status).toBe('complete');
+  });
+
+  it('claims an agent-created task when a file-changing tool starts work on it, not on creation (vuldin-780)', async () => {
+    const { supervisor, toolResult, send, session, cwdOf, runTool } = setup();
     const cwd = cwdOf('adopt-one');
     const sid = 'sess-adopt';
     const s = session(sid, cwd);
+    send(s, 'turn/start', { turn: 1 });
     const made = await createTaskWithMetadata('Fix the feed timeouts', { created_by_session: sid }, 'project-adopt-one');
     toolResult(sid, cwd, 'yapa_task_create', { title: 'Fix the feed timeouts' }, { id: made.id, created: true });
     await supervisor.whenIdle();
-    expect(supervisor.activeTaskId(sid)).toBe(made.id);
+    expect(supervisor.activeTaskId(sid)).toBeUndefined();
     expect((await getTask(made.id))?.metadata.status).toBe('pending');
 
-    send(s, 'tool/call', { name: 'apply_patch', callId: 'c1', arguments: '{"input":"*** Begin Patch"}' });
+    // A read-only shell call is not work on it.
+    send(s, 'tool/call', { name: 'bash', callId: 'c0', arguments: '{"command":"ls"}' });
+    await supervisor.whenIdle();
+    expect((await getTask(made.id))?.metadata.status).toBe('pending');
+
+    expect((await runTool(sid, cwd, 'apply_patch')).pre.kind).toBe('allow');
     await supervisor.whenIdle();
     expect((await getTask(made.id))?.metadata.status).toBe('in_progress');
+    expect(supervisor.activeTaskId(sid)).toBe(made.id);
     expect(String((await getTask(made.id))?.metadata.tags)).not.toContain('supervisor');
+  });
+
+  it('does not claim follow-up tasks created after the work, in that turn or later ones (vuldin-780)', async () => {
+    const { supervisor, toolResult, send, session, cwdOf } = setup();
+    const cwd = cwdOf('followups');
+    const sid = 'sess-followups';
+    const s = session(sid, cwd);
+    send(s, 'turn/start', { turn: 1 });
+    send(s, 'tool/call', { name: 'edit', callId: 'e1', arguments: '{}' });
+    const a = await createTaskWithMetadata('Follow-up one', { created_by_session: sid }, 'project-followups');
+    toolResult(sid, cwd, 'yapa_task_create', { title: 'Follow-up one' }, { id: a.id, created: true });
+    const b = await createTaskWithMetadata('Follow-up two', { created_by_session: sid }, 'project-followups');
+    toolResult(sid, cwd, 'yapa_task_create', { title: 'Follow-up two' }, { id: b.id, created: true });
+    send(s, 'tool/call', { name: 'bash', callId: 'b1', arguments: '{"command":"git status"}' });
+    await supervisor.whenIdle();
+    expect((await getTask(a.id))?.metadata.status).toBe('pending');
+    expect((await getTask(b.id))?.metadata.status).toBe('pending');
+
+    // A later turn's plan for other work does not pick up the old backlog.
+    send(s, 'turn/start', { turn: 2 });
+    send(s, 'todo/write', { todos: [{ content: 'Unrelated next piece of work', status: 'in_progress' }] });
+    await supervisor.whenIdle();
+    expect((await getTask(a.id))?.metadata.status).toBe('pending');
+    expect((await getTask(b.id))?.metadata.status).toBe('pending');
+  });
+
+  it('warns with the tool result when a spec-governed project has no claimable task, and denies only where opted in', async () => {
+    const { supervisor, send, session, cwdOf, runTool } = setup();
+    const cwd = cwdOf('gate-spec');
+    const sid = 'sess-gate';
+    await installBaselineProjectSpec('project-gate-spec');
+    send(session(sid, cwd), 'turn/start', { turn: 1 });
+    const first = await runTool(sid, cwd, 'edit');
+    expect(first.pre.kind).toBe('allow');
+    const warning = first.post.additionalContexts?.[0]?.content?.[0]?.text as string;
+    expect(warning).toMatch(/not covered by a task claim/);
+    // One warning per turn, not one per edit.
+    expect((await runTool(sid, cwd, 'write')).post.additionalContexts).toBeUndefined();
+    // Read tools are never gated.
+    expect((await runTool(sid, cwd, 'read')).post.additionalContexts).toBeUndefined();
+
+    const previous = getConfig();
+    setConfig({ ...previous, CLAIM_GATE_DENY: ['project-gate-spec'] });
+    try {
+      const denied = await runTool(sid, cwd, 'edit');
+      expect(denied.pre).toMatchObject({ kind: 'deny', reason: expect.stringMatching(/not covered by a task claim/) });
+    } finally {
+      setConfig(previous);
+    }
+    await supervisor.whenIdle();
   });
 
   it('keeps an agent-created task as primary instead of adopting an active flow parent on a later signal', async () => {
@@ -203,12 +472,12 @@ describe('DSH task supervisor', () => {
     const { supervisor, toolResult, send, session } = setup(true, {
       flowForSession: id => id === sid ? { kind: 'workstream', id: flow.parentId, title: flow.title } : undefined,
     });
+    send(session(sid, cwd), 'turn/start', { turn: 1 });
     const made = await createTaskWithMetadata('Agent-created child', { created_by_session: sid }, 'project-flow-agent');
     toolResult(sid, cwd, 'yapa_task_create', { title: 'Agent-created child' }, { id: made.id, created: true, status: 'pending' });
     await supervisor.whenIdle();
-    expect(supervisor.activeTaskId(sid)).toBe(made.id);
+    expect(supervisor.activeTaskId(sid)).toBeUndefined();
 
-    send(session(sid, cwd), 'turn/start', { turn: 1 });
     send(session(sid, cwd), 'todo/write', { todos: [{ content: 'work the child', status: 'in_progress' }] });
     await supervisor.whenIdle();
     expect(supervisor.activeTaskId(sid)).toBe(made.id);
@@ -470,9 +739,10 @@ describe('DSH task supervisor', () => {
     const made = await createTaskWithMetadata('Fix the feed timeouts', { created_by_session: sid }, collection);
     toolResult(sid, cwd, 'yapa_task_create', { title: 'Fix the feed timeouts' }, { id: made.id, created: true });
     await supervisor.whenIdle();
-    expect(supervisor.activeTaskId(sid)).toBe(made.id);
+    // Created this turn, not yet worked: not the session's primary.
+    expect(supervisor.activeTaskId(sid)).toBeUndefined();
     const workContext = await supervisor.workContext(sid);
-    expect(workContext?.tasks?.find(t => t.id === made.id)).toMatchObject({ primary: true, createdThisTurn: true });
+    expect(workContext?.tasks?.find(t => t.id === made.id)).toMatchObject({ createdThisTurn: true });
 
     const r = await captureTurn(
       {
@@ -527,7 +797,6 @@ describe('DSH task supervisor', () => {
     send(s, 'turn/start', { turn: 8 });
     toolResult(sid, cwd, 'yapa_task_create', { title: 'Agent finished task' }, { id: task.id, created: true });
     await supervisor.whenIdle();
-    expect(supervisor.activeTaskId(sid)).toBe(task.id);
     toolResult(sid, cwd, 'yapa_task_complete', { id: task.id }, { id: task.id });
     await supervisor.whenIdle();
     expect(supervisor.activeTaskId(sid)).toBeUndefined();

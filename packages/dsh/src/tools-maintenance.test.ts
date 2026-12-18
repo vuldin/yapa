@@ -48,6 +48,7 @@ describe('DSH maintenance tools', () => {
   it('registers the CLI-parity maintenance surface', () => {
     expect([...tools.keys()].sort()).toEqual([
       'yapa_capture_status',
+      'yapa_impact_digest',
       'yapa_janitor_status',
       'yapa_memory_expire',
       'yapa_memory_harvest_summaries',
@@ -61,6 +62,15 @@ describe('DSH maintenance tools', () => {
     expect(text).toContain('Last success:');
     expect(text).toContain('cumulative');
     expect(text).toContain('Status: OK');
+  });
+
+  it('renders an impact digest and validates its arguments', async () => {
+    const { text } = await run('yapa_impact_digest', { days: 7, format: 'json' });
+    const digest = JSON.parse(text);
+    expect(digest).toMatchObject({ requires_human_approval: true, regressions: [] });
+    expect(digest.window.days).toBe(7);
+    expect((await run('yapa_impact_digest', { days: 0 })).text).toContain('between 1 and 90');
+    await expect(run('yapa_impact_digest', { format: 'xml' })).rejects.toThrow(/format/);
   });
 
   it('previews age expiry and archives only when asked', async () => {

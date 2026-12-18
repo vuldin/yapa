@@ -13,7 +13,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type {} from '@deepseek-ai/dsh-tools';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
-import { getTask, getWorkstreamFlow, isTaskClosed, nextTasks } from '@yapa/core';
+import { completeParentIfFinished, describeParentCompletion, getTask, getWorkstreamFlow, isTaskClosed, nextTasks } from '@yapa/core';
 import type { ResolvedConfig } from './config.js';
 import type { FlowStateViewer } from './flow-router.js';
 
@@ -92,7 +92,7 @@ export class FlowEnforcer {
     if (!state || state.turn !== turn) this.steers.set(agent.id, { turn, count: 0 });
     const counts = this.steers.get(agent.id)!;
     if (counts.count >= MAX_FLOW_STEERS_PER_TURN) return;
-    const reason = await this.steeringReason(flow.id, flow.title);
+    const reason = await this.steeringReason(flow.id, flow.title, agent.id);
     if (!reason) return;
     if (typeof agent.steer !== 'function') return;
     try {
@@ -107,7 +107,7 @@ export class FlowEnforcer {
     counts.count += 1;
   }
 
-  private async steeringReason(flowId: string, title: string): Promise<string | undefined> {
+  private async steeringReason(flowId: string, title: string, sessionId?: string): Promise<string | undefined> {
     const view = await getWorkstreamFlow(flowId).catch(() => null);
     if (!view) return undefined;
     // A closed parent has no remaining flow obligation. The session may still
@@ -131,17 +131,28 @@ export class FlowEnforcer {
       .filter((t): t is NonNullable<typeof t> => !!t);
     if (!children.length) return undefined;
     if (children.every(t => isTaskClosed(t.metadata))) {
-      return `All required children of YAPA workstream flow ${flowId} (${title}) are complete. Move the flow parent ${flowId} through verifying with acceptance evidence and complete it before ending the turn; if completion is refused, record the reason and any required fix.`;
+      // The parent completes by itself when its last child closes; if it is
+      // still open here, try once more and steer with the reason it stays open.
+      const r = await completeParentIfFinished(flowId, { session: sessionId, actor: 'flow' }).catch(() => undefined);
+      if (!r || r.status === 'completed' || r.status === 'not-applicable') return undefined;
+      const why = describeParentCompletion(r);
+      return why ? `YAPA workstream flow ${flowId} (${title}): ${why}` : undefined;
     }
     const open = children.filter(t => !isTaskClosed(t.metadata));
-    const active = open.find(t => t.metadata.status === 'in_progress' || t.metadata.status === 'verifying');
+    // Only this session's own active child is its obligation: several sessions
+    // may work the same parent, and another session's child is not this one's.
+    const heldHere = (t: { metadata: Record<string, any> }) => {
+      let claim = t.metadata.claim as { session?: string } | string | undefined;
+      if (typeof claim === 'string') { try { claim = JSON.parse(claim) as { session?: string }; } catch { claim = undefined; } }
+      return !!sessionId && ((claim as { session?: string } | undefined)?.session === sessionId || t.metadata.claim_unshared === sessionId);
+    };
+    const active = open.find(t => (t.metadata.status === 'in_progress' || t.metadata.status === 'verifying') && heldHere(t));
     if (active) {
       return `YAPA workstream flow ${flowId} has active child ${active.id} (${active.title}); finish or verify it with evidence before ending the turn.`;
     }
-    const next = await nextTasks({ collection: view.collection }).catch(() => undefined);
-    const childIds = new Set(view.children);
-    const ready = next?.ready.filter(t => childIds.has(t.id)) ?? [];
+    const next = await nextTasks({ collection: view.collection, parent: flowId, session: sessionId }).catch(() => undefined);
+    const ready = next?.ready ?? [];
     if (!ready.length) return undefined;
-    return `YAPA workstream flow ${flowId} still has ready required work (${ready.map(t => t.id).join(', ')}). Claim and complete the flow children before ending the turn.`;
+    return `YAPA workstream flow ${flowId} still has ready required work (${ready.map(t => t.id).join(', ')}) that no other session holds. Claim and complete the flow children one at a time before ending the turn.`;
   }
 }

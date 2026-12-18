@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,6 +23,7 @@ import {
   staleFindings,
   detectCollection,
   ensureAutoScope,
+  ensureProjectSpec,
   scopeNotes,
   pullCollection,
   getSyncPullTimestamp,
@@ -35,7 +36,6 @@ import {
   isSyncConfigured,
   CollectionLeftError,
   pushDocsNow,
-  resolveSyncUsername,
   captureTurn,
   storeMemory,
   harvestSummary,
@@ -48,14 +48,18 @@ import {
   consolidateStaleDrafts,
   type CollectionDetection,
   isSyncableCollection,
+  isRemoteLinked,
   currentSession,
   claimNote,
+  localClaimsFor,
+  taskStatusText,
   takeClaimNotices,
   heartbeatIfDue,
   requireCoordination,
   type Lease,
   noteSyncOk,
   readSyncHealth,
+  redactSyncError,
   type SyncHealth,
   waitingOn,
   waitingLine,
@@ -69,10 +73,28 @@ import {
   refreshSyncHealthNames,
   shouldPull,
   recordPull,
+  recordImpact,
+  CHARS_PER_TOKEN,
+  recallReuseMatch,
+  makeRecallReuseHit,
+  type ImpactTokens,
+  type RecallReuseHit,
+  type RecallResult,
 } from '@yapa/core';
 
 import { copyScript, defaultSettingsPath, hasStatusLine, installStatusLine, REMOVED_MARKER } from './statusline.js';
 import { YAPA_VERSION } from '../version.js';
+import {
+  clearSupervisorState,
+  hookClaimGate,
+  noteClosedWork,
+  recordHookPrompt,
+  recordHookToolUse,
+  releaseSessionWork,
+  supervisorActiveTask,
+  supervisorWorkContext,
+  takeGateWarning,
+} from './hooks-supervisor.js';
 
 interface BaseHookInput {
   session_id?: string;
@@ -99,6 +121,13 @@ interface StopInput extends BaseHookInput {
   stop_hook_active?: boolean;
   /** Final assistant response text for the turn (Claude Code supplies it). */
   last_assistant_message?: string;
+}
+
+interface PostToolUseInput extends BaseHookInput {
+  tool_name?: string;
+  tool_input?: unknown;
+  tool_response?: unknown;
+  tool_use_id?: string;
 }
 
 interface PostCompactInput extends BaseHookInput {
@@ -156,7 +185,7 @@ const HEALTH_FRESH_MS = 10 * 60_000;
 export async function pushWritten(collection: string, ids: string[] | undefined, timeoutMs = HOOK_PUSH_TIMEOUT_MS): Promise<void> {
   if (!ids?.length || !isSyncConfigured(getConfig()) || !isSyncableCollection(collection)) return;
   const health = readSyncHealth();
-  if (health && Date.now() - health.at < HEALTH_FRESH_MS && (health.status === 'signed_out' || health.status === 'unreachable')) return;
+  if (health && Date.now() - health.at < HEALTH_FRESH_MS && health.status === 'unreachable') return;
   try {
     const r = await withTimeout(pushDocsNow(collection, ids), timeoutMs);
     if (!r) process.stderr.write(`[yapa-hook] push to ${collection} timed out; the next sync cycle pushes it\n`);
@@ -190,8 +219,7 @@ export async function freshenFromRemote(collection: string, opts: { gate?: boole
     // worth a request. A first visit (backfill) is never skipped.
     if (opts.gate && followed && !shouldPull(collection)) return 0;
     const since = followed ? Math.max(0, (await getSyncPullTimestamp()) - HOOK_PULL_OVERLAP_SECONDS) : 0;
-    // The remote database's username (Google account) drives "by <user>" attribution.
-    const stats = await withTimeout(resolveSyncUsername().then(() => pullCollection(collection, since)), config.HOOK_PULL_TIMEOUT_MS);
+    const stats = await withTimeout(pullCollection(collection, since), config.HOOK_PULL_TIMEOUT_MS);
     if (!stats) {
       process.stderr.write(`[yapa-hook] remote pull for ${collection} timed out\n`);
       return 0;
@@ -234,13 +262,13 @@ export async function harvestPendingLine(now: number = Math.floor(Date.now() / 1
 export function syncDownLine(health: SyncHealth | undefined = readSyncHealth()): string | undefined {
   if (!health || !isSyncConfigured(getConfig())) return undefined;
   const since = health.since ? ` since ${new Date(health.since).toISOString().slice(0, 16).replace('T', ' ')} UTC` : '';
+  const message = health.message ? redactSyncError(health.message) : undefined;
   switch (health.status) {
-    case 'signed_out':
-      return `_YAPA sync is failing${since}: writes stay on this machine for now._`;
     case 'unreachable':
       return `_remote PostgreSQL database is unreachable${since}: writes stay on this machine and push when it is back._`;
+    case 'signed_out':
     case 'error':
-      return `_YAPA sync is failing${since}${health.message ? ` (${health.message.slice(0, 160)})` : ''}: writes stay on this machine for now._`;
+      return `_YAPA sync is failing${since}${health.status === 'error' && message ? ` (${message.slice(0, 160)})` : ''}: writes stay on this machine for now._`;
     default:
       return undefined;
   }
@@ -333,8 +361,267 @@ function stateDir(): string {
   return dir;
 }
 
-function stateFile(sessionId: string, kind: 'turn' | 'notice' | 'recalled'): string {
+function stateFile(sessionId: string, kind: 'turn' | 'notice' | 'recalled' | 'usage' | 'reuse'): string {
   return join(stateDir(), `${sessionId.replace(/[^A-Za-z0-9_-]/g, '_')}.${kind}`);
+}
+
+function readReuseHits(sessionId: string): RecallReuseHit[] {
+  try {
+    const raw = JSON.parse(readFileSync(stateFile(sessionId, 'reuse'), 'utf-8'));
+    if (!Array.isArray(raw)) return [];
+    return raw.filter((h: any) =>
+      h && typeof h === 'object' && typeof h.id === 'string' && typeof h.collection === 'string'
+      && Array.isArray(h.words) && h.words.every((w: unknown) => typeof w === 'string'))
+      .map((h: any) => ({
+        id: h.id,
+        collection: h.collection,
+        chars: Math.max(0, Number(h.chars) || 0),
+        tokens_est: Math.max(0, Number(h.tokens_est) || 0),
+        words: h.words,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function writeReuseHits(sessionId: string, hits: RecallReuseHit[]): void {
+  try {
+    if (!hits.length) {
+      rmSync(stateFile(sessionId, 'reuse'), { force: true });
+      return;
+    }
+    writeFileSync(stateFile(sessionId, 'reuse'), JSON.stringify(hits));
+  } catch (e) {
+    process.stderr.write(`[yapa-hook] could not save recall reuse state: ${e}\n`);
+  }
+}
+
+export function clearReuseHits(sessionId: string | undefined): void {
+  if (!sessionId) return;
+  try { rmSync(stateFile(sessionId, 'reuse'), { force: true }); } catch { /* ignore */ }
+}
+
+function addPendingReuse(
+  sessionId: string,
+  collection: string,
+  entries: Array<{ hit: RecallResult; preview: string }>,
+): void {
+  try {
+    const byKey = new Map(readReuseHits(sessionId).map(hit => [`${hit.collection}\u0000${hit.id}`, hit]));
+    for (const { hit, preview } of entries) {
+      const made = makeRecallReuseHit(hit, collection, preview);
+      byKey.set(`${made.collection}\u0000${made.id}`, made);
+    }
+    writeReuseHits(sessionId, [...byKey.values()].slice(-100));
+  } catch (e) {
+    process.stderr.write(`[yapa-hook] could not record pending recall hits: ${e}\n`);
+  }
+}
+
+interface UsageState {
+  transcript_path?: string;
+  offset: number;
+  seen: string[];
+}
+
+function readUsageState(sessionId: string): UsageState {
+  try {
+    const raw = JSON.parse(readFileSync(stateFile(sessionId, 'usage'), 'utf-8'));
+    return {
+      ...(typeof raw?.transcript_path === 'string' ? { transcript_path: raw.transcript_path } : {}),
+      offset: typeof raw?.offset === 'number' && Number.isFinite(raw.offset) && raw.offset >= 0 ? raw.offset : 0,
+      seen: Array.isArray(raw?.seen) ? raw.seen.map(String) : [],
+    };
+  } catch {
+    return { offset: 0, seen: [] };
+  }
+}
+
+function writeUsageState(sessionId: string, state: UsageState): void {
+  try {
+    writeFileSync(stateFile(sessionId, 'usage'), JSON.stringify(state));
+  } catch (e) {
+    process.stderr.write(`[yapa-hook] could not save transcript usage state: ${e}\n`);
+  }
+}
+
+const tokenCount = (v: unknown): number => {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+};
+
+function transcriptActivityText(obj: any): string {
+  const msg = obj.message && typeof obj.message === 'object' && !Array.isArray(obj.message) ? obj.message : undefined;
+  const role = msg?.role ?? obj.role;
+  if (obj.type !== 'assistant' && role !== 'assistant') return '';
+  const content = msg?.content ?? obj.content;
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  const parts: string[] = [];
+  for (const block of content) {
+    if (!block || typeof block !== 'object') continue;
+    if (block.type === 'text' && typeof block.text === 'string') parts.push(block.text);
+    else if (block.type === 'tool_use' || block.type === 'server_tool_use') {
+      if (block.input !== undefined) {
+        try { parts.push(typeof block.input === 'string' ? block.input : JSON.stringify(block.input)); } catch { /* ignore */ }
+      }
+    }
+  }
+  return parts.join('\n');
+}
+
+function transcriptUsage(obj: any, fallbackKey: string): {
+  key: string; provider?: string; model?: string; tokens: ImpactTokens; ts?: number;
+} | undefined {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return undefined;
+  const msg = obj.message && typeof obj.message === 'object' && !Array.isArray(obj.message) ? obj.message : undefined;
+  const usage = msg?.usage ?? obj.usage;
+  if (!usage || typeof usage !== 'object' || Array.isArray(usage)) return undefined;
+  const pick = (...values: unknown[]) => values.find(v => v !== undefined && v !== null);
+  const inputRaw = pick(usage.input_tokens, usage.inputTokens);
+  const outputRaw = pick(usage.output_tokens, usage.outputTokens);
+  const cacheReadRaw = pick(usage.cache_read_input_tokens, usage.cacheReadInputTokens, usage.cache_read_tokens);
+  const cacheWriteRaw = pick(usage.cache_creation_input_tokens, usage.cacheWriteInputTokens, usage.cache_write_tokens);
+  const reasoningRaw = pick(usage.reasoning_tokens, usage.reasoningTokens, usage.output_tokens_details?.reasoning_tokens);
+  if (inputRaw === undefined && outputRaw === undefined && cacheReadRaw === undefined && cacheWriteRaw === undefined) return undefined;
+  const tokens: ImpactTokens = {
+    input: tokenCount(inputRaw),
+    output: tokenCount(outputRaw),
+    ...(cacheReadRaw !== undefined ? { cache_read: tokenCount(cacheReadRaw) } : {}),
+    ...(cacheWriteRaw !== undefined ? { cache_write: tokenCount(cacheWriteRaw) } : {}),
+    ...(reasoningRaw !== undefined ? { reasoning: tokenCount(reasoningRaw) } : {}),
+  };
+  const key = [obj.requestId, obj.request_id, msg?.id, obj.uuid].find(v => typeof v === 'string' && v) as string | undefined
+    ?? fallbackKey;
+  const provider = [obj.provider, msg?.provider].find(v => typeof v === 'string' && v) as string | undefined;
+  const model = [msg?.model, obj.model].find(v => typeof v === 'string' && v) as string | undefined;
+  const rawTs = pick(obj.timestamp, msg?.timestamp, typeof obj.time === 'number' ? obj.time : undefined);
+  let ts: number | undefined;
+  if (typeof rawTs === 'number' && Number.isFinite(rawTs) && rawTs > 0) {
+    ts = rawTs > 1e12 ? Math.floor(rawTs / 1000) : Math.floor(rawTs);
+  } else if (typeof rawTs === 'string' && rawTs) {
+    const ms = Date.parse(rawTs);
+    if (Number.isFinite(ms)) ts = Math.floor(ms / 1000);
+  }
+  return { key, ...(provider ? { provider } : {}), ...(model ? { model } : {}), tokens, ...(ts !== undefined ? { ts } : {}) };
+}
+
+/**
+ * Record measured token usage from Claude Code's transcript, incrementally:
+ * the byte offset and seen request/message ids are kept per session so each
+ * hook reads only new complete lines and repeated requests are not counted.
+ */
+export function syncTranscriptUsage(input: BaseHookInput, opts: { final?: boolean } = {}): void {
+  const sessionId = input.session_id;
+  const path = input.transcript_path;
+  if (!sessionId || !path) return;
+  try {
+    if (!getConfig().IMPACT_ENABLED) return;
+    const stat = statSync(path);
+    const prev = readUsageState(sessionId);
+    const seen = new Set(prev.seen);
+    let offset = prev.transcript_path && prev.transcript_path !== path ? 0 : prev.offset;
+    if (!Number.isFinite(offset) || offset < 0 || offset > stat.size) offset = 0;
+    if (stat.size <= offset) {
+      if (prev.transcript_path !== path) writeUsageState(sessionId, { transcript_path: path, offset, seen: [...seen] });
+      return;
+    }
+    const fd = openSync(path, 'r');
+    let chunk: Buffer;
+    try {
+      const buf = Buffer.alloc(stat.size - offset);
+      const got = readSync(fd, buf, 0, buf.length, offset);
+      chunk = buf.subarray(0, Math.max(0, got));
+    } finally {
+      closeSync(fd);
+    }
+    const text = chunk.toString('utf8');
+    let processText = '';
+    let nextOffset = offset;
+    const lastNewline = text.lastIndexOf('\n');
+    if (lastNewline >= 0) {
+      processText = text.slice(0, lastNewline + 1);
+      nextOffset = offset + Buffer.byteLength(processText, 'utf8');
+    } else if (opts.final && text.length) {
+      processText = text;
+      nextOffset = offset + chunk.length;
+    } else {
+      return;
+    }
+    let lineOffset = offset;
+    let pendingReuse = readReuseHits(sessionId);
+    let reuseChanged = false;
+    for (const line of processText.split('\n')) {
+      if (line.trim()) {
+        let obj: any;
+        try { obj = JSON.parse(line); } catch { obj = undefined; }
+        if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+          const activity = transcriptActivityText(obj);
+          if (activity && pendingReuse.length) {
+            const remaining: RecallReuseHit[] = [];
+            for (const hit of pendingReuse) {
+              const via = recallReuseMatch(hit.id, hit.words, activity);
+              if (via) {
+                recordImpact({
+                  kind: 'memory.reused',
+                  session: sessionId,
+                  collection: hit.collection,
+                  hits: 1,
+                  chars: hit.chars,
+                  tokens_est: hit.tokens_est,
+                  via,
+                });
+                reuseChanged = true;
+              } else {
+                remaining.push(hit);
+              }
+            }
+            pendingReuse = remaining;
+          }
+          const info = transcriptUsage(obj, `line:${lineOffset}`);
+          if (info && !seen.has(info.key)) {
+            seen.add(info.key);
+            recordImpact({
+              kind: 'session.usage',
+              session: sessionId,
+              ...(info.provider ? { provider: info.provider } : {}),
+              ...(info.model ? { model: info.model } : {}),
+              tokens: info.tokens,
+            }, info.ts);
+          }
+        }
+      }
+      lineOffset += Buffer.byteLength(`${line}\n`, 'utf8');
+    }
+    if (reuseChanged) writeReuseHits(sessionId, pendingReuse);
+    writeUsageState(sessionId, { transcript_path: path, offset: nextOffset, seen: [...seen].slice(-5000) });
+  } catch (e) {
+    process.stderr.write(`[yapa-hook] transcript usage read failed (non-fatal): ${e}\n`);
+  }
+}
+
+function recordHookContext(
+  input: BaseHookInput,
+  collection: string,
+  form: string,
+  text: string,
+  recall: { hits?: number; fresh?: number; repeats?: number } = {},
+): void {
+  if (!text) return;
+  const counts = recall.hits || recall.fresh || recall.repeats;
+  recordImpact({
+    kind: 'context.injected',
+    ...(input.session_id ? { session: input.session_id } : {}),
+    collection,
+    form,
+    chars: text.length,
+    tokens_est: Math.round(text.length / CHARS_PER_TOKEN),
+    ...(counts ? {
+      ...(recall.hits !== undefined ? { hits: recall.hits } : {}),
+      ...(recall.fresh !== undefined ? { fresh: recall.fresh } : {}),
+      ...(recall.repeats !== undefined ? { repeats: recall.repeats } : {}),
+    } : {}),
+  });
 }
 
 interface TurnState {
@@ -350,13 +637,15 @@ function readTurn(sessionId: string): TurnState | undefined {
   }
 }
 
-function recordPrompt(sessionId: string | undefined, prompt: string): void {
+function recordPrompt(sessionId: string | undefined, prompt: string): number | undefined {
   if (!sessionId) return;
   try {
     const turn = (readTurn(sessionId)?.turn ?? 0) + 1;
     writeFileSync(stateFile(sessionId, 'turn'), JSON.stringify({ prompt, turn } satisfies TurnState));
+    return turn;
   } catch (e) {
     process.stderr.write(`[yapa-hook] could not buffer prompt: ${e}\n`);
+    return undefined;
   }
 }
 
@@ -486,10 +775,13 @@ function claimNoticeLines(): string[] {
 
 // --- Hooks -------------------------------------------------------------------
 
-async function findCompactionCandidates(): Promise<string[]> {
+async function findCompactionCandidates(scope: string): Promise<string[]> {
   const cols = await listCollections().catch(() => []);
+  const linked = isRemoteLinked(scope);
   const out: string[] = [];
   for (const c of cols) {
+    // A scope linked to the remote never sees local-only collection names (YAPA-DATA-1).
+    if (linked && !isSyncableCollection(c.name)) continue;
     const size = await collectionSize(c.name).catch(() => 0);
     if (size >= getConfig().COMPACTION_THRESHOLD) out.push(`${c.name} (${size})`);
   }
@@ -501,7 +793,7 @@ async function findCompactionCandidates(): Promise<string[]> {
  * this user, across every collection, plus a count of those for anyone. Empty
  * when nothing waits (or the read is slow: session start never waits on it).
  * In a shared `collection`, items from private-* and local-* collections are fenced out (only
- * counted), like recall's cross-collection extras.
+ * counted), like recall's cross-collection extras; with sync configured, `global` too.
  */
 export async function waitingLines(user: string, budgetMs = 2000, collection = 'global'): Promise<string[]> {
   try {
@@ -519,7 +811,7 @@ export async function waitingLines(user: string, budgetMs = 2000, collection = '
     for (const i of mine.slice(0, 8)) out.push(waitingLine(i, { collection: true }));
     if (mine.length > 8) out.push(`- _…${mine.length - 8} more (call \`waiting\`)_`);
     if (anyone) out.push(`- _${anyone} item(s) wait on anyone with the role (call \`waiting\`)_`);
-    if (hidden) out.push(`- _${hidden} more in private collections, not listed in this shared scope (call \`waiting\` to see them)_`);
+    if (hidden) out.push(`- _${hidden} more in personal or private collections, not listed in this shared scope (call \`waiting\` to see them)_`);
     out.push('Tell the user about these when relevant; record a choice with `memory_update` (status accepted), never only in chat.');
     return out;
   } catch (e) {
@@ -570,6 +862,11 @@ const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…`
 export async function sessionStart(input: SessionStartInput): Promise<void> {
   // First: the status line waits for this session's server to report from now (also on resume).
   noteSessionStarting(input.session_id);
+  syncTranscriptUsage(input);
+  if (input.source === 'clear' && input.session_id) {
+    clearSupervisorState(input.session_id);
+    clearReuseHits(input.session_id);
+  }
   // A resumed conversation still holds the hits it was shown; a new, cleared or compacted one doesn't.
   if (input.source !== 'resume') clearRecalled(input.session_id);
   if (input.source === 'startup') sweepRecalled();
@@ -581,6 +878,11 @@ export async function sessionStart(input: SessionStartInput): Promise<void> {
   }
   const detection = await detectCollection(folder);
   const collection = detection.collection;
+  if (!detection.ambiguous?.length) {
+    await ensureProjectSpec(collection).catch(e => {
+      process.stderr.write(`[yapa-hook] could not ensure project spec for ${collection}: ${e}\n`);
+    });
+  }
   recordSessionScope(input.session_id, collection);
   const pulled = await freshenFromRemote(collection);
 
@@ -653,7 +955,7 @@ export async function sessionStart(input: SessionStartInput): Promise<void> {
   }
 
   try {
-    const candidates = await findCompactionCandidates();
+    const candidates = await findCompactionCandidates(collection);
     if (candidates.length) {
       const named = candidates.includes(collection) ? [collection, ...candidates.filter(c => c !== collection)] : candidates;
       const shown = named.slice(0, 3).join(', ') + (named.length > 3 ? `, and ${named.length - 3} more` : '');
@@ -687,7 +989,9 @@ export async function sessionStart(input: SessionStartInput): Promise<void> {
   }
 
   sections.push({ lines: ['', '_Hooks ran recall and task_list for you: call them yourself only for more than is shown here, or for a more specific query._'], priority: 9 });
-  emit({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: fitContext(sections, getConfig().SESSION_START_MAX_CHARS ?? 9_000) } });
+  const text = fitContext(sections, getConfig().SESSION_START_MAX_CHARS ?? 9_000);
+  emit({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: text } });
+  recordHookContext(input, collection, 'session_start', text);
 }
 
 /**
@@ -707,9 +1011,18 @@ export function userText(prompt: string): string {
     .trim();
 }
 
+function activeTaskLines(task: NonNullable<Awaited<ReturnType<typeof supervisorActiveTask>>>, input: BaseHookInput): string[] {
+  const claims = localClaimsFor([task], Math.floor(Date.now() / 1000));
+  const status = taskStatusText(task.metadata.status, task.metadata.resolution);
+  const prio = task.metadata.priority ? `, ${task.metadata.priority}` : '';
+  const claim = claimNote(task, claims, [input.session_id, currentSession()]);
+  return ['', '## Active task', `- **${task.id}** [${status}${prio}${claim ? `; ${claim}` : ''}] ${task.title}`];
+}
+
 export async function userPromptSubmit(input: UserPromptSubmitInput): Promise<void> {
   const raw = (input.prompt ?? '').trim();
   const prompt = userText(raw);
+  syncTranscriptUsage(input);
 
   if (!prompt) {
     emit({});
@@ -723,8 +1036,18 @@ export async function userPromptSubmit(input: UserPromptSubmitInput): Promise<vo
   const detection = await detectCollection(hookFolder(input));
   const collection = detection.collection;
   recordSessionScope(input.session_id, collection);
-  recordPrompt(input.session_id, prompt);
+  const turn = recordPrompt(input.session_id, prompt) ?? 0;
   await Promise.all([freshenFromRemote(collection, { gate: true }), keepLeasesAlive(input)]);
+  if (input.session_id) {
+    try {
+      await recordHookPrompt(input.session_id, hookFolder(input), collection, prompt, turn);
+    } catch (e) {
+      process.stderr.write(`[yapa-hook] task supervisor prompt match failed (non-fatal): ${e}\n`);
+    }
+  }
+  const activeTask = input.session_id
+    ? await supervisorActiveTask(input.session_id, collection).catch(() => null)
+    : null;
 
   const lines: string[] = ['# YAPA Recall', '', `${scopeLine(detection)}  **Query:** ${prompt.slice(0, 120)}${prompt.length > 120 ? '…' : ''}`];
   const notice = takeNotice(input.session_id);
@@ -734,14 +1057,23 @@ export async function userPromptSubmit(input: UserPromptSubmitInput): Promise<vo
   const claimNotices = claimNoticeLines();
   lines.push(...claimNotices);
 
+  let recallShown = 0;
+  let recallRepeats = 0;
+  let reuseEntries: Array<{ hit: RecallResult; preview: string }> = [];
   try {
     const recall = await recallMemory(prompt, { collection, nResults: 3, crossCollection: getConfig().CROSS_COLLECTION_RESULTS });
-    if (recall.length === 0 && !notice && !down && !claimNotices.length) {
+    if (recall.length === 0 && !notice && !down && !claimNotices.length && !activeTask) {
       emit({});
       return;
     }
     const { fresh, edited, repeats } = splitShown(recall, readRecalled(input.session_id));
     const show = [...fresh, ...edited];
+    recallShown = show.length;
+    recallRepeats = repeats.length;
+    reuseEntries = [
+      ...show.map(r => ({ hit: r, preview: recallSnippet(r, edited.includes(r)) })),
+      ...repeats.map(r => ({ hit: r, preview: r.content.replace(/\s+/g, ' ').trim().slice(0, 60) })),
+    ];
     if (show.length) lines.push('', '## Top matches');
     for (const r of show) {
       const sal = r.metadata.salience?.toFixed(2) ?? '?';
@@ -754,11 +1086,24 @@ export async function userPromptSubmit(input: UserPromptSubmitInput): Promise<vo
     recordRecalled(input.session_id, show.map(shownKey));
   } catch (e) {
     process.stderr.write(`[yapa-hook] memory_recall failed: ${e}\n`);
-    emit({});
+    if (activeTask) {
+      lines.push(...activeTaskLines(activeTask, input));
+      const text = lines.join('\n');
+      context('UserPromptSubmit', lines);
+      recordHookContext(input, collection, 'recall', text);
+    } else {
+      emit({});
+    }
     return;
   }
 
+  if (activeTask) lines.push(...activeTaskLines(activeTask, input));
+  const text = lines.join('\n');
   context('UserPromptSubmit', lines);
+  recordHookContext(input, collection, 'recall', text, recallShown || recallRepeats
+    ? { hits: recallShown + recallRepeats, fresh: recallShown, repeats: recallRepeats }
+    : {});
+  if (input.session_id && reuseEntries.length) addPendingReuse(input.session_id, collection, reuseEntries);
 }
 
 /**
@@ -769,6 +1114,7 @@ export async function userPromptSubmit(input: UserPromptSubmitInput): Promise<vo
  */
 export async function stop(input: StopInput): Promise<void> {
   emit({}); // never blocks or alters the stop; all work below is best-effort
+  syncTranscriptUsage(input);
   await keepLeasesAlive(input); // a long turn ends: renew before the session may go quiet
   const config = getConfig();
   if (!config.RESPONSE_CAPTURE || input.stop_hook_active || !input.session_id) return;
@@ -782,16 +1128,19 @@ export async function stop(input: StopInput): Promise<void> {
 
   try {
     const { collection } = await detectCollection(hookFolder(input));
+    const workContext = await supervisorWorkContext(input.session_id, collection, turn?.turn).catch(() => undefined);
     const result = await captureTurn(
-      { collection, sessionId: input.session_id, turn: turn?.turn ?? 0, userText, assistantText },
+      { collection, sessionId: input.session_id, turn: turn?.turn ?? 0, userText, assistantText, ...(workContext ? { workContext } : {}) },
       {
         maxMemories: config.CAPTURE_MAX_MEMORIES, maxSalience: config.CAPTURE_MAX_SALIENCE, dedupeDistance: config.CAPTURE_DEDUPE_DISTANCE,
         tasksEnabled: config.CAPTURE_TASKS_ENABLED, maxTasks: config.CAPTURE_MAX_TASKS,
         taskDedupeDistance: config.CAPTURE_TASK_DEDUPE_DISTANCE,
+        trackWork: true,
         // Typed captures belong to the task this session is on.
         taskIds: heldKeys(currentSession(input.session_id) ?? input.session_id, collection).filter(k => !k.startsWith('cleanup:')),
       },
     );
+    if (result.work?.closed?.length) noteClosedWork(input.session_id, result.work.closed);
     if (result.notice) writeFileSync(stateFile(input.session_id, 'notice'), result.notice);
     const byCollection = new Map<string, string[]>();
     for (const w of result.written ?? []) byCollection.set(w.collection, [...(byCollection.get(w.collection) ?? []), w.id]);
@@ -799,6 +1148,65 @@ export async function stop(input: StopInput): Promise<void> {
   } catch (e) {
     process.stderr.write(`[yapa-hook] response capture failed (non-fatal): ${e}\n`);
   }
+}
+
+/**
+ * Record one completed Claude Code tool call for the task supervisor: tool
+ * trace, todo list, task adoption/release and work signals. Hook processes
+ * are separate, so the picture is persisted for the Stop hook's extractor
+ * context and the SessionEnd claim release.
+ */
+export async function postToolUse(input: PostToolUseInput): Promise<void> {
+  if (!input.session_id || !input.tool_name) {
+    emit({});
+    return;
+  }
+  try {
+    const folder = hookFolder(input);
+    const { collection } = await detectCollection(folder);
+    recordSessionScope(input.session_id, collection);
+    await recordHookToolUse(
+      input.session_id,
+      folder,
+      collection,
+      input.tool_name,
+      input.tool_input,
+      input.tool_response,
+    );
+  } catch (e) {
+    process.stderr.write(`[yapa-hook] task supervisor tool observation failed (non-fatal): ${e}\n`);
+  }
+  // A claim-gate warning queued by this call's PreToolUse reaches the agent
+  // with the tool result (vuldin-780).
+  let warning: string | undefined;
+  try { warning = takeGateWarning(input.session_id); } catch { warning = undefined; }
+  if (warning) context('PostToolUse', [warning]);
+  else emit({});
+}
+
+/**
+ * Claim before work (vuldin-780): before a file-changing tool, claim the
+ * session's admissible task. Denies only where the project opted in
+ * (CLAIM_GATE_DENY); otherwise the tool runs and a warning follows its result.
+ * Never blocks on its own failure.
+ */
+export async function preToolUse(input: PostToolUseInput): Promise<void> {
+  if (!input.session_id || !input.tool_name) {
+    emit({});
+    return;
+  }
+  try {
+    const folder = hookFolder(input);
+    const { collection } = await detectCollection(folder);
+    const { deny } = await hookClaimGate(input.session_id, folder, collection, input.tool_name);
+    if (deny) {
+      emit({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: deny } });
+      return;
+    }
+  } catch (e) {
+    process.stderr.write(`[yapa-hook] claim gate failed (non-fatal): ${e}\n`);
+  }
+  emit({});
 }
 
 /**
@@ -811,6 +1219,7 @@ export async function stop(input: StopInput): Promise<void> {
 export async function postCompact(input: PostCompactInput): Promise<void> {
   emit({});
   clearRecalled(input.session_id);
+  clearReuseHits(input.session_id);
   const summary = (input.compact_summary ?? '').trim();
   const config = getConfig();
   if (!config.CAPTURE_COMPACTION || !summary) return;
@@ -852,9 +1261,20 @@ export async function postCompact(input: PostCompactInput): Promise<void> {
 export async function sessionEnd(input: SessionEndInput): Promise<void> {
   emit({});
   // Journal consolidation and the final sync push happen in the MCP server's
-  // own shutdown (it owns the journal session id); here we only drop this
-  // session's hook state.
+  // own shutdown (it owns the journal session id). Here the task supervisor
+  // releases the session's claims and returns unfinished owned work to pending.
   if (!input.session_id) return;
+  syncTranscriptUsage(input, { final: true });
+  clearReuseHits(input.session_id);
+  try {
+    const released = await releaseSessionWork(input.session_id, hookFolder(input));
+    const byCollection = new Map<string, string[]>();
+    for (const w of released.written) byCollection.set(w.collection, [...(byCollection.get(w.collection) ?? []), w.id]);
+    for (const [collection, ids] of byCollection) await pushWritten(collection, ids);
+  } catch (e) {
+    process.stderr.write(`[yapa-hook] session-end supervisor cleanup failed (non-fatal): ${e}\n`);
+  }
+  clearSupervisorState(input.session_id);
   for (const kind of ['turn', 'notice'] as const) {
     try { rmSync(stateFile(input.session_id, kind), { force: true }); } catch { /* ignore */ }
   }

@@ -130,7 +130,7 @@ describe('verification lane', () => {
       const id = await createTask('strict completion', ready, C);
       await updateTask(id, { status: 'in_progress' }, { actor: 'agent' });
       await expect(completeTask(id, undefined, { actor: 'agent' }, {}, { evidence: 'tests pass' }))
-        .rejects.toThrow(TaskDefinitionOfDoneError);
+        .rejects.toThrow(/verifying with acceptance evidence.*ask the user to change the YAPA_TASK_VERIFICATION_STRICT setting/);
       await updateTask(id, { status: 'verifying' }, { actor: 'agent' });
       await expect(completeTask(id, undefined, { actor: 'agent' }))
         .rejects.toThrow(TaskDefinitionOfDoneError);

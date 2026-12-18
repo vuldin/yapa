@@ -105,6 +105,7 @@ const env = {
   YAPA_SYNC_HEALTH_FILE: 'off',
   YAPA_DEVICE_ID: 'dev-test',
   YAPA_UPDATE_CHECK: 'false',
+  YAPA_IMPACT_ENABLED: 'false',
 };
 
 function run(args: string[]): Promise<string> {

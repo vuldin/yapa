@@ -6,7 +6,7 @@ import {
   createConfig, createLocalStore, createTask, ensureWorkstreamFlow, getTask, resetConfig, resetStore,
   setConfig, setStore,
 } from '@yapa/core';
-import { claimFlowParent, ensureFlowGoal, flowGoalObjective } from './flow-goal.js';
+import { completeFlowGoal, ensureFlowGoal, flowGoalObjective, selectFlowParent } from './flow-goal.js';
 
 let dir: string;
 beforeAll(() => {
@@ -73,14 +73,28 @@ describe('flow goal arming', () => {
     expect(goals.create).toHaveBeenCalledTimes(2);
   });
 
-  it('claims the flow parent normally, cascading to direct children', async () => {
+  it('selects a flow parent without claiming it or its children, for any number of sessions', async () => {
     const flow = await ensureWorkstreamFlow({ brief: BRIEF, collection: 'private-goal-arm-claim', title: 'Claim flow', key: 'goal-claim' });
-    expect(await claimFlowParent('sess-claim', flow.parentId)).toBe(true);
+    expect(await selectFlowParent(flow.parentId)).toBe(true);
+    // Selecting is not exclusive: a second session selects the same parent.
+    expect(await selectFlowParent(flow.parentId)).toBe(true);
     const parent = await getTask(flow.parentId);
-    expect(parent?.metadata).toMatchObject({ status: 'in_progress', claim: { session: 'sess-claim' } });
-    expect((await getTask(flow.final.documentation!))?.metadata.status).toBe('in_progress');
-    expect(await claimFlowParent('other-session', flow.parentId)).toBe(false);
-    expect(await claimFlowParent('sess-claim', flow.parentId)).toBe(true);
+    expect(parent?.metadata.status).toBe('pending');
+    expect(parent?.metadata.claim).toBeUndefined();
+    expect((await getTask(flow.final.documentation!))?.metadata.status).toBe('pending');
+  });
+
+  it('completes only this flow\'s own pointer goal once its parent is done', () => {
+    const { ctx, state, goals } = fakeGoals({
+      id: 'goal-same', revision: 3, objective: flowGoalObjective('vuldin-1', 'One'), phase: 'active', activation: 'armed',
+    });
+    (goals as any).complete = vi.fn((_agent: any, ref: any) => { state.current = { ...state.current, phase: 'complete', revision: ref.revision + 1 }; });
+    expect(completeFlowGoal(ctx as any, {} as any, 'vuldin-12')).toBe(false);
+    expect(completeFlowGoal(ctx as any, {} as any, 'vuldin-1')).toBe(true);
+    expect((goals as any).complete).toHaveBeenCalledWith({}, { id: 'goal-same', revision: 3 });
+    expect(completeFlowGoal(ctx as any, {} as any, 'vuldin-1')).toBe(false);
+    state.current = { id: 'goal-other', revision: 1, objective: 'Ship something else', phase: 'active', activation: 'armed' };
+    expect(completeFlowGoal(ctx as any, {} as any, 'vuldin-1')).toBe(false);
   });
 
   it('does not prefix-match a different flow id, fails visibly on resume/create errors, and refuses a proposed parent', async () => {
@@ -104,6 +118,6 @@ describe('flow goal arming', () => {
     const proposed = await createTask('Proposed flow', {
       status: 'proposed', program: true, flow_kind: 'workstream', tags: ['program'],
     }, 'private-goal-arm-proposed');
-    expect(await claimFlowParent('sess-claim', proposed)).toBe(false);
+    expect(await selectFlowParent(proposed)).toBe(false);
   });
 });

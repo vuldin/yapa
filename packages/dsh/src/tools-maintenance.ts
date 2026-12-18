@@ -39,6 +39,9 @@ import {
   sweepFindings,
   sweepExpiredMemories,
   tryAcquireJob,
+  buildImpactDigest,
+  renderImpactDigestMarkdown,
+  renderImpactDigestText,
   type HarvestBacklog,
   type HarvestPlanFile,
   type HarvestResult,
@@ -403,5 +406,44 @@ export function registerMaintenanceTools(
       return { text: [head, ...lines].join('\n') };
     },
     presentCall: args => ({ card: 'generic', title: args.apply ? 'Sweep findings' : 'Preview findings sweep', kind: args.apply ? 'execute' : 'read' }),
+  }));
+
+  // --- Impact digest ---------------------------------------------------------
+
+  reg(defineTool({
+    name: 'yapa_impact_digest',
+    description:
+      'Compare the last N days of the local impact ledger with the previous equal window, flag regressions '
+      + '(cost share up, recall reuse down, capture yield down, task closures down), group metrics by YAPA '
+      + 'version and host, and propose tuning changes that require human approval. Estimates only, never '
+      + 'measured dollars; read-only.',
+    parameters: {
+      days: { type: 'number', description: 'Window in days, 1-90 (default 7)' },
+      format: { type: 'string', enum: ['text', 'markdown', 'json'], description: 'Output format (default text)' },
+    },
+    output: {
+      schema: {
+        type: 'object', additionalProperties: false,
+        properties: { text: { type: 'string', required: true } },
+      },
+      render: (_a, v) => text(v.text),
+    },
+    isConcurrencySafe: () => true,
+    async execute(args) {
+      const days = args.days ?? 7;
+      if (!Number.isFinite(days) || days < 1 || days > 90) return { text: '`days` must be between 1 and 90.' };
+      const format = args.format ?? 'text';
+      if (!['text', 'markdown', 'json'].includes(format)) return { text: '`format` must be text, markdown or json.' };
+      const now = Math.floor(Date.now() / 1000);
+      const digest = buildImpactDigest({ since: now - Math.round(days * 86_400), until: now, now });
+      return {
+        text: format === 'json'
+          ? JSON.stringify(digest, null, 2)
+          : format === 'markdown'
+            ? renderImpactDigestMarkdown(digest)
+            : renderImpactDigestText(digest),
+      };
+    },
+    presentCall: args => ({ card: 'generic', title: `Impact digest (${args.days ?? 7}d)`, kind: 'read' }),
   }));
 }

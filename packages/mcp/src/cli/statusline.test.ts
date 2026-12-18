@@ -55,6 +55,30 @@ describe('renderSegment', () => {
     expect(renderSegment(undefined, NOW, v)).toBe('yapa@v1.6.0 ○ sync status unknown');
   });
 
+  it('never shows credentials from a recorded sync error', () => {
+    const line = renderSegment(rec({
+      status: 'error', since: at(9, 12),
+      message: 'connect failed: postgres://user:password@db.example.com:5432/yapa',
+    }), NOW, v);
+    expect(line).toContain('postgres://***@db.example.com:5432/yapa');
+    expect(line).not.toContain('password');
+    expect(line).not.toContain('user:password');
+
+    const schemeless = renderSegment(rec({
+      status: 'error', since: at(9, 12),
+      message: 'connect user:password@db.example.com:5432/yapa',
+    }), NOW, v);
+    expect(schemeless).toContain('connect ***@db.example.com:5432/yapa');
+    expect(schemeless).not.toContain('user:password');
+
+    const property = renderSegment(rec({
+      status: 'error', since: at(9, 12),
+      message: 'connect to host postgres u password p',
+    }), NOW, v);
+    expect(property).toContain('password ***');
+    expect(property).not.toContain('password p');
+  });
+
   it('names the remote only when one is set: yapa@v<version> <-> <remote>', () => {
     expect(renderSegment(rec({ remote: 'acme', last_ok_at: NOW - 120_000 }), NOW, v)).toBe('yapa@v1.6.0 <-> acme ● synced 2m ago');
     expect(renderSegment(rec({ label: 'acme' }), NOW, v)).toBe('yapa@v1.6.0 <-> acme ● synced 1m ago'); // an older writer's label

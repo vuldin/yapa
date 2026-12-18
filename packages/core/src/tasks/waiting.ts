@@ -16,6 +16,8 @@
 import { getDocumentsByFilter, listCollections } from '../store/index.js';
 import { DEFAULT_STATUS, isOpenTyped, type MemoryKind } from '../memory/kinds.js';
 import { isSyncableCollection } from '../sync/syncable.js';
+import { isRemoteLinked } from '../sync/backend.js';
+import { assertSessionMayRead, sessionReadable } from '../memory/session-fence.js';
 import { includesUser, ownerWaitsOn } from '../memory/owners.js';
 import { knownUsers, usersIn } from '../memory/known-users.js';
 import { getConfig } from '../config.js';
@@ -59,6 +61,8 @@ export interface WaitingOptions {
   user?: string;
   /** Read task-derived waiting (actions and blocked tasks); default true. Set false to keep memory waiting only. */
   includeTasks?: boolean;
+  /** The asking session's scope: a remote-linked one never reads local-only collections (session-fence.ts). */
+  within?: string;
 }
 
 
@@ -76,7 +80,8 @@ export function taskNeedsPeople(tags: string[]): string[] | undefined {
 }
 
 export async function waitingOn(opts: WaitingOptions = {}): Promise<WaitingResult> {
-  const names = opts.collection ? [opts.collection] : (await listCollections().catch(() => [])).map(c => c.name);
+  assertSessionMayRead(opts.within, opts.collection);
+  const names = opts.collection ? [opts.collection] : sessionReadable(opts.within, (await listCollections().catch(() => [])).map(c => c.name));
   const includeTasks = opts.includeTasks !== false;
   const out: WaitingResult = { decisions: [], questions: [], actions: [], blocked: [] };
   const read = await Promise.all(names.map(async collection => {
@@ -150,12 +155,15 @@ export async function waitingOn(opts: WaitingOptions = {}): Promise<WaitingResul
  * The session-start fence for waiting items, like the recall fence: in a
  * shared scope, items from `private-*`/`local-*` collections are left out
  * (their titles would sit in front of an agent writing to a shared
- * collection); `hidden` counts them. In `global` or a private scope nothing
- * is fenced. The `waiting` tool itself is an explicit ask and is not fenced.
+ * collection); `hidden` counts them. A scope linked to the remote (shared,
+ * with sync configured) leaves out `global` too: it is the user's personal
+ * collection (YAPA-DATA-1). In `global` or a private scope nothing is fenced.
+ * The `waiting` tool itself is an explicit ask and is not fenced.
  */
 export function fenceWaiting(w: WaitingResult, activeCollection: string): { waiting: WaitingResult; hidden: number } {
   if (!isSyncableCollection(activeCollection)) return { waiting: w, hidden: 0 };
-  const open = (i: WaitingItem) => i.collection === 'global' || isSyncableCollection(i.collection);
+  const linked = isRemoteLinked(activeCollection);
+  const open = (i: WaitingItem) => isSyncableCollection(i.collection) || (!linked && i.collection === 'global');
   const waiting: WaitingResult = {
     decisions: w.decisions.filter(open),
     questions: w.questions.filter(open),

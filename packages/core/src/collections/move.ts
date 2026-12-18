@@ -30,7 +30,7 @@ export interface MoveDocumentsResult {
   ids: string[];
   moved: number;
   byType: Record<string, number>;
-  /** Claims keyed by the moved documents, as far as coordination allowed them to move. Absent on dry runs. */
+  /** Claims keyed by the moved documents, as far as coordination allowed them to move (previewed on dry runs). */
   leases?: LeaseMoveResult;
 }
 
@@ -101,7 +101,10 @@ export async function moveDocuments(
     byType[t] = (byType[t] ?? 0) + 1;
   }
   const result: MoveDocumentsResult = { from, into, dryRun: !!opts.dryRun, ids: docIds, moved: docs.length, byType };
-  if (opts.dryRun) return result;
+  if (opts.dryRun) {
+    result.leases = await moveOwnLeases(from, into, docIds, Math.floor(Date.now() / 1000), { dryRun: true });
+    return result;
+  }
 
   const payload = docs.map(d => ({ id: d.id, content: d.content, metadata: metadataForTarget(d.metadata) }));
   await addDocumentsBatch(into, payload);

@@ -1,6 +1,13 @@
 import { describe, it, expect, vi } from 'vitest';
 import { captureTurn, type CaptureDeps } from './capture.js';
 
+const listTasksMock = vi.hoisted(() => ({ fn: vi.fn() }));
+vi.mock('../tasks/list.js', async importOriginal => {
+  const actual = await importOriginal<any>();
+  listTasksMock.fn.mockImplementation(actual.listTasks);
+  return { ...actual, listTasks: listTasksMock.fn };
+});
+
 const options = { maxMemories: 3, maxSalience: 2, dedupeDistance: 0.25 };
 const input = { collection: 'project-acme', sessionId: 's1', turn: 4, userText: 'what port?', assistantText: 'It moved to 9000.' };
 
@@ -48,6 +55,17 @@ describe('captureTurn', () => {
     d = deps({ extractMemories: vi.fn(async () => { throw exError; }) as any });
     await expect(captureTurn(input, options, d)).rejects.toThrow('claude -p exited 1');
     expect(d.record).toHaveBeenCalledWith({ kind: 'turn_failed', error: exError });
+  });
+
+  it('records an openTasks read failure in the turn record', async () => {
+    const readError = new Error('task list unavailable');
+    listTasksMock.fn.mockRejectedValueOnce(readError);
+    const d = deps({ extractTurn: vi.fn(async () => ({ memories: [], tasks: [] })) as any });
+
+    await captureTurn(input, { ...options, tasksEnabled: true }, d);
+
+    expect(d.record).toHaveBeenCalledWith(expect.objectContaining({ kind: 'turn', openTasksError: readError }));
+    expect(d.log).toHaveBeenCalledWith(expect.stringContaining('Could not read open tasks'));
   });
 
   it('skips a collection removed from this machine without a model call or a failure', async () => {

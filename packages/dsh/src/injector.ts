@@ -38,9 +38,12 @@ import {
   CHARS_PER_TOKEN,
   recordImpact,
   recallMemory,
+  recallReuseMatch,
+  makeRecallReuseHit,
   listTasks,
   getTask,
   taskStatusText,
+  ensureProjectSpec,
   listCollections,
   collectionSize,
   getConfig,
@@ -57,11 +60,14 @@ import {
   waitingLine,
   includesUser,
   fenceWaiting,
+  isRemoteLinked,
+  isSyncableCollection,
   shownKey,
   shownEarlierLine,
   splitShown,
   recallSnippet,
   type RecallResult,
+  type RecallReuseHit,
 } from '@yapa/core';
 import type { ResolvedConfig } from './config.js';
 import { takeCaptureNotice } from './response-capture.js';
@@ -76,10 +82,14 @@ interface AgentState {
   scopeVersion?: string;
   /** An automatic workspace scope has been offered for this session once. */
   scopeEnsured?: boolean;
+  /** The project collection whose spec provisioning was already attempted. */
+  specEnsuredFor?: string;
   /** Recall hits already put in this session's context (core shownKey), until a compaction drops them. */
   recalled?: Set<string>;
   /** ID of the human message the last recall injection ran for. */
   recalledMessageId?: string;
+  /** Recall hits shown in the context that a later assistant turn or tool call may visibly reuse. */
+  pendingReuse?: RecallReuseHit[];
   /** Collections whose open tasks were already surfaced this session. */
   tasksSurfaced: Set<string>;
   /** "Waiting on you" is shown once per session. */
@@ -118,7 +128,46 @@ export function registerInjector(
 
   // A compaction summarizes or prunes earlier recall away: show those hits in full again.
   ctx.on('session/event', (session, event) => {
-    if (event.type === 'compaction/summary' || event.type === 'compaction/prune') states.get(session.id)?.recalled?.clear();
+    const state = states.get(session.id);
+    if (!state) return;
+    if (event.type === 'compaction/summary' || event.type === 'compaction/prune') {
+      state.recalled?.clear();
+      state.pendingReuse = [];
+      return;
+    }
+    if (!state.pendingReuse?.length) return;
+    let activity = '';
+    if (event.type === 'assistant/message') {
+      const data = event.data as { message?: { content?: readonly { type?: string; text?: string }[] } };
+      activity = (data.message?.content ?? [])
+        .filter(b => b?.type === 'text' && typeof b.text === 'string')
+        .map(b => b.text!)
+        .join('\n');
+    } else if (event.type === 'tool/call') {
+      const data = event.data as { arguments?: unknown };
+      activity = typeof data.arguments === 'string'
+        ? data.arguments
+        : (() => { try { return JSON.stringify(data.arguments ?? ''); } catch { return ''; } })();
+    }
+    if (!activity) return;
+    const remaining: RecallReuseHit[] = [];
+    for (const hit of state.pendingReuse) {
+      const via = recallReuseMatch(hit.id, hit.words, activity);
+      if (via) {
+        recordImpact({
+          kind: 'memory.reused',
+          session: session.id,
+          collection: hit.collection,
+          hits: 1,
+          chars: hit.chars,
+          tokens_est: hit.tokens_est,
+          via,
+        });
+      } else {
+        remaining.push(hit);
+      }
+    }
+    state.pendingReuse = remaining;
   });
 
   ctx.on('agent/pre-step', async ({ agent, messages, signal }, next) => {
@@ -154,6 +203,12 @@ export function registerInjector(
       const detection = state.detection
         ?? (state.detection = await detectCollection(agent.session.header.cwd));
       const collection = detection.collection;
+      if (!detection.ambiguous?.length && state.specEnsuredFor !== collection) {
+        state.specEnsuredFor = collection;
+        await ensureProjectSpec(collection).catch(e => {
+          process.stderr.write(`[yapa] could not ensure a project spec for ${collection}: ${e}\n`);
+        });
+      }
 
       // The newest direct human prompt claimed for this step, if any.
       const human = messages.filter(m => (m.source as { kind?: string }).kind === 'user');
@@ -184,7 +239,7 @@ export function registerInjector(
         signal.throwIfAborted();
         state.waitingSurfaced = true;
         if (all) {
-          // In a shared scope, private-*/local-* items are only counted.
+          // In a shared scope, private-*/local-* items are only counted; with sync configured, global items too.
           const { waiting: w, hidden } = fenceWaiting(all, collection);
           const items = [...w.decisions, ...w.questions, ...w.actions, ...w.blocked];
           const mine = items.filter(i => includesUser(i.for, me));
@@ -193,7 +248,7 @@ export function registerInjector(
             for (const i of mine.slice(0, 8)) waitingLines.push(waitingLine(i, { collection: true }));
             if (mine.length > 8) waitingLines.push(`- _…${mine.length - 8} more (call \`yapa_waiting\`)`);
             if (anyone) waitingLines.push(`- _${anyone} item(s) wait on anyone with the role (call \`yapa_waiting\`)`);
-            if (hidden) waitingLines.push(`- _${hidden} more in private collections, not listed in this shared scope (call \`yapa_waiting\` to see them)_`);
+            if (hidden) waitingLines.push(`- _${hidden} more in personal or private collections, not listed in this shared scope (call \`yapa_waiting\` to see them)_`);
           }
         }
       }
@@ -216,6 +271,7 @@ export function registerInjector(
 
       let fresh: RecallResult[] = [];
       let recallRepeats = 0;
+      let reuseCandidates: Array<{ hit: RecallResult; preview: string; fresh: boolean }> = [];
       if (doRecall && promptMessage) {
         const results = await recallMemory(promptText, {
           collection,
@@ -228,6 +284,10 @@ export function registerInjector(
         fresh = [...split.fresh, ...split.edited];
         const repeats = split.repeats;
         recallRepeats = repeats.length;
+        reuseCandidates = [
+          ...fresh.map(r => ({ hit: r, preview: recallSnippet(r, split.edited.includes(r)), fresh: true })),
+          ...repeats.map(r => ({ hit: r, preview: r.content.replace(/\s+/g, ' ').trim().slice(0, 60), fresh: false })),
+        ];
         if (fresh.length) {
           lines.push('', '## Recalled memories (for the current prompt)');
           for (const r of fresh) {
@@ -272,7 +332,10 @@ export function registerInjector(
         // task check (long-term store maintenance — not context compaction).
         const threshold = getConfig().COMPACTION_THRESHOLD;
         const candidates: string[] = [];
+        const linked = isRemoteLinked(collection);
         for (const c of await listCollections().catch(() => [])) {
+          // A scope linked to the remote never sees local-only collection names (YAPA-DATA-1).
+          if (linked && !isSyncableCollection(c.name)) continue;
           const size = await collectionSize(c.name).catch(() => 0);
           if (size >= threshold) candidates.push(`${c.name} (${size})`);
         }
@@ -305,8 +368,10 @@ export function registerInjector(
           if (view) {
             lines.push(`- Required final children: documentation ${view.final.documentation ?? '(missing)'}, tests ${view.final.tests ?? '(missing)'}, verification ${view.final.verification ?? '(missing)'}`);
             if (view.phase === 'clarify') {
-              lines.push('- Clarification needed before work can start. Ask the user in one concise batch with ask_user_question; use each brief field name as the question id and its question text, and do not edit files or run commands:');
-              for (const q of briefQuestionsFor(view.missing_brief)) lines.push(`  - ${q.field}: ${q.question}`);
+              lines.push('- Clarification needed before work can start. Ask the user in one concise batch with ask_user_question; use each brief field name as the question id and pass its question text as written (it states the question is part of generating the parent task and includes the known plan details), and do not edit files or run commands:');
+              for (const q of briefQuestionsFor(view.missing_brief, { parentId: view.parentId, title: view.title, brief: view.brief })) {
+                lines.push(`  - ${q.field}: ${q.question}`);
+              }
             } else if (view.phase === 'plan' && view.implementation.length === 0) {
               lines.push('- Next: create implementation child tasks under the parent and attach each with yapa_task_add_dependency from the parent. Mutations and shell commands are blocked until the first implementation child is attached.');
             } else {
@@ -320,13 +385,19 @@ export function registerInjector(
       }
 
       let text = lines.join('\n');
-      if (text.length > resolved.maxContextBytes) {
-        text = `${text.slice(0, resolved.maxContextBytes)}\n\n_(truncated)_`;
-      }
+      text = capContextBytes(text, resolved.maxContextBytes);
       // Only hits that made it into the message count as shown.
       const shownFresh = fresh.filter(r => text.includes(`**${r.id}**`));
       for (const r of shownFresh) state.recalled?.add(shownKey(r));
       const shownRepeats = recallRepeats > 0 && text.includes('shown earlier in this session:') ? recallRepeats : 0;
+      const pendingByKey = new Map((state.pendingReuse ?? []).map(hit => [`${hit.collection}\u0000${hit.id}`, hit]));
+      const shownFreshIds = new Set(shownFresh.map(r => r.id));
+      for (const candidate of reuseCandidates) {
+        if (candidate.fresh ? !shownFreshIds.has(candidate.hit.id) : shownRepeats <= 0) continue;
+        const hit = makeRecallReuseHit(candidate.hit, collection, candidate.preview);
+        pendingByKey.set(`${hit.collection}\u0000${hit.id}`, hit);
+      }
+      state.pendingReuse = [...pendingByKey.values()].slice(-100);
       recordImpact({
         kind: 'context.injected',
         session: agent.id,
@@ -361,4 +432,22 @@ export function registerInjector(
       return decision;
     }
   });
+}
+
+/** Cut UTF-8 text to at most `maxBytes` without splitting a code point. */
+function truncateUtf8(text: string, maxBytes: number): string {
+  const bytes = Buffer.from(text, 'utf8');
+  if (bytes.length <= maxBytes) return text;
+  let end = Math.max(0, Math.min(maxBytes, bytes.length));
+  while (end > 0 && (bytes[end] & 0xc0) === 0x80) end -= 1;
+  return bytes.subarray(0, end).toString('utf8');
+}
+
+/** Enforce the configured byte budget, including the truncation marker. */
+function capContextBytes(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  const suffix = '\n\n_(truncated)_';
+  const suffixBytes = Buffer.byteLength(suffix, 'utf8');
+  if (maxBytes <= suffixBytes) return truncateUtf8(text, maxBytes);
+  return `${truncateUtf8(text, maxBytes - suffixBytes)}${suffix}`;
 }

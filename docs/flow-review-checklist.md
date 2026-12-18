@@ -24,6 +24,8 @@ baseline (for example `.cache/flow-baseline-2026-12-15.md`).
 
 1. **WIP and aging** — in-progress and verifying tasks by collection, with
    their age. Is work piling up, and where?
+   If the collection has opt-in WIP caps (`YAPA_WIP_CAPS`), note any stage at
+   its cap and whether the cap is reducing queueing or leaving work idle.
 2. **Throughput** — done resolutions in the window. Cancelled, duplicate and
    superseded tasks are not throughput.
 3. **Lead and cycle time** — created → done and first start → done, with p50
@@ -34,6 +36,14 @@ baseline (for example `.cache/flow-baseline-2026-12-15.md`).
 Check **intake acceptance** (accepted, refused and acceptance rate) as a
 secondary diagnostic. A high refusal rate can be healthy; a high acceptance
 rate with a growing intake age is inventory.
+
+If a collection has an active project spec, inspect its spec-gated tasks
+(`task_next` reports the proposed and human-gated ones in its skipped summary,
+and `task_list` shows each check, gate and next actor). A pending task that
+needs a check is offered by `task_next` and checked when claimed; if that claim
+fails it becomes gated. Spec-change requests, human decisions and spec
+clarifications are queue wait, not throughput; do not clear a gate by moving
+its task to ready.
 
 ## 3. Task accuracy
 

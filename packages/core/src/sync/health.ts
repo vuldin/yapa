@@ -1,6 +1,7 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { getConfig } from '../config.js';
+import { redactTokens, redactUrlCredentials } from '../redact.js';
 
 /**
  * Sync health, persisted so processes other than the MCP server can show it:
@@ -9,8 +10,18 @@ import { getConfig } from '../config.js';
  * observation wins, and `since` carries across processes so "down since"
  * means the first failure of the current streak.
  *
- * The file never holds tokens.
+ * The file never holds tokens or database URL credentials.
  */
+
+/** Remove credentials and tokens from a sync error message before recording or display. */
+export function redactSyncError(message: string, databaseUrl: string = getConfig().SYNC_DATABASE_URL): string {
+  let out = message;
+  if (databaseUrl) {
+    const redacted = redactUrlCredentials(databaseUrl);
+    if (redacted !== databaseUrl) out = out.split(databaseUrl).join(redacted);
+  }
+  return redactTokens(redactUrlCredentials(out));
+}
 
 export type SyncHealthStatus = 'ok' | 'signed_out' | 'unreachable' | 'error' | 'disabled';
 
@@ -34,11 +45,8 @@ export interface SyncHealth {
   remote?: string;
 }
 
-const SIGNED_OUT = new Set(['token_command', 'unauthenticated', 'cloud_run_unauthenticated']);
-
 /** How a failure's error code reads to the person: unavailable, offline, or some other error. */
 export function healthStatusFor(code: unknown): Exclude<SyncHealthStatus, 'ok' | 'disabled'> {
-  if (typeof code === 'string' && SIGNED_OUT.has(code)) return 'signed_out';
   if (code === 'unreachable') return 'unreachable';
   return 'error';
 }
@@ -47,7 +55,8 @@ export function readSyncHealth(path: string = getConfig().SYNC_HEALTH_FILE): Syn
   if (!path) return undefined;
   try {
     const h = JSON.parse(readFileSync(path, 'utf-8'));
-    return h && typeof h.status === 'string' && typeof h.at === 'number' ? h : undefined;
+    if (!h || typeof h.status !== 'string' || typeof h.at !== 'number') return undefined;
+    return typeof h.message === 'string' ? { ...h, message: redactSyncError(h.message) } : h;
   } catch {
     return undefined;
   }
@@ -73,7 +82,7 @@ export function recordSyncHealth(update: SyncHealthUpdate, now: number = Date.no
     const failing = prev && prev.status !== 'ok' && prev.status !== 'disabled';
     next.since = failing ? prev.since ?? now : now;
     if ('code' in update && update.code) next.code = update.code;
-    if ('message' in update && update.message) next.message = update.message.slice(0, 300);
+    if ('message' in update && update.message) next.message = redactSyncError(update.message).slice(0, 300);
   }
   try {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });

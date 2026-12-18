@@ -80,13 +80,23 @@ vi.mock('../sync/push.js', async importOriginal => ({ ...(await importOriginal<a
 
 const { setConfig, resetConfig, createConfig } = await import('../config.js');
 const { setStore, resetStore, createLocalStore } = await import('../store/index.js');
-const { createTask } = await import('./create.js');
+const { createTask: createTaskRaw } = await import('./create.js');
 const { getTask, updateTask, completeTask } = await import('./update.js');
 const { deleteTask } = await import('./delete.js');
+const { addDependency } = await import('./dependencies.js');
 const { TaskClaimedError, claimNote, claimsFor, retryUnsharedClaims } = await import('./claim.js');
 const { takeClaimNotices } = await import('../sync/coordination.js');
 
 let dir: string;
+
+// These fixtures exercise claims, not the intake gate.
+const createTask = (
+  title: string,
+  options: Parameters<typeof createTaskRaw>[1] = {},
+  requested?: string,
+) => createTaskRaw(title, {
+  status: 'pending', value: 'test value', acceptance: 'test acceptance', size_hint: 'small', ...options,
+}, requested);
 
 beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), 'yapa-claim-test-'));
@@ -233,6 +243,28 @@ describe('task claims', () => {
     expect((await getTask('tester-900'))?.metadata.status).toBe('in_progress');
   });
 
+  it('claims direct blockers after the primary task is re-keyed on its first push', async () => {
+    const C = 'project-cascade-rekey';
+    const blocker = await createTask('prerequisite after rekey', {}, C);
+    const dependent = await createTask('offline dependent', {}, C);
+    await addDependency(dependent, blocker);
+    const rekeyed = `tester-${Number(String(blocker).slice(String(blocker).lastIndexOf('-') + 1)) + 10000}`;
+    const { getDocumentsByIds, addDocument, deleteDocument } = await import('../store/index.js');
+    pushNow.mockImplementationOnce(async (collection: string, ids: string[]) => {
+      const [doc] = await getDocumentsByIds(collection, ids);
+      await addDocument(collection, rekeyed, doc.content, { ...doc.metadata, id: rekeyed, rekeyed_from: ids[0] });
+      await deleteDocument(collection, ids[0]);
+      return { pushed: [rekeyed], renamed: { [ids[0]]: rekeyed }, errors: 0 };
+    });
+
+    const r = await updateTask(dependent, { status: 'in_progress' });
+
+    expect(r.id).toBe(rekeyed);
+    expect(r.claimedDependencies).toEqual([blocker]);
+    expect((await getTask(blocker))?.metadata.status).toBe('in_progress');
+    expect((await getTask(rekeyed))?.metadata.status).toBe('in_progress');
+  });
+
   it('offline: the status changes locally, marked unshared; the retry later grants or reports a clash', async () => {
     reachable = false;
     const a = await createTask('offline claim that works out', {}, 'project-acme');
@@ -269,6 +301,20 @@ describe('task claims', () => {
     expect((await claimsFor('private-me'))?.has(id)).toBe(false);
     expect((await updateTask(id, { status: 'in_progress' }, { session: 'sess-b' })).claim?.kind).toBe('granted');
     await updateTask(id, { status: 'pending' }, { session: 'sess-b' });
+  });
+
+  it('claims direct blocking tasks in a local-only collection without asking the remote', async () => {
+    const C = 'private-cascade-local';
+    const blocker = await createTask('local blocker', {}, C);
+    const dependent = await createTask('local dependent', {}, C);
+    await addDependency(dependent, blocker);
+
+    const r = await updateTask(dependent, { status: 'in_progress' }, { session: 'sess-local' });
+
+    expect(r.claim).toMatchObject({ kind: 'granted', id: dependent, collection: C, session: 'sess-local' });
+    expect(r.claimedDependencies).toEqual([blocker]);
+    expect((await getTask(blocker))?.metadata.status).toBe('in_progress');
+    expect(acquireCalls).toHaveLength(0);
   });
 
   it('a local claim that lapsed is offered again by the ready queue', async () => {

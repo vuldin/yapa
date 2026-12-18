@@ -1,8 +1,8 @@
 # Lean flow in YAPA
 
-**Status:** living design and rollout note, updated 2026-12-15. Phase 0
-(trust the base) and Phase 1 (measure) are implemented; Phase 2 is in
-progress, Phase 3 is implemented and Phase 4 is in progress. Keep the [Status](#status) table and phase notes
+**Status:** living design and rollout note, updated 2026-12-16. Phase 0
+(trust the base), Phase 1 (measure), Phase 2 (pull) and Phase 3 (verify) are
+implemented; Phase 4 is in progress. Keep the [Status](#status) table and phase notes
 current when a lean-flow task completes.
 
 The [software factory](https://tomtunguz.com/dan-shiebler-office-hours-debrief/)
@@ -21,13 +21,13 @@ are the waste to remove.
 
 ## Status
 
-Last updated: 2026-12-15.
+Last updated: 2026-12-16.
 
 | Phase | State | What is done / next |
 |---|---|---|
 | 0 Trust the base | Done | Impact-ledger review and fixes (`vuldin-204`, `vuldin-206`, `vuldin-211`), duplicate-backlog reconciliation, WIP policy (`vuldin-263`), claim cascade (`vuldin-275`), design note (`vuldin-267`) and decisions (`vuldin-281`). |
 | 1 Measure | Done | `vuldin-264`: task start/block/unblock events, `started_at`/`blocked_at` metadata, cycle time and `yapa flow`; see [Flow measurement](flow.md). |
-| 2 Pull | In progress | Done: `vuldin-270` intake/refusal, `proposed` status and definition-of-ready fields. Next: `vuldin-265` opt-in, warn-first per-collection/per-stage WIP caps. Baseline the flow first. |
+| 2 Pull | Done | `vuldin-270` intake/refusal, `proposed` status and definition-of-ready fields; `vuldin-265` opt-in, warn-first per-collection/per-stage WIP caps. |
 | 3 Verify | Done | `vuldin-271` verification lane, claim/WIP accounting, evidence metadata and the warn-first/strict definition-of-done gate; `vuldin-338` verification pull queue; `vuldin-266` `yapa-ready-done` skill and weekly flow-review checklist in `yapa-standup`. |
 | 4 Learn | In progress | Done: `vuldin-272` experiment/spike type; `vuldin-273` DSH flow panel and cross-project visibility. Next: run the weekly review (2026-12-22) and pick one countermeasure. |
 
@@ -113,7 +113,9 @@ distinct from abandonment (see decisions). Leaning on the factory's definition:
   policy, but they do not silently accept work or bypass WIP limits. A claim
   follows the dependency chain upward: claiming a task claims its direct
   blocking tasks (`depends_on`), never its dependents; working on a child
-  does not claim its umbrella.
+  does not claim its umbrella. A parent is never claimed: it is a shared
+  session scope whose children are claimed one at a time, and it completes
+  when its last child closes ([details](tasks.md#parent-tasks-are-scopes-not-claims)).
 - **Human judgment:** accept/refuse and final verification outcomes stay owned
   decisions. YAPA surfaces them as decisions/questions/approvals (as it already
   does), instead of making the human a reviewer of every generated change.
@@ -234,6 +236,13 @@ constraint.
 - **Decision (2026-12-14, `vuldin-263`): no cap yet — measure first.** Build
   the flow report (`vuldin-264`) and set per-project caps only if the numbers
   show a queue at a constrained stage. Caps are opt-in, not a tooling default.
+- **Implemented (`vuldin-265`):** `YAPA_WIP_CAPS` sets opt-in caps per
+  collection and stage as JSON; `YAPA_WIP_CAP_MODE=warn` (default) warns an
+  explicit claim and still claims, while `hard` refuses it before taking a
+  lease. `task_next` omits work from a full stage and says why. Caps count
+  only the current user's live claims in that collection (other users, blocked
+  tasks and program parents are excluded); renewing/reclaiming a held task
+  does not add a slot, and dependency cascade claims obey the same cap.
 
 ### 5. Flow ledger and report
 
@@ -265,7 +274,8 @@ submit/verify events for measuring time in verification and its outcome.
 
 - **snapshot from the task store:** WIP by stage and collection (in progress
   and verifying), blocked count and aging WIP (time since start/verifying/
-  block). Cap comparison awaits the WIP-cap task.
+  block). Cap enforcement lives on claims and `task_next`; the report does not
+  compare itself to configured caps.
 - **window from the ledger:** throughput (done resolutions only, no
   cancelled/duplicate/superseded), lead time (created → done), cycle time
   (first start → done), start wait (created → first start), blocked time,
@@ -277,7 +287,8 @@ children, not delivery work. `task_next` never offers them, and both the WIP
 snapshot and the ledger windows exclude them from the flow report, so they do
 not inflate WIP, blocked counts, throughput, lead/cycle time, intake or
 rework. They remain in the task store and task lists. Their required child
-tasks are ordinary work and do count.
+tasks are ordinary work and do count. Parents are never claimed (`vuldin-786`),
+so they never enter WIP; they complete when their last child closes.
 
 Still proposed: delivery lead (accepted → done) and verification time.
 
@@ -350,8 +361,10 @@ Recorded 2026-12-14:
 7. **Claim cascade** (`vuldin-275`): claiming a task claims its direct
    blocking tasks (`depends_on`), never its direct dependents. The cascade
    is direct only and non-recursive; a blocked prerequisite is left alone.
-   Working on a child does not claim its umbrella; claiming an umbrella
-   claims its direct blockers.
+   Working on a child does not claim its umbrella. Since `vuldin-786` a
+   program/flow parent is never claimed at all (spec revision 8,
+   YAPA-FLOW-1): sessions select it as a shared scope, claim its children
+   one at a time, and the parent completes when its last child closes.
 
 ## Not this
 

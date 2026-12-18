@@ -10,6 +10,7 @@
     "packages/mcp"
   ],
   "scripts": {
+    "spec:build": "node scripts/build-default-spec.mjs",
     "build": "npm run build --workspaces --if-present",
     "dev": "npm run dev --workspaces --if-present",
     "pretest": "npm run build",

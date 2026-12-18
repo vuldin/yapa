@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createConfig, createLocalStore, getDocumentsByFilter, listCollections, resetConfig, resetStore, setConfig, setStore } from '@yapa/core';
+import { createConfig, createLocalStore, getActiveProjectSpec, getDocumentsByFilter, listCollections, resetConfig, resetStore, setConfig, setStore } from '@yapa/core';
 import { registerTools } from './tools.js';
 
 let dir: string;
@@ -52,8 +52,9 @@ describe('DSH tools judge the session\'s folder (its header cwd)', () => {
     const ex = execIn(cwd);
     const memory = await tools.get('yapa_memory_store').execute({ content: 'the yapa workspace auto-scopes' }, ex);
     expect(memory.ids).toHaveLength(1);
-    expect(JSON.parse(readFileSync(join(dir, 'scope.json'), 'utf8')).collection_map[cwd]).toBe('project-yapa');
-    expect((await listCollections()).map(c => c.name)).toContain('project-yapa');
+    expect(JSON.parse(readFileSync(join(dir, 'scope.json'), 'utf8')).collection_map[cwd]).toBe('private-yapa');
+    expect((await listCollections()).map(c => c.name)).toContain('private-yapa');
+    expect((await getActiveProjectSpec('private-yapa'))?.sequence).toBe(1);
     const task = await tools.get('yapa_task_create').execute({ title: 'auto-scoped task' }, ex);
     expect(task.id).toMatch(/^tester-/);
     await tools.get('yapa_journal_append').execute({ entry: 'auto-scoped journal entry' }, ex);
@@ -66,5 +67,59 @@ describe('DSH tools judge the session\'s folder (its header cwd)', () => {
     await tools.get('yapa_memory_store').execute({ content: 'default workspace note' }, ex);
     expect(JSON.parse(readFileSync(join(dir, 'scope.json'), 'utf8')).collection_map[cwd]).toBe('global');
     expect((await getDocumentsByFilter('global', {}, 1000)).some(d => d.content === 'default workspace note')).toBe(true);
+    expect(await getActiveProjectSpec('global')).toBeNull();
+  });
+
+  it('declares every field yapa_collection_merge returns, including the remote warnings (vuldin-813)', async () => {
+    const def = tools.get('yapa_collection_merge');
+    const declared = Object.keys(def.output.schema.properties);
+    expect(declared).toEqual(expect.arrayContaining(['remoteKeepsContent', 'remoteRulesUnknown']));
+    const inside = execIn(join(dir, 'projects', 'mergeco'));
+    await tools.get('yapa_memory_store').execute({ content: 'the mergeco build runs nightly', collection: 'project-mergeco' }, inside);
+    await tools.get('yapa_collection_create').execute({ name: 'private-mergeco' }, inside);
+    // A shared -> private merge with sync configured reports remoteRulesUnknown.
+    setConfig(createConfig({
+      YAPA_USERNAME: 'tester', YAPA_SCOPE_FILE: join(dir, 'scope.json'),
+      YAPA_SYNC_ENABLED: 'true', YAPA_SYNC_DATABASE_URL: 'postgres://u@127.0.0.1:1/x',
+    }));
+    try {
+      const r = await def.execute({ from: 'project-mergeco', into: 'private-mergeco', dry_run: true }, inside);
+      expect(r.remoteRulesUnknown).toBe(true);
+      expect(Object.keys(r).filter(k => !declared.includes(k))).toEqual([]);
+    } finally {
+      setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SCOPE_FILE: join(dir, 'scope.json') }));
+    }
+  });
+
+  it('a session linked to the remote refuses explicit reads of personal or local-only collections (vuldin-852)', async () => {
+    const linked = execIn(join(dir, 'projects', 'fenceco'));
+    const personal = execIn(join(homedir(), 'Documents', 'deepseek-harness', 'default-workspace'));
+    await tools.get('yapa_memory_store').execute({ content: 'the fenceco gateway listens on port 7443', collection: 'project-fenceco' }, linked);
+    await tools.get('yapa_memory_store').execute({ content: 'my personal gateway note: port 7443 at home', collection: 'global' }, personal);
+    await tools.get('yapa_memory_store').execute({ content: 'a private gateway note on port 7443', collection: 'private-fencenotes' }, execIn(join(dir, 'home')));
+    setConfig(createConfig({
+      YAPA_USERNAME: 'tester', YAPA_SCOPE_FILE: join(dir, 'scope.json'),
+      YAPA_SYNC_ENABLED: 'true', YAPA_SYNC_DATABASE_URL: 'postgres://u@db.invalid:5432/yapa',
+    }));
+    try {
+      for (const collection of ['global', 'private-fencenotes']) {
+        await expect(tools.get('yapa_memory_recall').execute({ query: 'gateway port', collection }, linked)).rejects.toThrow(/does not read it here/);
+        await expect(tools.get('yapa_memory_list').execute({ collection }, linked)).rejects.toThrow(/does not read it here/);
+        await expect(tools.get('yapa_task_search').execute({ query: 'gateway', collection }, linked)).rejects.toThrow(/does not read it here/);
+        await expect(tools.get('yapa_task_list').execute({ collection }, linked)).rejects.toThrow(/does not read it here/);
+        await expect(tools.get('yapa_waiting').execute({ collection }, linked)).rejects.toThrow(/does not read it here/);
+      }
+      const all = await tools.get('yapa_memory_recall').execute({ query: 'gateway port 7443', n_results: 20 }, linked);
+      expect(all.results.some((r: any) => r.collection === 'project-fenceco')).toBe(true);
+      expect(all.results.every((r: any) => r.collection !== 'global' && !String(r.collection).startsWith('private-'))).toBe(true);
+      const listed = await tools.get('yapa_memory_list').execute({ limit: 500 }, linked);
+      expect(listed.results.every((r: any) => r.collection !== 'global' && !String(r.collection).startsWith('private-'))).toBe(true);
+
+      // A personal session still reads everything.
+      const mine = await tools.get('yapa_memory_recall').execute({ query: 'gateway port 7443', collection: 'global' }, personal);
+      expect(mine.results.some((r: any) => r.collection === 'global')).toBe(true);
+    } finally {
+      setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SCOPE_FILE: join(dir, 'scope.json') }));
+    }
   });
 });

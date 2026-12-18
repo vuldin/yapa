@@ -35,6 +35,16 @@ export interface FlowBriefQuestion {
   question: string;
 }
 
+/** Known plan details for the parent task a clarification question belongs to. */
+export interface FlowBriefQuestionContext {
+  /** The parent task being generated, when it already exists. */
+  parentId?: string;
+  /** Parent task title. */
+  title?: string;
+  /** Brief details already established for the parent. */
+  brief?: FlowBrief;
+}
+
 const QUESTIONS: Record<FlowBriefField, string> = {
   outcome: 'What outcome should the workstream achieve?',
   acceptance: 'What check or evidence proves the workstream is done?',
@@ -43,6 +53,36 @@ const QUESTIONS: Record<FlowBriefField, string> = {
   access: 'What access, credentials, services or test environment is available or needed (or that none is needed)?',
   human_actions: 'What may only a person do (publish, deploy, spend, delete), and where should I stop and ask?',
 };
+
+const QUESTION_CONTEXT_LABELS: Record<FlowBriefField, string> = {
+  outcome: 'outcome',
+  acceptance: 'acceptance',
+  non_goals: 'non-goals',
+  constraints: 'constraints',
+  access: 'access',
+  human_actions: 'human actions',
+};
+
+const QUESTION_CONTEXT_MAX = 160;
+
+function clipQuestionContext(value: string, max = QUESTION_CONTEXT_MAX): string {
+  const clean = value.replace(/\s+/g, ' ').trim();
+  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
+}
+
+/** One sentence stating the question serves parent-task generation and naming the known plan details. */
+function questionContextSentence(context: FlowBriefQuestionContext): string {
+  const target = [
+    context.parentId ? `parent task ${context.parentId}` : 'parent task',
+    context.title ? `"${clipQuestionContext(context.title, 120)}"` : '',
+  ].filter(Boolean).join(' ');
+  const known = FLOW_BRIEF_FIELDS.filter(field => {
+    const value = context.brief?.[field];
+    return typeof value === 'string' && value.trim().length > 0;
+  }).map(field => `${QUESTION_CONTEXT_LABELS[field]}: "${clipQuestionContext(context.brief![field]!)}"`);
+  const plan = known.length ? ` Already known for the plan — ${known.join('; ')}.` : '';
+  return `Part of generating the ${target}.${plan}`;
+}
 
 export function normalizeFlowBrief(input: unknown): FlowBrief {
   const out: FlowBrief = {};
@@ -62,8 +102,15 @@ export function missingBriefFields(brief: FlowBrief | null | undefined): FlowBri
   });
 }
 
-export function briefQuestionsFor(fields: readonly FlowBriefField[]): FlowBriefQuestion[] {
-  return fields.map(field => ({ field, question: QUESTIONS[field] }));
+export function briefQuestionsFor(
+  fields: readonly FlowBriefField[],
+  context?: FlowBriefQuestionContext,
+): FlowBriefQuestion[] {
+  const prefix = context ? questionContextSentence(context) : '';
+  return fields.map(field => ({
+    field,
+    question: prefix ? `${prefix} ${QUESTIONS[field]}` : QUESTIONS[field],
+  }));
 }
 
 function parseJsonObject(raw: string): Record<string, unknown> {

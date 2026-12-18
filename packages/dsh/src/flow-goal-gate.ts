@@ -89,7 +89,7 @@ export function registerFlowGoalGate(ctx: Context, getResolved: () => ResolvedCo
             : ' and its flow parent is still open';
           return {
             kind: 'deny',
-            reason: `Goal is tied to YAPA workstream flow ${parentId}${title}${open}. Complete the flow parent with acceptance evidence before completing the goal.`,
+            reason: `Goal is tied to YAPA workstream flow ${parentId}${title}${open}. Close its remaining children with evidence; the parent completes when its last child closes, and the goal can complete then.`,
           };
         }
       }

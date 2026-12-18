@@ -17,6 +17,21 @@ function translated(t: Translate, key: string, fallback: string): string {
   return value && value !== key ? value : fallback;
 }
 
+const FIELD_LABEL_KEYS: Record<string, string> = {
+  value: 'tasks.detail.value',
+  acceptance: 'tasks.detail.acceptance',
+  size_hint: 'tasks.detail.sizeHint',
+  non_goals: 'tasks.detail.nonGoals',
+  hypothesis: 'tasks.detail.hypothesis',
+  discard_criteria: 'tasks.detail.discardCriteria',
+};
+
+/** Localized label for a definition-of-ready field key. */
+export function taskFieldLabel(field: string, t: Translate): string {
+  const key = FIELD_LABEL_KEYS[field];
+  return key ? translated(t, key, field) : field;
+}
+
 /** Every meaningful detail the panel holds for a task, in display order. */
 export function taskDetailLines(
   task: YapaTaskView,
@@ -59,6 +74,45 @@ export function taskDetailLines(
   add('claim', 'tasks.detail.claim', task.claim && task.claim.kind !== 'none'
     ? claimView(task.claim, now, locale, t, true)
     : t('tasks.claim.unclaimed'));
+  add('value', 'tasks.detail.value', task.value);
+  add('acceptance', 'tasks.detail.acceptance', task.acceptance);
+  add('sizeHint', 'tasks.detail.sizeHint', task.sizeHint);
+  add('nonGoals', 'tasks.detail.nonGoals', task.nonGoals);
+  add('taskType', 'tasks.detail.taskType', task.taskType);
+  add('hypothesis', 'tasks.detail.hypothesis', task.hypothesis);
+  add('discardCriteria', 'tasks.detail.discardCriteria', task.discardCriteria);
+  add('missingDefinitionOfReady', 'tasks.detail.missingReady',
+    task.missingDefinitionOfReady?.length
+      ? task.missingDefinitionOfReady.map(field => taskFieldLabel(field, t)).join(', ')
+      : undefined);
+  add('specRevision', 'tasks.detail.specRevision', task.specAdmission?.revision);
+  if (task.specCheck) {
+    const clauses = task.specCheck.clauses.join(', ');
+    add('specCheck', 'tasks.detail.specCheck',
+      `${task.specCheck.outcome} · ${task.specCheck.revision} · ${clauses}`
+      + (task.specCheck.rationale ? ` — ${task.specCheck.rationale}` : ''));
+  } else if (task.specAdmission?.applicable) {
+    add('specCheck', 'tasks.detail.specCheck', task.specAdmission.reason ?? translated(t, 'tasks.detail.specCheckMissing', 'none'));
+  }
+  if (task.specGate) {
+    const next = translated(
+      t,
+      task.specGate.nextActor === 'human' ? 'tasks.detail.specNextHuman' : 'tasks.detail.specNextAgent',
+      task.specGate.nextActor === 'human' ? 'next: human' : 'next: agent',
+    );
+    add('specGate', 'tasks.detail.specGate',
+      `${task.specGate.kind} · ${next}${task.specGate.target ? ` · ${task.specGate.target}` : ''} · ${task.specGate.reason}`);
+  }
+  if (task.specChangeRequest) {
+    add('specChangeRequest', 'tasks.detail.specChangeRequest',
+      t('tasks.detail.specRequest', {
+        clauses: task.specChangeRequest.clauses.join(', '),
+        revision: task.specChangeRequest.revisionId,
+      })
+      + (task.specChangeRequest.publishedRevisionId
+        ? ` · ${t('tasks.detail.specPublished', { revision: task.specChangeRequest.publishedRevisionId })}`
+        : ''));
+  }
   add('tags', 'tasks.detail.tags', task.tags?.join(', '));
   add('notes', 'tasks.detail.notes', task.notes);
   for (const memory of task.linkedMemories ?? []) {
@@ -70,6 +124,7 @@ export function taskDetailLines(
   }
   add('createdBySession', 'tasks.detail.createdBySession', options.originSessionTitle ?? task.createdBySession);
   add('createdByActor', 'tasks.detail.createdByActor', task.createdByActor);
+  add('parent', 'tasks.detail.parent', task.parentId ? linkedTask(task.parentId, 'blocks') : undefined);
   add('dependsOn', 'tasks.detail.dependsOn',
     task.dependsOn?.map(id => linkedTask(id, 'dependsOn')).join(', '));
   add('blocks', 'tasks.detail.blocks',
@@ -125,17 +180,13 @@ export function taskStartPrompt(
  */
 export function taskReviewPrompt(taskId: string): string {
   return [
-    `This is a guided acceptance review for the proposed YAPA task ${taskId}. It is not a request to execute the task. Keep its status proposed and do not set in_progress or act on it.`,
+    `This is a refinement request for the proposed YAPA task ${taskId}. It is not a request to execute the task. Keep its status proposed and do not set in_progress, pending, or any other status; the user accepts or rejects proposed tasks from the task pop-up.`,
     '',
-    'Use the YAPA tools to read the task (call yapa_task_list with its id). Then explain to the user, in plain language, what the task is, why it is needed, and what it covers.',
+    'Use the YAPA tools to read the task (call yapa_task_list with its id). Then help the user edit the task details in this session: the definition-of-ready fields (value, acceptance, size_hint, and non_goals when relevant), experiment details (hypothesis and discard_criteria), notes, tags, dependencies, or any other field the user wants to change.',
     '',
-    'Ask the user to accept or reject the task. If at any point the user rejects it, close it as cancelled with yapa_task_close; their reason is optional, so use "Rejected at task review" when they give none. If the user does not answer or stops partway, leave it proposed.',
+    'If required or requested fields are missing or unclear, present all recommended answers in one pass and ask the user to confirm or override them. Write confirmed edits with yapa_task_update while keeping status proposed. Show the updated task details, then stop.',
     '',
-    'If the user accepts, go to the next step. The task still stays proposed.',
-    '',
-    'Identify which definition-of-ready answers are missing: value, acceptance, size_hint, non_goals when relevant, and hypothesis/discard_criteria for an experiment. Use any answers already on the task and ask only about missing or unclear required fields. Present all the missing answers in one pass, with a recommended answer for each. The user can override or edit any recommendation. As the user confirms fields, write the confirmed answers to the task with yapa_task_update, keeping status proposed. The user\'s answers become the defaults for those fields; they can ask to correct anything at any time.',
-    '',
-    'When all required fields are confirmed, show the full definition of ready and ask for a final confirmation to move the task to pending. Only after that confirmation, set status pending with yapa_task_update. Then stop and do not act on the task. Do not create a new task or goal for this review.',
+    'Do not ask the user to accept or reject the task, and do not set its status to pending. Do not create a new task or goal for this review.',
   ].join('\n');
 }
 

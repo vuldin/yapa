@@ -21,13 +21,14 @@ import type { SessionEvent, UserMessage } from '@deepseek-ai/dsh-session';
 import type {} from '@deepseek-ai/dsh-tools';
 import {
   briefQuestionsFor, classifyFlowRequest, ensureChangeFlow, ensureWorkstreamFlow,
-  extractFlowBriefAnswers, FLOW_BRIEF_FIELDS, getTask, getWorkstreamFlow, isTaskClosed,
-  isWorkstreamFlowParent, listTasks, taskIdsInText, updateWorkstreamBrief, workstreamParentsOfTask,
+  extractFlowBriefAnswers, FLOW_BRIEF_FIELDS, describeParentCoverage, getTask, getWorkstreamFlow, isTaskClosed, isTaskDone, parentCoverage,
+  isWorkflowInstruction, isWorkstreamFlowParent, listTasks, taskIdsInText, updateWorkstreamBrief, workstreamParentsOfTask,
 } from '@yapa/core';
 import type { FlowBrief, FlowBriefField } from '@yapa/core';
 import type { ResolvedConfig } from './config.js';
 import { detectCollection, ensureSessionScope } from './scope.js';
-import { claimFlowParent, ensureFlowGoal } from './flow-goal.js';
+import { completeFlowGoal, ensureFlowGoal, selectFlowParent } from './flow-goal.js';
+import { clearSessionParent, setSessionParent } from './parent-scope.js';
 
 const log = (msg: string): void => { process.stderr.write(`[yapa] Flow router: ${msg}\n`); };
 const CONTINUATION_CUE = /\b(?:continue|resume|work\s+on|pick\s+up|take\s+over|claim|proceed\s+with|finish|complete|handle|tackle|start)\b|\blet(?:'s|\s+us)\s+(?:do|work\s+on|continue|resume|start)\b/i;
@@ -59,6 +60,23 @@ function messageText(message: UserMessage): string {
     .filter((b): b is { type: 'text'; text: string } => (b as { type?: string }).type === 'text')
     .map(b => b.text)
     .join('\n');
+}
+
+function activeGoalObjective(ctx: Context, agent: Agent): string | undefined {
+  const context = ctx as unknown as {
+    get?: (name: string) => any;
+    reflect?: { get?: (name: string) => any };
+  };
+  try {
+    const goals = context.get?.('goals') ?? context.reflect?.get?.('goals');
+    const goal = goals?.get?.(agent);
+    return goal && goal.phase === 'active' && typeof goal.objective === 'string' && goal.objective.trim()
+      ? goal.objective.trim()
+      : undefined;
+  } catch {
+    log('could not read the active goal; routing without goal context');
+    return undefined;
+  }
 }
 
 function parseJsonValue(value: unknown): unknown {
@@ -213,7 +231,9 @@ function questionMatchesField(question: CardQuestion, field: FlowBriefField): bo
   if (id === field || id === `brief_${field}`) return true;
   if (!question.question) return false;
   const canonical = BRIEF_QUESTION_TEXT.get(field);
-  return !!canonical && normalizeQuestionText(question.question) === canonical;
+  // Live questions prefix the canonical question with the parent-task purpose
+  // and known plan details, so recognize the canonical question inside it.
+  return !!canonical && normalizeQuestionText(question.question).includes(canonical);
 }
 
 /** Keep only answers to questions that match the currently missing brief fields. */
@@ -355,7 +375,8 @@ export class FlowRouter implements FlowStateViewer {
       } catch (e) {
         // Fail open: classification or a task write must never block the step.
         log(`could not route the prompt flow (non-fatal): ${e}`);
-        this.notices.set(agent.id, 'Flow classification/task creation failed for this prompt; continuing without a flow. Check the auxiliary model route if this repeats.');
+        const cause = String(e instanceof Error ? e.message : e).replace(/\s+/g, ' ').trim().slice(0, 300);
+        this.notices.set(agent.id, `Flow classification/task creation failed for this prompt; continuing without a flow. Cause: ${cause || 'unknown'}. \`yapa_capture_status\` shows whether other auxiliary-model work (capture, spec checks, maintenance) is failing too.`);
       }
       return next();
     });
@@ -590,6 +611,7 @@ export class FlowRouter implements FlowStateViewer {
     const active = await this.activeFlowFromStore(collection, agent.id).catch(() => undefined);
     this.hydrated.add(agent.id);
     if (active) this.active.set(agent.id, active);
+    if (active?.kind === 'workstream') setSessionParent(agent.id, active.id, collection);
   }
 
   /** Drop a completed/missing active flow from memory before the injector or enforcer sees it. */
@@ -605,6 +627,12 @@ export class FlowRouter implements FlowStateViewer {
       return;
     }
     if (parent && !isTaskClosed(parent.metadata)) return;
+    // The parent completed (possibly by another session closing its last
+    // child): every goal linked to it ends with it.
+    if (parent && active.kind === 'workstream' && isTaskDone(parent.metadata) && completeFlowGoal(this.ctx, agent, active.id)) {
+      this.notices.set(agent.id, `Parent ${active.id} is complete: every child task is closed. Its goal for this session was completed.`);
+    }
+    clearSessionParent(agent.id, active.id);
     this.active.delete(agent.id);
     this.activated.delete(agent.id);
   }
@@ -622,6 +650,11 @@ export class FlowRouter implements FlowStateViewer {
     if (message?.id) this.markExamined(sessionId, message.id);
     for (const reply of replies) if (reply.id) this.markExamined(sessionId, reply.id);
     const text = message ? messageText(message).trim() : '';
+    const activeGoal = activeGoalObjective(this.ctx, agent);
+    const workflowRule = !!activeGoal && isWorkflowInstruction(text);
+    // A session rule without task ids cannot be a flow selection or a brief
+    // answer: leave the active flow untouched and do not classify it as work.
+    if (workflowRule && !taskIdsInText(text).length) return;
 
     // Timed-mode ask_user_question answers arrive as user messages with
     // source.kind user-question-reply; consume them as card answers and never
@@ -693,10 +726,14 @@ export class FlowRouter implements FlowStateViewer {
       await this.activateFlow(agent, active);
       active = this.active.get(sessionId);
     }
+    // Even a rule that mentions a task id is not new work unless it selected
+    // an existing flow above: keep the active flow and do not create a task.
+    if (workflowRule) return;
     const route = await classifyFlowRequest({
       prompt: text,
       collection,
       ...(active ? { activeFlow: `${active.kind} ${active.id}: ${active.title}` } : {}),
+      ...(activeGoal ? { activeGoal } : {}),
     });
     if (route.kind === 'answer') return;
 
@@ -752,13 +789,23 @@ export class FlowRouter implements FlowStateViewer {
   }
 
   /**
-   * Make a flow the session's active flow, claim its parent through the
-   * normal claim path (cascading to direct children), and arm its stable
-   * pointer goal once the brief is complete.
+   * Make a flow the session's active flow and arm its stable pointer goal
+   * once the brief is complete. The parent is the session's scope, never its
+   * claim (YAPA-FLOW-1): other sessions may select the same parent, and each
+   * claims the parent's children one at a time.
    */
   private async activateFlow(agent: Agent, flow: ActiveFlow, opts: { resumePaused?: boolean } = {}): Promise<void> {
-    const parentTask = await getTask(flow.id).catch(() => null);
-    if (!parentTask || isTaskClosed(parentTask.metadata)) {
+    let parentTask;
+    let parentKnown = true;
+    try {
+      parentTask = await getTask(flow.id);
+    } catch {
+      // Unknown is not missing: a transient store error must not drop the
+      // flow and its activation state.
+      parentKnown = false;
+    }
+    if (parentKnown && (!parentTask || isTaskClosed(parentTask.metadata))) {
+      clearSessionParent(agent.id, flow.id);
       this.active.delete(agent.id);
       this.activated.delete(agent.id);
       return;
@@ -769,21 +816,28 @@ export class FlowRouter implements FlowStateViewer {
       return;
     }
     if (!opts.resumePaused && this.activated.get(agent.id) === flow.id) return;
-    const claimed = await claimFlowParent(agent.id, flow.id);
-    if (!claimed) {
-      this.notices.set(agent.id, `Could not claim flow parent ${flow.id} for this session (it may be held elsewhere or not ready).`);
+    const selectable = await selectFlowParent(flow.id);
+    if (!selectable) {
+      this.notices.set(agent.id, `Flow parent ${flow.id} cannot be selected as this session's scope (it is closed, proposed or not a parent).`);
     }
     const view = await getWorkstreamFlow(flow.id).catch(() => null);
     if (!view || view.phase === 'clarify') {
       if (view) this.activated.delete(agent.id);
       return;
     }
-    if (!claimed) return;
+    if (!selectable) return;
+    setSessionParent(agent.id, flow.id, parentTask?.collection ?? view.collection);
     const result = await ensureFlowGoal(this.ctx, agent, flow.id, flow.title, opts);
     if (result === 'conflict') {
       this.notices.set(agent.id, 'A different goal is active; this flow goal was not armed. Complete or pause the current goal first.');
     } else if (result === 'failed') {
       this.notices.set(agent.id, `The goal for flow ${flow.id} could not be armed; check the goal state or retry.`);
+    } else {
+      // Selecting a parent surfaces whether its children cover its work.
+      const coverage = await parentCoverage(flow.id).catch(() => null);
+      if (coverage) {
+        this.notices.set(agent.id, `Selected parent ${flow.id} as this session's scope: yapa_task_next offers only its children that no other session holds; claim them one at a time. ${describeParentCoverage(coverage)}`);
+      }
     }
     if (result !== 'conflict' && result !== 'failed' && result !== 'unavailable') {
       this.activated.set(agent.id, flow.id);

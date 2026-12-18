@@ -191,6 +191,19 @@ describe('DSH task claims and collection output', () => {
     expect((await getTask(prerequisite.value.id))?.metadata.status).toBe('in_progress');
   });
 
+  it('reports a direct blocking task it could not claim as read-only', async () => {
+    const C = 'private-claim-blockers-failed';
+    const execA = ex('session-a');
+    const prerequisite = await createReady({ title: 'read-only blocker', collection: C }, execA);
+    const dependent = await createReady({ title: 'dependent on read-only blocker', collection: C }, execA);
+    await addDependency(dependent.value.id, prerequisite.value.id);
+    await patchDocument(C, prerequisite.value.id, { read_only: true });
+
+    const r = await run('yapa_task_update', { id: dependent.value.id, status: 'in_progress' }, execA);
+
+    expect(r.text).toContain(`Could not claim direct blocking task(s): ${prerequisite.value.id} (read-only:`);
+  });
+
   it('limits the ready list and says how many were hidden', async () => {
     const C = 'private-next-limit';
     for (const title of ['one', 'two', 'three']) {
@@ -403,7 +416,11 @@ describe('DSH waiting with tasks disabled', () => {
 describe('DSH task accuracy audit', () => {
   it('reports drift and lists the task ids', async () => {
     const C = 'private-dsh-audit';
-    const legacy = await createTask('legacy task without ready fields', {}, C);
+    const legacy = await createTask('legacy task without ready fields', {
+      status: 'pending', value: 'v', acceptance: 'a', size_hint: 'small',
+    }, C);
+    // A legacy pending task written before the intake gate lacks its definition of ready.
+    await patchDocument(C, legacy, { value: null, acceptance: null, size_hint: null });
     expect(tools.get('yapa_task_audit')).toBeDefined();
     const r = await run('yapa_task_audit', { collection: C });
     expect(r.value.needs_attention).toBe(true);
@@ -411,5 +428,48 @@ describe('DSH task accuracy audit', () => {
     expect(r.text).toContain('Needs attention: yes');
     expect(r.text).toContain(legacy);
     expect(r.text).toContain('Definition of ready missing**: 1');
+  });
+});
+
+describe('DSH parent task scopes', () => {
+  const C = 'project-acme-parent-tools';
+  const ex = (id: string) => ({ ...exec, agent: { id } });
+
+  it('refuses a parent claim, scopes the queue to the selected parent, and reports the next child and the parent\'s completion', async () => {
+    const { setSessionParent, clearSessionParent } = await import('./parent-scope.js');
+    const parent = await createTask('parent tracker', { ...ready, status: 'pending', program: true }, C);
+    const a = await createTask('child a', { ...ready, status: 'pending' } as any, C);
+    const b = await createTask('child b', { ...ready, status: 'pending' } as any, C);
+    const other = await createTask('unrelated', { ...ready, status: 'pending' } as any, C);
+    await addDependency(parent, a);
+    await addDependency(parent, b);
+
+    await expect(run('yapa_task_update', { id: parent, status: 'in_progress' }, ex('tools-a'))).rejects.toThrow(/parent task/);
+    expect(tools.get('yapa_task_next').parameters.properties.parent).toBeDefined();
+
+    // The session's selected parent scopes its queue by default; "" opts out.
+    setSessionParent('tools-a', parent, C);
+    const scoped = await run('yapa_task_next', { collection: C }, ex('tools-a'));
+    expect(scoped.text).toContain(`Scoped to parent ${parent}`);
+    expect(scoped.text).not.toContain(other);
+    const whole = await run('yapa_task_next', { collection: C, parent: '' }, ex('tools-a'));
+    expect(whole.text).toContain(other);
+
+    // Two sessions each claim a different child.
+    const first = await run('yapa_task_next', { collection: C, parent, claim: true }, ex('tools-a'));
+    const second = await run('yapa_task_next', { collection: C, parent, claim: true }, ex('tools-b'));
+    expect([first.value.claimed, second.value.claimed].sort()).toEqual([a, b].sort());
+
+    // Closing one child names what is left, held by the other session.
+    await updateTask(first.value.claimed, { status: 'verifying', evidence: 'ok' }, { session: 'tools-a' });
+    const done1 = await run('yapa_task_complete', { id: first.value.claimed, evidence: 'ok' }, ex('tools-a'));
+    expect(done1.text).toMatch(new RegExp(`No child of ${parent} is ready for this session; the parent is not finished\\. Remaining children held by other sessions: ${second.value.claimed}`));
+
+    // The other session closes the last child and the parent completes.
+    await updateTask(second.value.claimed, { status: 'verifying', evidence: 'ok too' }, { session: 'tools-b' });
+    const done2 = await run('yapa_task_complete', { id: second.value.claimed, evidence: 'ok too' }, ex('tools-b'));
+    expect(done2.text).toContain(`Parent ${parent} completed`);
+    expect((await getTask(parent))?.metadata.status).toBe('complete');
+    clearSessionParent('tools-a');
   });
 });

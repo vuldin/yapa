@@ -12,11 +12,21 @@ const { pullCollection, captureTurn, heartbeatIfDue, pushDocsNow, harvestSummary
 }));
 vi.mock('@yapa/core', async importOriginal => ({ ...(await importOriginal<any>()), pullCollection, captureTurn, heartbeatIfDue, pushDocsNow, harvestSummary }));
 
-import { setConfig, createConfig, resetConfig, setStore, resetStore, createLocalStore, storeMemory, listMemories, createTask, deleteCollection, updateMemory } from '@yapa/core';
-import { userPromptSubmit, userText, sessionStart, stop, postCompact, sessionEnd, freshenFromRemote, attribution, presenceLines, syncDownLine, prepareStatusLine, waitingLines, pushWritten, fitContext, harvestPendingLine } from './hooks.js';
+import { addDocument, setConfig, createConfig, resetConfig, setStore, resetStore, createLocalStore, storeMemory, listMemories, createTask, deleteCollection, updateMemory, createTaskWithMetadata as createTaskWithMetadataRaw, getTask, listTasks, claimsFor, updateTask, readImpactEvents, setImpactContext, getActiveProjectSpec, projectSpecHeadDocumentId, installBaselineProjectSpec } from '@yapa/core';
+import { userPromptSubmit, userText, sessionStart, stop, preToolUse, postToolUse, postCompact, sessionEnd, freshenFromRemote, attribution, presenceLines, syncDownLine, prepareStatusLine, waitingLines, pushWritten, fitContext, harvestPendingLine, syncTranscriptUsage } from './hooks.js';
+import { noteClosedWork, readSupervisorState } from './hooks-supervisor.js';
 
 let dir: string;
 let out = '';
+
+// These fixtures exercise hook behavior, not the intake gate; explicit statuses win.
+const createTaskWithMetadata = (
+  title: string,
+  options: Parameters<typeof createTaskWithMetadataRaw>[1] = {},
+  requested?: string,
+) => createTaskWithMetadataRaw(title, {
+  status: 'pending', value: 'test value', acceptance: 'test acceptance', size_hint: 'small', ...options,
+}, requested);
 const write = process.stdout.write.bind(process.stdout);
 function capture() {
   out = '';
@@ -343,7 +353,7 @@ describe('sessionStart', () => {
     expect(ctx).not.toContain('standing rules');
   });
 
-  it('auto-creates a project scope from CLAUDE_PROJECT_DIR', async () => {
+  it('auto-creates a private scope from CLAUDE_PROJECT_DIR', async () => {
     const workspace = join(dir, 'workspaces', 'yapa');
     writeFileSync(join(dir, 'scope.json'), JSON.stringify({}));
     const saved = process.env.CLAUDE_PROJECT_DIR;
@@ -352,11 +362,37 @@ describe('sessionStart', () => {
       capture();
       await sessionStart({ session_id: 's-auto', cwd: join(workspace, 'sub'), source: 'startup' });
       const ctx = restore().hookSpecificOutput.additionalContext as string;
-      expect(ctx).toContain('**Scope:** `project-yapa`');
-      expect(JSON.parse(readFileSync(join(dir, 'scope.json'), 'utf8')).collection_map).toEqual({ [workspace]: 'project-yapa' });
+      expect(ctx).toContain('**Scope:** `private-yapa` (local only, never synced)');
+      expect(JSON.parse(readFileSync(join(dir, 'scope.json'), 'utf8')).collection_map).toEqual({ [workspace]: 'private-yapa' });
+      expect((await getActiveProjectSpec('private-yapa'))?.sequence).toBe(1);
     } finally {
       if (saved === undefined) delete process.env.CLAUDE_PROJECT_DIR;
       else process.env.CLAUDE_PROJECT_DIR = saved;
+    }
+  });
+
+  it('warns but still emits context when project spec provisioning fails', async () => {
+    const cwd = join(dir, 'proj', 'broken-spec');
+    const project = 'project-broken-spec';
+    await addDocument(project, projectSpecHeadDocumentId(project), `Project specification for ${project}`, {
+      type: 'project_spec',
+      project,
+      active_revision_id: 'missing-revision',
+      active_revision_sequence: 1,
+      active_revision_hash: 'a'.repeat(64),
+      created_at: 100,
+      updated_at: 100,
+    });
+    const write = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      capture();
+      await sessionStart({ session_id: 's-broken-spec', cwd, source: 'startup' });
+      const ctx = restore().hookSpecificOutput.additionalContext as string;
+      expect(ctx).toContain('**Scope:** `project-broken-spec`');
+      expect(write.mock.calls.map(call => String(call[0])).join(''))
+        .toContain('[yapa-hook] could not ensure project spec for project-broken-spec:');
+    } finally {
+      write.mockRestore();
     }
   });
 
@@ -646,6 +682,28 @@ describe('sync health (status line)', () => {
     expect(syncDownLine()).toContain('unreachable');
     configure({ YAPA_SYNC_HEALTH_FILE: health, YAPA_SYNC_ENABLED: 'false' });
     expect(syncDownLine()).toBeUndefined();
+
+    record({ status: 'signed_out', since: Date.UTC(2026, 10, 1, 9, 12), message: 'token expired' });
+    configure({ YAPA_SYNC_HEALTH_FILE: health });
+    expect(syncDownLine()).toContain('YAPA sync is failing');
+    expect(syncDownLine()).not.toContain('token expired');
+  });
+
+  it('never shows database URL credentials in the sync-down line', () => {
+    const url = 'postgres://user:password@db.example.com:5432/yapa';
+    record({ status: 'error', since: Date.UTC(2026, 10, 1, 9, 12), message: `could not connect to ${url}` });
+    const line = syncDownLine();
+    expect(line).toContain('YAPA sync is failing');
+    expect(line).toContain('postgres://***@db.example.com:5432/yapa');
+    expect(line).not.toContain('password');
+    expect(line).not.toContain('user:password');
+
+    const direct = syncDownLine({
+      status: 'error', at: Date.now(), interval_ms: 300000, label: 'yapa',
+      message: `could not connect to ${url}`,
+    });
+    expect(direct).toContain('postgres://***@db.example.com:5432/yapa');
+    expect(direct).not.toContain('password');
   });
 
   it('the down line reaches the prompt context even with no recall hits', async () => {
@@ -801,12 +859,31 @@ describe('waiting on you', () => {
     const shared = (await waitingLines('josh', 2000, 'project-acme')).join('\n');
     expect(shared).not.toContain('Rotate the acme private signing key');
     expect(shared).not.toContain('private-acme-keys');
-    expect(shared).toMatch(/1 more in private collections, not listed in this shared scope/);
+    expect(shared).toMatch(/1 more in personal or private collections, not listed in this shared scope/);
     expect(shared).toContain('Keep the old API');
     for (const scope of ['private-acme-keys', 'global']) {
       const lines = (await waitingLines('josh', 2000, scope)).join('\n');
       expect(lines).toMatch(/\(private-acme-keys\) \[decision needed, for josh, new\] Rotate the acme private signing key/);
-      expect(lines).not.toContain('in private collections');
+      expect(lines).not.toContain('personal or private collections');
+    }
+  });
+
+  it('a shared scope linked to the remote only counts global (personal) decisions; without sync they are listed', async () => {
+    const { ids: [g] } = await storeMemory('Buy the 64GB RAM kit for the desktop?', {
+      collection: 'global', typed: { kind: 'decision', status: 'needed', owner: 'josh', options: ['yes', 'no'] },
+    });
+    try {
+      const linked = (await waitingLines('josh', 2000, 'project-acme')).join('\n');
+      expect(linked).not.toContain('Buy the 64GB RAM kit');
+      expect(linked).toMatch(/\d+ more in personal or private collections/);
+      expect(linked).toContain('Keep the old API');
+      configure({ YAPA_SYNC_ENABLED: 'false' });
+      const unlinked = (await waitingLines('josh', 2000, 'project-acme')).join('\n');
+      expect(unlinked).toMatch(/\(global\) \[decision needed, for josh, new\] Buy the 64GB RAM kit/);
+      expect(unlinked).not.toContain('Rotate the acme private signing key');
+    } finally {
+      configure();
+      await updateMemory(g, { typed: { status: 'rejected' } } as any, 'global').catch(() => {});
     }
   });
 });
@@ -950,10 +1027,12 @@ describe('pushWritten', () => {
     const health = join(dir, 'health-push', 'sync-health.json');
     mkdirSync(join(dir, 'health-push'), { recursive: true });
     configure({ YAPA_SYNC_HEALTH_FILE: health });
-    for (const status of ['signed_out', 'unreachable']) {
-      writeFileSync(health, JSON.stringify({ status, at: Date.now(), interval_ms: 300000, label: 'yapa' }));
-      await pushWritten('project-acme', ['m1']);
-    }
+    writeFileSync(health, JSON.stringify({ status: 'signed_out', at: Date.now(), interval_ms: 300000, label: 'yapa' }));
+    await pushWritten('project-acme', ['m1']);
+    expect(pushDocsNow).toHaveBeenCalledWith('project-acme', ['m1']);
+    pushDocsNow.mockClear();
+    writeFileSync(health, JSON.stringify({ status: 'unreachable', at: Date.now(), interval_ms: 300000, label: 'yapa' }));
+    await pushWritten('project-acme', ['m1']);
     expect(pushDocsNow).not.toHaveBeenCalled();
     writeFileSync(health, JSON.stringify({ status: 'ok', at: Date.now(), interval_ms: 300000, label: 'yapa' }));
     await pushWritten('project-acme', ['m1']);
@@ -970,5 +1049,517 @@ describe('pushWritten', () => {
     const t = Date.now();
     await expect(pushWritten('project-acme', ['m3'], 50)).resolves.toBeUndefined();
     expect(Date.now() - t).toBeLessThan(2000);
+  });
+});
+
+describe('task supervisor in Claude Code hooks', () => {
+  const cwdFor = (name: string) => {
+    const cwd = join(dir, 'proj', name);
+    mkdirSync(cwd, { recursive: true });
+    return cwd;
+  };
+
+  it('records the todo context, creates and claims an umbrella, and injects the active task', async () => {
+    configure({ YAPA_SYNC_ENABLED: 'false' });
+    const cwd = cwdFor('sup-todo');
+    const sid = 'sup-todo';
+    capture();
+    await userPromptSubmit({ session_id: sid, cwd, prompt: 'Deploy the podcast service' });
+    restore();
+
+    capture();
+    await postToolUse({
+      session_id: sid, cwd, tool_name: 'TodoWrite',
+      tool_input: { todos: [{ content: 'Bootstrap the runtime', status: 'in_progress' }, { content: 'Verify the route', status: 'pending' }] },
+      tool_response: {},
+    });
+    restore();
+
+    const tasks = await listTasks({ collection: 'project-sup-todo' });
+    const umbrella = tasks.find(t => t.metadata.created_by_actor === 'supervisor');
+    expect(umbrella).toBeDefined();
+    expect(umbrella?.metadata).toMatchObject({
+      status: 'in_progress', created_by_session: sid,
+      value: 'Deploy the podcast service',
+      acceptance: 'The session work recorded under this umbrella is complete with evidence, and its open tasks are closed.',
+      size_hint: 'session-scale umbrella (child work <= 1 day)',
+    });
+    expect((await claimsFor('project-sup-todo'))?.get(umbrella!.id)?.holder.session).toBe(sid);
+    expect(String(umbrella?.metadata.notes)).toContain('- [in_progress] Bootstrap the runtime');
+    expect(String(umbrella?.metadata.notes)).toContain('Started from:');
+
+    capture();
+    await userPromptSubmit({ session_id: sid, cwd, prompt: 'what is next?' });
+    const ctx = restore().hookSpecificOutput.additionalContext as string;
+    expect(ctx).toContain('## Active task');
+    expect(ctx).toContain(`**${umbrella!.id}**`);
+    expect(ctx).toContain("Deploy the podcast service");
+    expect(ctx).toMatch(/claimed by you \(this session\)/);
+  });
+
+  it('passes todo, tool and task context to turn capture and applies extracted work items', async () => {
+    configure({ YAPA_SYNC_ENABLED: 'false', YAPA_RESPONSE_CAPTURE: 'true', YAPA_ANTHROPIC_API_KEY: 'k' });
+    const cwd = cwdFor('sup-stop');
+    const sid = 'sup-stop';
+    const collection = 'project-sup-stop';
+    const made = await createTaskWithMetadata('Fix the feed timeouts', {
+      status: 'pending', value: 'The feed times out under load', acceptance: 'Timeouts are covered by a regression test',
+      size_hint: 'small', created_by_session: sid,
+    }, collection);
+
+    capture();
+    await userPromptSubmit({ session_id: sid, cwd, prompt: `continue ${made.id}` });
+    restore();
+    capture();
+    await postToolUse({ session_id: sid, cwd, tool_name: 'Edit', tool_input: { file_path: '/repo/feed.ts', description: 'fix the timeout' }, tool_response: {} });
+    restore();
+    capture();
+    await postToolUse({
+      session_id: sid, cwd, tool_name: 'TodoWrite',
+      tool_input: { todos: [{ content: 'Patch the timeout', status: 'in_progress' }] }, tool_response: {},
+    });
+    restore();
+    expect((await getTask(made.id))?.metadata.status).toBe('in_progress');
+
+    const actualCore = await vi.importActual<any>('@yapa/core');
+    captureTurn.mockImplementationOnce((input: any, options: any) => actualCore.captureTurn(input, options, {
+      followThrough: async () => ({ judged: 0, changes: [] }),
+      extractTurn: async () => ({
+        memories: [], tasks: [],
+        work: [{ title: 'Fix the feed timeouts', state: 'done', certain: true, evidence: 'tests pass', task_id: made.id }],
+      }),
+    }));
+    capture();
+    await stop({ session_id: sid, cwd, last_assistant_message: 'The timeout fix is in place and tests pass. '.repeat(10) });
+    restore();
+
+    const [input, options] = captureTurn.mock.calls.at(-1)!;
+    expect(options).toMatchObject({ trackWork: true });
+    expect(input.workContext).toMatchObject({ todos: [{ content: 'Patch the timeout', status: 'in_progress' }] });
+    expect(input.workContext.tools.map((t: any) => t.name)).toEqual(expect.arrayContaining(['edit', 'todowrite']));
+    expect(input.workContext.tasks.find((t: any) => t.id === made.id)).toMatchObject({ primary: true, status: 'in_progress' });
+
+    const closed = await getTask(made.id);
+    expect(closed?.metadata).toMatchObject({ status: 'complete', resolution: 'done', close_reason: 'tests pass' });
+    expect(readSupervisorState(sid).primaryTaskId).toBeUndefined();
+  });
+
+  it('claims a task created by an MCP tool when a file-changing tool starts work, not on creation (vuldin-780)', async () => {
+    configure({ YAPA_SYNC_ENABLED: 'false' });
+    const cwd = cwdFor('sup-adopt');
+    const sid = 'sup-adopt';
+    capture();
+    await userPromptSubmit({ session_id: sid, cwd, prompt: 'work on the feed timeout' });
+    restore();
+    const made = await createTaskWithMetadata('Fix the feed timeout', {
+      status: 'pending', value: 'The feed times out under load', acceptance: 'A regression test covers it',
+      size_hint: 'small', created_by_session: sid,
+    }, 'project-sup-adopt');
+
+    capture();
+    await postToolUse({
+      session_id: sid, cwd, tool_name: 'mcp__yapa__task_create', tool_input: { title: 'Fix the feed timeout' },
+      tool_response: { content: [{ type: 'text', text: `Created task ${made.id}: "Fix the feed timeout" [pending]` }] },
+    });
+    restore();
+    expect((await getTask(made.id))?.metadata.status).toBe('pending');
+
+    // A read-only shell command is not work on it.
+    capture();
+    await preToolUse({ session_id: sid, cwd, tool_name: 'Bash', tool_input: { command: 'ls' } });
+    restore();
+    capture();
+    await postToolUse({ session_id: sid, cwd, tool_name: 'Bash', tool_input: { command: 'ls' }, tool_response: {} });
+    restore();
+    expect((await getTask(made.id))?.metadata.status).toBe('pending');
+
+    capture();
+    await preToolUse({ session_id: sid, cwd, tool_name: 'Write', tool_input: { file_path: '/repo/feed.ts' } });
+    restore();
+    capture();
+    await postToolUse({ session_id: sid, cwd, tool_name: 'Write', tool_input: { file_path: '/repo/feed.ts' }, tool_response: {} });
+    restore();
+    expect((await getTask(made.id))?.metadata.status).toBe('in_progress');
+    expect((await claimsFor('project-sup-adopt'))?.get(made.id)?.holder.session).toBe(sid);
+    expect(String((await getTask(made.id))?.metadata.tags)).not.toContain('supervisor');
+  });
+
+  it('does not claim a follow-up created in an earlier turn when later edits are unrelated (vuldin-780)', async () => {
+    configure({ YAPA_SYNC_ENABLED: 'false' });
+    const cwd = cwdFor('sup-followups');
+    const sid = 'sup-followups';
+    capture();
+    await userPromptSubmit({ session_id: sid, cwd, prompt: 'file the follow-ups from the review' });
+    restore();
+    const made = await createTaskWithMetadata('A follow-up', {
+      status: 'pending', value: 'v', acceptance: 'a', size_hint: 'small', created_by_session: sid,
+    }, 'project-sup-followups');
+    capture();
+    await postToolUse({
+      session_id: sid, cwd, tool_name: 'mcp__yapa__task_create', tool_input: { title: 'A follow-up' },
+      tool_response: { content: [{ type: 'text', text: `Created task ${made.id}: "A follow-up" [pending]` }] },
+    });
+    restore();
+    capture();
+    await userPromptSubmit({ session_id: sid, cwd, prompt: 'now fix the unrelated typo in the readme' });
+    restore();
+    capture();
+    await preToolUse({ session_id: sid, cwd, tool_name: 'Edit', tool_input: { file_path: '/repo/README.md' } });
+    restore();
+    expect((await getTask(made.id))?.metadata.status).toBe('pending');
+  });
+
+  it('warns through PostToolUse in a spec-governed project with no claimable task, and denies only where opted in (vuldin-780)', async () => {
+    configure({ YAPA_SYNC_ENABLED: 'false' });
+    const cwd = cwdFor('sup-gate');
+    const sid = 'sup-gate';
+    await installBaselineProjectSpec('project-sup-gate');
+    capture();
+    await userPromptSubmit({ session_id: sid, cwd, prompt: 'tidy up the config loader code' });
+    restore();
+    capture();
+    await preToolUse({ session_id: sid, cwd, tool_name: 'Edit', tool_input: { file_path: '/repo/a.ts' } });
+    expect(restore()).toEqual({});
+    capture();
+    await postToolUse({ session_id: sid, cwd, tool_name: 'Edit', tool_input: { file_path: '/repo/a.ts' }, tool_response: {} });
+    const post = restore();
+    expect(post.hookSpecificOutput).toMatchObject({ hookEventName: 'PostToolUse', additionalContext: expect.stringMatching(/not covered by a task claim/) });
+
+    configure({ YAPA_SYNC_ENABLED: 'false', YAPA_CLAIM_GATE_DENY: 'project-sup-gate' });
+    capture();
+    await preToolUse({ session_id: sid, cwd, tool_name: 'Edit', tool_input: { file_path: '/repo/b.ts' } });
+    expect(restore().hookSpecificOutput).toMatchObject({ hookEventName: 'PreToolUse', permissionDecision: 'deny' });
+  });
+
+  it('adopts and claims a task named in a continuation prompt', async () => {
+    configure({ YAPA_SYNC_ENABLED: 'false' });
+    const cwd = cwdFor('sup-match');
+    const sid = 'sup-match';
+    const task = await createTaskWithMetadata('Restart DSH and verify the task supervisor live', {}, 'project-sup-match');
+
+    capture();
+    await userPromptSubmit({ session_id: sid, cwd, prompt: `continue ${task.id}` });
+    const ctx = restore().hookSpecificOutput.additionalContext as string;
+    expect((await getTask(task.id))?.metadata.status).toBe('in_progress');
+    expect((await claimsFor('project-sup-match'))?.get(task.id)?.holder.session).toBe(sid);
+    expect(ctx).toContain('## Active task');
+    expect(ctx).toContain(`**${task.id}**`);
+  });
+
+  it('drops the primary when MCP task tools release or complete it', async () => {
+    configure({ YAPA_SYNC_ENABLED: 'false' });
+    for (const base of ['update', 'complete', 'close', 'delete']) {
+      const cwd = cwdFor(`sup-clear-${base}`);
+      const sid = `sup-clear-${base}`;
+      const collection = `project-sup-clear-${base}`;
+      const task = await createTaskWithMetadata(`Task cleared by ${base}`, {
+        status: 'pending', value: 'v', acceptance: 'a', size_hint: 'small', created_by_session: sid,
+      }, collection);
+      capture();
+      await postToolUse({
+        session_id: sid, cwd, tool_name: 'mcp__yapa__task_create', tool_input: { title: 'x' },
+        tool_response: { content: [{ type: 'text', text: `Created task ${task.id}: "x" [pending]` }] },
+      });
+      restore();
+      // Work starting on it is what makes it the session's task (vuldin-780).
+      capture();
+      await preToolUse({ session_id: sid, cwd, tool_name: 'Write', tool_input: { file_path: '/repo/x.ts' } });
+      restore();
+      expect(readSupervisorState(sid).primaryTaskId).toBe(task.id);
+
+      capture();
+      await postToolUse({
+        session_id: sid, cwd, tool_name: `mcp__yapa__task_${base}`,
+        tool_input: base === 'update' ? { id: task.id, status: 'pending' } : { id: task.id },
+        tool_response: {},
+      });
+      restore();
+      expect(readSupervisorState(sid).primaryTaskId).toBeUndefined();
+    }
+  });
+
+  it('adopts a task claimed by task_next', async () => {
+    configure({ YAPA_SYNC_ENABLED: 'false' });
+    const cwd = cwdFor('sup-next');
+    const sid = 'sup-next';
+    const collection = 'project-sup-next';
+    const task = await createTaskWithMetadata('Task picked from the queue', {
+      status: 'pending', value: 'v', acceptance: 'a', size_hint: 'small',
+    }, collection);
+    capture();
+    await postToolUse({
+      session_id: sid, cwd, tool_name: 'mcp__yapa__task_next', tool_input: { collection },
+      tool_response: { content: [{ type: 'text', text: `Claimed ${task.id}: teammates see it as yours.` }] },
+    });
+    restore();
+    expect(readSupervisorState(sid).primaryTaskId).toBe(task.id);
+    expect(readSupervisorState(sid).primarySource).toBe('agent');
+  });
+
+  it('resumes the session\'s live claim after a restart before prompt matching', async () => {
+    configure({ YAPA_SYNC_ENABLED: 'false' });
+    const cwd = cwdFor('sup-resume');
+    const sid = 'sup-resume';
+    const task = await createTaskWithMetadata('Restart DSH and verify the task supervisor live', {}, 'project-sup-resume');
+    await updateTask(task.id, { status: 'in_progress' }, { session: sid });
+
+    capture();
+    await userPromptSubmit({ session_id: sid, cwd, prompt: 'just restarted' });
+    const ctx = restore().hookSpecificOutput.additionalContext as string;
+    expect(ctx).toContain('## Active task');
+    expect(ctx).toContain(`**${task.id}**`);
+  });
+
+  it('releases the session\'s claims and returns unfinished owned work to pending on SessionEnd', async () => {
+    configure({ YAPA_SYNC_ENABLED: 'false' });
+    const cwd = cwdFor('sup-end');
+    const sid = 'sup-end';
+    capture();
+    await userPromptSubmit({ session_id: sid, cwd, prompt: 'Track a long deployment' });
+    restore();
+
+    const owned = await createTaskWithMetadata('Owned work still running', { created_by_session: sid }, 'project-sup-end');
+    await updateTask(owned.id, { status: 'in_progress' }, { session: sid });
+    const claimed = await createTaskWithMetadata('Work claimed but created elsewhere', {}, 'project-sup-end');
+    await updateTask(claimed.id, { status: 'in_progress' }, { session: sid });
+
+    capture();
+    await sessionEnd({ session_id: sid, cwd });
+    restore();
+
+    const afterOwned = await getTask(owned.id);
+    const afterClaimed = await getTask(claimed.id);
+    expect(afterOwned?.metadata.status).toBe('pending');
+    expect(String(afterOwned?.metadata.notes)).toContain('returned this task to pending');
+    expect(afterClaimed?.metadata.status).toBe('pending');
+    expect((await claimsFor('project-sup-end'))?.get(owned.id)).toBeUndefined();
+    expect((await claimsFor('project-sup-end'))?.get(claimed.id)).toBeUndefined();
+  });
+
+  it('clears the primary when closed work names it', async () => {
+    configure({ YAPA_SYNC_ENABLED: 'false' });
+    const cwd = cwdFor('sup-note-closed');
+    const sid = 'sup-note-closed';
+    const collection = 'project-sup-note-closed';
+    const task = await createTaskWithMetadata('Task closed by a work item', {
+      status: 'pending', value: 'v', acceptance: 'a', size_hint: 'small', created_by_session: sid,
+    }, collection);
+    capture();
+    await userPromptSubmit({ session_id: sid, cwd, prompt: `continue ${task.id}` });
+    restore();
+    expect(readSupervisorState(sid)).toMatchObject({ primaryTaskId: task.id, primarySource: 'prompt' });
+
+    noteClosedWork(sid, [task.id]);
+
+    expect(readSupervisorState(sid).primaryTaskId).toBeUndefined();
+    expect(readSupervisorState(sid).primarySource).toBeUndefined();
+  });
+});
+
+describe('Claude Code impact measurement', () => {
+  it('records transcript token usage incrementally and dedupes repeated requests', () => {
+    const impactDir = join(dir, 'impact-transcript');
+    const transcript = join(dir, 'transcript.jsonl');
+    const sid = 'impact-transcript-session';
+    configure({ YAPA_SYNC_ENABLED: 'false', YAPA_IMPACT_ENABLED: 'true', YAPA_IMPACT_DIR: impactDir });
+    setImpactContext({ host: 'claude-code', version: '9.9.9' });
+    try {
+      const lines = [
+        JSON.stringify({ type: 'user', message: { role: 'user', content: 'hi' }, uuid: 'u1' }),
+        JSON.stringify({
+          type: 'assistant', requestId: 'req-1', uuid: 'a1', timestamp: '2026-12-16T12:00:00.000Z',
+          message: {
+            id: 'msg_1', role: 'assistant', model: 'claude-sonnet-4-5-20250929',
+            usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 100, cache_creation_input_tokens: 20 },
+          },
+        }),
+        JSON.stringify({
+          type: 'assistant', requestId: 'req-1', uuid: 'a2', timestamp: '2026-12-16T12:00:01.000Z',
+          message: {
+            id: 'msg_1', role: 'assistant', model: 'claude-sonnet-4-5-20250929',
+            usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 100, cache_creation_input_tokens: 20 },
+          },
+        }),
+        JSON.stringify({
+          type: 'assistant', uuid: 'b1', message: {
+            id: 'msg-dup', role: 'assistant', model: 'claude-haiku-4-5-20251001',
+            usage: { input_tokens: 1, output_tokens: 1 },
+          },
+        }),
+        JSON.stringify({
+          type: 'assistant', uuid: 'b2', message: {
+            id: 'msg-dup', role: 'assistant', model: 'claude-haiku-4-5-20251001',
+            usage: { input_tokens: 1, output_tokens: 1 },
+          },
+        }),
+        'not json',
+      ];
+      writeFileSync(transcript, lines.join('\n') + '\n');
+      syncTranscriptUsage({ session_id: sid, transcript_path: transcript });
+
+      let events = readImpactEvents({ dir: impactDir }).filter(e => e.kind === 'session.usage');
+      expect(events).toHaveLength(2);
+      expect(events[0]).toMatchObject({
+        kind: 'session.usage', session: sid, host: 'claude-code', version: '9.9.9',
+        model: 'claude-sonnet-4-5-20250929',
+        tokens: { input: 10, output: 5, cache_read: 100, cache_write: 20 },
+        ts: Math.floor(Date.parse('2026-12-16T12:00:00.000Z') / 1000),
+      });
+      expect(events[1]).toMatchObject({
+        kind: 'session.usage', session: sid,
+        model: 'claude-haiku-4-5-20251001',
+        tokens: { input: 1, output: 1 },
+      });
+
+      syncTranscriptUsage({ session_id: sid, transcript_path: transcript });
+      expect(readImpactEvents({ dir: impactDir }).filter(e => e.kind === 'session.usage')).toHaveLength(2);
+
+      writeFileSync(transcript, JSON.stringify({
+        type: 'assistant', requestId: 'req-2', uuid: 'c1',
+        message: { id: 'msg_2', role: 'assistant', model: 'claude-sonnet-4-5-20250929', usage: { input_tokens: 7, output_tokens: 2 } },
+      }) + '\n', { flag: 'a' });
+      syncTranscriptUsage({ session_id: sid, transcript_path: transcript });
+      events = readImpactEvents({ dir: impactDir }).filter(e => e.kind === 'session.usage');
+      expect(events).toHaveLength(3);
+      expect(events[2]).toMatchObject({ session: sid, model: 'claude-sonnet-4-5-20250929', tokens: { input: 7, output: 2 } });
+    } finally {
+      setImpactContext(undefined);
+    }
+  });
+
+  it('records transcript usage from hook invocation and YAPA context sizes', async () => {
+    const impactDir = join(dir, 'impact-hooks');
+    const transcript = join(dir, 'hook-transcript.jsonl');
+    const sid = 'impact-hook-session';
+    configure({ YAPA_SYNC_ENABLED: 'false', YAPA_RESPONSE_CAPTURE: 'false', YAPA_IMPACT_ENABLED: 'true', YAPA_IMPACT_DIR: impactDir });
+    setImpactContext({ host: 'claude-code', version: '9.9.9' });
+    try {
+      writeFileSync(transcript, JSON.stringify({
+        type: 'assistant', requestId: 'hook-req', uuid: 'h1',
+        message: { id: 'hook-msg', role: 'assistant', model: 'claude-sonnet-4-5-20250929', usage: { input_tokens: 4, output_tokens: 2 } },
+      }) + '\n');
+      capture();
+      await stop({ session_id: sid, cwd: join(dir, 'proj', 'acme'), transcript_path: transcript });
+      restore();
+      expect(readImpactEvents({ dir: impactDir }).filter(e => e.kind === 'session.usage' && e.session === sid)).toHaveLength(1);
+
+      capture();
+      await sessionStart({ session_id: sid, cwd: join(dir, 'proj', 'acme'), source: 'startup' });
+      const startText = restore().hookSpecificOutput.additionalContext as string;
+      const start = readImpactEvents({ dir: impactDir }).find(e => e.kind === 'context.injected' && e.session === sid && e.form === 'session_start');
+      expect(start).toMatchObject({ kind: 'context.injected', form: 'session_start', session: sid, collection: 'project-acme', chars: startText.length });
+      expect((start as any).tokens_est).toBe(Math.round(startText.length / 2.34));
+
+      capture();
+      await userPromptSubmit({ session_id: 'impact-prompt-session', cwd: join(dir, 'proj', 'acme'), prompt: 'acme prod maintenance' });
+      const promptText = restore().hookSpecificOutput.additionalContext as string;
+      const prompt = readImpactEvents({ dir: impactDir }).find(e => e.kind === 'context.injected' && e.session === 'impact-prompt-session' && e.form === 'recall');
+      expect(prompt).toMatchObject({ kind: 'context.injected', form: 'recall', collection: 'project-acme', chars: promptText.length });
+      expect((prompt as any).hits).toBeGreaterThanOrEqual(1);
+    } finally {
+      setImpactContext(undefined);
+    }
+  });
+
+  it('flushes a final transcript line without a newline on SessionEnd', async () => {
+    const impactDir = join(dir, 'impact-final');
+    const transcript = join(dir, 'final-transcript.jsonl');
+    const sid = 'impact-final-session';
+    configure({ YAPA_SYNC_ENABLED: 'false', YAPA_IMPACT_ENABLED: 'true', YAPA_IMPACT_DIR: impactDir });
+    setImpactContext({ host: 'claude-code', version: '9.9.9' });
+    try {
+      writeFileSync(transcript, JSON.stringify({
+        type: 'assistant', requestId: 'final-req', uuid: 'f1',
+        message: {
+          id: 'final-msg', role: 'assistant', model: 'claude-sonnet-4-5-20250929',
+          content: [{ type: 'text', text: 'ok ✓' }],
+          usage: { input_tokens: 2, output_tokens: 1 },
+        },
+      }));
+      capture();
+      await sessionEnd({ session_id: sid, cwd: join(dir, 'proj', 'acme'), transcript_path: transcript });
+      restore();
+      const events = readImpactEvents({ dir: impactDir }).filter(e => e.kind === 'session.usage' && e.session === sid);
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ kind: 'session.usage', model: 'claude-sonnet-4-5-20250929', tokens: { input: 2, output: 1 } });
+    } finally {
+      setImpactContext(undefined);
+    }
+  });
+
+  it('advances transcript reads by UTF-8 byte offsets for multibyte content', () => {
+    const impactDir = join(dir, 'impact-byte-offset');
+    const transcript = join(dir, 'byte-offset-transcript.jsonl');
+    const sid = 'impact-byte-offset-session';
+    configure({ YAPA_SYNC_ENABLED: 'false', YAPA_IMPACT_ENABLED: 'true', YAPA_IMPACT_DIR: impactDir });
+    setImpactContext({ host: 'claude-code', version: '9.9.9' });
+    try {
+      writeFileSync(transcript, JSON.stringify({
+        type: 'assistant', requestId: 'byte-1', uuid: 'b1',
+        message: {
+          id: 'byte-msg-1', role: 'assistant', model: 'claude-sonnet-4-5-20250929',
+          content: [{ type: 'text', text: 'ok ✓' }],
+          usage: { input_tokens: 2, output_tokens: 1 },
+        },
+      }) + '\n');
+      syncTranscriptUsage({ session_id: sid, transcript_path: transcript });
+      expect(readImpactEvents({ dir: impactDir }).filter(e => e.kind === 'session.usage' && e.session === sid)).toHaveLength(1);
+
+      writeFileSync(transcript, JSON.stringify({
+        type: 'assistant', requestId: 'byte-2', uuid: 'b2',
+        message: {
+          id: 'byte-msg-2', role: 'assistant', model: 'claude-sonnet-4-5-20250929',
+          content: [{ type: 'text', text: 'second ✓' }],
+          usage: { input_tokens: 3, output_tokens: 1 },
+        },
+      }) + '\n', { flag: 'a' });
+      syncTranscriptUsage({ session_id: sid, transcript_path: transcript });
+
+      const events = readImpactEvents({ dir: impactDir }).filter(e => e.kind === 'session.usage' && e.session === sid);
+      expect(events).toHaveLength(2);
+      expect(events[1]).toMatchObject({ tokens: { input: 3, output: 1 } });
+    } finally {
+      setImpactContext(undefined);
+    }
+  });
+
+  it('records recall reuse detected from a later transcript tool call', async () => {
+    const impactDir = join(dir, 'impact-reuse');
+    const transcript = join(dir, 'reuse-transcript.jsonl');
+    const sid = 'reuse-hook-session';
+    configure({ YAPA_SYNC_ENABLED: 'false', YAPA_IMPACT_ENABLED: 'true', YAPA_IMPACT_DIR: impactDir });
+    setImpactContext({ host: 'claude-code', version: '9.9.9' });
+    try {
+      const content = 'zephyr deployment requires quarterly maintenance validation';
+      const { ids: [memId] } = await storeMemory(content, { collection: 'project-acme', salience: 3 });
+      const cwd = join(dir, 'proj', 'acme');
+      capture();
+      await userPromptSubmit({ session_id: sid, cwd, prompt: content });
+      const ctx = restore().hookSpecificOutput.additionalContext as string;
+      expect(ctx).toContain(memId);
+
+      writeFileSync(transcript, JSON.stringify({
+        type: 'assistant', uuid: 'reuse-1',
+        message: {
+          role: 'assistant',
+          content: [{
+            type: 'tool_use', id: 'tool-1', name: 'Bash',
+            input: { command: 'echo zephyr deployment requires quarterly maintenance validation' },
+          }],
+        },
+      }) + '\n');
+      syncTranscriptUsage({ session_id: sid, transcript_path: transcript });
+      const events = readImpactEvents({ dir: impactDir }).filter(e => e.kind === 'memory.reused');
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({
+        kind: 'memory.reused', session: sid, collection: 'project-acme',
+        hits: 1, via: 'preview', host: 'claude-code', version: '9.9.9',
+        chars: content.length, tokens_est: Math.round(content.length / 2.34),
+      });
+      syncTranscriptUsage({ session_id: sid, transcript_path: transcript });
+      expect(readImpactEvents({ dir: impactDir }).filter(e => e.kind === 'memory.reused')).toHaveLength(1);
+    } finally {
+      setImpactContext(undefined);
+    }
   });
 });

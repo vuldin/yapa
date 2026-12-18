@@ -12,7 +12,7 @@
  * granted claim's holder and expiry are also written to the task document
  * (claim-meta.ts), so local views do not need a remote/MCP read.
  */
-import { getConfig } from '../config.js';
+import { getConfig, type WipCapMode, type WipStage } from '../config.js';
 import { getDocumentsByFilter, getDocumentsByIds, listCollections, patchDocument } from '../store/index.js';
 import { getDeviceId } from '../sync/device.js';
 import { isSyncConfigured, type Lease } from '../sync/backend.js';
@@ -22,6 +22,7 @@ import {
 import { pushDocsNow } from '../sync/push.js';
 import { isSyncableCollection } from '../sync/syncable.js';
 import { claimLeaseFromTask, claimMetadataFromLease } from './claim-meta.js';
+import { TaskWipCapError, wipCapFor, wipCapWarning, wipUsage } from './wip.js';
 
 export interface ClaimOptions {
   /** Holder inside the user; defaults to YAPA_SESSION / the Claude Code session, else this process. */
@@ -32,12 +33,16 @@ export interface ClaimOptions {
   title?: string;
   /** Take over a live claim held by another session of the same user (after the user confirms). */
   reclaim?: boolean;
+  /** Target stage for WIP-cap enforcement; updateTask sets this when claiming work. */
+  wipStage?: WipStage;
+  /** Internal override: dependency cascade claims treat warn mode as a refusal so they never overflow a cap. */
+  wipMode?: WipCapMode;
 }
 
 export type ClaimResult =
   /** Not a shared collection, or no sync configured: nothing to coordinate. */
   | { kind: 'local'; id: string }
-  | { kind: 'granted'; id: string; collection: string; session: string; lease: Lease; renewed: boolean; tookOverFrom?: Record<string, unknown> }
+  | { kind: 'granted'; id: string; collection: string; session: string; lease: Lease; renewed: boolean; tookOverFrom?: Record<string, unknown>; wipWarning?: string }
   | { kind: 'refused'; id: string; collection: string; session: string; conflicts: Array<{ lease: Lease; overlap: string[] }> }
   | { kind: 'unshared'; id: string; collection: string; session: string; reason: string };
 
@@ -136,6 +141,31 @@ export async function claimTask(id: string, collection: string, metadata: Record
       // offline: the acquire below says so
     }
   }
+  let wipWarning: string | undefined;
+  if (opts.wipStage) {
+    const cap = wipCapFor(collection, opts.wipStage);
+    if (cap) {
+      const claims = await claimsFor(collection);
+      if (claims) {
+        const held = claims.get(key);
+        const otherUserHolds = held !== undefined && held.holder.user !== getConfig().USERNAME;
+        if (!otherUserHolds) {
+          const docs = (await getDocumentsByFilter(collection, { type: 'task' }, 5000).catch(() => []))
+            .filter(d => d.metadata.archived !== true);
+          const usage = wipUsage({ collection, stage: opts.wipStage, taskId: key, docs, claims });
+          if (usage && !usage.taskCounted && usage.count >= usage.limit) {
+            const mode = opts.wipMode ?? cap.mode;
+            if (mode === 'hard') {
+              throw new TaskWipCapError({
+                id: key, collection, stage: opts.wipStage, count: usage.count, limit: usage.limit, mode, user: usage.user,
+              });
+            }
+            wipWarning = wipCapWarning(key, collection, opts.wipStage, usage);
+          }
+        }
+      }
+    }
+  }
   try {
     const c = await requireCoordination();
     const r = await c.leaseAcquire({
@@ -147,7 +177,11 @@ export async function claimTask(id: string, collection: string, metadata: Record
     });
     if (!r.granted) return { kind: 'refused', id: key, collection, session, conflicts: r.conflicts };
     noteLeaseHeld(session, r.lease.ttl_seconds, undefined, { collection, key });
-    return { kind: 'granted', id: key, collection, session, lease: r.lease, renewed: r.renewed, ...(r.took_over_from ? { tookOverFrom: r.took_over_from } : {}) };
+    return {
+      kind: 'granted', id: key, collection, session, lease: r.lease, renewed: r.renewed,
+      ...(r.took_over_from ? { tookOverFrom: r.took_over_from } : {}),
+      ...(wipWarning ? { wipWarning } : {}),
+    };
   } catch (e) {
     if (isCoordinationUnavailable(e)) return unavailable(e, key, collection, session);
     throw e;
@@ -216,12 +250,15 @@ export function describeClaim(r: ClaimResult): string {
   switch (r.kind) {
     case 'local': return '';
     case 'granted': {
+      let line: string;
       if (r.tookOverFrom) {
         const prev = r.tookOverFrom as { user?: string; session?: string; reclaim?: boolean };
         const whose = prev.user === getConfig().USERNAME ? `your other session ${String(prev.session ?? '')}` : `${prev.user}'s expired claim`;
-        return `Claimed ${r.id} (took over from ${whose}).`;
+        line = `Claimed ${r.id} (took over from ${whose}).`;
+      } else {
+        line = r.renewed ? `Claim on ${r.id} renewed.` : coordinatedLocally(r.collection) ? `Claimed ${r.id} (this machine: your other sessions see it as yours).` : `Claimed ${r.id}: teammates see it as yours.`;
       }
-      return r.renewed ? `Claim on ${r.id} renewed.` : coordinatedLocally(r.collection) ? `Claimed ${r.id} (this machine: your other sessions see it as yours).` : `Claimed ${r.id}: teammates see it as yours.`;
+      return r.wipWarning ? `${line}\n${r.wipWarning}` : line;
     }
     case 'refused': return describeRefusal(r);
     case 'unshared': return `Claim on ${r.id} is NOT shared (${r.reason}): others may start it too. It will be retried when sync is back; tell the user.`;

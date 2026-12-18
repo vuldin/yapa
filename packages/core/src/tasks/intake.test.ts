@@ -5,10 +5,11 @@ import { join } from 'node:path';
 import { createConfig, resetConfig, setConfig } from '../config.js';
 import { readImpactEvents } from '../impact/index.js';
 import { createLocalStore, patchDocument, resetStore, setStore } from '../store/index.js';
-import { createTask } from './create.js';
+import { createTask, createTaskWithMetadata } from './create.js';
 import { nextTasks } from './next.js';
 import { TaskDefinitionOfReadyError, TaskIntakeError } from './status.js';
 import { closeTask, completeTask, getTask, updateTask } from './update.js';
+import { applyWorkItems } from './supervise.js';
 
 let root: string;
 let storeDir: string;
@@ -80,16 +81,33 @@ describe('intake gate', () => {
     expect((await getTask(id))?.metadata.status).toBe('proposed');
   });
 
-  it('lets the task supervisor claim or close a proposed task from recorded session work', async () => {
-    const claimed = await createTask('supervisor claims a proposed task', { status: 'proposed' }, C);
-    await updateTask(claimed, { status: 'in_progress' }, { actor: 'supervisor', session: 'sess-sup' });
-    expect((await getTask(claimed))?.metadata.status).toBe('in_progress');
+  it('gates the task supervisor like every other actor (YAPA-FLOW-1, vuldin-766)', async () => {
+    const claimed = await createTask('supervisor cannot start a proposed task', { status: 'proposed' }, C);
+    await expect(updateTask(claimed, { status: 'in_progress' }, { actor: 'supervisor', session: 'sess-sup' }))
+      .rejects.toThrow(TaskIntakeError);
+    const finished = await createTask('supervisor cannot complete a proposed task', { status: 'proposed' }, C);
+    await expect(closeTask(finished, { resolution: 'done', reason: 'session work finished' }, { actor: 'supervisor', session: 'sess-sup' }))
+      .rejects.toThrow(TaskIntakeError);
+    expect((await getTask(claimed))?.metadata.status).toBe('proposed');
+    expect((await getTask(finished))?.metadata.status).toBe('proposed');
+  });
 
-    const finished = await createTask('supervisor completes a proposed task', { status: 'proposed' }, C);
-    await closeTask(finished, { resolution: 'done', reason: 'session work finished' }, { actor: 'supervisor', session: 'sess-sup' });
-    expect((await getTask(finished))?.metadata).toMatchObject({
-      status: 'complete', resolution: 'done', close_reason: 'session work finished',
-    });
+  it('lets the supervisor accept then claim recorded session work, and leaves a refused task proposed', async () => {
+    const ready = await createTask('supervisor accepts and claims session work', {
+      status: 'proposed', value: 'v', acceptance: 'a', size_hint: '<= 1 day', created_by_session: 'sess-sup',
+    }, C);
+    const noDor = await createTask('supervisor cannot accept work without a definition of ready', {
+      status: 'proposed', created_by_session: 'sess-sup',
+    }, C);
+    // Proposals get suggested ready fields at creation; clear them so admission refuses.
+    await patchDocument(C, noDor, { value: '', acceptance: '', size_hint: '' });
+    const r = await applyWorkItems(C, 'sess-sup', [
+      { title: 'supervisor accepts and claims session work', state: 'in_progress', certain: false, tags: [], task_id: ready },
+      { title: 'supervisor cannot accept work without a definition of ready', state: 'in_progress', certain: false, tags: [], task_id: noDor },
+    ] as any);
+    expect(r.claimed).toEqual([ready]);
+    expect((await getTask(ready))?.metadata.status).toBe('in_progress');
+    expect((await getTask(noDor))?.metadata.status).toBe('proposed');
     expect(readImpactEvents().some(e =>
       e.kind === 'task.accepted' && e.collection === C && e.source === 'supervisor')).toBe(true);
   });
@@ -110,5 +128,27 @@ describe('intake gate', () => {
       size_hint: 'small',
     }, C);
     expect((await getTask(id))?.metadata.status).toBe('pending');
+  });
+
+  it('defaults an omitted status to proposed intake instead of pending', async () => {
+    const made = await createTaskWithMetadata('status omitted intake item', {}, C);
+    expect(made.created).toBe(true);
+    expect(made.metadata.status).toBe('proposed');
+    expect(made.metadata.value).toBeTruthy();
+    expect(made.metadata.acceptance).toBeTruthy();
+    expect(made.metadata.size_hint).toBeTruthy();
+    expect((await getTask(made.id))?.metadata.status).toBe('proposed');
+    expect((await nextTasks({ collection: C })).ready.map(t => t.id)).not.toContain(made.id);
+    await expect(updateTask(made.id, { status: 'in_progress' }, { actor: 'agent' })).rejects.toThrow(TaskIntakeError);
+
+    const specified = await createTaskWithMetadata('status omitted but specified', {
+      value: 'A complete definition of ready still waits for acceptance',
+      acceptance: 'The task stays proposed despite explicit ready fields',
+      size_hint: 'small',
+    }, C);
+    expect(specified.metadata.status).toBe('proposed');
+
+    const viaCreate = await createTask('status omitted via createTask', {}, C);
+    expect((await getTask(viaCreate))?.metadata.status).toBe('proposed');
   });
 });

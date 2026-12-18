@@ -18,7 +18,7 @@ import {
 import { isSyncableCollection, isReadOnlyDoc } from '../sync/syncable.js';
 import { groupAwaiting } from '../memory/summary-state.js';
 import { normalizeSummaries, pushMark } from '../memory/summaries.js';
-import { isSyncConfigured, remoteDataRules } from '../sync/backend.js';
+import { isSyncConfigured } from '../sync/backend.js';
 
 export interface CollectionInfo {
   name: string;
@@ -306,9 +306,9 @@ export async function mergeCollections(from: string, into: string, opts: { dryRu
     from, into, moved: docs.length, byType, dryRun: !!opts.dryRun, sourceRemoved: false, teammateRowsKept, ownRowsRetracted,
   };
   if (ownRowsRetracted > 0 && isSyncConfigured()) {
-    const rules = await remoteDataRules({ cachedOnly: true });
-    if (!rules) result.remoteRulesUnknown = true;
-    else if (rules.erasure === 'none') result.remoteKeepsContent = true;
+    // The direct PostgreSQL target has no service-level data-rules metadata;
+    // keep warning that its erasure behavior is not declared.
+    result.remoteRulesUnknown = true;
   }
   if (opts.dryRun) return result;
 

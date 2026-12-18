@@ -2,12 +2,15 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setConfig, resetConfig, createConfig } from '../config.js';
+import { getConfig, setConfig, resetConfig, createConfig } from '../config.js';
 import { setStore, resetStore, createLocalStore, getDocumentsByIds, getStore } from '../store/index.js';
-import { createTask } from './create.js';
+import { createTask as createTaskRaw } from './create.js';
 import { completeTask, getTask, updateTask } from './update.js';
 import { requestDecision, openWaits } from './close.js';
+import { claimsFor } from './claim.js';
 import { nextTasks } from './next.js';
+import { LEASE_TTL_DEFAULT } from '../sync/local-coordination.js';
+import { setSyncBackend } from '../sync/backend.js';
 import { updateMemory } from '../memory/update.js';
 import { storeMemory } from '../memory/store.js';
 import { waitingOn } from './waiting.js';
@@ -15,6 +18,15 @@ import { TypedMemoryError } from '../memory/kinds.js';
 
 let dir: string;
 const C = 'project-close';
+
+// These fixtures exercise closing work, not the intake gate.
+const createTask = (
+  title: string,
+  options: Parameters<typeof createTaskRaw>[1] = {},
+  requested?: string,
+) => createTaskRaw(title, {
+  status: 'pending', value: 'test value', acceptance: 'test acceptance', size_hint: 'small', ...options,
+}, requested);
 
 beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), 'yapa-close-test-'));
@@ -128,6 +140,16 @@ describe('triage and cleanup in the ready queue', () => {
     expect(next.cleanup).toEqual([]);
   });
 
+  it('does not count a program parent as an untriaged work task', async () => {
+    const T = 'project-triage-program';
+    await createTask('automated work', { tags: ['auto'] }, T);
+    await createTask('program parent', { program: true, tags: ['program'] }, T);
+
+    const next = await nextTasks({ collection: T, cleanupKey: 'cleanup:triage' });
+
+    expect(next.cleanup).toEqual([]);
+  });
+
   it('clears a blocked reason when the task leaves blocked, and syncs a reason-only change', async () => {
     const id = await createTask('blocked one', {}, C);
     await updateTask(id, { status: 'blocked', blockedReason: 'vendor' });
@@ -176,11 +198,122 @@ describe('triage and cleanup in the ready queue', () => {
     expect(next.cleanup[0].task_ids).not.toContain(live);
   });
 
+  it('offers an in_progress task whose expired lease row is still present despite a fresh update', async () => {
+    const R = 'private-reconcile-expired-lease';
+    const task = await createTask('expired lease work', {}, R);
+    await updateTask(task, { status: 'in_progress' }, { session: 'sess-expired' });
+    const realNow = Date.now;
+    try {
+      Date.now = () => realNow() + (LEASE_TTL_DEFAULT + 5) * 1000;
+      const doc = (await getTask(task))!;
+      await getStore().updateDocument(R, task, {
+        ...doc.metadata,
+        updated_at: Math.floor(Date.now() / 1000),
+      });
+      expect((await claimsFor(R))?.has(task)).toBe(false);
+      const next = await nextTasks({ collection: R, cleanupKey: 'cleanup:reconcile' });
+      expect(next.cleanup[0].task_ids).toContain(task);
+    } finally {
+      Date.now = realNow;
+    }
+  });
+
+  it('offers a shared-collection in_progress task with no visible claim even when recently updated', async () => {
+    const R = 'project-reconcile-shared';
+    const task = await createTask('shared in progress without a claim', {}, R);
+    const doc = (await getTask(task))!;
+    const now = Math.floor(Date.now() / 1000);
+    await getStore().updateDocument(R, task, { ...doc.metadata, status: 'in_progress', updated_at: now });
+    const previous = getConfig();
+    try {
+      setConfig(createConfig({
+        YAPA_USERNAME: 'tester',
+        YAPA_SYNC_ENABLED: 'true',
+        YAPA_SYNC_DATABASE_URL: 'postgres://u:p@127.0.0.1:9/db',
+        YAPA_COMPACTION_THRESHOLD: '100000',
+      }));
+      setSyncBackend({
+        coordination: {
+          leaseList: async () => ({ leases: [], now: Math.floor(Date.now() / 1000) }),
+        },
+      } as any);
+      const next = await nextTasks({ collection: R, cleanupKey: 'cleanup:reconcile' });
+      expect(next.cleanup[0].task_ids).toContain(task);
+    } finally {
+      setSyncBackend(undefined);
+      setConfig(previous);
+    }
+  });
+
   it('renews the same session cleanup:reconcile lease so a run can drain batches', async () => {
     const R = 'private-reconcile-drain';
     await createTask('stale task for draining', {}, R);
     const opts = { collection: R, cleanupKey: 'cleanup:reconcile', claim: true, session: 'sess-drain' } as const;
     expect((await nextTasks(opts)).claimed).toMatchObject({ kind: 'granted', id: 'cleanup:reconcile' });
     expect((await nextTasks(opts)).claimed).toMatchObject({ kind: 'granted', id: 'cleanup:reconcile' });
+  });
+
+  it('renews within the cleanup lease TTL without extending its original deadline', async () => {
+    const R = 'private-reconcile-ttl';
+    await createTask('stale task for ttl', {}, R);
+    const opts = { collection: R, cleanupKey: 'cleanup:reconcile', claim: true, session: 'sess-ttl' } as const;
+    await nextTasks(opts);
+    const first = (await claimsFor(R))?.get('cleanup:reconcile');
+    expect(first).toBeDefined();
+    const realNow = Date.now;
+    try {
+      Date.now = () => realNow() + 30 * 60 * 1000;
+      const renewed = await nextTasks(opts);
+      expect(renewed.claimed).toMatchObject({ kind: 'granted', id: 'cleanup:reconcile', renewed: true });
+      const second = (await claimsFor(R))?.get('cleanup:reconcile');
+      expect(second?.expires_at).toBeLessThanOrEqual(first!.expires_at);
+      expect(second?.heartbeat_at).toBeGreaterThan(first!.heartbeat_at);
+    } finally {
+      Date.now = realNow;
+    }
+  });
+
+  it('lets a fresh session claim cleanup:reconcile once the original deadline expires', async () => {
+    const R = 'private-reconcile-expiry';
+    await createTask('stale task for expiry', {}, R);
+    const opts = { collection: R, cleanupKey: 'cleanup:reconcile', claim: true, session: 'sess-old' } as const;
+    await nextTasks(opts);
+    expect((await claimsFor(R))?.get('cleanup:reconcile')).toBeDefined();
+    const realNow = Date.now;
+    try {
+      Date.now = () => realNow() + (LEASE_TTL_DEFAULT + 5) * 1000;
+      const offered = await nextTasks({ ...opts, session: 'sess-fresh' });
+      expect(offered.claimed).toMatchObject({ kind: 'granted', id: 'cleanup:reconcile', session: 'sess-fresh' });
+    } finally {
+      Date.now = realNow;
+    }
+  });
+
+  it('does not renew when less than the minimum lease TTL remains', async () => {
+    const R = 'private-reconcile-min-ttl';
+    await createTask('stale task for minimum ttl', {}, R);
+    const opts = { collection: R, cleanupKey: 'cleanup:reconcile', claim: true, session: 'sess-min' } as const;
+    await nextTasks(opts);
+    const first = (await claimsFor(R))?.get('cleanup:reconcile');
+    expect(first).toBeDefined();
+    const realNow = Date.now;
+    try {
+      Date.now = () => realNow() + (LEASE_TTL_DEFAULT - 10) * 1000;
+      const nearExpiry = await nextTasks(opts);
+      expect(nearExpiry.claimed).toBeUndefined();
+      const still = (await claimsFor(R))?.get('cleanup:reconcile');
+      expect(still?.expires_at).toBe(first!.expires_at);
+    } finally {
+      Date.now = realNow;
+    }
+  });
+
+  it('compares cleanup holders with the same normalized session describeHolder uses', async () => {
+    const R = 'private-reconcile-session';
+    await createTask('stale task for session', {}, R);
+    const opts = { collection: R, cleanupKey: 'cleanup:reconcile', claim: true, session: 'sess display' } as const;
+    expect((await nextTasks(opts)).claimed).toMatchObject({ kind: 'granted', id: 'cleanup:reconcile' });
+    const offered = await nextTasks({ collection: R, cleanupKey: 'cleanup:reconcile', session: 'sess display' });
+    expect(offered.cleanup[0].held_by).toMatch(/^you \(this session\) since /);
   });
 });

@@ -425,21 +425,39 @@ export interface LeaseMoveResult {
  * stay where they are: a project's own lease names its collection. Best
  * effort: never throws.
  */
-export async function moveOwnLeases(from: string, into: string, keys: string[], now = Math.floor(Date.now() / 1000)): Promise<LeaseMoveResult> {
+export async function moveOwnLeases(
+  from: string,
+  into: string,
+  keys: string[],
+  now = Math.floor(Date.now() / 1000),
+  opts: { dryRun?: boolean } = {},
+): Promise<LeaseMoveResult> {
   const out: LeaseMoveResult = { moved: 0, kept: [] };
   let coord: Coordination;
   let leases: Lease[];
+  let targetLeases: Lease[] = [];
   const wanted = new Set(keys);
   if (!wanted.size) return out;
   try {
     coord = await requireCoordination();
     leases = (await coord.leaseList(from)).leases;
+    if (opts.dryRun) targetLeases = (await coord.leaseList(into)).leases;
   } catch {
     return { ...out, unchecked: true };
   }
   const me = getConfig().USERNAME.toLowerCase();
   for (const l of leases) {
     if (l.expired || l.holder.user.toLowerCase() !== me || !wanted.has(l.key)) continue;
+    if (opts.dryRun) {
+      const scope = [...new Set([`key:${l.key}`, ...l.scope])].sort();
+      const conflict = targetLeases.some(t =>
+        !t.expired
+        && !(t.holder.user.toLowerCase() === me && t.holder.session === l.holder.session)
+        && (t.key === l.key || t.scope.some(x => scope.includes(x))));
+      if (conflict) out.kept.push(l.key);
+      else out.moved++;
+      continue;
+    }
     try {
       const r = await coord.leaseAcquire({
         collection: into, key: l.key, session: l.holder.session, scope: l.scope,

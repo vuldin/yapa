@@ -1,0 +1,604 @@
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { en } from './locales.js';
+
+type Node = string | number | null | undefined | false | VNode | Node[];
+interface VNode {
+  type: any;
+  props: Record<string, any>;
+  children: Node[];
+}
+
+class MiniRenderer {
+  private hooks: any[] = [];
+  private index = 0;
+  tree: Node;
+
+  constructor(private component: (props: any) => any, private props: any) {
+    this.tree = this.render();
+  }
+
+  useState(initial: any): [any, (next: any) => void] {
+    const cell = this.hooks[this.index] ?? (this.hooks[this.index] = {
+      kind: 'state', value: typeof initial === 'function' ? initial() : initial,
+    });
+    this.index++;
+    const set = (next: any): void => {
+      const value = typeof next === 'function' ? next(cell.value) : next;
+      if (Object.is(value, cell.value)) return;
+      cell.value = value;
+      this.render();
+    };
+    return [cell.value, set];
+  }
+
+  useRef(initial: any): { current: any } {
+    const cell = this.hooks[this.index] ?? (this.hooks[this.index] = { kind: 'ref', ref: { current: initial } });
+    this.index++;
+    return cell.ref;
+  }
+
+  useEffect(fn: () => void | (() => void), deps?: any[]): void {
+    const cell = this.hooks[this.index] ?? (this.hooks[this.index] = { kind: 'effect', deps: undefined, queued: false });
+    this.index++;
+    const changed = cell.deps === undefined || deps === undefined
+      || deps.length !== cell.deps.length
+      || deps.some((d, i) => !Object.is(d, cell.deps[i]));
+    cell.fn = fn;
+    if (changed) {
+      cell.deps = deps;
+      cell.queued = true;
+    }
+  }
+
+  private render(): Node {
+    const previous = current;
+    current = this;
+    this.index = 0;
+    try {
+      this.tree = this.component(this.props);
+    } finally {
+      current = previous;
+    }
+    for (const cell of this.hooks) {
+      if (cell.kind !== 'effect' || !cell.queued) continue;
+      cell.queued = false;
+      cell.cleanup?.();
+      const cleanup = cell.fn();
+      cell.cleanup = typeof cleanup === 'function' ? cleanup : undefined;
+    }
+    return this.tree;
+  }
+}
+
+let current: MiniRenderer | undefined;
+
+const fakeReact = {
+  Fragment: 'Fragment',
+  createElement(type: any, props: Record<string, any> | null, ...children: any[]): VNode {
+    return { type, props: props ?? {}, children: children.flat(Infinity) as Node[] };
+  },
+  useState(initial: any) {
+    return current!.useState(initial);
+  },
+  useRef(initial: any) {
+    return current!.useRef(initial);
+  },
+  useEffect(fn: () => void | (() => void), deps?: any[]) {
+    return current!.useEffect(fn, deps);
+  },
+};
+
+const registrations: any[] = [];
+let bundleWindow: any;
+
+function loadPanelComponent(): (props: any) => any {
+  const code = readFileSync(fileURLToPath(new URL('../../dist/client.js', import.meta.url)), 'utf8');
+  let registration: any;
+  const loaderWindow = {
+    localStorage: { getItem: () => null, setItem: () => {} },
+    setInterval: () => 1,
+    clearInterval: () => {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    __ModuleLoader__: { load: (value: any) => { registration = value; } },
+  };
+  bundleWindow = loaderWindow;
+  new Function('window', code)(loaderWindow);
+  const exports = registration.factory((id: string) => {
+    if (id === 'react') return fakeReact;
+    throw new Error(`unexpected client import: ${id}`);
+  });
+  const calls: any[] = [];
+  exports.apply({
+    effect: (fn: () => unknown) => {
+      const dispose = fn();
+      return typeof dispose === 'function' ? dispose : () => {};
+    },
+    locale: { register: () => () => {}, bind: () => (key: string) => key },
+    get: () => undefined,
+    slots: {
+      inject: (_name: string, register: () => void) => register(),
+      register: (options: any, component: any) => {
+        calls.push({ options, component });
+        return () => {};
+      },
+    },
+  });
+  const call = calls.find(item => item.options.name === 'conversation.session.panel.section');
+  if (!call) throw new Error('panel section was not registered');
+  registrations.push(...calls);
+  return call.component;
+}
+
+const YapaSection = loadPanelComponent();
+const YapaSpecViewDock = registrations
+  .find(item => item.options.name === 'conversation.input.dock' && item.options.id === 'yapa-spec-view')!.component;
+
+const t = (key: string, params?: Record<string, string | number>): string => {
+  let value = (en as Record<string, string>)[key] ?? key;
+  for (const [name, replacement] of Object.entries(params ?? {})) {
+    value = value.replaceAll(`{${name}}`, String(replacement));
+  }
+  return value;
+};
+
+const originalFetch = globalThis.fetch;
+let snapshotBody: any;
+
+beforeAll(() => {
+  (globalThis as any).window = {
+    localStorage: { getItem: () => null, setItem: () => {} },
+    setInterval: () => 1,
+    clearInterval: () => {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  (globalThis as any).document = {
+    visibilityState: 'visible',
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+});
+
+afterEach(() => {
+  globalThis.fetch = originalFetch;
+  vi.restoreAllMocks();
+});
+
+function textOf(node: Node): string {
+  if (node === null || node === undefined || node === false) return '';
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(textOf).join('');
+  return textOf(node.children);
+}
+
+function findAll(node: Node, predicate: (v: VNode) => boolean, out: VNode[] = []): VNode[] {
+  if (!node || typeof node === 'string' || typeof node === 'number' || Array.isArray(node)) {
+    if (Array.isArray(node)) for (const child of node) findAll(child, predicate, out);
+    return out;
+  }
+  if (predicate(node)) out.push(node);
+  for (const child of node.children) findAll(child, predicate, out);
+  return out;
+}
+
+async function until(check: () => boolean, tries = 50): Promise<void> {
+  for (let i = 0; i < tries; i++) {
+    if (check()) return;
+    await new Promise(resolve => setTimeout(resolve, 0));
+  }
+  throw new Error('condition not reached');
+}
+
+function renderPanel(): MiniRenderer {
+  globalThis.fetch = vi.fn(async () => ({ ok: true, json: async () => snapshotBody })) as any;
+  return new MiniRenderer(YapaSection, { sessionId: 'session-panel', t });
+}
+
+const baseSnapshot = {
+  version: '1.2.3',
+  sync: { state: 'disabled', configured: false },
+  scopeKnown: true,
+  tasksEnabled: true,
+  tasksKnown: true,
+  scope: { collection: 'project-test', localOnly: false, ambiguous: false },
+  claimed: { total: 0, tasks: [] },
+  open: {
+    total: 0, tasks: [],
+    openedBySession: { total: 0, tasks: [] },
+    other: { total: 0, tasks: [] },
+  },
+  refreshedAt: 1_000_000_000,
+};
+
+describe('client Session panel rendering', () => {
+  it('shows no-data flow rows and opens the portfolio toggle with its rows', async () => {
+    snapshotBody = {
+      ...baseSnapshot,
+      flow: {
+        windowDays: 7,
+        generatedAt: Date.now(),
+        wip: { total: 0, inProgress: 0, verifying: 0, age: { p50: null, p85: null, count: 0 } },
+        blocked: { total: 0, age: { p50: null, p85: null, count: 0 } },
+        throughput: { total: 0 },
+        lead: { p50: null, p85: null, count: 0 },
+        cycle: { p50: null, p85: null, count: 0 },
+        rework: { done: 0, reopened: 0, duplicate: 0, superseded: 0, rate: null },
+      },
+      portfolio: {
+        windowDays: 7,
+        generatedAt: Date.now(),
+        total: 1,
+        collections: [{
+          collection: 'project-beta',
+          windowDays: 7,
+          generatedAt: Date.now(),
+          wip: { total: 0, inProgress: 0, verifying: 0, age: { p50: null, p85: null, count: 0 } },
+          blocked: { total: 1, age: { p50: 60, p85: 120, count: 1 } },
+          throughput: { total: 0 },
+          lead: { p50: null, p85: null, count: 0 },
+          cycle: { p50: null, p85: null, count: 0 },
+          rework: { done: 0, reopened: 0, duplicate: 0, superseded: 0, rate: null },
+        }],
+      },
+    };
+    const panel = renderPanel();
+    await until(() => textOf(panel.tree).includes('Flow (last 7d)'));
+    const buttons = findAll(panel.tree, node => node.type === 'button');
+    const flowToggle = buttons.find(node => textOf(node).includes('Flow (last 7d)'))!;
+    expect(textOf(panel.tree)).not.toContain('no data');
+    flowToggle.props.onClick();
+    expect(textOf(panel.tree)).toContain('no data');
+    expect(textOf(panel.tree)).toContain('age no data');
+
+    const projectsToggle = findAll(panel.tree, node => node.type === 'button')
+      .find(node => textOf(node).includes('Cross-project flow'))!;
+    expect(textOf(panel.tree)).not.toContain('project-beta');
+    projectsToggle.props.onClick();
+    expect(textOf(panel.tree)).toContain('project-beta');
+    expect(textOf(panel.tree)).toContain('blocked 1');
+  });
+
+  it('omits the flow and portfolio sections when the snapshot has neither', async () => {
+    snapshotBody = { ...baseSnapshot };
+    const panel = renderPanel();
+    await until(() => textOf(panel.tree).includes('Open tasks (0)') || textOf(panel.tree).includes('No open tasks'));
+    expect(textOf(panel.tree)).not.toContain('Flow (last 7d)');
+    expect(textOf(panel.tree)).not.toContain('Cross-project flow');
+  });
+
+  it('shows the tasks-unavailable notice when task reads failed', async () => {
+    snapshotBody = { ...baseSnapshot, tasksKnown: false };
+    const panel = renderPanel();
+    await until(() => textOf(panel.tree).includes(t('tasks.unavailable')));
+    expect(textOf(panel.tree)).toContain(t('tasks.unavailable'));
+  });
+
+  it('labels the claimed count with only this session\'s claims, not the Host total', async () => {
+    snapshotBody = {
+      ...baseSnapshot,
+      claimed: {
+        total: 7,
+        tasks: [
+          {
+            id: 'mine-1', title: 'Mine claim', status: 'in_progress', priority: 'high',
+            claim: { kind: 'mine', mine: true, shared: true, user: 'tester', session: 'session-panel' },
+          },
+          {
+            id: 'foreign-1', title: 'Foreign claim', status: 'in_progress', priority: 'high',
+            claim: { kind: 'other', mine: false, shared: true, user: 'tester', session: 'other-session' },
+          },
+        ],
+      },
+    };
+    const panel = renderPanel();
+    await until(() => textOf(panel.tree).includes(t('tasks.claimedCount', { count: 1 })));
+    const text = textOf(panel.tree);
+    expect(text).toContain(t('tasks.claimedCount', { count: 1 }));
+    expect(text).not.toContain(t('tasks.claimedCount', { count: 7 }));
+    expect(text).toContain('Mine claim');
+    expect(text).not.toContain('Foreign claim');
+  });
+
+  it('shows a parent task with all its claimed and open children in one hierarchy', async () => {
+    const mine = {
+      kind: 'mine', mine: true, shared: true, user: 'tester', session: 'session-panel',
+    };
+    snapshotBody = {
+      ...baseSnapshot,
+      claimed: {
+        total: 2,
+        tasks: [
+          {
+            id: 'parent-1', title: 'Parent workstream', status: 'in_progress', priority: 'high',
+            claim: mine,
+          },
+          {
+            id: 'child-claimed', title: 'Claimed child', status: 'in_progress', priority: 'medium',
+            parentId: 'parent-1', claim: mine,
+          },
+        ],
+      },
+      open: {
+        total: 3,
+        tasks: [
+          { id: 'child-pending', title: 'Pending child', status: 'pending', parentId: 'parent-1' },
+          { id: 'unrelated', title: 'Unrelated open', status: 'pending' },
+          { id: 'child-blocked', title: 'Blocked child', status: 'blocked', parentId: 'parent-1' },
+        ],
+        openedBySession: {
+          total: 3,
+          tasks: [
+            { id: 'child-pending', title: 'Pending child', status: 'pending', parentId: 'parent-1' },
+            { id: 'unrelated', title: 'Unrelated open', status: 'pending' },
+            { id: 'child-blocked', title: 'Blocked child', status: 'blocked', parentId: 'parent-1' },
+          ],
+        },
+        other: { total: 0, tasks: [] },
+        byState: [
+          {
+            state: 'pending',
+            total: 2,
+            openedBySession: {
+              total: 2,
+              tasks: [
+                { id: 'child-pending', title: 'Pending child', status: 'pending', parentId: 'parent-1' },
+                { id: 'unrelated', title: 'Unrelated open', status: 'pending' },
+              ],
+            },
+            other: { total: 0, tasks: [] },
+          },
+          {
+            state: 'blocked',
+            total: 1,
+            openedBySession: {
+              total: 1,
+              tasks: [
+                { id: 'child-blocked', title: 'Blocked child', status: 'blocked', parentId: 'parent-1' },
+              ],
+            },
+            other: { total: 0, tasks: [] },
+          },
+        ],
+      },
+    };
+    const panel = renderPanel();
+    await until(() => textOf(panel.tree).includes(t('tasks.parentCount', { count: 1 })));
+    const text = textOf(panel.tree);
+    expect(text).toContain(t('tasks.parentCount', { count: 1 }));
+    expect(text).not.toContain(t('tasks.claimedCount', { count: 2 }));
+    const order = ['Parent workstream', 'Claimed child', 'Pending child', 'Blocked child'].map(title => text.indexOf(title));
+    expect(order.every(index => index >= 0)).toBe(true);
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+    expect(text.split('Pending child').length - 1).toBe(1);
+    expect(text).not.toContain('Unrelated open');
+    expect(text).toContain(t('tasks.openCount', { count: 1 }));
+  });
+
+  it('keeps the open list collapsed until toggled and shows the remaining open count', async () => {
+    snapshotBody = {
+      ...baseSnapshot,
+      open: {
+        total: 5,
+        tasks: [
+          { id: 'open-1', title: 'Open one', status: 'pending', priority: 'high' },
+          { id: 'open-2', title: 'Open two', status: 'pending', priority: 'medium' },
+        ],
+      },
+    };
+    const panel = renderPanel();
+    await until(() => textOf(panel.tree).includes(t('tasks.openCount', { count: 5 })));
+    expect(textOf(panel.tree)).not.toContain('Open one');
+    const toggle = findAll(panel.tree, node => node.type === 'button')
+      .find(node => textOf(node).includes(t('tasks.openCount', { count: 5 })))!;
+    toggle.props.onClick();
+    const text = textOf(panel.tree);
+    expect(text).toContain('Open one');
+    expect(text).toContain('Open two');
+    expect(text).toContain(t('tasks.moreOpen', { count: 3 }));
+  });
+
+  it('shows the session lineage toggle with closed and subagent tasks', async () => {
+    snapshotBody = {
+      ...baseSnapshot,
+      lineage: {
+        sessions: ['session-panel', 'child-review', 'grandchild-review'],
+        total: 2,
+        tasks: [
+          {
+            id: 'child-open', title: 'Child session open task', status: 'pending', priority: 'medium',
+            createdBySession: 'child-review',
+          },
+          {
+            id: 'child-closed', title: 'Child session closed task', status: 'complete', priority: 'high',
+            createdBySession: 'child-review', closedBySession: 'grandchild-review', resolution: 'done',
+          },
+        ],
+      },
+    };
+    const panel = renderPanel();
+    await until(() => textOf(panel.tree).includes(t('tasks.lineageCount', { count: 2 })));
+    expect(textOf(panel.tree)).not.toContain('Child session closed task');
+    const toggle = findAll(panel.tree, node => node.type === 'button')
+      .find(node => textOf(node).includes(t('tasks.lineageCount', { count: 2 })))!;
+    toggle.props.onClick();
+    const text = textOf(panel.tree);
+    expect(text).toContain('Child session open task');
+    expect(text).toContain('Child session closed task');
+    expect(text).toContain(t('taskStatus.complete'));
+  });
+
+  it('shows Retry after a failed status request and recovers when retried', async () => {
+    let calls = 0;
+    globalThis.fetch = vi.fn(async () => {
+      calls++;
+      if (calls === 1) return { ok: false, json: async () => ({}) };
+      return { ok: true, json: async () => ({ ...baseSnapshot }) };
+    }) as any;
+    const panel = new MiniRenderer(YapaSection, { sessionId: 'session-retry', t });
+    await until(() => textOf(panel.tree).includes(t('retry')));
+    expect(textOf(panel.tree)).toContain(t('unavailable'));
+    const retry = findAll(panel.tree, node => node.type === 'button')
+      .find(node => textOf(node).includes(t('retry')))!;
+    retry.props.onClick();
+    await until(() => textOf(panel.tree).includes(t('status.version')));
+    expect(calls).toBe(2);
+    expect(textOf(panel.tree)).not.toContain(t('unavailable'));
+  });
+
+  describe('project spec action', () => {
+    function routeFetch(spec: () => Promise<any>): string[] {
+      const urls: string[] = [];
+      globalThis.fetch = vi.fn(async (url: string) => {
+        urls.push(url);
+        if (url.startsWith('api/yapa.spec?')) return spec();
+        return { ok: true, json: async () => ({ ...baseSnapshot }) };
+      }) as any;
+      return urls;
+    }
+    const specButton = (tree: Node): VNode | undefined => findAll(tree, node =>
+      node.type === 'button' && node.props.title === t('spec.openTitle', { collection: 'project-test' }))[0];
+
+    it('opens the active spec for the session collection above the composer and hides it again', async () => {
+      const urls = routeFetch(async () => ({
+        ok: true,
+        json: async () => ({
+          spec: {
+            revision: 'spec-rev-abc',
+            sequence: 3,
+            content: '# Test spec\n\nYAPA-SCOPE-1: stay small.',
+            clauses: [{ id: 'YAPA-SCOPE-1', title: 'Scope', authority: 'owner', body: 'stay small.' }],
+          },
+        }),
+      }));
+      const panel = new MiniRenderer(YapaSection, { sessionId: 'session-spec-open', t });
+      const dock = new MiniRenderer(YapaSpecViewDock, { sessionId: 'session-spec-open', t });
+      await until(() => !!specButton(panel.tree));
+      expect(textOf(panel.tree)).toContain(t('status.spec'));
+      expect(dock.tree).toBeNull();
+
+      specButton(panel.tree)!.props.onClick();
+      await until(() => textOf(specButton(panel.tree)!) === t('spec.hide'));
+      expect(urls).toContain('api/yapa.spec?collection=project-test');
+      const text = textOf(dock.tree);
+      expect(text).toContain(t('spec.title', { collection: 'project-test' }));
+      expect(text).toContain('Revision #3 (spec-rev-abc)');
+      expect(text).toContain('1 clauses');
+      expect(text).toContain('YAPA-SCOPE-1: stay small.');
+
+      specButton(panel.tree)!.props.onClick();
+      expect(dock.tree).toBeNull();
+      expect(textOf(specButton(panel.tree)!)).toBe(t('spec.open'));
+    });
+
+    it('edits the spec, saves it as a new revision, and keeps an unsaved edit until the person confirms', async () => {
+      const spec = {
+        revision: 'spec-rev-one', sequence: 1,
+        content: '# Test spec\n\n### SCOPE-2 — Silence {authority=human-only}\nOriginal **rule**.',
+      };
+      const saved = { ...spec, revision: 'spec-rev-two', sequence: 2, content: `${spec.content}\nEdited.` };
+      const posts: any[] = [];
+      let saveResponse: () => any = () => ({
+        ok: true, json: async () => ({ revision: 'spec-rev-two', sequence: 2, rechecked: 0, spec: saved }),
+      });
+      globalThis.fetch = vi.fn(async (url: string, init?: any) => {
+        if (url === 'api/yapa.spec-edit') {
+          posts.push(JSON.parse(init.body));
+          return saveResponse();
+        }
+        if (url.startsWith('api/yapa.spec?')) return { ok: true, json: async () => ({ spec }) };
+        return { ok: true, json: async () => ({ ...baseSnapshot }) };
+      }) as any;
+      const confirm = vi.fn(() => false);
+      bundleWindow.confirm = confirm;
+      const panel = new MiniRenderer(YapaSection, { sessionId: 'session-spec-edit', t });
+      const dock = new MiniRenderer(YapaSpecViewDock, { sessionId: 'session-spec-edit', t });
+      await until(() => !!specButton(panel.tree));
+      specButton(panel.tree)!.props.onClick();
+      await until(() => dock.tree !== null);
+
+      // Rendered view: the authority marker is a badge, emphasis is an element.
+      expect(findAll(dock.tree, node => node.type === 'strong').map(textOf)).toEqual(['rule']);
+      expect(findAll(dock.tree, node => node.props.className === 'yapa-md-authority').map(textOf)).toEqual(['human-only']);
+
+      const button = (label: string) => findAll(dock.tree, node => node.type === 'button' && textOf(node) === label)[0];
+      button(t('spec.editMode')).props.onClick();
+      const editor = () => findAll(dock.tree, node => node.type === 'textarea')[0];
+      expect(editor().props.value).toBe(spec.content);
+      editor().props.onChange({ target: { value: `${spec.content}\nEdited.` } });
+      expect(textOf(dock.tree)).toContain(t('spec.unsaved'));
+
+      // Toggling back to View previews the unsaved draft.
+      button(t('spec.viewMode')).props.onClick();
+      expect(textOf(dock.tree)).toContain('Edited.');
+      expect(textOf(dock.tree)).toContain(t('spec.unsaved'));
+
+      // Close and Hide ask first; declining keeps the edit.
+      button(t('spec.close')).props.onClick();
+      specButton(panel.tree)!.props.onClick();
+      expect(confirm).toHaveBeenCalledTimes(2);
+      expect(dock.tree).not.toBeNull();
+      expect(textOf(dock.tree)).toContain('Edited.');
+
+      // A stale save is refused and the edit stays.
+      saveResponse = () => ({
+        ok: false,
+        json: async () => ({ code: 'spec_revision_stale', message: 'The spec changed after you started editing.' }),
+      });
+      button(t('spec.save')).props.onClick();
+      await until(() => textOf(dock.tree).includes('The spec changed after you started editing.'));
+      expect(textOf(dock.tree)).toContain(t('spec.unsaved'));
+
+      saveResponse = () => ({
+        ok: true, json: async () => ({ revision: 'spec-rev-two', sequence: 2, rechecked: 0, spec: saved }),
+      });
+      button(t('spec.save')).props.onClick();
+      await until(() => textOf(dock.tree).includes('Revision #2 (spec-rev-two)'));
+      expect(posts.at(-1)).toEqual({
+        collection: 'project-test', expectedRevision: 'spec-rev-one', content: `${spec.content}\nEdited.`,
+      });
+      expect(textOf(dock.tree)).not.toContain(t('spec.unsaved'));
+      expect(textOf(dock.tree)).toContain(t('spec.savedSequence', { sequence: 2, revision: 'spec-rev-two', rechecked: 0 }));
+
+      // With nothing unsaved, Close needs no confirmation.
+      button(t('spec.close')).props.onClick();
+      expect(dock.tree).toBeNull();
+      expect(confirm).toHaveBeenCalledTimes(2);
+      delete bundleWindow.confirm;
+    });
+
+    it('shows a clear message when the collection has no active spec', async () => {
+      routeFetch(async () => ({ ok: true, json: async () => ({ spec: null }) }));
+      const panel = new MiniRenderer(YapaSection, { sessionId: 'session-spec-none', t });
+      const dock = new MiniRenderer(YapaSpecViewDock, { sessionId: 'session-spec-none', t });
+      await until(() => !!specButton(panel.tree));
+      specButton(panel.tree)!.props.onClick();
+      await until(() => textOf(panel.tree).includes(t('spec.none', { collection: 'project-test' })));
+      expect(dock.tree).toBeNull();
+      expect(textOf(specButton(panel.tree)!)).toBe(t('spec.open'));
+    });
+
+    it('names the failure when the spec cannot be read', async () => {
+      routeFetch(async () => ({ ok: false, json: async () => ({ code: 'spec_error', message: 'store locked' }) }));
+      const panel = new MiniRenderer(YapaSection, { sessionId: 'session-spec-fail', t });
+      await until(() => !!specButton(panel.tree));
+      specButton(panel.tree)!.props.onClick();
+      await until(() => textOf(panel.tree).includes('store locked'));
+      expect(textOf(panel.tree)).toContain(t('spec.failed', { collection: 'project-test', error: 'store locked' }));
+    });
+
+    it('offers no spec action when the scope is ambiguous or unknown', async () => {
+      snapshotBody = { ...baseSnapshot, scope: { collection: 'project-test', localOnly: false, ambiguous: true } };
+      const ambiguous = renderPanel();
+      await until(() => textOf(ambiguous.tree).includes(t('status.collection')));
+      expect(specButton(ambiguous.tree)).toBeUndefined();
+
+      snapshotBody = { ...baseSnapshot, scopeKnown: false };
+      const unknown = renderPanel();
+      await until(() => textOf(unknown.tree).includes(t('status.collection')));
+      expect(textOf(unknown.tree)).not.toContain(t('status.spec'));
+    });
+  });
+});

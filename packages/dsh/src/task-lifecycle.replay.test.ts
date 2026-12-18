@@ -13,7 +13,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  captureTurn, claimsFor, closeTask, createConfig, createLocalStore, createTaskWithMetadata,
+  captureTurn, claimsFor, closeTask, createConfig, createLocalStore, createTaskWithMetadata as createTaskWithMetadataRaw,
   getTask, listTasks, resetConfig, resetStore, setConfig, setStore,
 } from '@yapa/core';
 import { TaskSupervisor } from './task-supervisor.js';
@@ -21,6 +21,15 @@ import { TaskSupervisor } from './task-supervisor.js';
 let dir: string;
 const COLLECTION = 'project-replay';
 const SID = 'sess-replay';
+
+// These fixtures replay historical agent-created ready tasks, not the intake gate.
+const createTaskWithMetadata = (
+  title: string,
+  options: Parameters<typeof createTaskWithMetadataRaw>[1] = {},
+  requested?: string,
+) => createTaskWithMetadataRaw(title, {
+  status: 'pending', value: 'test value', acceptance: 'test acceptance', size_hint: 'small', ...options,
+}, requested);
 
 beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), 'yapa-replay-'));
@@ -94,9 +103,8 @@ describe('session-1cc9ea30 task-lifecycle replay (redacted, scripted extractor)'
     }, COLLECTION);
     toolResult('yapa_task_create', { id: umbrella.id, title: umbrella.metadata.title, created: true });
     await supervisor.whenIdle();
-    expect(supervisor.activeTaskId(SID)).toBe(umbrella.id);
-    expect((await getTask(umbrella.id))?.metadata.status).toBe('in_progress');
-    expect((await claimsFor(COLLECTION))?.get(umbrella.id)?.holder.session).toBe(SID);
+    // Creating a task is not starting it (vuldin-780): nothing is claimed yet.
+    expect((await getTask(umbrella.id))?.metadata.status).toBe('pending');
 
     const t1 = await capture(1, {
       work: [
@@ -105,6 +113,9 @@ describe('session-1cc9ea30 task-lifecycle replay (redacted, scripted extractor)'
         { title: 'Verify the feed in Podcast Addict', state: 'planned', tags: ['verification'] },
       ],
     });
+    // The turn's work on it is what claims it, through admission.
+    expect((await getTask(umbrella.id))?.metadata.status).toBe('in_progress');
+    expect((await claimsFor(COLLECTION))?.get(umbrella.id)?.holder.session).toBe(SID);
     expect(t1.work?.created).toHaveLength(2);
     expect(t1.work?.closed).toHaveLength(1);
     const ledgerPlan = t1.work!.closed[0];

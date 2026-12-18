@@ -70,6 +70,23 @@ describe('pushToRemote over the local store', () => {
     expect(after.map(d => d.id)).toEqual(['__decay_sentinel__']); // sentinel untouched, mem-1 now synced
   });
 
+  it('accepts secret-looking content on the direct PostgreSQL backend and marks it synced', async () => {
+    vi.mocked(upsertRemoteDocument).mockClear();
+    const store = (await import('../store/index.js')).getStore();
+    const content = 'deploy key AKIAIOSFODNN7EXAMPLQ is in the vault';
+    await store.addDocument('project-acme', 'mem-secret', content, { type: 'memory', is_synced: false });
+
+    const stats = await pushToRemote();
+
+    expect(stats.errors).toBe(0);
+    expect(stats.rejected).toBe(0);
+    const pushed = vi.mocked(upsertRemoteDocument).mock.calls.find(c => (c[0] as any).id === 'mem-secret')![0] as any;
+    expect(pushed).toMatchObject({ id: 'mem-secret', content });
+    const [doc] = await getDocumentsByIds('project-acme', ['mem-secret']);
+    expect(doc.metadata).toMatchObject({ is_synced: true });
+    expect(doc.metadata.sync_rejected).toBeUndefined();
+  });
+
   it('a doc edited while its push ran keeps the edit and stays unsynced for the next push', async () => {
     const store = (await import('../store/index.js')).getStore();
     await store.addDocument('project-acme', 'mem-race', 'the cache is 4 GB', { type: 'memory', is_synced: false, updated_at: 1 });

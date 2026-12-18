@@ -235,13 +235,33 @@ describe('recurring tasks over the store', () => {
 
     it('starts the next occurrence in intake when a legacy series has no definition of ready', async () => {
       now(at(2027, 1, 13, 9));
-      const id = await createTaskRaw('legacy recurring chore', { recurrence_pattern: 'weekly', due_date: at(2027, 1, 15) }, C);
+      const id = await createTaskRaw('legacy recurring chore', {
+        status: 'pending', value: 'test value', acceptance: 'test acceptance', size_hint: 'small',
+        recurrence_pattern: 'weekly', due_date: at(2027, 1, 15),
+      }, C);
+      // Simulate a task written before the intake gate: pending without its DoR.
+      await patchDocument(C, id, { value: null, acceptance: null, size_hint: null });
       const r = await completeTask(id);
       const next = (await getTask(r.regeneratedId!))!.metadata;
       expect(next).toMatchObject({ status: 'proposed' });
       expect(String(next.value)).toContain('legacy recurring chore');
       expect(String(next.acceptance)).toContain('legacy recurring chore');
       expect(next.size_hint).toBe('<= 1 day');
+    });
+
+    it('keeps the successor slot so an early-completed successor cannot replay the predecessor slot', async () => {
+      now(at(2027, 11, 1, 9));
+      const first = await createTask('ship the weekly digest', { recurrence_pattern: 'weekly', due_date: at(2027, 11, 1) }, C);
+      const r1 = await completeTask(first);
+      const second = (await getTask(r1.regeneratedId!))!.metadata;
+      expect(second).toMatchObject({
+        status: 'pending', due_date: at(2027, 11, 8), recurrence_slot: at(2027, 11, 8),
+      });
+
+      now(at(2027, 11, 2, 9));
+      const r2 = await completeTask(r1.regeneratedId!);
+      expect(day(r2.next!.due_date)).toEqual([2027, 11, 15]);
+      expect((await getTask(r2.regeneratedId!))!.metadata.recurrence_slot).toBe(at(2027, 11, 15));
     });
 
     it('keeps the slot when completed late, skipping missed periods', async () => {

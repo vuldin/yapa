@@ -9,7 +9,7 @@ import { createTask } from './create.js';
 import { addDependency } from './dependencies.js';
 import { nextTasks } from './next.js';
 import { getTask, updateTask } from './update.js';
-import { TaskDependencyError } from './status.js';
+import { TaskDependencyError, TaskParentClaimError } from './status.js';
 import { ensureWorkstreamFlow } from '../flows/workstream.js';
 
 let root: string;
@@ -70,7 +70,9 @@ describe('program parents', () => {
   it('excludes program parents from flow snapshot and event metrics', async () => {
     const C = 'private-program-flow';
     const id = await createTask('flow parent', { ...DOR, program: true }, C);
-    await updateTask(id, { status: 'in_progress' }, { session: 'sess-program' });
+    // A parent is never started: the claim is refused and nothing is written.
+    await expect(updateTask(id, { status: 'in_progress' }, { session: 'sess-program' })).rejects.toBeInstanceOf(TaskParentClaimError);
+    expect((await getTask(id))?.metadata.status).toBe('pending');
 
     const report = await buildFlowReport({ collection: C, dir: impactDir });
     expect(report.wip.total).toBe(0);
@@ -96,7 +98,7 @@ describe('program parents', () => {
   it('treats legacy tasks tagged program as program parents for queues, metrics and completion gating', async () => {
     const C = 'private-program-legacy';
     const parent = await createTask('legacy program parent', { ...DOR, tags: ['program'] }, C);
-    await updateTask(parent, { status: 'in_progress' });
+    await expect(updateTask(parent, { status: 'in_progress' })).rejects.toBeInstanceOf(TaskParentClaimError);
     const r = await nextTasks({ collection: C });
     expect(r.ready.map(t => t.id)).not.toContain(parent);
     expect(r.skipped.find(s => s.id === parent)?.reason).toContain('program parent');

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -18,8 +18,11 @@ import { VERSION } from './version.js';
 import {
   __testing,
   buildStatusSnapshot,
+  capTasksKeepingParents,
   classifyTasks,
   groupOpenByState,
+  PORTFOLIO_LIMIT,
+  parentIdsByChild,
   registerStatusRoute,
   STATUS_PATH,
   updateForDisplay,
@@ -96,6 +99,76 @@ afterEach(() => {
 });
 
 describe('task classification', () => {
+  it('maps direct children of program parents as parent links', () => {
+    const tasks = [
+      task('parent', { status: 'pending', program: true, depends_on: ['child-a', 'child-b'] }, 'Parent'),
+      task('child-a', { status: 'pending', blocks: ['parent'] }, 'Child A'),
+      task('child-b', { status: 'pending' }, 'Child B'),
+      task('ordinary', { status: 'pending', depends_on: ['child-b'] }, 'Ordinary task'),
+    ];
+    const parents = parentIdsByChild(tasks);
+    expect([...parents.entries()]).toEqual([['child-a', 'parent'], ['child-b', 'parent']]);
+    const { open } = classifyTasks(tasks, new Map(), { parents });
+    expect(open.find(item => item.id === 'child-a')?.parentId).toBe('parent');
+    expect(open.find(item => item.id === 'child-b')?.parentId).toBe('parent');
+    expect(open.find(item => item.id === 'ordinary')?.parentId).toBeUndefined();
+  });
+
+  it('maps spec checks, admission gates and next actors into task cards', () => {
+    const activeSpec = {
+      id: 'spec-rev-2',
+      project: 'project-demo',
+      sequence: 2,
+      content: '',
+      contentHash: '',
+      clauses: [{ id: 'SCOPE-2', title: 'Spec silence is not permission', authority: 'human-only' }],
+      origin: 'human-approved',
+      authorityBasis: 'human approval',
+      createdAt: 100,
+    } as any;
+    const baseCheck = {
+      revision: 'spec-rev-2',
+      outcome: 'needs-spec-change',
+      clauses: ['SCOPE-2'],
+      rationale: 'Needs a new rule.',
+      assessor: 'agent:test',
+      assessed_at: 1_800_000_000,
+    };
+    const tasks = [
+      task('ready', { status: 'pending', spec_check: { ...baseCheck, outcome: 'conforms' } }),
+      task('gated', {
+        status: 'proposed',
+        spec_check: baseCheck,
+        spec_gate: { kind: 'spec-change', reason: 'Revise SCOPE-2 first', next_actor: 'agent', target: 'request-1' },
+      }),
+      task('conflict', { status: 'proposed', spec_check: { ...baseCheck, outcome: 'conflict' } }),
+      task('request', {
+        status: 'pending',
+        spec_change_request: { revisionId: 'spec-rev-2', clauses: ['SCOPE-2'] },
+      }),
+    ];
+    const { open } = classifyTasks(tasks, new Map(), { activeSpec });
+    const byId = new Map(open.map(item => [item.id, item]));
+    expect(byId.get('ready')).toMatchObject({
+      specCheck: {
+        revision: 'spec-rev-2', outcome: 'conforms', clauses: ['SCOPE-2'],
+        rationale: 'Needs a new rule.', assessor: 'agent:test', assessedAt: 1_800_000_000,
+      },
+      specAdmission: { applicable: true, ready: true, revision: 'spec-rev-2' },
+    });
+    expect(byId.get('gated')?.specGate).toEqual({
+      kind: 'spec-change', reason: 'Revise SCOPE-2 first', nextActor: 'agent', target: 'request-1',
+    });
+    expect(byId.get('gated')?.specAdmission).toMatchObject({ applicable: true, ready: false });
+    expect(byId.get('conflict')?.specGate).toMatchObject({
+      kind: 'human-decision', nextActor: 'human',
+    });
+    expect(byId.get('conflict')?.specAdmission).toMatchObject({ applicable: true, ready: false });
+    expect(byId.get('request')?.specChangeRequest).toEqual({
+      revisionId: 'spec-rev-2', clauses: ['SCOPE-2'],
+    });
+  });
+
   it('shows only this session\'s claims and hides claims held elsewhere', () => {
     const tasks = [
       task('a', { status: 'pending', priority: 'low', due_date: 200 }),
@@ -271,6 +344,33 @@ describe('task classification', () => {
     expect(otherOpen.map(t => t.id)).toEqual(['other-1', 'other-2']);
     expect(open.map(t => t.id)).toEqual(['mine-1', 'mine-2', 'other-1', 'other-2']);
   });
+
+  it('exposes definition-of-ready and experiment details and proposed missing fields', () => {
+    const { open } = classifyTasks([
+      task('proposed-ready', {
+        status: 'proposed', value: 'why', acceptance: 'check', size_hint: '<= 1 day', non_goals: 'none',
+      }),
+      task('proposed-missing', {
+        status: 'proposed', task_type: 'experiment', hypothesis: 'h',
+      }),
+      task('pending-experiment', {
+        status: 'pending', value: 'v', task_type: 'experiment', hypothesis: 'h', discard_criteria: 'd',
+      }),
+    ], new Map(), { sessionId: 'ds-sess', localUser: 'tester' });
+    expect(open.find(t => t.id === 'proposed-ready')).toMatchObject({
+      value: 'why', acceptance: 'check', sizeHint: '<= 1 day', nonGoals: 'none',
+    });
+    expect(open.find(t => t.id === 'proposed-ready')?.missingDefinitionOfReady).toBeUndefined();
+    expect(open.find(t => t.id === 'proposed-missing')).toMatchObject({
+      taskType: 'experiment',
+      hypothesis: 'h',
+      missingDefinitionOfReady: ['value', 'acceptance', 'size_hint', 'discard_criteria'],
+    });
+    expect(open.find(t => t.id === 'pending-experiment')).toMatchObject({
+      value: 'v', taskType: 'experiment', hypothesis: 'h', discardCriteria: 'd',
+    });
+    expect(open.find(t => t.id === 'pending-experiment')?.missingDefinitionOfReady).toBeUndefined();
+  });
 });
 
 describe('status snapshot', () => {
@@ -374,6 +474,10 @@ describe('status snapshot', () => {
     await getStore().addDocument('project-notes', 'notes-1', 'Only a memory', {
       type: 'memory', kind: 'finding', status: 'open',
     });
+    await getStore().addDocument('project-idle', 'idle-done', 'Finished long ago', {
+      type: 'task', status: 'complete', resolution: 'done',
+      created_at: at - 30 * 86_400, completed_at: at - 30 * 86_400,
+    });
 
     const snapshot = await buildStatusSnapshot(
       { sessions: { get: () => undefined } },
@@ -391,10 +495,119 @@ describe('status snapshot', () => {
     expect(portfolio.map(row => row.collection)).toEqual(['project-beta']);
     expect(portfolio.map(row => row.collection)).not.toContain('project-alpha');
     expect(portfolio.map(row => row.collection)).not.toContain('project-notes');
+    expect(portfolio.map(row => row.collection)).not.toContain('project-idle');
     expect(portfolio.find(row => row.collection === 'project-beta')).toMatchObject({
       wip: { total: 0 },
       blocked: { total: 1 },
     });
+  });
+
+  it('caps the portfolio at PORTFOLIO_LIMIT after sorting active collections', async () => {
+    const now = 1_000_000_000;
+    const at = Math.floor(now / 1000);
+    writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
+    mkdirSync(join(dir, 'projects', 'alpha'), { recursive: true });
+    for (let i = 1; i <= 13; i++) {
+      const name = `project-cap-${String(i).padStart(2, '0')}`;
+      await getStore().addDocument(name, `cap-${i}`, `Cap ${i}`, {
+        type: 'task', status: 'blocked', priority: 'medium', blocked_at: at,
+      });
+    }
+    await getStore().addDocument('project-z-heavy', 'heavy-1', 'Heavy one', {
+      type: 'task', status: 'in_progress', priority: 'high', started_at: at,
+    });
+    await getStore().addDocument('project-z-heavy', 'heavy-2', 'Heavy two', {
+      type: 'task', status: 'in_progress', priority: 'high', started_at: at,
+    });
+
+    const snapshot = await buildStatusSnapshot(
+      { sessions: { get: () => undefined } },
+      () => resolveConfig({}),
+      { sessionId: 'ds-flow', cwd: join(dir, 'projects', 'alpha'), localUser: 'tester', now },
+    );
+
+    expect(snapshot.portfolio?.total).toBe(14);
+    const collections = snapshot.portfolio?.collections ?? [];
+    expect(collections).toHaveLength(PORTFOLIO_LIMIT);
+    expect(collections[0]).toMatchObject({ collection: 'project-z-heavy', wip: { total: 2 } });
+    expect(collections.slice(1).map(row => row.collection)).toEqual(
+      Array.from({ length: 11 }, (_, i) => `project-cap-${String(i + 1).padStart(2, '0')}`),
+    );
+  });
+
+  it('stamps each portfolio row and the portfolio with the actual read time', async () => {
+    const snapshotNow = 1_000_000_000;
+    const readAt = snapshotNow + 12_345;
+    writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
+    mkdirSync(join(dir, 'projects', 'alpha'), { recursive: true });
+    await getStore().addDocument('project-beta', 'beta-blocked', 'Beta blocked', {
+      type: 'task', status: 'blocked', priority: 'medium', blocked_at: Math.floor(snapshotNow / 1000),
+    });
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(readAt);
+    try {
+      const snapshot = await buildStatusSnapshot(
+        { sessions: { get: () => undefined } },
+        () => resolveConfig({}),
+        { sessionId: 'ds-flow', cwd: join(dir, 'projects', 'alpha'), localUser: 'tester', now: snapshotNow },
+      );
+      expect(snapshot.refreshedAt).toBe(snapshotNow);
+      expect(snapshot.portfolio?.generatedAt).toBe(readAt);
+      expect(snapshot.portfolio?.collections[0].generatedAt).toBe(readAt);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('surfaces a failed collection while keeping the other portfolio rows', async () => {
+    const now = 1_000_000_000;
+    const at = Math.floor(now / 1000);
+    writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
+    mkdirSync(join(dir, 'projects', 'alpha'), { recursive: true });
+    await getStore().addDocument('project-good', 'good-blocked', 'Good blocked', {
+      type: 'task', status: 'blocked', priority: 'medium', blocked_at: at,
+    });
+    await getStore().addDocument('project-broken', 'broken-blocked', 'Broken blocked', {
+      type: 'task', status: 'blocked', priority: 'medium', blocked_at: at,
+    });
+    const store = getStore();
+    const original = store.getDocumentsByFilter.bind(store);
+    const readSpy = vi.spyOn(store, 'getDocumentsByFilter').mockImplementation(async (collection, filter, limit) => {
+      if (collection === 'project-broken') throw new Error('collection read failed');
+      return original(collection, filter, limit);
+    });
+    try {
+      const snapshot = await buildStatusSnapshot(
+        { sessions: { get: () => undefined } },
+        () => resolveConfig({}),
+        { sessionId: 'ds-flow', cwd: join(dir, 'projects', 'alpha'), localUser: 'tester', now },
+      );
+      expect(snapshot.portfolio?.collections.map(row => row.collection)).toEqual(['project-good']);
+      expect(snapshot.portfolio?.failedCollections).toEqual(['project-broken']);
+      expect(snapshot.portfolio?.total).toBe(1);
+    } finally {
+      readSpy.mockRestore();
+    }
+  });
+
+  it('marks the portfolio unavailable when the collection list cannot be read', async () => {
+    const now = 1_000_000_000;
+    writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
+    mkdirSync(join(dir, 'projects', 'alpha'), { recursive: true });
+    await getStore().addDocument('project-good', 'good-blocked', 'Good blocked', {
+      type: 'task', status: 'blocked', priority: 'medium', blocked_at: Math.floor(now / 1000),
+    });
+    const store = getStore();
+    const listSpy = vi.spyOn(store, 'listCollections').mockRejectedValue(new Error('store unavailable'));
+    try {
+      const snapshot = await buildStatusSnapshot(
+        { sessions: { get: () => undefined } },
+        () => resolveConfig({}),
+        { sessionId: 'ds-flow', cwd: join(dir, 'projects', 'alpha'), localUser: 'tester', now },
+      );
+      expect(snapshot.portfolio).toMatchObject({ total: 0, collections: [], unavailable: true });
+    } finally {
+      listSpy.mockRestore();
+    }
   });
 
   it('skips task and flow reads when tasks are disabled, keeping the scope', async () => {
@@ -471,6 +684,82 @@ describe('status snapshot', () => {
     }]);
   });
 
+  it('sanitizes and caps task notes fields and linked memory content', async () => {
+    const now = 1_000_000_000;
+    writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
+    mkdirSync(join(dir, 'projects', 'capped'), { recursive: true });
+    const raw = `line1\r\nline2\u0000\u0007${'x'.repeat(2500)}`;
+    await getStore().addDocument('project-capped', 'mem-capped', raw, {
+      type: 'memory', kind: 'finding', status: 'open',
+    });
+    await getStore().addDocument('project-capped', 'task-capped', 'Cap task', {
+      type: 'task', status: 'pending', priority: 'high',
+      notes: raw, value: raw, acceptance: raw, non_goals: raw, hypothesis: raw, discard_criteria: raw,
+      memory_ids: ['mem-capped'],
+    });
+
+    const snapshot = await buildStatusSnapshot(
+      { sessions: { get: () => undefined } },
+      () => resolveConfig({}),
+      { sessionId: 'ds-cap', cwd: join(dir, 'projects', 'capped'), localUser: 'tester', now },
+    );
+    const task = snapshot.open.tasks.find(item => item.id === 'task-capped');
+    for (const field of ['notes', 'value', 'acceptance', 'nonGoals', 'hypothesis', 'discardCriteria']) {
+      const value = (task as any)?.[field] as string | undefined;
+      expect(value?.startsWith('line1\nline2')).toBe(true);
+      expect(value).not.toMatch(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/);
+      expect(value?.length).toBe(2000);
+    }
+    const memory = task?.linkedMemories?.[0];
+    expect(memory?.content.startsWith('line1\nline2')).toBe(true);
+    expect(memory?.content).not.toMatch(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/);
+    expect(memory?.content.length).toBe(1200);
+  });
+
+  it('looks up at most 60 linked ids for the task card', async () => {
+    const now = 1_000_000_000;
+    writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
+    mkdirSync(join(dir, 'projects', 'linked-cap'), { recursive: true });
+    const ids = Array.from({ length: 61 }, (_, i) => `link-${String(i).padStart(2, '0')}`);
+    for (const id of ids) {
+      await getStore().addDocument('project-linked-cap', id, `Linked content ${id}`, {
+        type: 'memory', kind: 'finding', status: 'open',
+      });
+    }
+    await getStore().addDocument('project-linked-cap', 'task-many-links', 'Many links', {
+      type: 'task', status: 'pending', priority: 'high', memory_ids: ids,
+    });
+
+    const snapshot = await buildStatusSnapshot(
+      { sessions: { get: () => undefined } },
+      () => resolveConfig({}),
+      { sessionId: 'ds-links', cwd: join(dir, 'projects', 'linked-cap'), localUser: 'tester', now },
+    );
+    const task = snapshot.open.tasks.find(item => item.id === 'task-many-links');
+    expect(task?.linkedMemories).toHaveLength(60);
+    expect(task?.linkedMemories?.map(m => m.id)).toEqual(ids.slice(0, 60));
+    expect(task?.linkedMemories?.map(m => m.id)).not.toContain(ids[60]);
+  });
+
+  it('snapshots parent links for children of program parents', async () => {
+    const now = 1_000_000_000;
+    writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
+    mkdirSync(join(dir, 'projects', 'parented'), { recursive: true });
+    await getStore().addDocument('project-parented', 'parent-task', 'Parent task', {
+      type: 'task', status: 'pending', program: true, depends_on: ['child-task'],
+    });
+    await getStore().addDocument('project-parented', 'child-task', 'Child task', {
+      type: 'task', status: 'pending', blocks: ['parent-task'],
+    });
+
+    const snapshot = await buildStatusSnapshot(
+      { sessions: { get: () => undefined } },
+      () => resolveConfig({}),
+      { sessionId: 'ds-parented', cwd: join(dir, 'projects', 'parented'), localUser: 'tester', now },
+    );
+    expect(snapshot.open.tasks.find(item => item.id === 'child-task')?.parentId).toBe('parent-task');
+  });
+
   it('reports open tasks by lifecycle state with opener counts', async () => {
     const now = 1_000_000_000;
     writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
@@ -504,18 +793,64 @@ describe('status snapshot', () => {
     ]);
   });
 
+  it('attributes open and closed tasks through parent/subagent session lineage', async () => {
+    const now = 1_000_000_000;
+    writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
+    const cwd = join(dir, 'projects', 'lineage');
+    mkdirSync(cwd, { recursive: true });
+    const sessions = [
+      { id: 'ds-lineage', header: { cwd } },
+      { id: 'child-review', header: { cwd, origin: 'subagent', parentSession: 'ds-lineage' } },
+      { id: 'grandchild-review', header: { cwd, origin: 'subagent', parentSession: 'child-review' } },
+      { id: 'unrelated', header: { cwd } },
+    ];
+    const add = (id: string, title: string, extra: Record<string, unknown>) =>
+      getStore().addDocument('project-lineage', id, title, { type: 'task', ...extra });
+    await add('open-child', 'Open child task', { status: 'pending', created_by_session: 'child-review' });
+    await add('closed-child', 'Closed child task', {
+      status: 'complete', created_by_session: 'child-review', closed_by_session: 'grandchild-review',
+      closed_at: Math.floor(now / 1000) - 100, resolution: 'done',
+    });
+    await add('closed-by-child', 'Closed by child', {
+      status: 'complete', created_by_session: 'unrelated', closed_by_session: 'child-review',
+      closed_at: Math.floor(now / 1000) - 50, resolution: 'done',
+    });
+    await add('other-task', 'Other task', { status: 'pending', created_by_session: 'unrelated' });
+
+    const snapshot = await buildStatusSnapshot({
+      sessions: {
+        get: (id: string) => sessions.find(session => session.id === id),
+        list: () => sessions,
+      },
+    }, () => resolveConfig({}), {
+      sessionId: 'ds-lineage', cwd, localUser: 'tester', now,
+    });
+
+    expect(snapshot.open.openedBySession.tasks.map(t => t.id)).toContain('open-child');
+    expect(snapshot.open.other.tasks.map(t => t.id)).toContain('other-task');
+    expect(snapshot.lineage?.sessions).toEqual(expect.arrayContaining(['ds-lineage', 'child-review', 'grandchild-review']));
+    expect(snapshot.lineage?.sessions).not.toContain('unrelated');
+    expect(snapshot.lineage?.total).toBe(3);
+    expect(snapshot.lineage?.tasks.map(t => t.id)).toEqual(expect.arrayContaining(['open-child', 'closed-child', 'closed-by-child']));
+    expect(snapshot.lineage?.tasks.find(t => t.id === 'closed-child')).toMatchObject({
+      status: 'complete', closedBySession: 'grandchild-review', resolution: 'done',
+    });
+  });
+
   it('surfaces a signed-out state with the sign-in hint', async () => {
     const now = 1_000_000_000;
     writeFileSync(join(dir, 'sync-health.json'), JSON.stringify({
-      status: 'signed_out', at: now, since: now - 3_600_000,
+      status: 'signed_out', at: now, since: now - 3_600_000, message: 'token expired',
     }));
     const snapshot = await buildStatusSnapshot(
       { sessions: { get: () => undefined } },
       () => resolveConfig({ syncEnabled: true, syncDatabaseUrl: 'postgres://x' }),
       { now },
     );
-    expect(snapshot.sync).toMatchObject({ state: 'signed_out' });
-    expect(snapshot.sync).not.toHaveProperty('signIn');
+    expect(snapshot.sync).toEqual({
+      state: 'signed_out', configured: true, at: now, since: now - 3_600_000,
+    });
+    expect(snapshot.sync).not.toHaveProperty('message');
   });
 
   it('does not advertise an update that is not newer than this release', async () => {
@@ -601,6 +936,43 @@ describe('status snapshot', () => {
     expect(snapshot.open.other.tasks.every(t => t.id.startsWith('other-'))).toBe(true);
     expect([...snapshot.open.tasks, ...snapshot.open.openedBySession.tasks, ...snapshot.open.other.tasks]
       .map(t => t.id)).not.toContain('elsewhere');
+  });
+
+  it('keeps a visible parent with children that fall past the row cap', async () => {
+    const now = 1_000_000_000;
+    writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
+    mkdirSync(join(dir, 'projects', 'demo'), { recursive: true });
+    await getStore().addDocument('project-demo', 'parent', 'Parent', {
+      type: 'task', status: 'pending', program: true, depends_on: ['child-late'],
+    });
+    for (let i = 0; i < 12; i++) {
+      await getStore().addDocument('project-demo', `filler-${i}`, `Filler ${i}`, {
+        type: 'task', status: 'pending',
+      });
+    }
+    await getStore().addDocument('project-demo', 'child-late', 'Late child', {
+      type: 'task', status: 'pending', blocks: ['parent'],
+    });
+
+    const snapshot = await buildStatusSnapshot({
+      sessions: { get: () => ({ header: { cwd: join(dir, 'projects', 'demo') } }) },
+    }, () => resolveConfig({}), { sessionId: 'ds-sess', now });
+    expect(snapshot.open.total).toBe(14);
+    expect(snapshot.open.tasks.some(task => task.id === 'child-late')).toBe(true);
+    expect(snapshot.open.byState
+      ?.find(group => group.state === 'pending')
+      ?.other.tasks.some(task => task.id === 'child-late')).toBe(true);
+  });
+
+  it('keeps parent rows with visible children and leaves unparented rows capped', () => {
+    const tasks = [
+      { id: 'child' }, { id: 'filler' }, { id: 'parent' },
+    ];
+    const parents = new Map([['child', 'parent']]);
+    expect(capTasksKeepingParents(tasks, 2, parents).map(task => task.id))
+      .toEqual(['child', 'filler', 'parent']);
+    expect(capTasksKeepingParents([{ id: 'a' }, { id: 'b' }, { id: 'c' }], 2, new Map())
+      .map(task => task.id)).toEqual(['a', 'b']);
   });
 
   it('reports all claimed tasks instead of capping them', async () => {

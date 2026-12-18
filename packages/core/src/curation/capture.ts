@@ -56,7 +56,9 @@ export interface CaptureTurnOptions {
   taskIds?: string[];
   /** Create tasks for concrete follow-up work the turn mentions. */
   tasksEnabled?: boolean;
-  /** Max tasks to create from this turn (overflow is kept as a note). */
+  /** Return task candidates as deferredTasks instead of creating them (for a parent to create). */
+  deferTaskCreation?: boolean;
+  /** Max task candidates emitted this turn (overflow is kept as a note). */
   maxTasks?: number;
   /** Cosine distance under which an existing open task counts as the same work. */
   taskDedupeDistance?: number;
@@ -64,6 +66,20 @@ export interface CaptureTurnOptions {
   trackWork?: boolean;
   /** Max work items to keep (default 6). */
   maxWork?: number;
+}
+
+export interface DeferredCaptureTask {
+  title: string;
+  notes: string;
+  tags: string[];
+  priority?: ExtractedTask['priority'];
+  value?: string;
+  acceptance?: string;
+  size_hint?: string;
+  non_goals?: string;
+  task_type?: ExtractedTask['task_type'];
+  hypothesis?: string;
+  discard_criteria?: string;
 }
 
 /** Collaborators, injectable so hosts can test their plumbing in isolation. */
@@ -100,6 +116,8 @@ export interface CaptureTurnResult {
   written?: Array<{ collection: string; id: string }>;
   /** Tasks created from the turn's actionable items. */
   tasks?: Array<{ id: string; title: string }>;
+  /** Task candidates left for the parent when deferTaskCreation is set. */
+  deferredTasks?: DeferredCaptureTask[];
   /** Task-ledger effects of the turn's work items. */
   work?: WorkApplyResult;
 }
@@ -120,20 +138,28 @@ const defaultDeps: CaptureDeps = {
 };
 
 /**
- * Create tasks from the extractor's concrete follow-ups. Dedupe is the real
- * guard: an open task within `dedupeDistance` (or the same normalized title)
- * is skipped. The per-turn cap is only a circuit breaker; overflow becomes one
+ * Create tasks from the extractor's concrete follow-ups, or return the
+ * deduplicated candidates when `create` is false. Dedupe is the real guard:
+ * an open task within `dedupeDistance` (or the same normalized title) is
+ * skipped. The per-turn cap is only a circuit breaker; overflow becomes one
  * backlog note so nothing is silently lost.
  */
 async function createCapturedTasks(
   collection: string,
   tasks: ExtractedTask[],
-  opts: { sessionId: string; turn: number; maxTasks: number; dedupeDistance: number; sourceMemoryIds: string[]; flowParentId?: string },
+  opts: { sessionId: string; turn: number; maxTasks: number; dedupeDistance: number; sourceMemoryIds: string[]; flowParentId?: string; create?: boolean },
   d: CaptureDeps,
-): Promise<{ created: Array<{ id: string; title: string }>; overflow: number; written: Array<{ collection: string; id: string }> }> {
+): Promise<{
+  created: Array<{ id: string; title: string }>;
+  deferred: DeferredCaptureTask[];
+  overflow: number;
+  written: Array<{ collection: string; id: string }>;
+}> {
   const created: Array<{ id: string; title: string }> = [];
+  const deferred: DeferredCaptureTask[] = [];
   const written: Array<{ collection: string; id: string }> = [];
-  if (!tasks.length || !d.createTask) return { created, overflow: 0, written };
+  const createTask = opts.create === false ? undefined : d.createTask;
+  if (!tasks.length || (opts.create !== false && !createTask)) return { created, deferred, overflow: 0, written };
 
   const max = Math.max(0, opts.maxTasks);
   const seen = new Set<string>();
@@ -146,11 +172,16 @@ async function createCapturedTasks(
     if (reference) continue;
     const near = await d.queryDocuments(collection, task.title, 6, { type: 'task' }).catch(() => []);
     if (duplicateTaskInNeighbors(near, task.title, { distance: opts.dedupeDistance })) continue;
-    if (created.length >= max) {
+    if ((opts.create === false ? deferred.length : created.length) >= max) {
       overflow++;
       continue;
     }
-    const tags = [...new Set(['capture', ...(task.requested ? ['auto'] : ['needs-human']), ...(task.tags ?? [])])];
+    // A deferred candidate belongs to a parent session that will decide its
+    // state and triage tags. Do not mark every subagent finding needs-human.
+    const roleTags = opts.create === false
+      ? (task.requested ? ['auto'] : [])
+      : (task.requested ? ['auto'] : ['needs-human']);
+    const tags = [...new Set(['capture', ...roleTags, ...(task.tags ?? [])])];
     const notes = [
       task.notes?.trim(),
       `Discovered by capture from session ${opts.sessionId}, turn ${opts.turn}.`,
@@ -176,8 +207,19 @@ async function createCapturedTasks(
       ...(ready.hypothesis ? { hypothesis: ready.hypothesis } : {}),
       ...(ready.discard_criteria ? { discard_criteria: ready.discard_criteria } : {}),
     };
+    if (opts.create === false) {
+      deferred.push({
+        title: task.title,
+        notes,
+        tags,
+        ...(task.priority ? { priority: task.priority } : {}),
+        ...readyFields,
+      });
+      continue;
+    }
+    if (!createTask) continue;
     try {
-      const id = await d.createTask(task.title, {
+      const id = await createTask(task.title, {
         status: 'proposed',
         ...(task.priority ? { priority: task.priority } : {}),
         tags,
@@ -218,7 +260,7 @@ async function createCapturedTasks(
       d.log(`Storing the capture task backlog failed in ${collection}: ${e}`);
     }
   }
-  return { created, overflow, written };
+  return { created, deferred, overflow, written };
 }
 
 export async function captureTurn(
@@ -235,13 +277,14 @@ export async function captureTurn(
     d.record({ kind: 'turn_failed', error: e });
     throw e;
   }
-  const state: { followThroughError?: unknown; storeError?: unknown; judged?: number } = {};
+  const state: { followThroughError?: unknown; storeError?: unknown; openTasksError?: unknown; judged?: number } = {};
   try {
     const r = await runCapture(input, options, d, state);
     d.record({
       kind: 'turn', stored: r.stored, skipped: r.skipped, settled: r.settled?.length ?? 0, judged: state.judged ?? 0,
       ...(state.followThroughError !== undefined ? { followThroughError: state.followThroughError } : {}),
       ...(state.storeError !== undefined ? { storeError: state.storeError } : {}),
+      ...(state.openTasksError !== undefined ? { openTasksError: state.openTasksError } : {}),
     });
     return r;
   } catch (e) {
@@ -254,7 +297,7 @@ async function runCapture(
   input: CaptureTurnInput,
   options: CaptureTurnOptions,
   d: CaptureDeps,
-  state: { followThroughError?: unknown; storeError?: unknown; judged?: number },
+  state: { followThroughError?: unknown; storeError?: unknown; openTasksError?: unknown; judged?: number },
 ): Promise<CaptureTurnResult> {
   const { collection, sessionId, turn } = input;
 
@@ -278,6 +321,7 @@ async function runCapture(
   let openTasks: ExtractorWorkContext['openTasks'];
   if (options.tasksEnabled || options.trackWork) {
     const tasks = await listTasks({ collection, includeComplete: false, includeUpcoming: true }).catch(e => {
+      state.openTasksError = e;
       d.log(`Could not read open tasks for extraction in ${collection}: ${e}`);
       return [];
     });
@@ -377,9 +421,15 @@ async function runCapture(
       maxTasks: options.maxTasks ?? 5,
       dedupeDistance: options.taskDedupeDistance ?? 0.20,
       sourceMemoryIds: storedMemoryIds,
+      create: options.deferTaskCreation !== true,
       ...(input.workContext?.flow?.id ? { flowParentId: input.workContext.flow.id } : {}),
     }, d)
-    : { created: [] as Array<{ id: string; title: string }>, overflow: 0, written: [] as Array<{ collection: string; id: string }> };
+    : {
+      created: [] as Array<{ id: string; title: string }>,
+      deferred: [] as DeferredCaptureTask[],
+      overflow: 0,
+      written: [] as Array<{ collection: string; id: string }>,
+    };
   written.push(...taskResult.written);
 
   let notice: string | undefined;
@@ -392,7 +442,9 @@ async function runCapture(
   const taskNotice = taskResult.created.length
     ? `Created ${taskResult.created.length} ${taskResult.created.length === 1 ? 'task' : 'tasks'} from last turn`
       + (taskResult.overflow ? ` (${taskResult.overflow} more in the capture backlog)` : '')
-    : undefined;
+    : taskResult.deferred.length
+      ? `Deferred ${taskResult.deferred.length} ${taskResult.deferred.length === 1 ? 'task candidate' : 'task candidates'} to the parent`
+      : undefined;
   const workBits = workResult
     ? [
       workResult.created.length ? `${workResult.created.length} created` : '',
@@ -408,6 +460,7 @@ async function runCapture(
     stored, skipped, superseded,
     ...(settled.length ? { settled } : {}),
     ...(taskResult.created.length ? { tasks: taskResult.created } : {}),
+    ...(taskResult.deferred.length ? { deferredTasks: taskResult.deferred } : {}),
     ...(workResult ? { work: workResult } : {}),
     notice,
     ...(written.length ? { written } : {}),

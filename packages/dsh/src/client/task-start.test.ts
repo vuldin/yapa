@@ -4,7 +4,9 @@ import { clearTaskCard, getTaskCard } from './task-card-store.js';
 import {
   createTaskStartActions,
   taskCardAction,
+  taskDecisionErrorMessage,
   taskReviewErrorMessage,
+  taskSpecApprovalErrorMessage,
   taskStartErrorMessage,
   workspaceForSession,
   type TaskStartClaimInput,
@@ -123,6 +125,17 @@ describe('session task-card orchestration', () => {
     expect(calls).toEqual([]);
   });
 
+  it('tells the session what the person decided, queued as their message, without claiming', async () => {
+    const { calls, claim, sessions, uiWorkspace } = harness();
+    const actions = createTaskStartActions({ sessions, uiWorkspace, claim });
+    await actions.notify!('session-current', '[YAPA spec card] I approved spec proposal p-1.');
+    await actions.notify!('session-current', '   ');
+    expect(calls).toEqual([
+      ['using', 'session-current', 'yapaTaskAction'],
+      ['prompt', 'queue', [{ type: 'text', text: '[YAPA spec card] I approved spec proposal p-1.' }]],
+    ]);
+  });
+
   it('reviews in the current session without claiming', async () => {
     const { calls, claim, sessions, uiWorkspace } = harness();
     const actions = createTaskStartActions({ sessions, uiWorkspace, claim });
@@ -164,6 +177,59 @@ describe('session task-card orchestration', () => {
     expect(calls).toEqual([]);
   });
 
+  it('sends a proposed-task decision to the Host without prompting or claiming', async () => {
+    const { calls, sessions, uiWorkspace } = harness();
+    const decisions: any[] = [];
+    const actions = createTaskStartActions({
+      sessions,
+      uiWorkspace,
+      decide: async input => { decisions.push(input); },
+    });
+    await actions.decide({
+      taskId: 'user-1',
+      collection: 'project-yapa',
+      currentSessionId: 'session-current',
+      decision: 'accept',
+    });
+    expect(calls).toEqual([]);
+    expect(decisions).toEqual([{
+      taskId: 'user-1',
+      collection: 'project-yapa',
+      currentSessionId: 'session-current',
+      decision: 'accept',
+    }]);
+  });
+
+  it('posts the decision to the Host review route and surfaces its readiness error', async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+      code: 'task_definition_of_ready',
+      message: 'The definition of ready is missing: value, acceptance, size_hint.',
+    }), { status: 409, headers: { 'content-type': 'application/json' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const actions = createTaskStartActions({});
+      await expect(actions.decide({
+        taskId: 'user-1',
+        collection: 'project-yapa',
+        currentSessionId: 'session-current',
+        decision: 'accept',
+      })).rejects.toMatchObject({
+        code: 'task_definition_of_ready',
+        message: 'The definition of ready is missing: value, acceptance, size_hint.',
+      });
+      expect(fetchMock).toHaveBeenCalledWith('api/yapa.task-review', expect.objectContaining({ method: 'POST' }));
+      const body = JSON.parse((fetchMock.mock.calls[0] as any)[1].body);
+      expect(body).toEqual({
+        taskId: 'user-1',
+        collection: 'project-yapa',
+        decision: 'accept',
+        sessionId: 'session-current',
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('carries the Host error code and message through the default claim request', async () => {
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({
       code: 'task_intake',
@@ -187,8 +253,37 @@ describe('session task-card orchestration', () => {
 describe('task start gating and failure text', () => {
   it('decides which action a task card offers', () => {
     expect(taskCardAction({ status: 'proposed' })).toBe('review');
+    expect(taskCardAction({
+      status: 'pending',
+      specChangeRequest: { revisionId: 'spec-rev-1', clauses: ['SCOPE-2'] },
+    })).toBe('spec');
+    expect(taskCardAction({
+      status: 'pending',
+      specChangeRequest: {
+        revisionId: 'spec-rev-1', clauses: ['SCOPE-2'], publishedRevisionId: 'spec-rev-2',
+      },
+    })).toBe('none');
     expect(taskCardAction({ status: 'verifying' })).toBe('none');
     expect(taskCardAction({ status: 'pending' })).toBe('start');
+    expect(taskCardAction({
+      status: 'pending',
+      specAdmission: { applicable: true, ready: false, revision: 'spec-rev-1', reason: 'needs a spec check' },
+    })).toBe('blocked');
+    expect(taskCardAction({
+      status: 'pending',
+      specAdmission: { applicable: true, ready: false, revision: 'spec-rev-1', reason: 'needs a spec check' },
+      specGate: { kind: 'spec-check', reason: 'needs a spec check', nextActor: 'agent' },
+    })).toBe('start');
+    expect(taskCardAction({
+      status: 'pending',
+      specAdmission: { applicable: true, ready: false, revision: 'spec-rev-1', reason: 'conflicts with the spec' },
+      specGate: { kind: 'human-decision', reason: 'conflicts with the spec', nextActor: 'human' },
+    })).toBe('blocked');
+    expect(taskCardAction({
+      status: 'pending',
+      specAdmission: { applicable: true, ready: true, revision: 'spec-rev-1' },
+    })).toBe('start');
+    expect(taskCardAction({ status: 'complete' })).toBe('none');
     expect(taskCardAction({ status: 'blocked' })).toBe('start');
     expect(taskCardAction({ status: 'in_progress', claim: { kind: 'none', shared: true } })).toBe('start');
     expect(taskCardAction({ status: 'in_progress', claim: { kind: 'mine', shared: true, mine: true } })).toBe('none');
@@ -209,6 +304,77 @@ describe('task start gating and failure text', () => {
     }, 'session-current')).toBeUndefined();
   });
 
+  it('loads the active spec and approves it through the provided handlers', async () => {
+    const calls: any[] = [];
+    const actions = createTaskStartActions({
+      loadSpec: async (collection) => {
+        calls.push(['load', collection]);
+        return { revision: 'spec-rev-1', content: 'active spec content' };
+      },
+      approveSpec: async (request) => {
+        calls.push(['approve', request]);
+      },
+    });
+    await expect(actions.loadSpec!('project-yapa')).resolves.toEqual({
+      revision: 'spec-rev-1', content: 'active spec content',
+    });
+    await actions.approveSpec!({
+      taskId: 'request-1',
+      collection: 'project-yapa',
+      expectedRevision: 'spec-rev-1',
+      content: '  new spec content  ',
+      evidence: '  owner reviewed  ',
+    });
+    expect(calls).toEqual([
+      ['load', 'project-yapa'],
+      ['approve', {
+        taskId: 'request-1', collection: 'project-yapa',
+        expectedRevision: 'spec-rev-1',
+        content: 'new spec content', evidence: 'owner reviewed',
+      }],
+    ]);
+  });
+
+  it('refuses human approval when the active spec revision is unknown', async () => {
+    const actions = createTaskStartActions({});
+    await expect(actions.approveSpec!({
+      taskId: 'request-1', collection: 'project-yapa', expectedRevision: '   ',
+      content: 'new spec content', evidence: 'owner reviewed',
+    })).rejects.toThrow('Reload the task to read the active spec revision');
+  });
+
+  it('posts human approval to the Host approval route and surfaces its refusal', async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+      code: 'spec_change', message: 'The revision must change the spec content.',
+    }), { status: 409, headers: { 'content-type': 'application/json' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const actions = createTaskStartActions({});
+      await expect(actions.approveSpec!({
+        taskId: 'request-1', collection: 'project-yapa',
+        expectedRevision: 'spec-rev-1',
+        content: 'new spec content', evidence: 'owner reviewed',
+      })).rejects.toMatchObject({
+        code: 'spec_change',
+        message: 'The revision must change the spec content.',
+      });
+      expect(fetchMock).toHaveBeenCalledWith('api/yapa.spec-approve', expect.objectContaining({ method: 'POST' }));
+      expect(JSON.parse((fetchMock.mock.calls[0] as any)[1].body)).toEqual({
+        taskId: 'request-1', collection: 'project-yapa',
+        expectedRevision: 'spec-rev-1',
+        content: 'new spec content', evidence: 'owner reviewed',
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('maps a spec approval failure to the card fallback', () => {
+    const t = (key: string) => key;
+    expect(taskSpecApprovalErrorMessage({}, t)).toBe('tasks.spec.failed');
+    expect(taskSpecApprovalErrorMessage(new Error('approval refused'), t)).toBe('approval refused');
+  });
+
   it('maps known codes and otherwise shows the real error message', () => {
     const t = (key: string) => key;
     const coded = (code: string) => Object.assign(new Error('server detail'), { code });
@@ -220,5 +386,7 @@ describe('task start gating and failure text', () => {
     expect(taskReviewErrorMessage(coded('no_workspace'), t)).toBe('tasks.start.noWorkspace');
     expect(taskReviewErrorMessage(new Error('review failed'), t)).toBe('review failed');
     expect(taskReviewErrorMessage({}, t)).toBe('tasks.review.failed');
+    expect(taskDecisionErrorMessage(new Error('missing value'), t)).toBe('missing value');
+    expect(taskDecisionErrorMessage({}, t)).toBe('tasks.decision.failed');
   });
 });

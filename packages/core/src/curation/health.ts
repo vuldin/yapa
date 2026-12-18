@@ -46,7 +46,7 @@ export interface CaptureHealth {
 }
 
 export type CaptureEvent =
-  | { kind: 'turn'; stored: number; skipped: number; settled: number; judged?: number; followThroughError?: unknown; storeError?: unknown }
+  | { kind: 'turn'; stored: number; skipped: number; settled: number; judged?: number; followThroughError?: unknown; storeError?: unknown; openTasksError?: unknown }
   | { kind: 'turn_failed'; error: unknown }
   | { kind: 'compaction'; error?: unknown };
 

@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
@@ -8,6 +8,12 @@ const classify = vi.hoisted(() => vi.fn());
 const extractBrief = vi.hoisted(() => vi.fn());
 const flowMocks = vi.hoisted(() => ({ get: vi.fn(), real: undefined as undefined | ((id: string) => Promise<any>) }));
 const getTaskMocks = vi.hoisted(() => ({ get: vi.fn(), real: undefined as undefined | ((id: string) => Promise<any>) }));
+const scopeMocks = vi.hoisted(() => ({
+  detectCollection: vi.fn(),
+  ensureSessionScope: vi.fn(),
+  realDetect: undefined as undefined | ((...args: any[]) => Promise<any>),
+  realEnsure: undefined as undefined | ((...args: any[]) => Promise<void>),
+}));
 vi.mock('@yapa/core', async importOriginal => {
   const actual = await importOriginal<any>();
   flowMocks.real = actual.getWorkstreamFlow;
@@ -22,11 +28,25 @@ vi.mock('@yapa/core', async importOriginal => {
     getTask: getTaskMocks.get,
   };
 });
+vi.mock('./scope.js', async importOriginal => {
+  const actual = await importOriginal<any>();
+  scopeMocks.realDetect = actual.detectCollection;
+  scopeMocks.realEnsure = actual.ensureSessionScope;
+  scopeMocks.detectCollection.mockImplementation(actual.detectCollection);
+  scopeMocks.ensureSessionScope.mockImplementation(actual.ensureSessionScope);
+  return {
+    ...actual,
+    detectCollection: scopeMocks.detectCollection,
+    ensureSessionScope: scopeMocks.ensureSessionScope,
+  };
+});
 
 import {
-  briefQuestionsFor, createConfig, createLocalStore, getTask, listTasks, resetConfig, resetStore, setConfig, setStore, updateTask,
+  briefQuestionsFor, createConfig, createLocalStore, ensureWorkstreamFlow, getTask, listTasks, resetConfig, resetStore,
+  completeTask, setConfig, setStore, updateTask,
 } from '@yapa/core';
 import { FlowRouter } from './flow-router.js';
+import { sessionParent } from './parent-scope.js';
 import { resolveConfig } from './config.js';
 
 let dir: string;
@@ -35,7 +55,7 @@ let toolResult: (exec: any, result: any) => void;
 let router: FlowRouter;
 let tasksEnabled = true;
 let scopeFile: string;
-const goalState: { current?: any; created: any[] } = { created: [] };
+const goalState: { current?: any; created: any[]; completed: any[] } = { created: [], completed: [] };
 
 function agent(id: string, cwd: string, session?: any) {
   return { id, session: session ?? { id, header: { cwd } } };
@@ -43,9 +63,8 @@ function agent(id: string, cwd: string, session?: any) {
 
 const TEST_CWD = () => join(dir, 'projects', 'acme');
 
-async function routePrompt(id: string, text: string, message?: any, session?: any) {
+async function routePrompt(id: string, text: string, message?: any, session?: any, cwd = TEST_CWD()) {
   const prompt = message ?? createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } as any });
-  const cwd = TEST_CWD();
   await preStep(
     { agent: agent(id, cwd, session), messages: [prompt] },
     async () => ({ kind: 'enter', messages: [prompt] }),
@@ -147,6 +166,11 @@ beforeAll(() => {
         return goalState.current;
       },
       resume: vi.fn(() => goalState.current),
+      complete: vi.fn((_agent: any, ref: any) => {
+        goalState.current = { ...goalState.current, phase: 'complete', revision: ref.revision + 1 };
+        goalState.completed.push(ref);
+        return goalState.current;
+      }),
     } : undefined,
   };
   router = new FlowRouter(ctx as any, () => resolveConfig({ tasksEnabled }));
@@ -160,9 +184,14 @@ beforeEach(() => {
   flowMocks.get.mockImplementation(flowMocks.real!);
   getTaskMocks.get.mockReset();
   getTaskMocks.get.mockImplementation(getTaskMocks.real!);
+  scopeMocks.detectCollection.mockReset();
+  scopeMocks.detectCollection.mockImplementation(scopeMocks.realDetect!);
+  scopeMocks.ensureSessionScope.mockReset();
+  scopeMocks.ensureSessionScope.mockImplementation(scopeMocks.realEnsure!);
   tasksEnabled = true;
   goalState.current = undefined;
   goalState.created.length = 0;
+  goalState.completed.length = 0;
 });
 
 afterAll(() => {
@@ -177,6 +206,105 @@ describe('DSH flow router', () => {
     await routePrompt('agent-answer', 'why does this happen?');
     expect(await listTasks({ collection: 'project-acme', includeComplete: true })).toHaveLength(0);
     expect(router.flowForSession('agent-answer')).toBeUndefined();
+  });
+
+  it('does not create a task or replace the active flow for a workflow instruction', async () => {
+    const cwd = join(dir, 'projects', 'rule-guard');
+    mkdirSync(cwd, { recursive: true });
+    classify.mockResolvedValueOnce({ kind: 'change', title: 'Fix widget', value: 'widget broken', acceptance: 'widget works', size_hint: '<= 1 day' });
+    await routePrompt('agent-rule', 'please fix the widget', undefined, undefined, cwd);
+    const before = await listTasks({ collection: 'project-rule-guard', includeComplete: true });
+    const active = router.flowForSession('agent-rule');
+    expect(active).toMatchObject({ kind: 'change', title: 'Fix widget' });
+    goalState.current = { id: 'goal-rule', revision: 1, objective: 'work on yapa tasks in order of priority', phase: 'active', activation: 'armed' };
+    classify.mockClear();
+    classify.mockResolvedValueOnce({ kind: 'change', title: 'Flag under-specified tasks', value: 'v', acceptance: 'a', size_hint: '<= 1 day' });
+    const instruction = 'if any task is not detailed enough to complete the task, then add an update saying so an mark it as needs-human then proceed to the next';
+    await routePrompt('agent-rule', instruction, undefined, undefined, cwd);
+    expect(classify).not.toHaveBeenCalled();
+    expect(await listTasks({ collection: 'project-rule-guard', includeComplete: true })).toHaveLength(before.length);
+    expect(router.flowForSession('agent-rule')).toMatchObject({ kind: 'change', id: active!.id, title: 'Fix widget' });
+
+    await routePrompt('agent-rule-fresh', instruction, undefined, undefined, cwd);
+    expect(classify).not.toHaveBeenCalled();
+    expect(router.flowForSession('agent-rule-fresh')).toBeUndefined();
+    expect(await listTasks({ collection: 'project-rule-guard', includeComplete: true })).toHaveLength(before.length);
+  });
+
+  it('passes an active goal to classification and still routes a real change request', async () => {
+    const cwd = join(dir, 'projects', 'goal-change');
+    mkdirSync(cwd, { recursive: true });
+    goalState.current = { id: 'goal-stage', revision: 1, objective: 'work on yapa tasks in order of priority', phase: 'active', activation: 'armed' };
+    classify.mockResolvedValueOnce({ kind: 'change', title: 'Fix widget', value: 'widget broken', acceptance: 'widget works', size_hint: '<= 1 day' });
+    await routePrompt('agent-goal-change', 'please fix the widget', undefined, undefined, cwd);
+    expect((classify.mock.calls.at(-1)?.[0] as any).activeGoal).toContain('work on yapa tasks in order of priority');
+    expect(router.flowForSession('agent-goal-change')).toMatchObject({ kind: 'change', title: 'Fix widget' });
+  });
+
+  it('routes without an active goal when the goals context is missing or throws', async () => {
+    const prompt = () => createUserMessage({
+      content: [{ type: 'text', text: 'please fix the widget' }],
+      source: { kind: 'user' } as any,
+    });
+    const routeWith = async (id: string, ctx: any) => {
+      const cwd = join(dir, 'projects', id);
+      mkdirSync(cwd, { recursive: true });
+      classify.mockResolvedValueOnce({ kind: 'change', title: 'Fix widget', value: 'v', acceptance: 'a', size_hint: '<= 1 day' });
+      const custom = new FlowRouter(ctx, () => resolveConfig({ tasksEnabled: true }));
+      await (custom as any).route(agent(id, cwd), [prompt()]);
+      expect((classify.mock.calls.at(-1)![0] as any).activeGoal).toBeUndefined();
+      expect(custom.flowForSession(id)).toMatchObject({ kind: 'change', title: 'Fix widget' });
+    };
+
+    await routeWith('agent-goal-missing', {});
+    await routeWith('agent-goal-ctx-throws', {
+      get: (name: string) => {
+        if (name === 'goals') throw new Error('goals context failed');
+        return undefined;
+      },
+    });
+    await routeWith('agent-goal-read-throws', {
+      get: (name: string) => name === 'goals' ? { get: () => { throw new Error('goal read failed'); } } : undefined,
+    });
+  });
+
+  it('reads the active goal from the reflect goals context fallback', async () => {
+    const cwd = join(dir, 'projects', 'goal-reflect');
+    mkdirSync(cwd, { recursive: true });
+    classify.mockResolvedValueOnce({ kind: 'change', title: 'Fix reflected goal widget', value: 'v', acceptance: 'a', size_hint: '<= 1 day' });
+    const custom = new FlowRouter({
+      reflect: {
+        get: (name: string) => name === 'goals'
+          ? { get: () => ({ phase: 'active', objective: 'Reflected goal objective' }) }
+          : undefined,
+      },
+    }, () => resolveConfig({ tasksEnabled: true }));
+    const message = createUserMessage({
+      content: [{ type: 'text', text: 'please fix the reflected widget' }],
+      source: { kind: 'user' } as any,
+    });
+
+    await (custom as any).route(agent('agent-goal-reflect', cwd), [message]);
+
+    expect((classify.mock.calls.at(-1)![0] as any).activeGoal).toBe('Reflected goal objective');
+    expect(custom.flowForSession('agent-goal-reflect')).toMatchObject({ kind: 'change', title: 'Fix reflected goal widget' });
+  });
+
+  it('still lets a rule-shaped continuation select an existing workstream parent', async () => {
+    const cwd = join(dir, 'projects', 'rule-select');
+    mkdirSync(cwd, { recursive: true });
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'Selectable flow', value: 'v', acceptance: 'a', size_hint: 'program tracker',
+      non_goals: 'none', constraints: 'c', access: 'local', human_actions: 'none',
+    });
+    await routePrompt('agent-rule-select', 'please rework this', undefined, undefined, cwd);
+    const flow = router.flowForSession('agent-rule-select');
+    expect(flow).toMatchObject({ kind: 'workstream' });
+    goalState.current = { id: 'goal-select', revision: 1, objective: 'work on yapa tasks in order of priority', phase: 'active', activation: 'armed' };
+    classify.mockClear();
+    await routePrompt('agent-rule-select', `work on tasks next task ${flow!.id}`, undefined, undefined, cwd);
+    expect(classify).not.toHaveBeenCalled();
+    expect(router.flowForSession('agent-rule-select')).toMatchObject({ id: flow!.id });
   });
 
   it('creates one change task and reuses it for the same prompt message', async () => {
@@ -200,7 +328,10 @@ describe('DSH flow router', () => {
     await routePrompt('agent-workstream', 'please simplify YAPA');
     const tasks = await listTasks({ collection: 'project-acme', includeComplete: true });
     const parent = tasks.find(t => t.metadata.program === true);
-    expect(parent?.metadata).toMatchObject({ flow_kind: 'workstream', status: 'in_progress' });
+    // The parent is the session's scope, never its claim (YAPA-FLOW-1).
+    expect(parent?.metadata).toMatchObject({ flow_kind: 'workstream', status: 'pending' });
+    expect(parent?.metadata.claim).toBeUndefined();
+    expect(sessionParent('agent-workstream')).toBe(parent!.id);
     expect(tasks.filter(t => t.metadata.flow_kind === 'workstream' && t.metadata.flow_role)).toHaveLength(3);
     expect(router.flowForSession('agent-workstream')).toMatchObject({ kind: 'workstream', id: parent!.id });
   });
@@ -299,6 +430,125 @@ describe('DSH flow router', () => {
     expect(classify).not.toHaveBeenCalled();
   });
 
+  it('hydrates a seeded open workstream under the session flow_key after a restart', async () => {
+    const seeded = await ensureWorkstreamFlow({
+      collection: 'project-acme',
+      title: 'Seeded restart flow',
+      key: 'dsh:agent-seeded:message-x',
+      brief: {
+        outcome: 'v', acceptance: 'a', non_goals: 'none',
+        constraints: 'none', access: 'local repo', human_actions: 'none',
+      },
+    });
+    expect((await getTask(seeded.parentId))?.metadata).toMatchObject({
+      program: true, flow_kind: 'workstream', flow_key: 'dsh:agent-seeded:message-x',
+    });
+
+    // Simulated restart: a fresh router starts with an empty active map and
+    // restores the flow from the durable dsh:<session>: flow key.
+    let listener: any;
+    const ctx = { on: (name: string, fn: any) => { if (name === 'agent/pre-step') listener = fn; } };
+    const fresh = new FlowRouter(ctx as any, () => resolveConfig({ tasksEnabled: true }));
+    fresh.register();
+    expect(fresh.flowForSession('agent-seeded')).toBeUndefined();
+
+    const goalMessage = createUserMessage({
+      content: [{ type: 'text', text: 'goal round' }],
+      source: { kind: 'goal' } as any,
+    });
+    const next = vi.fn(async () => ({ kind: 'enter', messages: [goalMessage] }));
+    const result = await listener(
+      { agent: agent('agent-seeded', TEST_CWD()), messages: [goalMessage] },
+      next,
+    );
+    expect(result).toEqual({ kind: 'enter', messages: [goalMessage] });
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(classify).not.toHaveBeenCalled();
+    expect(fresh.flowForSession('agent-seeded')).toMatchObject({
+      kind: 'workstream', id: seeded.parentId, title: 'Seeded restart flow',
+    });
+  });
+
+  it('proceeds with the step when scope detection throws during hydration', async () => {
+    scopeMocks.detectCollection.mockRejectedValue(new Error('scope detection failed'));
+    const prompt = createUserMessage({ content: [{ type: 'text', text: 'please fix the widget' }], source: { kind: 'user' } as any });
+    const next = vi.fn(async () => ({ kind: 'enter', messages: [prompt] }));
+
+    const result = await preStep(
+      { agent: agent('agent-scope-throws', TEST_CWD()), messages: [prompt] },
+      next,
+    );
+
+    expect(result).toEqual({ kind: 'enter', messages: [prompt] });
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(classify).not.toHaveBeenCalled();
+    expect(scopeMocks.detectCollection).toHaveBeenCalledTimes(2);
+    expect(router.flowForSession('agent-scope-throws')).toBeUndefined();
+    expect(router.takeNotice('agent-scope-throws')).toMatch(/failed/);
+  });
+
+  it('still classifies the prompt when scope detection throws once during hydration', async () => {
+    scopeMocks.detectCollection
+      .mockRejectedValueOnce(new Error('scope detection failed'))
+      .mockImplementation(scopeMocks.realDetect!);
+    classify.mockResolvedValueOnce({ kind: 'answer' });
+    const prompt = createUserMessage({ content: [{ type: 'text', text: 'why does this happen?' }], source: { kind: 'user' } as any });
+    const next = vi.fn(async () => ({ kind: 'enter', messages: [prompt] }));
+
+    await preStep({ agent: agent('agent-scope-once', TEST_CWD()), messages: [prompt] }, next);
+
+    expect(classify).toHaveBeenCalledTimes(1);
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(scopeMocks.detectCollection).toHaveBeenCalledTimes(2);
+    expect(router.takeNotice('agent-scope-once')).toBeUndefined();
+
+    // Hydration was not marked complete after the throw, so the next step retries it.
+    await preStep({ agent: agent('agent-scope-once', TEST_CWD()), messages: [prompt] }, next);
+    expect(scopeMocks.detectCollection).toHaveBeenCalledTimes(3);
+    expect(next).toHaveBeenCalledTimes(2);
+  });
+
+  it('retries hydration after a transient detectCollection failure and resolves the seeded flow', async () => {
+    const seeded = await ensureWorkstreamFlow({
+      collection: 'project-acme',
+      title: 'Retried hydration flow',
+      key: 'dsh:agent-hydrate-retry:message-x',
+      brief: {
+        outcome: 'v', acceptance: 'a', non_goals: 'none',
+        constraints: 'none', access: 'local repo', human_actions: 'none',
+      },
+    });
+    goalState.current = {
+      id: 'goal-hydrate', revision: 1, objective: 'work on yapa tasks in order of priority', phase: 'active', activation: 'armed',
+    };
+    const instruction = createUserMessage({
+      content: [{ type: 'text', text: 'work on yapa tasks in order of priority' }],
+      source: { kind: 'user' } as any,
+    });
+    const next = vi.fn(async () => ({ kind: 'enter', messages: [instruction] }));
+    scopeMocks.detectCollection
+      .mockRejectedValueOnce(new Error('scope detection failed'))
+      .mockImplementation(scopeMocks.realDetect!);
+
+    await preStep({ agent: agent('agent-hydrate-retry', TEST_CWD()), messages: [instruction] }, next);
+    expect(router.flowForSession('agent-hydrate-retry')).toBeUndefined();
+    expect(scopeMocks.detectCollection).toHaveBeenCalledTimes(1);
+
+    await preStep({ agent: agent('agent-hydrate-retry', TEST_CWD()), messages: [instruction] }, next);
+    expect(scopeMocks.detectCollection).toHaveBeenCalledTimes(2);
+    expect(router.flowForSession('agent-hydrate-retry')).toMatchObject({
+      kind: 'workstream', id: seeded.parentId, title: 'Retried hydration flow',
+    });
+    expect(next).toHaveBeenCalledTimes(2);
+  });
+
+  it('collectionFor returns the detected collection even when session scope setup throws', async () => {
+    scopeMocks.ensureSessionScope.mockRejectedValue(new Error('scope setup failed'));
+    await expect((router as any).collectionFor(agent('agent-collection', TEST_CWD()))).resolves.toBe('project-acme');
+    expect(scopeMocks.ensureSessionScope).toHaveBeenCalledWith(TEST_CWD());
+    expect(scopeMocks.detectCollection).toHaveBeenCalledWith(TEST_CWD());
+  });
+
   it('clears a completed workstream from the active flow before the next context injection', async () => {
     classify.mockResolvedValueOnce({
       kind: 'workstream', title: 'Completed flow', value: 'v', acceptance: 'a', size_hint: 'program tracker',
@@ -360,7 +610,8 @@ describe('DSH flow router', () => {
     expect(parentAfter?.metadata.flow_brief).toMatchObject({ constraints: 'no new deps', access: 'local repo' });
     expect(goalState.created).toHaveLength(1);
     expect(goalState.created[0].objective).toContain(flow!.id);
-    expect((await getTask(flow!.id))?.metadata).toMatchObject({ status: 'in_progress', claim: { session: 'agent-clarify' } });
+    expect((await getTask(flow!.id))?.metadata).toMatchObject({ status: 'pending' });
+    expect(sessionParent('agent-clarify')).toBe(flow!.id);
   });
 
   it('selecting an existing flow parent with a continuation cue activates it and arms its goal without classification', async () => {
@@ -381,6 +632,48 @@ describe('DSH flow router', () => {
     expect(router.flowForSession('agent-select')).toMatchObject({ id: flow!.id });
     expect(goalState.created).toHaveLength(1);
     expect(goalState.created[0].objective).toContain(flow!.id);
+  });
+
+  it('lets several sessions select the same parent, and ends a linked goal once the last child closes', async () => {
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'Shared flow', value: 'v', acceptance: 'a', size_hint: 'program tracker',
+      non_goals: 'none', constraints: 'follow project rules', access: 'local repo', human_actions: 'none',
+    });
+    await routePrompt('agent-share-a', 'please rework the shared thing');
+    const flow = router.flowForSession('agent-share-a')!;
+    expect(sessionParent('agent-share-a')).toBe(flow.id);
+
+    // A second session selects the same parent: not exclusive, nothing claimed.
+    goalState.current = undefined;
+    classify.mockClear();
+    await routePrompt('agent-share-b', `work on ${flow.id}`);
+    expect(classify).not.toHaveBeenCalled();
+    expect(router.flowForSession('agent-share-b')).toMatchObject({ id: flow.id });
+    expect(sessionParent('agent-share-b')).toBe(flow.id);
+    expect(router.takeNotice('agent-share-b')).toMatch(new RegExp(`Selected parent ${flow.id} as this session's scope.*must cover all of its acceptance`));
+    expect((await getTask(flow.id))?.metadata.status).toBe('pending');
+
+    // Both sessions close children; the session closing the last one completes the parent.
+    const flowKey = (await getTask(flow.id))!.metadata.flow_key;
+    const children = (await listTasks({ collection: 'project-acme', includeComplete: true }))
+      .filter(t => t.metadata.flow_key === flowKey && t.metadata.flow_role);
+    const order = ['documentation', 'tests', 'verification'];
+    children.sort((a, b) => order.indexOf(a.metadata.flow_role) - order.indexOf(b.metadata.flow_role));
+    expect(children).toHaveLength(3);
+    for (const [i, child] of children.entries()) {
+      const session = i === 0 ? 'agent-share-a' : 'agent-share-b';
+      await updateTask(child.id, { status: 'verifying', evidence: `checked ${child.id}` }, { session });
+      await completeTask(child.id, undefined, { session }, {}, { evidence: `checked ${child.id}` });
+    }
+    expect((await getTask(flow.id))?.metadata).toMatchObject({ status: 'complete', resolution: 'done' });
+
+    // On the next step the session's linked goal ends and its scope is released.
+    classify.mockResolvedValue({ kind: 'answer' });
+    await routePrompt('agent-share-b', 'how did that go?');
+    expect(goalState.completed).toHaveLength(1);
+    expect(goalState.current.phase).toBe('complete');
+    expect(sessionParent('agent-share-b')).toBeUndefined();
+    expect(router.flowForSession('agent-share-b')).toBeUndefined();
   });
 
   it('does not hijack an unrelated new request that merely mentions an active flow parent', async () => {
@@ -471,7 +764,9 @@ describe('DSH flow router', () => {
     const parent = (await getTask(flow!.id))!.metadata;
     expect(parent.flow_phase).toBe('plan');
     expect(parent.flow_brief).toMatchObject({ constraints: 'no new deps', access: 'local repo only', human_actions: 'Deploy' });
-    expect(parent).toMatchObject({ status: 'in_progress', claim: { session: 'agent-card' } });
+    expect(parent).toMatchObject({ status: 'pending' });
+    expect(parent.claim).toBeUndefined();
+    expect(sessionParent('agent-card')).toBe(flow!.id);
     expect(goalState.created).toHaveLength(1);
     expect(goalState.created[0].objective).toContain(flow!.id);
     const tasksAfter = await listTasks({ collection: 'project-acme', includeComplete: true });
@@ -496,7 +791,12 @@ describe('DSH flow router', () => {
     expect(goalState.created).toHaveLength(0);
 
     extractBrief.mockResolvedValueOnce({ access: 'local repo', human_actions: 'No deploys' });
-    const [accessQuestion, humanQuestion] = briefQuestionsFor(['access', 'human_actions']);
+    const [accessQuestion, humanQuestion] = briefQuestionsFor(['access', 'human_actions'], {
+      parentId: flow!.id,
+      title: flow!.title,
+      brief: { outcome: 'v', acceptance: 'a', non_goals: 'none', constraints: 'no new deps' },
+    });
+    expect(accessQuestion.question).toContain('Part of generating the parent task');
     fireQuestionCardResult('agent-partial', 'card-b', [
       { id: 'q-access', question: accessQuestion.question },
       { id: 'q-human', question: humanQuestion.question },
@@ -507,6 +807,7 @@ describe('DSH flow router', () => {
     await router.whenIdle();
 
     expect(extractBrief).toHaveBeenCalledTimes(2);
+    expect((extractBrief.mock.calls[1][0] as any).prompt).toContain('Part of generating the parent task');
     const parent = (await getTask(flow!.id))!.metadata;
     expect(parent.flow_phase).toBe('plan');
     expect(parent.flow_brief).toMatchObject({ constraints: 'no new deps', access: 'local repo', human_actions: 'No deploys' });
@@ -1071,5 +1372,19 @@ describe('DSH flow router', () => {
     getTaskMocks.get.mockResolvedValueOnce(undefined);
     await (router as any).clearClosedActiveFlow(agent('agent-clear', TEST_CWD()));
     expect(router.flowForSession('agent-clear')).toBeUndefined();
+  });
+
+  it('keeps the active flow when activateFlow cannot read its parent', async () => {
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'Activation flow', value: 'v', acceptance: 'a', size_hint: 'program tracker',
+      non_goals: 'none', constraints: 'follow project rules', access: 'local repo', human_actions: 'none',
+    });
+    await routePrompt('agent-activate-unknown', 'please rework this project');
+    const active = router.flowForSession('agent-activate-unknown');
+    expect(active).toBeDefined();
+
+    getTaskMocks.get.mockRejectedValueOnce(new Error('store down'));
+    await (router as any).activateFlow(agent('agent-activate-unknown', TEST_CWD()), active!);
+    expect(router.flowForSession('agent-activate-unknown')).toEqual(active);
   });
 });

@@ -38,6 +38,29 @@ describe('flow brief', () => {
     expect(briefQuestionsFor(['constraints'])[0].question).toMatch(/constraints|invariants/i);
   });
 
+  it('states the parent-task purpose and includes known plan details in clarification questions', () => {
+    const [question] = briefQuestionsFor(['constraints'], {
+      parentId: 'vuldin-1',
+      title: 'Simplify YAPA',
+      brief: { outcome: 'too complex', acceptance: 'simpler to use', non_goals: 'none' },
+    });
+    expect(question.question).toContain('Part of generating the parent task vuldin-1 "Simplify YAPA"');
+    expect(question.question).toContain('outcome: "too complex"');
+    expect(question.question).toContain('acceptance: "simpler to use"');
+    expect(question.question).toContain('non-goals: "none"');
+    expect(question.question).toContain('What constraints or invariants must hold');
+    expect(question.question).not.toContain('human actions');
+  });
+
+  it('still states the parent-task purpose when plan details are not known yet', () => {
+    const [withTitle] = briefQuestionsFor(['outcome'], { title: 'Fresh workstream' });
+    expect(withTitle.question).toBe('Part of generating the parent task "Fresh workstream". What outcome should the workstream achieve?');
+    const [withId] = briefQuestionsFor(['acceptance'], { parentId: 'vuldin-7' });
+    expect(withId.question).toBe('Part of generating the parent task vuldin-7. What check or evidence proves the workstream is done?');
+    const [bare] = briefQuestionsFor(['acceptance'], {});
+    expect(bare.question).toBe('Part of generating the parent task. What check or evidence proves the workstream is done?');
+  });
+
   it('extracts only answered brief fields through the auxiliary LLM', async () => {
     let seen: any;
     setHostLLMCaller(async options => {

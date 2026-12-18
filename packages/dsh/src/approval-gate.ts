@@ -24,7 +24,7 @@ const GATED = new Set([
 ]);
 
 /** Resolve the effective approval policy for the calling agent's session. */
-function effectivePolicy(ctx: Context, exec: { agent?: { session: unknown } }): 'ask' | 'never' {
+export function effectivePolicy(ctx: Context, exec: { agent?: { session: unknown } }): 'ask' | 'never' {
   const session = exec.agent?.session as Parameters<Context['approval']['overrideOf']>[0] | undefined;
   const override = session && ctx.approval ? ctx.approval.overrideOf(session) : undefined;
   // No session override → deployment default, derived from DSH_PERMISSION_MODE

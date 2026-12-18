@@ -21,7 +21,12 @@ snapshot at the moment the report runs.
 
 In DSH, the YAPA Session panel shows the current collection's last-seven-day
 flow and a read-only cross-project portfolio with the same summary; it uses
-the same core report and does not impose a cross-project cap.
+the same core report and does not impose a cross-project cap. Each portfolio
+row and the portfolio itself are stamped with the time they were actually
+read; collections whose report fails are named in `failedCollections` and an
+unreadable collection list is marked `unavailable`, rather than presenting a
+partial result as empty. Flow and portfolio data whose `generatedAt` is more
+than five minutes old are marked as not refreshed since that time.
 
 ## What the report shows
 

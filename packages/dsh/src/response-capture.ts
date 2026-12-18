@@ -28,13 +28,16 @@
  */
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-session';
+import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import {
   captureTurn as coreCaptureTurn,
+  createTask,
   extractMemories,
   extractTurn,
   queryDocuments,
   resolveConflict,
   storeMemory,
+  type DeferredCaptureTask,
 } from '@yapa/core';
 import { detectCollection } from './injector.js';
 import type { ResolvedConfig } from './config.js';
@@ -78,6 +81,68 @@ function assistantText(message: { content?: readonly { type?: string; text?: str
     .filter(b => b.type === 'text' && b.text)
     .map(b => b.text!)
     .join('\n');
+}
+
+function parentAgentFor(ctx: Context, parentSessionId: string): any | undefined {
+  const context = ctx as any;
+  const agents = (typeof context.get === 'function' ? context.get('agents') : undefined) ?? context.agents;
+  return agents?.get?.(parentSessionId);
+}
+
+function parentTaskNotification(
+  childSessionId: string,
+  collection: string,
+  tasks: readonly DeferredCaptureTask[],
+): string {
+  const lines = [
+    `YAPA capture: subagent ${childSessionId} found ${tasks.length} follow-up task candidate${tasks.length === 1 ? '' : 's'} in ${collection} that were not created automatically.`,
+    'Create any that are not already tracked with yapa_task_create, without claiming or starting them:',
+    '- For standard, clearly acceptable work where the required fields below are present, pass status: pending (ready) with the suggested value, acceptance and size_hint; if any required field is missing, use status: proposed instead.',
+    '- Use status: proposed only when the task genuinely needs review or a decision. Add needs-human only when a person must act (for example an external merge, restart, approval, spend or delete); otherwise keep it off.',
+    '',
+    ...tasks.flatMap((task, index) => [
+      `${index + 1}. ${task.title}`,
+      ...(task.priority ? [`   Priority: ${task.priority}`] : []),
+      `   Tags: ${task.tags.join(', ')}`,
+      ...(task.value ? [`   Value: ${task.value}`] : []),
+      ...(task.acceptance ? [`   Acceptance: ${task.acceptance}`] : []),
+      ...(task.size_hint ? [`   Size hint: ${task.size_hint}`] : []),
+      ...(task.non_goals ? [`   Non-goals: ${task.non_goals}`] : []),
+      ...(task.task_type === 'experiment' ? [`   Type: experiment`] : []),
+      ...(task.hypothesis ? [`   Hypothesis: ${task.hypothesis}`] : []),
+      ...(task.discard_criteria ? [`   Discard criteria: ${task.discard_criteria}`] : []),
+      '   Notes:',
+      ...task.notes.split('\n').map(line => `   ${line}`),
+      '',
+    ]),
+  ];
+  return lines.join('\n').trim();
+}
+
+function notifyParentOfDeferredTasks(
+  ctx: Context,
+  parentSessionId: string | undefined,
+  childSessionId: string,
+  collection: string,
+  tasks: readonly DeferredCaptureTask[],
+): void {
+  if (!parentSessionId) {
+    log(`Subagent ${childSessionId} deferred ${tasks.length} task candidate(s), but it has no parent session to notify`);
+    return;
+  }
+  const parent = parentAgentFor(ctx, parentSessionId);
+  if (!parent || typeof parent.steer !== 'function') {
+    log(`Subagent ${childSessionId} deferred ${tasks.length} task candidate(s), but parent session ${parentSessionId} is not live`);
+    return;
+  }
+  try {
+    parent.steer(createUserMessage({
+      content: [{ type: 'text', text: parentTaskNotification(childSessionId, collection, tasks) }],
+      source: { kind: 'yapa', form: 'recall' },
+    }));
+  } catch (e) {
+    log(`Could not notify parent session ${parentSessionId} about ${tasks.length} deferred task candidate(s): ${e}`);
+  }
 }
 
 export function registerResponseCapture(ctx: Context, getResolved: () => ResolvedConfig, supervisor?: TaskSupervisor): void {
@@ -143,6 +208,7 @@ export function registerResponseCapture(ctx: Context, getResolved: () => Resolve
         if (userText.length + assistantTextJoined.length < resolved.captureMinChars) return;
 
         const run: Promise<void> = captureTurn(
+          ctx,
           session.id,
           session.header.cwd,
           buffer.turn,
@@ -150,6 +216,10 @@ export function registerResponseCapture(ctx: Context, getResolved: () => Resolve
           assistantTextJoined,
           resolved,
           supervisor,
+          (() => {
+            const header = session.header as { origin?: string; parentSession?: string };
+            return header.origin === 'subagent' ? { parentSessionId: header.parentSession } : undefined;
+          })(),
         ).catch(e => { log(`Response capture failed for session ${session.id} (non-fatal): ${e}`); });
         pendingCaptures.add(run);
         void run.finally(() => pendingCaptures.delete(run));
@@ -162,6 +232,7 @@ export function registerResponseCapture(ctx: Context, getResolved: () => Resolve
 }
 
 async function captureTurn(
+  ctx: Context,
   sessionId: string,
   cwd: string | undefined,
   turn: number,
@@ -169,6 +240,7 @@ async function captureTurn(
   assistantTextJoined: string,
   resolved: ResolvedConfig,
   supervisor?: TaskSupervisor,
+  subagent?: { parentSessionId?: string },
 ): Promise<void> {
   const { collection } = await detectCollection(cwd);
   const workContext = supervisor ? await supervisor.workContext(sessionId, turn).catch(() => undefined) : undefined;
@@ -181,11 +253,21 @@ async function captureTurn(
       maxSalience: resolved.core.CAPTURE_MAX_SALIENCE,
       dedupeDistance: resolved.core.CAPTURE_DEDUPE_DISTANCE,
       tasksEnabled: resolved.tasksEnabled,
+      ...(subagent ? { deferTaskCreation: true } : {}),
       maxTasks: resolved.core.CAPTURE_MAX_TASKS,
       taskDedupeDistance: resolved.core.CAPTURE_TASK_DEDUPE_DISTANCE,
       ...(resolved.tasksEnabled && supervisor ? { trackWork: true } : {}),
     },
-    { extractMemories, extractTurn, queryDocuments, resolveConflict, storeMemory, log },
+    { createTask, extractMemories, extractTurn, queryDocuments, resolveConflict, storeMemory, log },
   );
   if (result.notice) captureNotices.set(sessionId, result.notice);
+  if (subagent && result.deferredTasks?.length) {
+    notifyParentOfDeferredTasks(
+      ctx,
+      subagent.parentSessionId,
+      sessionId,
+      collection,
+      result.deferredTasks,
+    );
+  }
 }

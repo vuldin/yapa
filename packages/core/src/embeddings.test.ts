@@ -40,4 +40,30 @@ describe('generateEmbedding memo', () => {
     expect(await generateEmbedding('a')).toEqual([1, 0]);
     expect(embed).toHaveBeenCalledTimes(2);
   });
+
+  it('returns the same vector for a text through batch and single paths', async () => {
+    embed.mockImplementation(async text => [text.length, text.charCodeAt(0), 0.5]);
+
+    const [batched] = await generateEmbeddingsBatch(['alpha']);
+    expect(embed).toHaveBeenCalledTimes(1);
+
+    clearEmbeddingMemo();
+    const single = await generateEmbedding('alpha');
+    expect(embed).toHaveBeenCalledTimes(2);
+    expect(single).toEqual(batched);
+  });
+
+  it('retries concurrent batches after a failed embed', async () => {
+    embed.mockRejectedValue(new Error('model load failed'));
+    const results = await Promise.allSettled([
+      generateEmbeddingsBatch(['a', 'b']),
+      generateEmbeddingsBatch(['c', 'd']),
+    ]);
+    expect(results.map(r => r.status)).toEqual(['rejected', 'rejected']);
+    expect(embed).toHaveBeenCalledTimes(4);
+
+    embed.mockImplementation(async text => [text.length, 0]);
+    expect(await generateEmbeddingsBatch(['a', 'b'])).toEqual([[1, 0], [1, 0]]);
+    expect(embed).toHaveBeenCalledTimes(6);
+  });
 });

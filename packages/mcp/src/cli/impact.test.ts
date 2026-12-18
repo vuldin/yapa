@@ -2,8 +2,10 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createConfig, recordImpact, resetConfig, setConfig, setImpactContext } from '@yapa/core';
-import { parseImpactTime, runImpact } from './impact.js';
+import {
+  createConfig, createLocalStore, getStore, recordImpact, resetConfig, resetStore, setConfig, setImpactContext, setStore,
+} from '@yapa/core';
+import { parseImpactTime, runImpact, runImpactBackfill } from './impact.js';
 
 let dir: string;
 const NOW = 1_800_000_000; // unix seconds
@@ -88,10 +90,34 @@ describe('runImpact', () => {
 
   it('treats a date-only --until as the end of that UTC day', () => {
     const day = Date.UTC(2026, 11, 14) / 1000;
+    recordImpact({ kind: 'task.created' }, day - 1);
     recordImpact({ kind: 'task.created' }, day + 3_600);
+    recordImpact({ kind: 'task.created' }, day + 86_400);
     const r = runImpact(['--since', '2026-12-14', '--until', '2026-12-14'], (day + 10_000) * 1000);
     expect(r.exit).toBe(0);
     expect((r.json as any).tasks.created).toBe(1);
+    expect((r.json as any).events.total).toBe(1);
+  });
+
+  it('renders a weekly digest and a content-free shareable export', () => {
+    const since = NOW - 7 * 86_400;
+    recordImpact({ kind: 'session.usage', tokens: { input: 1000 } }, since + 100);
+    recordImpact({ kind: 'memory.created', source: 'capture', collection: 'secret-collection' }, since + 200);
+    const digest = runImpact(['--digest', '--json'], NOW * 1000);
+    expect(digest.exit).toBe(0);
+    expect((digest.json as any).window).toMatchObject({ until: NOW, previous_until: since });
+    expect((digest.json as any).current).toMatchObject({ tokens_equivalents: 1000, capture_memories: 1 });
+    expect((digest.json as any).requires_human_approval).toBe(true);
+    expect(runImpact(['--digest', '--md'], NOW * 1000).text).toContain('# YAPA impact digest:');
+    expect(runImpact(['--digest'], NOW * 1000).text).toContain('human approval');
+
+    const exp = runImpact(['--export'], NOW * 1000);
+    expect(exp.exit).toBe(0);
+    expect(exp.text).not.toContain('ledger_dir');
+    expect(exp.text).not.toContain(dir);
+    expect(exp.text).not.toContain('secret-collection');
+    expect(runImpact(['--digest', '--export'], NOW * 1000).exit).toBe(0);
+    expect(runImpact(['--digest', '--features'], NOW * 1000).exit).toBe(2);
   });
 
   it('fails clearly on bad arguments', () => {
@@ -105,5 +131,40 @@ describe('runImpact', () => {
     const backwards = runImpact(['--since', '7d', '--until', '14d'], NOW * 1000);
     expect(backwards.exit).toBe(2);
     expect(backwards.text).toContain('--since is after --until');
+  });
+
+  it('runs an idempotent backfill command and dry run', async () => {
+    const storeDir = join(dir, 'store');
+    setConfig(createConfig({
+      YAPA_IMPACT_ENABLED: 'true', YAPA_IMPACT_DIR: dir, YAPA_USERNAME: 'tester',
+      YAPA_LOCAL_STORE_PATH: storeDir, YAPA_SYNC_ENABLED: 'false',
+    }));
+    setStore(createLocalStore(storeDir));
+    try {
+      await getStore().addDocument('project-cli', 'old-mem', 'an old memory', {
+        type: 'memory', created_at: NOW - 100, source: 'agent', salience: 1,
+      });
+      const dry = await runImpactBackfill(['--dry-run', '--json']);
+      expect(dry.exit).toBe(0);
+      expect(dry.json).toMatchObject({
+        dry_run: true, scanned: { memories: 1 }, events: { memory_created: 1 },
+        total_events: 1, written: 0, already_recorded: 0,
+      });
+      const md = await runImpactBackfill(['--md']);
+      expect(md.exit).toBe(0);
+      expect(md.text).toContain('# YAPA impact backfill');
+      const again = await runImpactBackfill(['--json']);
+      expect(again.json).toMatchObject({ total_events: 0, written: 0, already_recorded: 1 });
+      expect((await runImpactBackfill(['--nope'])).exit).toBe(2);
+      setConfig(createConfig({
+        YAPA_IMPACT_ENABLED: 'false', YAPA_IMPACT_DIR: dir, YAPA_USERNAME: 'tester',
+        YAPA_LOCAL_STORE_PATH: storeDir, YAPA_SYNC_ENABLED: 'false',
+      }));
+      const refused = await runImpactBackfill(['--json']);
+      expect(refused.exit).toBe(1);
+      expect(refused.text).toContain('disabled');
+    } finally {
+      resetStore();
+    }
   });
 });

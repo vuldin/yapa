@@ -1,4 +1,5 @@
 import { getDocumentsByFilter, listCollections, type DocumentResult } from '../store/index.js';
+import { assertSessionMayRead, sessionReadable } from './session-fence.js';
 
 export interface ListOptions {
   collection?: string;
@@ -10,6 +11,8 @@ export interface ListOptions {
   owner?: string;
   limit?: number;
   include_archived?: boolean;
+  /** The asking session's scope: a remote-linked one never reads local-only collections (session-fence.ts). */
+  within?: string;
 }
 
 export interface ListResult extends DocumentResult {
@@ -32,9 +35,10 @@ export async function listMemories(options: ListOptions = {}): Promise<ListResul
   // Tags are matched here, after the fetch: read enough to find matches past the first `limit` docs.
   const fetchLimit = options.tags?.length ? Math.max(limit, 5000) : limit;
 
+  assertSessionMayRead(options.within, options.collection);
   const collectionNames = options.collection
     ? [options.collection]
-    : (await listCollections()).map(c => c.name);
+    : sessionReadable(options.within, (await listCollections()).map(c => c.name));
 
   const allResults: ListResult[] = [];
 

@@ -3,7 +3,7 @@ import { getConfig } from '../config.js';
 import { pushToRemote, emptyPushStats, countUnpushed, type PushStats } from './push.js';
 import { pullFromRemote, emptyPullStats, type PullStats } from './pull.js';
 import { closeSyncBackend, getSyncBackend, isSyncConfigured, lastSyncError, noteSyncOk, syncBackendKind } from './backend.js';
-import { recordSyncHealth, recordUnpushed } from './health.js';
+import { recordSyncHealth, recordUnpushed, redactSyncError } from './health.js';
 import { readCycleRecord, recordCycle, shouldRunCycle, tryAcquireCycle } from './shared-cycle.js';
 import { getSyncPullTimestamp } from './sentinel.js';
 import { compareVersions } from '../update-check.js';
@@ -52,14 +52,14 @@ export async function syncCycle(): Promise<SyncStats | null> {
     try {
       pushStats = await pushToRemote();
     } catch (e) {
-      process.stderr.write(`[yapa-sync] Push phase error: ${e}\n`);
+      process.stderr.write(`[yapa-sync] Push phase error: ${redactSyncError(`${e}`)}\n`);
       pushStats.errors++;
     }
 
     try {
       pullStats = await pullFromRemote();
     } catch (e) {
-      process.stderr.write(`[yapa-sync] Pull phase error: ${e}\n`);
+      process.stderr.write(`[yapa-sync] Pull phase error: ${redactSyncError(`${e}`)}\n`);
       pullStats.errors++;
     }
 
@@ -86,7 +86,7 @@ export async function syncCycle(): Promise<SyncStats | null> {
         const { retryUnsharedClaims } = await import('../tasks/claim.js');
         await retryUnsharedClaims();
       } catch (e) {
-        process.stderr.write(`[yapa-sync] Claim retry error: ${e}\n`);
+        process.stderr.write(`[yapa-sync] Claim retry error: ${redactSyncError(`${e}`)}\n`);
       }
     }
 
@@ -104,7 +104,7 @@ export async function syncCycle(): Promise<SyncStats | null> {
 
     return lastStats;
   } catch (e) {
-    const msg = `${e}`;
+    const msg = redactSyncError(`${e}`);
     process.stderr.write(`[yapa-sync] Cycle error: ${msg}\n`);
     lastCycleAt = Date.now();
     lastCycleError = msg;
@@ -147,7 +147,7 @@ export function scheduleSyncSoon(delayMs: number = getConfig().SYNC_PUSH_DEBOUNC
   if (soonTimer) clearTimeout(soonTimer);
   soonTimer = setTimeout(() => {
     soonTimer = null;
-    runTracked(pushNow()).catch(e => process.stderr.write(`[yapa-sync] Write-triggered push error: ${e}\n`));
+    runTracked(pushNow()).catch(e => process.stderr.write(`[yapa-sync] Write-triggered push error: ${redactSyncError(`${e}`)}\n`));
   }, delayMs);
 }
 
@@ -187,7 +187,7 @@ function scheduleTick(): void {
   const delay = Math.max(1000, Math.round(base * (0.9 + Math.random() * 0.2)));
   syncTimer = setTimeout(() => {
     runTracked(syncTick())
-      .catch(e => process.stderr.write(`[yapa-sync] Sync error: ${e}\n`))
+      .catch(e => process.stderr.write(`[yapa-sync] Sync error: ${redactSyncError(`${e}`)}\n`))
       .finally(() => { if (timerActive) scheduleTick(); });
   }, delay);
 }
@@ -208,7 +208,7 @@ export async function flushPendingSync(timeoutMs = 5000): Promise<void> {
   if (soonTimer) {
     clearTimeout(soonTimer);
     soonTimer = null;
-    work.push(runTracked(pushToRemote()).catch(e => process.stderr.write(`[yapa-sync] Shutdown push error: ${e}\n`)));
+    work.push(runTracked(pushToRemote()).catch(e => process.stderr.write(`[yapa-sync] Shutdown push error: ${redactSyncError(`${e}`)}\n`)));
   } else if (inFlight) {
     work.push(inFlight.catch(() => undefined));
   }
@@ -249,12 +249,12 @@ export async function startSync(opts: { version?: string } = {}): Promise<void> 
     const what = 'the remote database';
     process.stderr.write(`[yapa-sync] Connected to ${what} (${backend?.target})\n`);
   } catch (e) {
-    process.stderr.write(`[yapa-sync] Sync not connected: ${e}\n`);
+    process.stderr.write(`[yapa-sync] Sync not connected: ${redactSyncError(`${e}`)}\n`);
     process.stderr.write('[yapa-sync] Sync will retry on next interval\n');
   }
 
   // First cycle now (non-blocking), unless another server on this machine just ran one.
-  runTracked(syncTick({ initial: true })).catch(e => process.stderr.write(`[yapa-sync] Initial sync error: ${e}\n`));
+  runTracked(syncTick({ initial: true })).catch(e => process.stderr.write(`[yapa-sync] Initial sync error: ${redactSyncError(`${e}`)}\n`));
 
   // Recurring cycles, shared with the other servers on this machine.
   timerActive = true;

@@ -1,12 +1,13 @@
+import { SPEC_ASSESSMENT_UPDATE_FIELDS, specContentDrifted, specContentHash } from './spec-content.js';
 import { getConfig } from '../config.js';
-import { captureNudge, recordForTask, validateLearned, type FollowUp, type LearnedItem, type Recorded } from './close.js';
+import { captureNudge, isMemorySettled, recordForTask, validateLearned, type FollowUp, type LearnedItem, type Recorded } from './close.js';
 import { getDocumentsByFilter, getDocumentsByIds, listCollections, addDocument, metadataDelta, patchDocument } from '../store/index.js';
 import { fromChroma } from '../metadata-adapter.js';
 import { withDocLock } from '../doc-lock.js';
 import { assertWritable } from '../sync/syncable.js';
 
 import type { TaskOptions } from './create.js';
-import { createTaskWithMetadata, freshTaskId, localFreeTaskId } from './create.js';
+import { createTaskWithMetadata, freshTaskId, localFreeTaskId, resolveTaskAdmission } from './create.js';
 import { resolveWriteCollection } from '../sync/sentinel.js';
 import { coordinatedLocally } from '../sync/coordination.js';
 import { claimTask, releaseTaskClaim, TaskClaimedError, type ClaimOptions, type ClaimResult, type ReleaseResult } from './claim.js';
@@ -21,11 +22,18 @@ import {
   CLOSE_RESOLUTIONS, EXPERIMENT_OUTCOMES, TASK_RESOLUTIONS, TASK_TYPES, TaskDefinitionOfDoneError, TaskDefinitionOfReadyError,
   TaskExperimentError, TaskIntakeError, TaskResolutionError, isExperimentTask, isTaskClosed, missingDefinitionOfReady,
   missingExperimentDefinition, taskResolution, TASK_FLOW_KINDS, TASK_FLOW_PHASES, TASK_FLOW_ROLES, TaskFlowError,
-  isProgramTask,
-  TaskDependencyError,
+  isProgramTask, TASK_DOR_FIELDS,
+  TaskDependencyError, TaskParentClaimError,
   type ExperimentOutcome, type TaskResolution,
 } from './status.js';
 import { recordImpact } from '../impact/ledger.js';
+import {
+  assertTaskSpecAdmission, assertTaskSpecAdmissionForWork, evaluateTaskSpecAdmission, isSpecExemptTask,
+  TaskSpecAdmissionError, validateTaskSpecCheck, type TaskAdmissionGate,
+} from '../specs/admission.js';
+import { getActiveProjectSpec } from '../specs/store.js';
+import { taskSpecSurfaceView } from '../specs/surface.js';
+import { assertSpecChangeRequestCompletionAllowed } from '../specs/change-guard.js';
 
 export interface TaskResult {
   id: string;
@@ -71,14 +79,26 @@ export interface TaskUpdateResult {
   collection?: string;
   /** Direct blocking tasks this claim also claimed (direct `depends_on` edges). */
   claimedDependencies?: string[];
+  /** Direct blocking tasks the cascade could not claim. */
+  dependencyClaimFailures?: DependencyClaimFailure[];
   /** Definition-of-done warning from a completion made without the full lane. */
   verificationWarning?: string;
   /** Dependency warning from a completion made with open dependencies in warn mode. */
   dependencyWarning?: string;
+  /** WIP-cap warning from a claim made past a configured cap in warn mode. */
+  wipWarning?: string;
+  /** Parents this closure affected: completed, or why they stay open (tasks/parent.ts). */
+  parentCompletions?: import('./parent.js').ParentCompletion[];
 }
 
 /** Who is acting, recorded on a closure for the audit trail. */
 export type TaskActor = 'agent' | 'supervisor' | 'user' | 'script' | 'flow';
+
+export interface DependencyClaimFailure {
+  id: string;
+  reason: 'busy' | 'read-only' | 'error';
+  message: string;
+}
 
 /** Caller context for an update: who is acting, and claim options for a move to in_progress. */
 export type TaskUpdateContext = ClaimOptions & {
@@ -95,7 +115,10 @@ const CLOSURE_FIELDS = ['resolution', 'closed_at', 'closed_by_session', 'closed_
 /**
  * Update task fields. Setting status `in_progress` on a task in a shared
  * collection claims it first (a lease on its id): refused when someone else
- * holds it (TaskClaimedError, nothing written). Moving it out of
+ * holds it (TaskClaimedError, nothing written). Claiming a pending task in a
+ * spec-active project first tries to refresh a missing, stale or
+ * non-conforming spec check and refuses the claim if the fresh admission
+ * fails. Moving it out of
  * `in_progress` releases this session's claim.
  */
 export type TaskUpdates = Omit<Partial<TaskOptions>, (typeof RECURRENCE_KEYS)[number]> & {
@@ -111,6 +134,160 @@ export type TaskUpdates = Omit<Partial<TaskOptions>, (typeof RECURRENCE_KEYS)[nu
   /** Replaces the series template; `notes` changes only this occurrence. */
   series_notes?: string;
 };
+
+function admissionFailure(gate: TaskAdmissionGate | undefined, metadata: Record<string, any>): Error {
+  if (gate?.kind === 'definition-of-ready') {
+    const missing = missingDefinitionOfReady(metadata);
+    return new TaskDefinitionOfReadyError(missing.length ? missing : [...TASK_DOR_FIELDS]);
+  }
+  if (gate) {
+    return new TaskSpecAdmissionError(gate.kind, gate.reason);
+  }
+  return new TaskSpecAdmissionError('spec-check', 'spec admission is not satisfied');
+}
+
+/**
+ * A pending task about to be claimed is checked against the active spec when
+ * its recorded check is missing, stale or non-conforming. The fresh check is
+ * written while the claim lease is held and before the final status write, so
+ * the regular admission guard and queue selection see the same result.
+ * Returns the refreshed task only when it is claimable.
+ */
+
+async function preparePendingTaskForClaim(task: TaskResult, updates: TaskUpdates): Promise<TaskResult> {
+  const metadata = task.metadata;
+  if (isSpecExemptTask(metadata)) return task;
+  const active = await getActiveProjectSpec(task.collection);
+  if (!active) return task;
+
+  const merged: Record<string, any> = { ...metadata, ...updates };
+  // The assessment describes a task's content; a claim that changes that
+  // content in the same call must not reuse the check for the old text.
+  // ...or that an earlier call changed since the check was recorded.
+  const specChanged = updates.title !== undefined
+    || SPEC_ASSESSMENT_UPDATE_FIELDS.some(key => updates[key] !== undefined)
+    || specContentDrifted(task.title, metadata);
+  const admission = evaluateTaskSpecAdmission(metadata.spec_check, active);
+  const missing = missingDefinitionOfReady(merged);
+  if (admission.ready && !missing.length && !metadata.spec_gate && !specChanged) return task;
+
+  const surface = taskSpecSurfaceView(metadata, active);
+  if (surface.gate?.next_actor === 'human' && !await humanGateSettled(task)) {
+    throw admissionFailure(surface.gate, metadata);
+  }
+
+  const oldGate = metadata.spec_gate as TaskAdmissionGate | undefined;
+  let dependsOn = metadataList(merged.depends_on);
+  let waitsOn = metadataList(merged.waits_on);
+  if (oldGate?.target) {
+    dependsOn = dependsOn.filter(id => id !== oldGate.target);
+    waitsOn = waitsOn.filter(id => id !== oldGate.target);
+  }
+  const options: TaskOptions = {
+    status: 'pending',
+    priority: merged.priority,
+    task_type: merged.task_type,
+    due_date: merged.due_date,
+    tags: metadataList(merged.tags),
+    notes: merged.notes,
+    value: merged.value,
+    acceptance: merged.acceptance,
+    non_goals: merged.non_goals,
+    size_hint: merged.size_hint,
+    depends_on: dependsOn,
+    waits_on: waitsOn,
+    ...(admission.ready && !specChanged ? { spec_check: metadata.spec_check } : {}),
+  };
+
+  const admitted = await resolveTaskAdmission(updates.title ?? task.title, options, task.collection, 'pending');
+  const patch: TaskUpdates = {
+    status: admitted.status ?? 'pending',
+    spec_gate: admitted.spec_gate,
+    spec_check: admitted.spec_check,
+    ...(admitted.depends_on ? { depends_on: admitted.depends_on } : {}),
+    ...(admitted.waits_on ? { waits_on: admitted.waits_on } : {}),
+  };
+  await updateTask(task.id, patch, { actor: 'agent', claimDependencies: false });
+  await syncSpecChangeLink(task.id, oldGate, admitted.spec_gate);
+
+  const fresh = await getTask(task.id);
+  if (!fresh) throw new Error(`Task ${task.id} not found after writing its spec admission`);
+  if (fresh.metadata.status !== 'pending') {
+    throw admissionFailure(fresh.metadata.spec_gate as TaskAdmissionGate | undefined, fresh.metadata);
+  }
+  return fresh;
+}
+
+/**
+ * Whether accepting a proposed task must assess it: under an active spec, when
+ * its recorded check is missing, malformed or for an older revision, or when
+ * this call changes the content the check described.
+ */
+async function needsAcceptanceAssessment(task: TaskResult, updates: TaskUpdates): Promise<boolean> {
+  if (isSpecExemptTask(task.metadata)) return false;
+  const active = await getActiveProjectSpec(task.collection);
+  if (!active) return false;
+  const specChanged = updates.title !== undefined
+    || SPEC_ASSESSMENT_UPDATE_FIELDS.some(key => updates[key] !== undefined);
+  if (specChanged) return true;
+  const check = task.metadata.spec_check;
+  if (check == null || !validateTaskSpecCheck(check, active).valid) return true;
+  // Edited in an earlier call since the check was recorded: the check
+  // describes the old text (vuldin-743).
+  if (specContentDrifted(task.title, task.metadata)) return true;
+  // The spec-change request the gate waited on was closed without a revision
+  // (cancelled, duplicate, superseded): judge the task again.
+  if (await specChangeRequestWithdrawn(task)) return true;
+  // A person settled the decision a conflict gate waited on (CONFLICT-1: reject,
+  // reshape or revise): the recorded check describes the task as it was, so
+  // judge it again rather than refusing it forever.
+  return humanGateSettled(task);
+}
+
+/**
+ * Whether the task's human-decision gate points at a decision a person has
+ * since settled. A gate without a target, or whose decision is still open or
+ * can't be found, is not settled.
+ */
+async function humanGateSettled(task: TaskResult): Promise<boolean> {
+  let gate = task.metadata.spec_gate as TaskAdmissionGate | string | undefined;
+  if (typeof gate === 'string') {
+    try { gate = JSON.parse(gate) as TaskAdmissionGate; } catch { return false; }
+  }
+  if (!gate || gate.kind !== 'human-decision' || !gate.target) return false;
+  return isMemorySettled(gate.target, task.collection).catch(() => false);
+}
+
+/** Is the task's spec-change gate waiting on a request that was closed without being done? */
+async function specChangeRequestWithdrawn(task: TaskResult): Promise<boolean> {
+  let gate = task.metadata.spec_gate as TaskAdmissionGate | string | undefined;
+  if (typeof gate === 'string') {
+    try { gate = JSON.parse(gate) as TaskAdmissionGate; } catch { return false; }
+  }
+  if (!gate || gate.kind !== 'spec-change' || !gate.target) return false;
+  const request = await getTask(gate.target).catch(() => null);
+  if (!request) return false;
+  const resolution = request.metadata.resolution;
+  return request.metadata.status === 'complete' && !!resolution && resolution !== 'done';
+}
+
+/** Keep both sides of the spec-change request dependency in sync after a claim-time refresh. */
+async function syncSpecChangeLink(
+  taskId: string,
+  oldGate: TaskAdmissionGate | undefined,
+  newGate: TaskAdmissionGate | undefined,
+): Promise<void> {
+  const oldRequest = oldGate?.kind === 'spec-change' ? oldGate.target : undefined;
+  const newRequest = newGate?.kind === 'spec-change' ? newGate.target : undefined;
+  if (oldRequest && oldRequest !== newRequest) {
+    const { removeDependency } = await import('./dependencies.js');
+    await removeDependency(taskId, oldRequest).catch(() => undefined);
+  }
+  if (newRequest) {
+    const { addDependency } = await import('./dependencies.js');
+    await addDependency(taskId, newRequest).catch(() => undefined);
+  }
+}
 
 /**
  * For completeTask: runs under the lock with the task as it is (`current`)
@@ -147,6 +324,11 @@ export async function updateTask(
   }
   const prevStatus = task.metadata.status;
   const result: TaskUpdateResult = { id, collection: task.collection };
+  // A parent task is a tracker, never a work item: it is selected as a
+  // session's scope and its children are claimed instead (YAPA-FLOW-1).
+  if ((updates.status === 'in_progress' || updates.status === 'verifying') && isProgramTask(task.metadata)) {
+    throw new TaskParentClaimError(task.id);
+  }
   // is_recurring false stops the series, as recurrence_pattern "none" does; true sets the task's own pattern again.
   if (updates.is_recurring === false && updates.recurrence_pattern === undefined) updates = { ...updates, recurrence_pattern: 'none' };
   if (updates.is_recurring === true && updates.recurrence_pattern === undefined && !isRecurring(task.metadata)) {
@@ -154,26 +336,43 @@ export async function updateTask(
     updates = { ...updates, recurrence_pattern: task.metadata.recurrence_pattern };
   }
 
+  // Set when this call re-assessed the task: the fresh check describes the
+  // content this call writes, so its fingerprint is taken after the write's merge.
+  let checkedThisCall = false;
+
   // Intake gate: proposed work neither starts nor completes as done until it
-  // is accepted into ready with its definition of ready. The task supervisor
-  // is the exception: it records session work that is already underway or
-  // confirmed done, so it may claim or close a proposed task with evidence.
+  // is accepted into ready with its definition of ready and spec admission.
+  // No actor is exempt (YAPA-FLOW-1: every path that starts or completes a
+  // task applies the same rules); the supervisor accepts a task first.
   if (task.metadata.status === 'proposed') {
-    if (updates.status === 'verifying' || (updates.status === 'in_progress' && ctx.actor !== 'supervisor')) {
+    if (updates.status === 'verifying' || updates.status === 'in_progress') {
       throw new TaskIntakeError();
     }
     if (updates.status === 'pending') {
       const missing = missingDefinitionOfReady({ ...task.metadata, ...updates });
       if (missing.length) throw new TaskDefinitionOfReadyError(missing);
+      // Accepting a proposed task whose check is missing or stale (made while
+      // the assessment was unavailable, or before the spec changed), or whose
+      // content this call changes, runs the same spec check the claim path
+      // runs, instead of leaving the task stuck. A current, valid check stands
+      // as recorded (a non-conforming one refuses with its own gate), and a
+      // check supplied with this call is validated as before.
+      if (updates.spec_check === undefined && await needsAcceptanceAssessment(task, updates)) {
+        task = await preparePendingTaskForClaim(task, updates);
+        checkedThisCall = true;
+      } else {
+        await assertTaskSpecAdmission(task.collection, { ...task.metadata, ...updates });
+      }
     }
   }
 
   if (updates.status === 'in_progress' || updates.status === 'verifying') {
     // Refused before the claim is taken, so there is nothing to give back (checked again under the lock).
     recurrenceChanges(task.id, task.metadata, updates as RecurrenceUpdate);
-    const claim = await claimTask(task.id, task.collection, task.metadata, ctx);
+    const claim = await claimTask(task.id, task.collection, task.metadata, { ...ctx, wipStage: updates.status });
     if (claim.kind === 'refused') throw new TaskClaimedError(claim);
     result.claim = claim;
+    if (claim.kind === 'granted' && claim.wipWarning) result.wipWarning = claim.wipWarning;
     if (claim.id !== task.id) {
       // Pushed and re-keyed on the way: continue with the task's new id.
       task = await getTask(claim.id);
@@ -182,8 +381,25 @@ export async function updateTask(
     }
   }
 
+  if (task.metadata.status === 'pending' && (updates.status === 'in_progress' || updates.status === 'verifying')) {
+    // The claim lease is held while the (up to model-latency) assessment runs,
+    // so another session cannot start the task and then have this preflight
+    // write over its in_progress state.
+    try {
+      const before = task.metadata.spec_check;
+      task = await preparePendingTaskForClaim(task, updates);
+      if (task.metadata.spec_check !== before) checkedThisCall = true;
+      await assertTaskSpecAdmissionForWork(task.collection, { ...task.metadata, ...updates });
+    } catch (e) {
+      if (result.claim?.kind === 'granted' && !result.claim.renewed) {
+        await releaseTaskClaim(task.id, task.collection, 'pending', ctx.session).catch(() => undefined);
+      }
+      throw e;
+    }
+  }
+
   // Structural fields that should trigger re-sync (not salience/accessed_at)
-  const structuralKeys = ['status', 'priority', 'title', 'notes', 'value', 'acceptance', 'non_goals', 'size_hint', 'task_type', 'program', 'flow_kind', 'flow_key', 'flow_role', 'flow_phase', 'flow_brief', 'hypothesis', 'discard_criteria', 'tags', 'due_date', 'reviewed_at', 'verified_commit', 'customer', 'project', 'depends_on', 'blocks', ...SERIES_PARAMS, 'completed_at', 'duration_minutes', 'claim_scope', 'blockedReason', 'waits_on', 'memory_ids', 'started_at', 'blocked_at', 'evidence', 'verifying_at', 'verified_at', 'verified_by_actor', 'verified_by_session', ...CLOSURE_FIELDS];
+  const structuralKeys = ['status', 'priority', 'title', 'notes', 'value', 'acceptance', 'non_goals', 'size_hint', 'task_type', 'program', 'flow_kind', 'flow_key', 'flow_role', 'flow_phase', 'flow_brief', 'hypothesis', 'discard_criteria', 'tags', 'due_date', 'reviewed_at', 'verified_commit', 'customer', 'project', 'depends_on', 'blocks', ...SERIES_PARAMS, 'completed_at', 'duration_minutes', 'claim_scope', 'blockedReason', 'waits_on', 'memory_ids', 'started_at', 'blocked_at', 'evidence', 'verifying_at', 'verified_at', 'verified_by_actor', 'verified_by_session', 'spec_check', 'spec_gate', 'spec_change_request', ...CLOSURE_FIELDS];
   const hasStructuralChange = getConfig().SYNC_ENABLED && Object.keys(updates).some(k => structuralKeys.includes(k));
 
   // The write itself, under the task's lock and over the task as it is now:
@@ -203,6 +419,11 @@ export async function updateTask(
       ...recurrenceChanges(t.id, cur.metadata, updates as RecurrenceUpdate),
       updated_at: writeAt,
     };
+    // A check written now describes the content written with it (vuldin-743).
+    if (fields.spec_check !== undefined || checkedThisCall) {
+      if (updatedMetadata.spec_check) updatedMetadata.spec_checked_content = specContentHash(updates.title ?? cur.content, updatedMetadata);
+      else updatedMetadata.spec_checked_content = '';
+    }
     // First completion wins, judged on the task as it is now (two sessions
     // completing it at once keep the earlier close time).
     if (updates.completed_at != null && cur.metadata.completed_at != null) updatedMetadata.completed_at = cur.metadata.completed_at;
@@ -250,17 +471,19 @@ export async function updateTask(
     const transitionFrom = cur.metadata.status as string | undefined;
     const transitionTo = updatedMetadata.status as string | undefined;
     if (transitionFrom === 'proposed') {
-      if (transitionTo === 'verifying' || (transitionTo === 'in_progress' && ctx.actor !== 'supervisor')) {
+      if (transitionTo === 'verifying' || transitionTo === 'in_progress') {
         throw new TaskIntakeError();
       }
       if (transitionTo === 'pending') {
         const missing = missingDefinitionOfReady(updatedMetadata);
         if (missing.length) throw new TaskDefinitionOfReadyError(missing);
+        await assertTaskSpecAdmission(t.collection, updatedMetadata);
       } else if (transitionTo === 'complete' && String(updatedMetadata.resolution ?? 'done') === 'done') {
-        if (ctx.actor !== 'supervisor') {
-          throw new TaskIntakeError('A proposed task cannot be completed as done. Accept it into ready with value, acceptance and size_hint first, or refuse it by closing it as cancelled with a reason.');
-        }
+        throw new TaskIntakeError('A proposed task cannot be completed as done. Accept it into ready with value, acceptance and size_hint first, or refuse it by closing it as cancelled with a reason.');
       }
+    }
+    if (transitionFrom === 'pending' && (transitionTo === 'in_progress' || transitionTo === 'verifying')) {
+      await assertTaskSpecAdmissionForWork(t.collection, updatedMetadata);
     }
     const firstStart = transitionTo === 'in_progress' && transitionFrom !== 'in_progress' && updatedMetadata.started_at == null;
     if (firstStart) updatedMetadata.started_at = writeAt;
@@ -289,6 +512,9 @@ export async function updateTask(
         delete updatedMetadata[k];
       }
     }
+    if (doneClose) {
+      await assertSpecChangeRequestCompletionAllowed(t.collection, updatedMetadata);
+    }
     const experiment = isExperimentTask(updatedMetadata);
     if (experiment && transitionTo !== 'proposed' && !nonDoneClose) {
       const missing = missingExperimentDefinition(updatedMetadata);
@@ -306,13 +532,15 @@ export async function updateTask(
     let dependencyWarning: string | undefined;
     if (doneClose) {
       const evidence = typeof updatedMetadata.evidence === 'string' ? updatedMetadata.evidence.trim() : '';
-      const fromVerifying = transitionFrom === 'verifying';
+      // A parent is never claimed, so it has no verification lane of its
+      // own: its children's verified evidence is its verification.
+      const fromVerifying = transitionFrom === 'verifying' || isProgramTask(updatedMetadata);
       if (getConfig().TASK_VERIFICATION_STRICT && (!fromVerifying || !evidence)) {
         const missing = [
           !fromVerifying ? 'the verification lane (status verifying)' : '',
           !evidence ? 'acceptance evidence' : '',
         ].filter(Boolean).join(' and ');
-        throw new TaskDefinitionOfDoneError(`The definition of done is missing ${missing}. Complete work through verifying with acceptance evidence, or set YAPA_TASK_VERIFICATION_STRICT=false to warn instead of refusing.`);
+        throw new TaskDefinitionOfDoneError(`The definition of done is missing ${missing}. Complete the work through verifying with acceptance evidence, or ask the user to change the YAPA_TASK_VERIFICATION_STRICT setting if they want warnings instead of refusal.`);
       }
       if (!fromVerifying || !evidence) {
         const missing = [
@@ -375,10 +603,7 @@ export async function updateTask(
   const afterStatus = prev.metadata?.status;
   const eventSource = String(ctx.actor ?? 'unknown');
   const programEvent = isProgramTask(prev.metadata) ? { program: true } : {};
-  const supervisorAccepted = beforeStatus === 'proposed' && ctx.actor === 'supervisor'
-    && (afterStatus === 'in_progress'
-      || (afterStatus === 'complete' && String(prev.metadata?.resolution ?? 'done') === 'done'));
-  if (beforeStatus === 'proposed' && (afterStatus === 'pending' || supervisorAccepted)) {
+  if (beforeStatus === 'proposed' && afterStatus === 'pending') {
     const acceptedAt = Number(prev.metadata?.updated_at);
     const createdAt = Number(prev.metadata?.created_at);
     recordImpact({
@@ -472,8 +697,28 @@ export async function updateTask(
     result.release = await releaseTaskClaim(task.id, task.collection, outcome, ctx.session).catch(() => undefined);
   }
   if (updates.status === 'in_progress' && result.claim && ctx.claimDependencies !== false) {
-    const claimed = await claimDirectDependencies(result.id, metadataList(result.metadata?.depends_on), ctx);
-    if (claimed.length) result.claimedDependencies = claimed;
+    const cascade = await claimDirectDependencies(result.id, metadataList(result.metadata?.depends_on), ctx);
+    if (cascade.claimed.length) result.claimedDependencies = cascade.claimed;
+    if (cascade.failures.length) result.dependencyClaimFailures = cascade.failures;
+  }
+  // A child closed: its parents complete once every child is closed, whichever
+  // session closes the last one. Best effort; the child's closure stands.
+  if (beforeStatus !== 'complete' && afterStatus === 'complete') {
+    const parentIds = metadataList(prev.metadata?.blocks);
+    if (parentIds.length) {
+      try {
+        const { completeParentIfFinished } = await import('./parent.js');
+        const completions: import('./parent.js').ParentCompletion[] = [];
+        for (const parentId of parentIds) {
+          const parent = await getTask(parentId).catch(() => null);
+          if (!parent || !isProgramTask(parent.metadata) || isTaskClosed(parent.metadata)) continue;
+          completions.push(await completeParentIfFinished(parentId, { session: ctx.session, actor: ctx.actor }));
+        }
+        if (completions.length) result.parentCompletions = completions;
+      } catch {
+        // Parent completion never undoes or fails the child's closure.
+      }
+    }
   }
   return result;
 }
@@ -486,26 +731,41 @@ export async function updateTask(
  * missing, blocked, or claimed elsewhere is left for its current owner; one
  * refused edge does not undo the primary claim.
  */
-async function claimDirectDependencies(taskId: string, dependsOn: string[], ctx: TaskUpdateContext): Promise<string[]> {
+async function claimDirectDependencies(
+  taskId: string,
+  dependsOn: string[],
+  ctx: TaskUpdateContext,
+): Promise<{ claimed: string[]; failures: DependencyClaimFailure[] }> {
   const claimed: string[] = [];
+  const failures: DependencyClaimFailure[] = [];
   for (const dependencyId of dependsOn) {
     if (!dependencyId || dependencyId === taskId) continue;
     const dependency = await getTask(dependencyId).catch(() => null);
     if (
       !dependency
       || isTaskClosed(dependency.metadata)
+      || isProgramTask(dependency.metadata)
       || dependency.metadata.status === 'in_progress'
       || dependency.metadata.status === 'blocked'
       || dependency.metadata.status === 'proposed'
     ) continue;
     try {
-      await updateTask(dependency.id, { status: 'in_progress' }, { ...ctx, claimDependencies: false });
+      // Automatic cascade claims never overflow a WIP cap, even in warn mode.
+      await updateTask(dependency.id, { status: 'in_progress' }, { ...ctx, claimDependencies: false, wipMode: 'hard' });
       claimed.push(dependency.id);
-    } catch {
-      // Best effort: the primary claim succeeded and remains valid.
+    } catch (e) {
+      // Best effort: the primary claim remains valid, but report why this
+      // prerequisite was not claimed instead of silently dropping it.
+      const message = e instanceof Error ? e.message : String(e);
+      const reason = /read-only/i.test(message)
+        ? 'read-only'
+        : e instanceof TaskClaimedError || (e as { code?: unknown }).code === 'claim_busy'
+          ? 'busy'
+          : 'error';
+      failures.push({ id: dependency.id, reason, message });
     }
   }
-  return claimed;
+  return { claimed, failures };
 }
 
 export interface CompleteResult {
@@ -525,6 +785,8 @@ export interface CompleteResult {
   metadata?: Record<string, any>;
   /** The collection the task is in. */
   collection?: string;
+  /** Parents this closure affected: completed, or why they stay open (tasks/parent.ts). */
+  parentCompletions?: import('./parent.js').ParentCompletion[];
 }
 
 interface Successor { id: string; due_date: number; opens_at: number; status: string; created: boolean }
@@ -593,6 +855,7 @@ export async function completeTask(
     ...(u.release ? { release: u.release } : {}), ...(recorded ? { recorded } : {}), ...(nudge ? { nudge } : {}),
     ...(u.verificationWarning ? { verificationWarning: u.verificationWarning } : {}),
     ...(u.dependencyWarning ? { dependencyWarning: u.dependencyWarning } : {}),
+    ...(u.parentCompletions ? { parentCompletions: u.parentCompletions } : {}),
     ...(successor?.created ? { regeneratedId: successor.id, next: { due_date: successor.due_date, opens_at: successor.opens_at } } : {}),
     ...(successor && !successor.created && successor.status !== 'complete' ? { existingNext: successor.id } : {}),
   };
@@ -681,6 +944,7 @@ export async function closeTask(
     resolution,
     ...(u.release ? { release: u.release } : {}),
     ...(recorded ? { recorded } : {}),
+    ...(u.parentCompletions ? { parentCompletions: u.parentCompletions } : {}),
   };
 }
 

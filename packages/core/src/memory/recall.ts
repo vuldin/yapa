@@ -3,7 +3,9 @@ import { metadataDelta, patchDocuments, queryDocuments, queryAllCollections } fr
 import { isReadOnlyDoc } from '../sync/syncable.js';
 import { getConfig } from '../config.js';
 import { isSyncableCollection } from '../sync/syncable.js';
+import { isRemoteLinked } from '../sync/backend.js';
 import { touchDocument, type LifecycleMetadata } from '../lifecycle.js';
+import { assertSessionMayRead, sessionMayRead } from './session-fence.js';
 import {
   isSessionSummary,
   rankScore,
@@ -31,20 +33,35 @@ export interface RecallOptions {
    * from OTHER collections (closer than CROSS_COLLECTION_MAX_DISTANCE): the
    * fix for one customer's issue is often already known from another.
    * Results carry their `collection`. Default 0. Never drawn from
-   * `private-*`/`local-*` collections (the recall fence, below).
+   * `private-*`/`local-*` collections, nor from any local-only collection
+   * (`global` too) when `collection` is linked to the remote (the recall
+   * fence, below).
    */
   crossCollection?: number;
+  /**
+   * The asking session's scope. A scope linked to the remote never reads
+   * `global`, `private-*` or `local-*` (session-fence.ts): naming one throws
+   * SessionFenceError, and a search with no collection skips them.
+   */
+  within?: string;
 }
 
 /**
- * Recall fence: `private-*` and `local-*` collections never surface as
- * cross-collection extras in another scope. They are still searched when
- * they are the active `collection` (the caller named them), and a search
- * with no collection still covers them. `global` is not fenced: it is the
- * personal, cross-cutting scope every session draws on.
+ * Recall fence: which collections may surface as cross-collection extras in
+ * `scope`'s recall. `private-*` and `local-*` never do. A scope that is
+ * linked to the remote (a shared collection with sync configured) draws
+ * extras only from collections synced to that same remote: `global` is the
+ * user's personal collection and stays out too, so personal notes never reach
+ * a session whose captures go to a shared database (YAPA-DATA-1). Other
+ * scopes still draw on `global`. A fenced collection is still searched when
+ * it is the active `collection` (the caller named it), and a search with no
+ * collection still covers everything.
  */
-function isFenced(collection: string | undefined): boolean {
-  return !!collection && collection !== 'global' && !isSyncableCollection(collection);
+export function isFenced(collection: string | undefined, scope?: string): boolean {
+  if (!collection) return false;
+  if (isSyncableCollection(collection)) return false;
+  if (collection !== 'global') return true;
+  return !!scope && isRemoteLinked(scope);
 }
 
 export interface RecallResult {
@@ -67,6 +84,7 @@ export async function recallMemory(
   options: RecallOptions = {},
 ): Promise<RecallResult[]> {
   const nResults = options.nResults ?? 5;
+  assertSessionMayRead(options.within, options.collection);
   const filter: Record<string, any> = { type: 'memory' };
   if (options.kind) filter.kind = options.kind;
   if (options.status) filter.status = options.status;
@@ -94,7 +112,7 @@ export async function recallMemory(
       // Over-fetch: the scope's own hits and weak matches are dropped below.
       const others = (await enough(nResults + extra * 4, n => queryAllCollections(query, n, filter).catch(() => [])))
         .filter(r => r.collection !== options.collection && r.distance < maxDistance && r.metadata.archived !== true
-          && !isFenced(r.collection))
+          && !isFenced(r.collection, options.collection))
         .slice(0, extra);
       results = [...results, ...others];
     }
@@ -102,7 +120,8 @@ export async function recallMemory(
     // No collection: the caller asked to search everything, so private and
     // local collections are included. The fence only keeps them out of
     // another scope's cross-collection extras.
-    results = (await enough(nResults, n => queryAllCollections(query, n, filter))).slice(0, nResults);
+    const readable = <T extends { collection?: string }>(docs: T[]) => docs.filter(d => !d.collection || sessionMayRead(options.within, d.collection));
+    results = (await enough(nResults, async n => readable(await queryAllCollections(query, n, filter)))).slice(0, nResults);
   }
 
   // A legacy summary's later chunks, before the background normalization stamped them.

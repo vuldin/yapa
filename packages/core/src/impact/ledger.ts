@@ -49,6 +49,8 @@ export interface ImpactEnvelope {
   session?: string;
   /** YAPA collection the action touched, when there is one. */
   collection?: string;
+  /** Reconstructed from existing store timestamps by an explicit backfill. */
+  backfilled?: true;
 }
 
 /**
@@ -77,6 +79,17 @@ export type ImpactEvent = ImpactEnvelope & (
       tokens_est?: number;
       /** Hit distances, rounded to 3 places, closest first. */
       distances?: number[];
+    }
+  | {
+      kind: 'memory.reused';
+      /** Recalled hits visibly referenced later in assistant text or a tool call. */
+      hits: number;
+      /** Characters of the recalled memories that were reused. */
+      chars?: number;
+      /** Estimated tokens of those recalled memories (`chars / CHARS_PER_TOKEN`). */
+      tokens_est?: number;
+      /** How the match was found: the memory id or shared preview words. */
+      via?: 'id' | 'preview';
     }
   | {
       kind: 'task.created';
@@ -293,6 +306,8 @@ export interface ImpactReadOptions {
   since?: number;
   /** Unix seconds; inclusive. */
   until?: number;
+  /** Treat `until` as exclusive (the boundary belongs to the next window). */
+  untilExclusive?: boolean;
   /** Override the configured ledger directory (tests, exports). */
   dir?: string;
 }
@@ -352,7 +367,9 @@ export function readImpactEvents(opts: ImpactReadOptions = {}): ImpactEvent[] {
       if (typeof e.kind !== 'string' || typeof e.ts !== 'number') continue;
       if (e.v !== IMPACT_SCHEMA_VERSION) continue;
       if (opts.since !== undefined && e.ts < opts.since) continue;
-      if (opts.until !== undefined && e.ts > opts.until) continue;
+      if (opts.until !== undefined) {
+        if (opts.untilExclusive ? e.ts >= opts.until : e.ts > opts.until) continue;
+      }
       out.push(event as ImpactEvent);
     }
   }

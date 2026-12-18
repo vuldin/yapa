@@ -76,6 +76,25 @@ describe('copies deleted upstream', () => {
     expect(mine.metadata.size_hint).toBe('<= 1 day');
   });
 
+  it('keeps a deleted copy even when an open task has the same title', async () => {
+    const s = getStore();
+    const title = 'Rotate the staging token carefully';
+    const base = {
+      type: 'task', status: 'pending', value: 'rotate the token', acceptance: 'the token is rotated', size_hint: '<= 1 day',
+    };
+    await s.addDocument('project-acme', 'open-dup', title, { ...base, is_synced: false });
+    await s.addDocument('project-acme', 'deleted-dup', title, { ...base, ...gone(NOW - 30) });
+    const r = await keepDeletedUpstream('deleted-dup', 'project-acme');
+    expect(r.id).not.toBe('open-dup');
+    const kept = await getDocumentsByIds('project-acme', ['open-dup', r.id]);
+    expect(kept).toHaveLength(2);
+    expect(kept.every(d => d.content === title)).toBe(true);
+    const copy = kept.find(d => d.id === r.id)!;
+    expect(copy.metadata).toMatchObject({ status: 'pending', is_synced: false });
+    expect(copy.metadata.archived).not.toBe(true);
+    expect(copy.metadata.deleted_upstream).toBeUndefined();
+  });
+
   it('go after the retention period; live docs never do', async () => {
     expect(await sweepDeletedUpstream(NOW)).toBe(1); // mate-2, 40 days old
     const ids = (await getDocumentsByFilter('project-acme', {}, 100)).map(d => d.id);

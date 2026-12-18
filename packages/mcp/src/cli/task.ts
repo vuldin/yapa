@@ -13,8 +13,9 @@ import { readFileSync } from 'node:fs';
 import {
   ClaimBusyError, claimKey, claimNote, claimSession, claimsFor, closeTask, closedTaskText, completeTask, describeClaim, getTask, nextTasks, pushDocsNow, recordForTask,
   recordLastWrite, releaseTaskClaim, requestDecision, withDocLock, TaskClaimedError, TypedMemoryError, updateTask, validateLearned, checkFollowUpCollections, sessionFolder, SharedCollectionNotAllowedError, RecordsElsewhereError,
+  TaskWipCapError,
   closeText, nextOccurrenceText, releaseText, listTasksCounted, metadataList, seriesInfo, taskStatusText,
-  auditTaskBacklog, formatTaskAudit,
+  auditTaskBacklog, formatTaskAudit, getActiveProjectSpec, getProjectSpecHead, taskSpecSurfaceView,
   type ClaimResult, type DecisionNeeded, type FollowUp, type LearnedItem, type Lease, type TaskStatus,
 } from '@yapa/core';
 import { EXIT } from '../coord.js';
@@ -22,7 +23,7 @@ import { EXIT } from '../coord.js';
 export const TASK_USAGE =
   'Usage: yapa task list    [--collection C] [--status S] [--tag a,b] [--include-complete] [--include-upcoming]\n' +
   '       yapa task audit   --collection C [--md]              read-only task-accuracy audit\n' +
-  '       yapa task next    --collection C [--queue ready|verification] [--tag a,b] [--exclude-tag a,b] [--auto-only] [--include-cleanup] [--claim [claim options]]\n' +
+  '       yapa task next    --collection C [--parent ID] [--queue ready|verification] [--tag a,b] [--exclude-tag a,b] [--auto-only] [--include-cleanup] [--claim [claim options]]\n' +
   '       yapa task claim   ID|cleanup:KIND [--collection C] [--session S] [--scope a,b] [--ttl SECONDS] [--title T] [--reclaim]\n' +
   '       yapa task close   ID --resolution cancelled|duplicate|superseded [--duplicate-of T] [--superseded-by T] [--reason R]\n' +
   '                         [--learned-file F] [--follow-ups-file F] [--session S]\n' +
@@ -71,10 +72,27 @@ class UsageError extends Error {}
 
 const STATUSES = ['proposed', 'pending', 'in_progress', 'verifying', 'blocked', 'complete'];
 
-function taskJson(t: { id: string; title: string; collection: string; metadata: Record<string, any> }, claims?: Map<string, Lease>) {
+function taskJson(
+  t: { id: string; title: string; collection: string; metadata: Record<string, any> },
+  claims?: Map<string, Lease>,
+  activeSpec?: Awaited<ReturnType<typeof getActiveProjectSpec>>,
+  headCreatedAt?: number,
+) {
   const m = t.metadata;
   const lease = claims?.get(t.id);
+  const spec = taskSpecSurfaceView(m, activeSpec, { headCreatedAt });
   return {
+    ...(spec.applicable || spec.check || spec.gate ? {
+      spec_check: spec.check ?? null,
+      spec_gate: spec.gate ?? null,
+      spec_admission: {
+        applicable: spec.applicable,
+        ready: spec.ready,
+        ...(spec.revision ? { revision: spec.revision } : {}),
+        ...(spec.reason ? { reason: spec.reason } : {}),
+      },
+    } : {}),
+    ...(m.spec_change_request && typeof m.spec_change_request === 'object' ? { spec_change_request: m.spec_change_request } : {}),
     id: t.id, title: t.title, collection: t.collection, status: m.status, priority: m.priority,
     tags: metadataList(m.tags), depends_on: metadataList(m.depends_on), blocks: metadataList(m.blocks),
     claim_scope: metadataList(m.claim_scope), waits_on: metadataList(m.waits_on), memory_ids: metadataList(m.memory_ids),
@@ -104,7 +122,7 @@ function claimJson(c: ClaimResult | undefined) {
   if (!c) return null;
   const base = { kind: c.kind, id: c.id };
   switch (c.kind) {
-    case 'granted': return { ...base, session: c.session, renewed: c.renewed, lease: c.lease, took_over_from: c.tookOverFrom ?? null };
+    case 'granted': return { ...base, session: c.session, renewed: c.renewed, lease: c.lease, took_over_from: c.tookOverFrom ?? null, wip_warning: c.wipWarning ?? null };
     case 'refused': return { ...base, session: c.session, conflicts: c.conflicts };
     case 'unshared': return { ...base, session: c.session, reason: c.reason };
     default: return base;
@@ -123,6 +141,9 @@ export async function runTask(sub: string | undefined, args: string[]): Promise<
     }
     if (e instanceof TaskClaimedError) {
       return { exit: EXIT.refused, json: { ok: false, refused: true, claim: claimJson(e.result) }, text: e.message };
+    }
+    if (e instanceof TaskWipCapError) {
+      return { exit: EXIT.refused, json: { ok: false, refused: true, code: e.code, error: e.message }, text: e.message };
     }
     const usage = e instanceof UsageError || e instanceof TypedMemoryError;
     const message = e instanceof Error ? e.message : String(e);
@@ -153,8 +174,18 @@ async function dispatch(sub: string | undefined, args: string[]): Promise<TaskCl
       });
       const tasks = listed.tasks;
       const claims = collection ? await claimsFor(collection) : undefined;
+      const specs = new Map<string, Awaited<ReturnType<typeof getActiveProjectSpec>>>();
+      const heads = new Map<string, Awaited<ReturnType<typeof getProjectSpecHead>>>();
+      await Promise.all([...new Set(tasks.map(t => t.collection))].map(async (name) => {
+        const [spec, head] = await Promise.all([
+          getActiveProjectSpec(name).catch(() => null),
+          getProjectSpecHead(name).catch(() => null),
+        ]);
+        specs.set(name, spec);
+        heads.set(name, head);
+      }));
       return {
-        exit: EXIT.ok, json: { ok: true, tasks: tasks.map(t => taskJson(t, claims)), upcoming_hidden: listed.upcomingHidden },
+        exit: EXIT.ok, json: { ok: true, tasks: tasks.map(t => taskJson(t, claims, specs.get(t.collection), heads.get(t.collection)?.createdAt)), upcoming_hidden: listed.upcomingHidden },
         text: `${tasks.length} task(s)${listed.upcomingHidden ? ` (${listed.upcomingHidden} upcoming hidden: --include-upcoming)` : ''}`,
       };
     }
@@ -162,7 +193,28 @@ async function dispatch(sub: string | undefined, args: string[]): Promise<TaskCl
       if (!positional) throw new UsageError('task id required');
       const t = await getTask(positional);
       if (!t) return { exit: EXIT.error, json: { ok: false, error: 'not_found' }, text: `${positional} not found` };
-      return { exit: EXIT.ok, json: { ok: true, task: taskJson(t, await claimsFor(t.collection)) }, text: `${t.id} [${taskStatusText(t.metadata.status, t.metadata.resolution)}] ${t.title}` };
+      const activeSpec = await getActiveProjectSpec(t.collection).catch(() => null);
+      const head = activeSpec ? await getProjectSpecHead(t.collection).catch(() => null) : null;
+      const spec = taskSpecSurfaceView(t.metadata, activeSpec, { headCreatedAt: head?.createdAt });
+      const specRequest = t.metadata.spec_change_request && typeof t.metadata.spec_change_request === 'object'
+        ? t.metadata.spec_change_request as Record<string, any>
+        : undefined;
+      const requestClauses = Array.isArray(specRequest?.clauses)
+        ? specRequest.clauses.filter((id: unknown): id is string => typeof id === 'string')
+        : [];
+      const text = [
+        `${t.id} [${taskStatusText(t.metadata.status, t.metadata.resolution)}] ${t.title}`,
+        ...(spec.revision ? [`Spec revision: ${spec.revision}`] : []),
+        ...(spec.check ? [`Spec check: ${spec.check.outcome} @ ${spec.check.revision}; clauses: ${spec.check.clauses.join(', ')}`
+          + (spec.check.rationale ? ` — ${spec.check.rationale}` : '')] : []),
+        ...(!spec.check && spec.applicable ? [`Spec check: none${spec.reason ? ` — ${spec.reason}` : ''}`] : []),
+        ...(spec.gate ? [`Spec gate: ${spec.gate.kind} → ${spec.gate.next_actor}${spec.gate.target ? ` (${spec.gate.target})` : ''}: ${spec.gate.reason}`] : []),
+        ...(specRequest
+          ? [`Spec change request: clauses ${requestClauses.join(', ') || '(none)'} against revision ${typeof specRequest.revisionId === 'string' ? specRequest.revisionId : '(unknown)'}`,
+            ...(typeof specRequest.publishedRevisionId === 'string' ? [`Published as revision: ${specRequest.publishedRevisionId}`] : [])]
+          : []),
+      ];
+      return { exit: EXIT.ok, json: { ok: true, task: taskJson(t, await claimsFor(t.collection), activeSpec, head?.createdAt) }, text: text.join('\n') };
     }
     case 'audit': {
       const collection = flag(args, '--collection');
@@ -179,18 +231,20 @@ async function dispatch(sub: string | undefined, args: string[]): Promise<TaskCl
       if (!collection) throw new UsageError('--collection is required');
       const queue = flag(args, '--queue');
       if (queue && !['ready', 'verification'].includes(queue)) throw new UsageError('--queue must be ready or verification');
+      const parent = flag(args, '--parent');
       const r = await nextTasks({
-        collection, tags: list(flag(args, '--tag')), excludeTags: list(flag(args, '--exclude-tag')), claim: args.includes('--claim'),
+        collection, ...(parent ? { parent } : {}), tags: list(flag(args, '--tag')), excludeTags: list(flag(args, '--exclude-tag')), claim: args.includes('--claim'),
         autoOnly: args.includes('--auto-only'), includeCleanup: args.includes('--include-cleanup'),
         ...(queue ? { queue: queue as 'ready' | 'verification' } : {}), ...claimOpts,
       });
       if (r.claimed) recordLastWrite(collection);
-      const json = { ok: true, queue: r.queue, claims_known: r.claimsKnown, ready: r.ready, skipped: r.skipped, cleanup: r.cleanup, claimed: claimJson(r.claimed) };
+      const json = { ok: true, queue: r.queue, parent: r.parent ?? null, claims_known: r.claimsKnown, wip_cap: r.wipCap ?? null, ready: r.ready, skipped: r.skipped, cleanup: r.cleanup, claimed: claimJson(r.claimed) };
       const noun = r.queue === 'verification' ? 'to verify' : 'ready';
+      const capText = r.wipCap ? `WIP cap reached for ${r.wipCap.stage} in ${r.wipCap.collection}: ${r.wipCap.count}/${r.wipCap.limit} live claim(s) for ${r.wipCap.user}` : `nothing ${noun}`;
       if (!args.includes('--claim')) {
-        return { exit: EXIT.ok, json, text: r.ready.length ? `next: ${r.ready[0].id} ${r.ready[0].title} (${r.ready.length} ${noun})` : `nothing ${noun}` };
+        return { exit: EXIT.ok, json, text: r.ready.length ? `next: ${r.ready[0].id} ${r.ready[0].title} (${r.ready.length} ${noun})` : capText };
       }
-      if (!r.claimed) return { exit: EXIT.ok, json: { ...json, ok: true }, text: `nothing ${noun}` };
+      if (!r.claimed) return { exit: EXIT.ok, json: { ...json, ok: true }, text: capText };
       return { exit: claimExit(r.claimed), json, text: describeClaim(r.claimed) || `started ${r.claimed.id}` };
     }
     case 'claim': {
@@ -283,6 +337,7 @@ async function dispatch(sub: string | undefined, args: string[]): Promise<TaskCl
       let nudge: string | undefined;
       let verificationWarning: string | undefined;
       let dependencyWarning: string | undefined;
+      let wipWarning: string | undefined;
       let decision: string | undefined;
       let regenerated: { id: string; due_date: number; opens_at: number } | undefined;
       let nextLine = '';
@@ -323,7 +378,9 @@ async function dispatch(sub: string | undefined, args: string[]): Promise<TaskCl
           release = d.release;
           decision = d.decision;
         } else {
-          release = (await updateTask(t.id, { status: status as TaskStatus, ...fields }, { session, actor: 'script' })).release;
+          const updated = await updateTask(t.id, { status: status as TaskStatus, ...fields }, { session, actor: 'script' });
+          release = updated.release;
+          wipWarning = updated.wipWarning;
         }
         if (learned?.length || followUps?.length) recorded = await recordForTask({ id: t.id, collection: t.collection }, { learned, follow_ups: followUps });
       }
@@ -334,10 +391,10 @@ async function dispatch(sub: string | undefined, args: string[]): Promise<TaskCl
       // The first line keeps its format for scripts ("ID -> status; claim released", the holder's full session id).
       const released = releaseText(release, { fullSession: true });
       const text = `${t.id} -> ${status}${released ? `; ${released[0].toLowerCase()}${released.slice(1, -1)}` : ''}`;
-      const more = [nextLine, decision ? `decision ${decision} recorded; the task waits on it` : '', verificationWarning ?? '', dependencyWarning ?? '', closeText({ recorded, nudge })].filter(Boolean);
+      const more = [nextLine, decision ? `decision ${decision} recorded; the task waits on it` : '', verificationWarning ?? '', dependencyWarning ?? '', wipWarning ?? '', closeText({ recorded, nudge })].filter(Boolean);
       return {
         exit,
-        json: { ok: true, id: t.id, status, release: release ?? null, decision: decision ?? null, recorded: recorded ?? null, nudge: nudge ?? null, verification_warning: verificationWarning ?? null, dependency_warning: dependencyWarning ?? null, regenerated: regenerated ?? null, existing_next: existingNext ?? null },
+        json: { ok: true, id: t.id, status, release: release ?? null, decision: decision ?? null, recorded: recorded ?? null, nudge: nudge ?? null, verification_warning: verificationWarning ?? null, dependency_warning: dependencyWarning ?? null, wip_warning: wipWarning ?? null, regenerated: regenerated ?? null, existing_next: existingNext ?? null },
         text: more.length ? `${text}\n${more.join('\n')}` : text,
       };
     }

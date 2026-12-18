@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { build } from 'esbuild';
 import { setConfig, resetConfig, createConfig } from '../config.js';
 import { setStore, resetStore, createLocalStore } from '../store/index.js';
-import { createTask } from '../tasks/create.js';
+import { createTask as createTaskRaw } from '../tasks/create.js';
 import { updateTask } from '../tasks/update.js';
 import { TaskClaimedError } from '../tasks/claim.js';
 import { createNewCollection, mergeCollections, mergeReportLines } from './manage.js';
@@ -14,6 +14,15 @@ import { heldKeys, requireCoordination } from '../sync/coordination.js';
 import { getCollectionRedirects, getSyncSubscriptions } from '../sync/sentinel.js';
 
 let dir: string;
+
+// These fixtures exercise claim moves, not the intake gate.
+const createTask = (
+  title: string,
+  options: Parameters<typeof createTaskRaw>[1] = {},
+  requested?: string,
+) => createTaskRaw(title, {
+  status: 'pending', value: 'test value', acceptance: 'test acceptance', size_hint: 'small', ...options,
+}, requested);
 
 beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), 'yapa-merge-leases-'));
