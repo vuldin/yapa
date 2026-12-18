@@ -417,6 +417,17 @@ describe('registered tools over the local store', () => {
     expect((await call('memory_update', { id: 'mem-nope', status: 'accepted' })).isError).toBe(true);
   });
 
+  it('memory_update marks a memory outdated with its replacement, and restore clears it (vuldin-879)', async () => {
+    const idOf = (r: any) => r.content[0].text.match(/(mem-\S+)/)[1];
+    const old = idOf(await call('memory_store', { content: 'The gateway listens on 8080', collection: 'project-outdated', salience: 2 }));
+    const now = idOf(await call('memory_store', { content: 'The gateway listens on 9090', collection: 'project-outdated' }));
+    const upd = await call('memory_update', { id: old, outdated: 'moved to 9090 in the 2.0 rollout', replaced_by: now });
+    expect(upd.content[0].text).toBe(`Updated ${old} in project-outdated [outdated]`);
+    expect((await call('memory_update', { id: old, replaced_by: now })).isError).toBe(true);
+    const back = await call('memory_update', { id: old, restore: true });
+    expect(back.content[0].text).toBe(`Updated ${old} in project-outdated`);
+  });
+
   it('in a records-elsewhere collection: memory_store keeps a kind as a note, the scope tool marks it, decision_needed is refused', async () => {
     const marked = await call('scope', { action: 'add_records_elsewhere', collection: 'private-recs' });
     expect(marked.content[0].text).toMatch(/^private-recs now keeps its records elsewhere/);

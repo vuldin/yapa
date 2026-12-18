@@ -11,6 +11,7 @@ import {
   rankScore,
 } from './filters.js';
 import { withoutSessionSummaries } from './summaries.js';
+import { isOutdated } from './outdated.js';
 import { CHARS_PER_TOKEN, recordImpact } from '../impact/ledger.js';
 
 /** Recall ranks this many candidates per requested result by distance and salience, then slices. */
@@ -157,7 +158,8 @@ export async function recallMemory(
   const boostMaxDistance = getConfig().SALIENCE_BOOST_MAX_DISTANCE;
   const boosts = new Map<string, Array<{ id: string; patch: Record<string, any> }>>();
   for (const r of results) {
-    if (options.boost === false || r.distance >= boostMaxDistance || isReadOnlyDoc(r.metadata)) continue;
+    // An outdated memory is never promoted again by use (YAPA-MEMORY-1).
+    if (options.boost === false || r.distance >= boostMaxDistance || isReadOnlyDoc(r.metadata) || isOutdated(r.metadata, r.content)) continue;
     if (r.collection) {
       const lifecycleMeta: LifecycleMetadata = {
         salience: r.metadata.salience ?? 1.0,

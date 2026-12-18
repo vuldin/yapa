@@ -473,3 +473,21 @@ describe('DSH parent task scopes', () => {
     clearSessionParent('tools-a');
   });
 });
+
+describe('DSH yapa_memory_update outdated (vuldin-879)', () => {
+  it('marks a memory outdated by this agent session with its replacement, and restore clears it', async () => {
+    const C = 'project-acme-outdated-dsh';
+    const old = (await storeMemory('The plugin package is named yapa-dsh', { collection: C, salience: 2.5 })).ids[0];
+    const now = (await storeMemory('The plugin package is named @vuldin/yapa', { collection: C })).ids[0];
+    const ex = { ...exec, agent: { id: 'sess-dsh-outdated' } };
+    const r = await run('yapa_memory_update', { id: old, outdated: 'renamed', replaced_by: now }, ex);
+    expect(r.text).toBe(`Updated ${old} in ${C} [outdated]`);
+    const { getDocumentsByIds } = await import('@yapa/core');
+    expect((await getDocumentsByIds(C, [old]))[0].metadata).toMatchObject({
+      outdated: true, outdated_by: 'agent:sess-dsh-outdated', outdated_replaced_by: now, salience: 0.05,
+    });
+    await expect(run('yapa_memory_update', { id: old, replaced_by: now }, ex)).rejects.toThrow(/goes with outdated/);
+    await run('yapa_memory_update', { id: old, restore: true }, ex);
+    expect((await getDocumentsByIds(C, [old]))[0].metadata).toMatchObject({ outdated: false, salience: 2.5 });
+  });
+});

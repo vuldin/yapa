@@ -10,6 +10,7 @@
  */
 import { readFileSync, writeFileSync } from 'node:fs';
 import {
+  currentSession, type OutdatedMark,
   getConfig, getDocumentsByFilter, listMemories, MemoryNotFoundError, putExternal, TypedMemoryError, sweepFindings, applySweep, type SweepItem, type SweepResult,
   recordLastWrite, updateMemory, waitingOn, formatWaiting, resolveWriteCollection, sessionFolder, SharedCollectionNotAllowedError, redirectNote, type TypedFields,
   RecordsElsewhereError, untypeCollection, sweepExpiredMemories, useSubscriptionModelIfNoKey,
@@ -21,7 +22,7 @@ import {
 export const MEMORY_USAGE =
   'Usage: yapa memory list   [--collection C] [--kind K] [--status S] [--owner U] [--tag a,b] [--include-archived] [--limit N]\n' +
   '       yapa memory put    --collection C --ref R [typed fields] (--content TEXT | --stdin-json)\n' +
-  '       yapa memory update ID [--collection C] [typed fields] [--note TEXT] [--salience N] [--pin | --unpin] [--restore] [--stdin-json]\n' +
+  '       yapa memory update ID [--collection C] [typed fields] [--note TEXT] [--salience N] [--pin | --unpin] [--restore] [--outdated REASON [--replaced-by ID]] [--stdin-json]\n' +
   '       yapa memory sweep-findings --collection C [--save FILE] [--apply [--from FILE [--ids a,b]]] [--limit N] [--min-age-days N] [--all-owners]\n' +
   '       yapa memory untype --collection C [--dry-run]\n' +
   '       yapa memory expire [--collection C] [--apply]\n' +
@@ -76,6 +77,7 @@ const csv = (v: string | undefined) => (v === undefined ? undefined : v.split(',
 const VALUE_FLAGS = new Set([
   '--collection', '--kind', '--status', '--owner', '--tag', '--limit', '--ref', '--content', '--note', '--task-ids', '--option',
   '--recommendation', '--disposition', '--disposition-ids', '--disposition-reason', '--exit-criteria', '--tags', '--for', '--min-age-days', '--from', '--save', '--ids', '--salience',
+  '--outdated', '--replaced-by',
 ]);
 
 function harvestLine(r: HarvestResult): string {
@@ -97,7 +99,7 @@ async function readStdin(): Promise<string> {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-interface Input extends TypedFields { content?: string; note?: string; tags?: string[]; salience?: number; pinned?: boolean; restore?: boolean }
+interface Input extends TypedFields { content?: string; note?: string; tags?: string[]; salience?: number; pinned?: boolean; restore?: boolean; outdated?: string; replaced_by?: string }
 
 async function input(args: string[]): Promise<Input> {
   if (args.includes('--stdin-json')) {
@@ -134,12 +136,17 @@ async function input(args: string[]): Promise<Input> {
   if (args.includes('--pin')) out.pinned = true;
   if (args.includes('--unpin')) out.pinned = false;
   if (args.includes('--restore')) out.restore = true;
+  set('outdated', flag(args, '--outdated'));
+  set('replaced_by', flag(args, '--replaced-by'));
+  if (out.replaced_by && !out.outdated) throw new UsageError('--replaced-by goes with --outdated REASON');
   return out;
 }
 
-function split(i: Input): { content?: string; note?: string; tags?: string[]; life: Pick<Input, 'salience' | 'pinned' | 'restore'>; typed: TypedFields } {
-  const { content, note, tags, salience, pinned, restore, ...typed } = i;
-  return { content, note, tags, life: { salience, pinned, restore }, typed };
+function split(i: Input): { content?: string; note?: string; tags?: string[]; life: Pick<Input, 'salience' | 'pinned' | 'restore'> & { outdated?: OutdatedMark }; typed: TypedFields } {
+  const { content, note, tags, salience, pinned, restore, outdated, replaced_by, ...typed } = i;
+  const session = currentSession();
+  const mark = outdated ? { outdated: { reason: outdated, ...(replaced_by ? { replaced_by } : {}), ...(session ? { by: `agent:${session}` } : {}) } } : {};
+  return { content, note, tags, life: { salience, pinned, restore, ...mark }, typed };
 }
 
 /** Memories as whole documents: chunks of one memory joined in order. */

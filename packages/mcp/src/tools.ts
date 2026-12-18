@@ -481,16 +481,21 @@ export function registerTools(server: McpServer): void {
       tags: z.array(z.string()).optional().describe('Replace the tags'),
       salience: z.number().min(0).max(5).optional().describe('New importance (0.05-5); decay counts from now'),
       pinned: z.boolean().optional().describe('true pins it (never decays; compaction, the janitor and expiry skip it), false unpins'),
-      restore: z.boolean().optional().describe('true un-archives it, so recall and lists show it again'),
+      restore: z.boolean().optional().describe('true un-archives it and clears the outdated state, so recall and lists show it as current again'),
+      outdated: z.string().optional().describe('Mark it outdated (wrong or no longer true) with this reason: salience drops to the floor, recall stops boosting it and labels it; reversible with restore. Prefer this to deleting or rewriting it.'),
+      replaced_by: z.string().optional().describe('With outdated: the memory that replaces it'),
       ...TYPED_PARAMS,
     },
-    async ({ id, collection, note, tags, salience, pinned, restore, ...typedArgs }) => {
+    async ({ id, collection, note, tags, salience, pinned, restore, outdated, replaced_by, ...typedArgs }) => {
       const typed = Object.fromEntries(Object.entries(typedArgs).filter(([, v]) => v !== undefined));
       try {
+        if (replaced_by && !outdated) throw new TypedMemoryError('replaced_by goes with outdated: give the reason the memory is outdated');
         const target = collection ? await writeTarget(collection) : undefined;
-        const r = await updateMemory(id, { ...typed, ...(note !== undefined ? { note } : {}), ...(tags ? { tags } : {}), salience, pinned, restore }, target?.collection);
+        const session = currentSession();
+        const mark = outdated ? { outdated: { reason: outdated, ...(replaced_by ? { replaced_by } : {}), ...(session ? { by: `agent:${session}` } : {}) } } : {};
+        const r = await updateMemory(id, { ...typed, ...(note !== undefined ? { note } : {}), ...(tags ? { tags } : {}), salience, pinned, restore, ...mark }, target?.collection);
         recordLastWrite(r.collection);
-        const label = typedLabel(r.metadata);
+        const label = [typedLabel(r.metadata), r.metadata.outdated === true ? '[outdated]' : ''].filter(Boolean).join(' ');
         const moved = target?.redirectedFrom ? ` (${redirectNote(target)})` : '';
         return { content: [{ type: 'text' as const, text: `Updated ${r.id} in ${r.collection}${label ? ` ${label}` : ''}${moved}` }] };
       } catch (e) {

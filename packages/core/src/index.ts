@@ -102,6 +102,7 @@ export * from './memory/expiry.js';
 export * from './memory/owners.js';
 export * from './memory/known-users.js';
 export * from './memory/update.js';
+export * from './memory/outdated.js';
 export * from './memory/curatable.js';
 export * from './memory/external.js';
 export * from './memory/records-elsewhere.js';
