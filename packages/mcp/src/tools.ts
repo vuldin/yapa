@@ -134,6 +134,8 @@ import {
   formatTaskAudit,
   isProgramTask,
   isWorkstreamFlowParent,
+  SessionFenceError,
+  assertSessionMayRead,
 } from '@yapa/core';
 
 // Tools whose writes should reach the shared remote within seconds instead of
@@ -294,8 +296,16 @@ async function sessionCollection(): Promise<string> {
   return detection.collection;
 }
 
+/**
+ * The scope a read is fenced by (core memory/session-fence.ts): this session
+ * folder's collection, detected without creating anything.
+ */
+async function readScope(): Promise<string | undefined> {
+  return (await detectCollection(sessionFolder()).catch(() => undefined))?.collection;
+}
+
 function typedError(e: unknown) {
-  if (e instanceof TaskWipCapError || e instanceof TypedMemoryError || e instanceof MemoryNotFoundError || e instanceof RecordsElsewhereError || e instanceof RecurrenceError || e instanceof TaskResolutionError || e instanceof TaskDefinitionOfDoneError || e instanceof TaskDefinitionOfReadyError || e instanceof TaskExperimentError || e instanceof TaskIntakeError || e instanceof TaskDependencyError || e instanceof TaskFlowError || e instanceof TaskSpecAdmissionError) {
+  if (e instanceof SessionFenceError || e instanceof TaskWipCapError || e instanceof TypedMemoryError || e instanceof MemoryNotFoundError || e instanceof RecordsElsewhereError || e instanceof RecurrenceError || e instanceof TaskResolutionError || e instanceof TaskDefinitionOfDoneError || e instanceof TaskDefinitionOfReadyError || e instanceof TaskExperimentError || e instanceof TaskIntakeError || e instanceof TaskDependencyError || e instanceof TaskFlowError || e instanceof TaskSpecAdmissionError) {
     return { content: [{ type: 'text' as const, text: e.message }], isError: true };
   }
   throw e;
@@ -383,6 +393,7 @@ export function registerTools(server: McpServer): void {
     async ({ query, collection, other_collections, n_results, tags, kind, status, include_sessions }) => {
       const results = await recallMemory(query, {
         collection,
+        within: await readScope(),
         crossCollection: other_collections ?? getConfig().CROSS_COLLECTION_RESULTS,
         nResults: n_results,
         tags,
@@ -438,6 +449,7 @@ export function registerTools(server: McpServer): void {
     async ({ collection, tags, sector, kind, status, owner, limit, include_archived }) => {
       const results = await listMemories({
         collection,
+        within: await readScope(),
         tags,
         sector,
         kind,
@@ -494,7 +506,7 @@ export function registerTools(server: McpServer): void {
     },
     async ({ collection, user }) => {
       const who = user === '*' ? undefined : user ?? getConfig().USERNAME;
-      const w = await waitingOn({ collection, user: who });
+      const w = await waitingOn({ collection, user: who, within: await readScope() });
       return { content: [{ type: 'text' as const, text: formatWaiting(w, { collection: !collection }) }] };
     },
   );
@@ -733,11 +745,13 @@ export function registerTools(server: McpServer): void {
       include_upcoming: z.boolean().optional().describe('Include recurring occurrences that have not opened yet (default: false)'),
     },
     async ({ id, status, priority, customer, project, collection, include_complete, include_upcoming }) => {
+      const within = await readScope();
       if (id) {
         const task = await getTask(id);
         if (!task) {
           return { content: [{ type: 'text' as const, text: `Task ${id} not found.` }] };
         }
+        assertSessionMayRead(within, task.collection);
         const activeSpec = await getActiveProjectSpec(task.collection).catch(() => null);
         const specHead = activeSpec ? await getProjectSpecHead(task.collection).catch(() => null) : null;
         const specView = taskSpecSurfaceView(task.metadata, activeSpec, { headCreatedAt: specHead?.createdAt });
@@ -792,7 +806,7 @@ export function registerTools(server: McpServer): void {
       }
       const { tasks, upcomingHidden: hidden } = await listTasksCounted({
         status, priority, customer, project, collection,
-        includeComplete: include_complete, includeUpcoming: include_upcoming,
+        includeComplete: include_complete, includeUpcoming: include_upcoming, within,
       });
       const hiddenLine = hiddenUpcomingLine(hidden);
       if (tasks.length === 0) {
@@ -1112,7 +1126,7 @@ export function registerTools(server: McpServer): void {
       collection: z.string().optional(),
     },
     async ({ query, customer, project, collection }) => {
-      const results = await searchTasks(query, { customer, project, collection });
+      const results = await searchTasks(query, { customer, project, collection, within: await readScope() });
       if (results.length === 0) {
         return { content: [{ type: 'text' as const, text: 'No matching tasks found.' }] };
       }

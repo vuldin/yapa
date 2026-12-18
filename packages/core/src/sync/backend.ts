@@ -260,6 +260,19 @@ export function isSyncConfigured(config: YapaConfig = getConfig()): boolean {
   return config.SYNC_ENABLED && syncBackendKind(config) !== undefined;
 }
 
+/**
+ * Is `collection` linked to the remote: a shared collection with sync
+ * configured? A session in such a scope sees only records from collections
+ * synced to that remote (YAPA-DATA-1): never `global`, `private-*` or `local-*`.
+ */
+export function isRemoteLinked(collection: string, config: YapaConfig = getConfig()): boolean {
+  return isSyncableName(collection) && isSyncConfigured(config);
+}
+
+function isSyncableName(name: string): boolean {
+  return name !== 'global' && !name.startsWith('private-') && !name.startsWith('local-');
+}
+
 let override: SyncBackend | undefined;
 let active: { key: string; backend: SyncBackend } | undefined;
 

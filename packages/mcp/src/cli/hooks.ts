@@ -48,6 +48,7 @@ import {
   consolidateStaleDrafts,
   type CollectionDetection,
   isSyncableCollection,
+  isRemoteLinked,
   currentSession,
   claimNote,
   localClaimsFor,
@@ -774,10 +775,13 @@ function claimNoticeLines(): string[] {
 
 // --- Hooks -------------------------------------------------------------------
 
-async function findCompactionCandidates(): Promise<string[]> {
+async function findCompactionCandidates(scope: string): Promise<string[]> {
   const cols = await listCollections().catch(() => []);
+  const linked = isRemoteLinked(scope);
   const out: string[] = [];
   for (const c of cols) {
+    // A scope linked to the remote never sees local-only collection names (YAPA-DATA-1).
+    if (linked && !isSyncableCollection(c.name)) continue;
     const size = await collectionSize(c.name).catch(() => 0);
     if (size >= getConfig().COMPACTION_THRESHOLD) out.push(`${c.name} (${size})`);
   }
@@ -789,7 +793,7 @@ async function findCompactionCandidates(): Promise<string[]> {
  * this user, across every collection, plus a count of those for anyone. Empty
  * when nothing waits (or the read is slow: session start never waits on it).
  * In a shared `collection`, items from private-* and local-* collections are fenced out (only
- * counted), like recall's cross-collection extras.
+ * counted), like recall's cross-collection extras; with sync configured, `global` too.
  */
 export async function waitingLines(user: string, budgetMs = 2000, collection = 'global'): Promise<string[]> {
   try {
@@ -807,7 +811,7 @@ export async function waitingLines(user: string, budgetMs = 2000, collection = '
     for (const i of mine.slice(0, 8)) out.push(waitingLine(i, { collection: true }));
     if (mine.length > 8) out.push(`- _…${mine.length - 8} more (call \`waiting\`)_`);
     if (anyone) out.push(`- _${anyone} item(s) wait on anyone with the role (call \`waiting\`)_`);
-    if (hidden) out.push(`- _${hidden} more in private collections, not listed in this shared scope (call \`waiting\` to see them)_`);
+    if (hidden) out.push(`- _${hidden} more in personal or private collections, not listed in this shared scope (call \`waiting\` to see them)_`);
     out.push('Tell the user about these when relevant; record a choice with `memory_update` (status accepted), never only in chat.');
     return out;
   } catch (e) {
@@ -951,7 +955,7 @@ export async function sessionStart(input: SessionStartInput): Promise<void> {
   }
 
   try {
-    const candidates = await findCompactionCandidates();
+    const candidates = await findCompactionCandidates(collection);
     if (candidates.length) {
       const named = candidates.includes(collection) ? [collection, ...candidates.filter(c => c !== collection)] : candidates;
       const shown = named.slice(0, 3).join(', ') + (named.length > 3 ? `, and ${named.length - 3} more` : '');

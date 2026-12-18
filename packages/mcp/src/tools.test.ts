@@ -123,6 +123,46 @@ describe('registered tools over the local store', () => {
     resetConfig();
   });
 
+  it('a session linked to the remote refuses explicit reads of personal or local-only collections (vuldin-852)', async () => {
+    // A store of its own: the shared fixture store's folder also holds scope.json, which a search of every collection would read.
+    setStore(createLocalStore(join(dir, 'fence-store')));
+    await call('memory_store', { content: 'the acme gateway listens on port 7443', collection: 'project-acme' });
+    await call('memory_store', { content: 'my personal gateway note: port 7443 at home', collection: 'global' });
+    await call('memory_store', { content: 'a private gateway note on port 7443', collection: 'private-fencenotes' });
+    const refusal = async (name: string, args: Record<string, any>) => {
+      try {
+        const r = await call(name, args);
+        return r?.isError ? String(r.content?.[0]?.text ?? '') : '';
+      } catch (e) {
+        return (e as Error).message;
+      }
+    };
+    setConfig(createConfig({
+      YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'true', YAPA_SCOPE_FILE: join(dir, 'scope.json'),
+      YAPA_SYNC_DATABASE_URL: 'postgres://u@db.invalid:5432/yapa',
+    }));
+    try {
+      for (const collection of ['global', 'private-fencenotes']) {
+        for (const [name, args] of [
+          ['memory_recall', { query: 'gateway port', collection }],
+          ['memory_list', { collection }],
+          ['task_search', { query: 'gateway', collection }],
+          ['task_list', { collection }],
+          ['waiting', { collection }],
+        ] as const) {
+          expect(await refusal(name, args), `${name} ${collection}`).toMatch(/does not read it here/);
+        }
+      }
+      const all = (await call('memory_recall', { query: 'gateway port 7443', n_results: 20 })).content[0].text as string;
+      expect(all).toContain('(project-acme,');
+      expect(all).not.toContain('(global,');
+      expect(all).not.toContain('(private-fencenotes,');
+    } finally {
+      setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'true', YAPA_SCOPE_FILE: join(dir, 'scope.json') }));
+      setStore(createLocalStore(dir));
+    }
+  });
+
   describe('a session outside every project root', () => {
     const outside = () => { process.env.CLAUDE_PROJECT_DIR = join(dir, 'home'); };
     const back = () => { process.env.CLAUDE_PROJECT_DIR = join(dir, 'projects', 'acme'); };

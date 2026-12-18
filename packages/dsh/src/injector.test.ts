@@ -309,4 +309,39 @@ describe('the DSH injector', () => {
       injectTasks = false;
     }
   });
+
+  it('a scope linked to the remote injects no global/private item text or local-only collection names', async () => {
+    injectTasks = true;
+    setConfig(createConfig({
+      YAPA_USERNAME: 'tester', YAPA_SCOPE_FILE: join(dir, 'scope.json'), YAPA_COMPACTION_THRESHOLD: '1',
+      YAPA_SYNC_ENABLED: 'true', YAPA_SYNC_DATABASE_URL: 'postgres://u@db.invalid:5432/yapa',
+    }));
+    try {
+      const cwd = join(dir, 'projects', 'linked');
+      const { ids: [shared] } = await storeMemory('Decide the linked shared path', {
+        collection: 'project-linked', typed: { kind: 'decision', status: 'needed', owner: 'tester', options: ['a', 'b'] },
+      });
+      const { ids: [personal] } = await storeMemory('Buy the personal RAM kit?', {
+        collection: 'global', typed: { kind: 'decision', status: 'needed', owner: 'tester', options: ['yes', 'no'] },
+      });
+      await storeMemory('A note in a secret private collection', { collection: 'private-secretname' });
+      const prompt = createUserMessage({ content: [{ type: 'text', text: 'what is waiting here?' }], source: { kind: 'user' } as any });
+      const decision = await preStep(
+        { agent: { id: 'agent-linked', session: { id: 's-linked', header: { cwd } } }, messages: [prompt], signal: new AbortController().signal },
+        async () => ({ kind: 'enter', messages: [prompt] }),
+      );
+      const body = decision.messages.find((m: any) => m.source?.kind === 'yapa')?.content.map((c: any) => c.text).join('') ?? '';
+      expect(body).toContain('**' + shared + '**');
+      expect(body).not.toContain(personal);
+      expect(body).not.toContain('Buy the personal RAM kit');
+      expect(body).toMatch(/more in personal or private collections, not listed in this shared scope/);
+      expect(body).toContain('## Memory compaction candidates');
+      expect(body).toContain('project-linked');
+      expect(body).not.toContain('private-secretname');
+      expect(body).not.toMatch(/^- global \(/m);
+    } finally {
+      injectTasks = false;
+      setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SCOPE_FILE: join(dir, 'scope.json') }));
+    }
+  });
 });

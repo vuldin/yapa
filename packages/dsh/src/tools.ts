@@ -95,6 +95,7 @@ import {
   validateLearned,
   type MergeResult,
   type TaskResolution,
+  assertSessionMayRead,
 } from '@yapa/core';
 
 const text = (t: string): ContentBlock[] => [{ type: 'text', text: t }];
@@ -160,6 +161,16 @@ const sessionCollection = async (exec: ExecLike): Promise<string> => {
   const detection = await detectCollection(folder);
   if (!detection.ambiguous?.length) await ensureProjectSpec(detection.collection);
   return detection.collection;
+};
+
+/**
+ * The scope a read is fenced by (memory/session-fence.ts): the session folder's
+ * collection. Without a session folder there is nothing to judge, so no fence.
+ */
+const readScope = async (exec: ExecLike): Promise<string | undefined> => {
+  const folder = exec?.agent?.session.header.cwd;
+  if (!folder) return undefined;
+  return (await detectCollection(folder).catch(() => undefined))?.collection;
 };
 
 /** Compact spec facts for a task row in the ready queue/list output. */
@@ -640,9 +651,9 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
       },
       render: (_args, v) => text(v.summary),
     },
-    async execute(args) {
+    async execute(args, exec) {
       const who = args.user === '*' ? undefined : args.user ?? getConfig().USERNAME;
-      const w = await waitingOn({ collection: args.collection, user: who, includeTasks: tasksEnabled });
+      const w = await waitingOn({ collection: args.collection, user: who, includeTasks: tasksEnabled, within: await readScope(exec) });
       return { count: waitingCount(w), summary: formatWaiting(w, { collection: !args.collection }) };
     },
     presentCall: () => ({ card: 'generic', title: 'Waiting on people', kind: 'read' }),
@@ -684,6 +695,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
       exec.signal.throwIfAborted();
       const results = await recallMemory(args.query, {
         collection: args.collection,
+        within: await readScope(exec),
         nResults: args.n_results,
         tags: args.tags,
         kind: args.kind,
@@ -802,9 +814,10 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
       },
     },
     isConcurrencySafe: () => true,
-    async execute(args) {
+    async execute(args, exec) {
       const results = await listMemories({
         collection: args.collection,
+        within: await readScope(exec),
         tags: args.tags,
         sector: args.sector,
         kind: args.kind,
@@ -1236,10 +1249,12 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
       },
     },
     isConcurrencySafe: () => true,
-    async execute(args) {
+    async execute(args, exec) {
+      const within = await readScope(exec);
       if (args.id) {
         const task = await getTask(args.id);
         if (!task) return { tasks: [] };
+        assertSessionMayRead(within, task.collection);
         const [activeSpec, head] = await Promise.all([
           getActiveProjectSpec(task.collection).catch(() => null),
           getProjectSpecHead(task.collection).catch(() => null),
@@ -1258,6 +1273,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
         collection: args.collection,
         includeComplete: args.include_complete,
         includeUpcoming: args.include_upcoming,
+        within,
       });
       const specs = new Map<string, Awaited<ReturnType<typeof getActiveProjectSpec>>>();
       const heads = new Map<string, Awaited<ReturnType<typeof getProjectSpecHead>>>();
@@ -1628,11 +1644,12 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
       },
     },
     timeoutMs: 30_000,
-    async execute(args) {
+    async execute(args, exec) {
       const results = await searchTasks(args.query, {
         customer: args.customer,
         project: args.project,
         collection: args.collection,
+        within: await readScope(exec),
       });
       return {
         results: results.map(r => ({

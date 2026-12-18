@@ -859,12 +859,31 @@ describe('waiting on you', () => {
     const shared = (await waitingLines('josh', 2000, 'project-acme')).join('\n');
     expect(shared).not.toContain('Rotate the acme private signing key');
     expect(shared).not.toContain('private-acme-keys');
-    expect(shared).toMatch(/1 more in private collections, not listed in this shared scope/);
+    expect(shared).toMatch(/1 more in personal or private collections, not listed in this shared scope/);
     expect(shared).toContain('Keep the old API');
     for (const scope of ['private-acme-keys', 'global']) {
       const lines = (await waitingLines('josh', 2000, scope)).join('\n');
       expect(lines).toMatch(/\(private-acme-keys\) \[decision needed, for josh, new\] Rotate the acme private signing key/);
-      expect(lines).not.toContain('in private collections');
+      expect(lines).not.toContain('personal or private collections');
+    }
+  });
+
+  it('a shared scope linked to the remote only counts global (personal) decisions; without sync they are listed', async () => {
+    const { ids: [g] } = await storeMemory('Buy the 64GB RAM kit for the desktop?', {
+      collection: 'global', typed: { kind: 'decision', status: 'needed', owner: 'josh', options: ['yes', 'no'] },
+    });
+    try {
+      const linked = (await waitingLines('josh', 2000, 'project-acme')).join('\n');
+      expect(linked).not.toContain('Buy the 64GB RAM kit');
+      expect(linked).toMatch(/\d+ more in personal or private collections/);
+      expect(linked).toContain('Keep the old API');
+      configure({ YAPA_SYNC_ENABLED: 'false' });
+      const unlinked = (await waitingLines('josh', 2000, 'project-acme')).join('\n');
+      expect(unlinked).toMatch(/\(global\) \[decision needed, for josh, new\] Buy the 64GB RAM kit/);
+      expect(unlinked).not.toContain('Rotate the acme private signing key');
+    } finally {
+      configure();
+      await updateMemory(g, { typed: { status: 'rejected' } } as any, 'global').catch(() => {});
     }
   });
 });

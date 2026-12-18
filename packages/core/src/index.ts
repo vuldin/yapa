@@ -23,6 +23,7 @@ export * from './impact/index.js';
 // Memory subsystem.
 export * from './memory/store.js';
 export * from './memory/recall.js';
+export * from './memory/session-fence.js';
 export * from './memory/reuse.js';
 export * from './memory/forget.js';
 export * from './memory/list.js';

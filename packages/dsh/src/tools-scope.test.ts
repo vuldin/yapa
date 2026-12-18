@@ -90,4 +90,36 @@ describe('DSH tools judge the session\'s folder (its header cwd)', () => {
       setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SCOPE_FILE: join(dir, 'scope.json') }));
     }
   });
+
+  it('a session linked to the remote refuses explicit reads of personal or local-only collections (vuldin-852)', async () => {
+    const linked = execIn(join(dir, 'projects', 'fenceco'));
+    const personal = execIn(join(homedir(), 'Documents', 'deepseek-harness', 'default-workspace'));
+    await tools.get('yapa_memory_store').execute({ content: 'the fenceco gateway listens on port 7443', collection: 'project-fenceco' }, linked);
+    await tools.get('yapa_memory_store').execute({ content: 'my personal gateway note: port 7443 at home', collection: 'global' }, personal);
+    await tools.get('yapa_memory_store').execute({ content: 'a private gateway note on port 7443', collection: 'private-fencenotes' }, execIn(join(dir, 'home')));
+    setConfig(createConfig({
+      YAPA_USERNAME: 'tester', YAPA_SCOPE_FILE: join(dir, 'scope.json'),
+      YAPA_SYNC_ENABLED: 'true', YAPA_SYNC_DATABASE_URL: 'postgres://u@db.invalid:5432/yapa',
+    }));
+    try {
+      for (const collection of ['global', 'private-fencenotes']) {
+        await expect(tools.get('yapa_memory_recall').execute({ query: 'gateway port', collection }, linked)).rejects.toThrow(/does not read it here/);
+        await expect(tools.get('yapa_memory_list').execute({ collection }, linked)).rejects.toThrow(/does not read it here/);
+        await expect(tools.get('yapa_task_search').execute({ query: 'gateway', collection }, linked)).rejects.toThrow(/does not read it here/);
+        await expect(tools.get('yapa_task_list').execute({ collection }, linked)).rejects.toThrow(/does not read it here/);
+        await expect(tools.get('yapa_waiting').execute({ collection }, linked)).rejects.toThrow(/does not read it here/);
+      }
+      const all = await tools.get('yapa_memory_recall').execute({ query: 'gateway port 7443', n_results: 20 }, linked);
+      expect(all.results.some((r: any) => r.collection === 'project-fenceco')).toBe(true);
+      expect(all.results.every((r: any) => r.collection !== 'global' && !String(r.collection).startsWith('private-'))).toBe(true);
+      const listed = await tools.get('yapa_memory_list').execute({ limit: 500 }, linked);
+      expect(listed.results.every((r: any) => r.collection !== 'global' && !String(r.collection).startsWith('private-'))).toBe(true);
+
+      // A personal session still reads everything.
+      const mine = await tools.get('yapa_memory_recall').execute({ query: 'gateway port 7443', collection: 'global' }, personal);
+      expect(mine.results.some((r: any) => r.collection === 'global')).toBe(true);
+    } finally {
+      setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SCOPE_FILE: join(dir, 'scope.json') }));
+    }
+  });
 });
