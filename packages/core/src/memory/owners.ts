@@ -1,3 +1,4 @@
+import { isMe } from '../sync/backend.js';
 /**
  * Who a typed memory's `owner` names. Owners are free text, so a name is a
  * YAPA user only when it matches one (case-insensitively, or by an email's
@@ -41,4 +42,9 @@ export function ownerWaitsOn(owner: unknown, recorder: string | undefined, known
 export function includesUser(people: string[], user: string): boolean {
   const u = user.toLowerCase();
   return people.some(p => p.toLowerCase() === u);
+}
+
+/** Does `people` name you, under any of your usernames (one per remote)? */
+export function includesMe(people: string[]): boolean {
+  return people.some(p => isMe(p));
 }

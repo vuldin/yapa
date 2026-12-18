@@ -7,6 +7,7 @@
  *
  * @module yapa/tools-advanced
  */
+import { fenceTool } from './tool-fence.js';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import { defineTool } from '@deepseek-ai/dsh-tools';
@@ -36,6 +37,8 @@ import {
   janitorSweep,
   syncCycle,
   readCycleRecord,
+  remoteStatusLines,
+  unassignedLine,
 } from '@yapa/core';
 
 const text = (t: string): ContentBlock[] => [{ type: 'text', text: t }];
@@ -47,7 +50,7 @@ export function registerAdvancedTools(ctx: Context, onRegister?: (name: string) 
   const disposers: Array<() => void> = [];
   const reg = (def: Parameters<Context['tools']['register']>[0]): void => {
     onRegister?.(def.name);
-    disposers.push(ctx.tools.register(def));
+    disposers.push(ctx.tools.register(fenceTool(def)));
   };
 
   reg(defineTool({
@@ -154,12 +157,20 @@ export function registerAdvancedTools(ctx: Context, onRegister?: (name: string) 
       } catch (e) {
         return { text: `Sync is misconfigured: ${e instanceof Error ? e.message : e}` };
       }
-      if (!backend) return { text: 'Remote sync is enabled but has no target (set YAPA_SYNC_DATABASE_URL).' };
+      const remoteLines = remoteStatusLines(cfg);
+      const unassigned = await unassignedLine(cfg).catch(() => undefined);
+      if (unassigned) remoteLines.push(unassigned);
+      // Several remotes: the process has no backend of its own; a cycle runs each remote's.
+      if (!backend && cfg.SYNC_ROUTED && args.action === 'now') {
+        const stats = await syncCycle().catch(() => null);
+        return { text: stats ? `Sync cycle completed on every remote. ${formatSyncStats(stats)}` : `Sync did not run.\n${remoteLines.join('\n')}` };
+      }
+      if (!backend) return { text: remoteLines.length ? remoteLines.join('\n') : 'Remote sync is enabled but has no target (set YAPA_SYNC_DATABASE_URL).' };
       const getRemoteCollections = () => backend.collections();
 
       switch (args.action) {
         case 'status': {
-          const lines = [`Sync: **enabled** (interval: ${cfg.SYNC_INTERVAL_MS / 1000}s)`];
+          const lines = [`Sync: **enabled** (interval: ${cfg.SYNC_INTERVAL_MS / 1000}s)`, ...remoteLines];
           try {
             lines.push(...await backend.describe());
           } catch (e) {

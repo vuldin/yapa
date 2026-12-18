@@ -1,5 +1,6 @@
 
-import { getConfig } from '../config.js';
+import { getConfig, withConfig } from '../config.js';
+import { isAnySyncConfigured, remoteConfigs } from './remotes.js';
 import { pushToRemote, emptyPushStats, countUnpushed, type PushStats } from './push.js';
 import { pullFromRemote, emptyPullStats, type PullStats } from './pull.js';
 import { closeSyncBackend, getSyncBackend, isSyncConfigured, lastSyncError, noteSyncOk, syncBackendKind } from './backend.js';
@@ -38,6 +39,47 @@ export function getSyncState() {
  * Returns stats, or null if skipped (previous cycle still running).
  */
 export async function syncCycle(): Promise<SyncStats | null> {
+  return eachRemote(cycleOne);
+}
+
+/**
+ * With several remotes (the process config is routed and names none), run
+ * `fn` once under each remote's config, in turn, and merge what they return;
+ * otherwise run it once as is. A remote that fails never stops the others.
+ */
+async function eachRemote<T extends SyncStats | PushStats | null>(fn: () => Promise<T>): Promise<T> {
+  const base = getConfig();
+  if (!base.SYNC_ROUTED || base.SYNC_REMOTE) return fn();
+  let merged: T | null = null;
+  for (const cfg of remoteConfigs(base)) {
+    let got: T | null = null;
+    try {
+      got = await withConfig(cfg, fn);
+    } catch (e) {
+      process.stderr.write(`[yapa-sync] ${cfg.SYNC_REMOTE}: ${redactSyncError(`${e}`)}\n`);
+    }
+    merged = mergeStats(merged, got) as T | null;
+  }
+  return merged as T;
+}
+
+function addCounts<T extends object>(a: T, b: T): T {
+  const out: Record<string, unknown> = { ...(a as Record<string, unknown>) };
+  for (const [k, v] of Object.entries(b)) {
+    const cur = out[k];
+    out[k] = typeof v === 'number' && typeof cur === 'number' ? cur + v : cur ?? v;
+  }
+  return out as T;
+}
+
+function mergeStats(a: SyncStats | PushStats | null, b: SyncStats | PushStats | null): SyncStats | PushStats | null {
+  if (!a) return b;
+  if (!b) return a;
+  if ('push' in a && 'push' in b) return { push: addCounts(a.push, b.push), pull: addCounts(a.pull, b.pull) };
+  return addCounts(a as PushStats, b as PushStats);
+}
+
+async function cycleOne(): Promise<SyncStats | null> {
   if (syncRunning) {
     process.stderr.write('[yapa-sync] Skipping cycle — previous still running\n');
     return null;
@@ -131,6 +173,10 @@ function runTracked<T>(work: Promise<T>): Promise<T> {
  * prompt hook.
  */
 export async function pushNow(): Promise<PushStats> {
+  return eachRemote(pushOne);
+}
+
+async function pushOne(): Promise<PushStats> {
   const stats = await pushToRemote();
   const unpushed = await countUnpushed().catch(() => undefined);
   if (stats.errors === 0) noteSyncOk(unpushed);
@@ -143,7 +189,7 @@ export async function pushNow(): Promise<PushStats> {
  * see a new memory/task within seconds instead of on the next interval tick.
  */
 export function scheduleSyncSoon(delayMs: number = getConfig().SYNC_PUSH_DEBOUNCE_MS): void {
-  if (!isSyncConfigured() || delayMs <= 0) return;
+  if (!isAnySyncConfigured() || delayMs <= 0) return;
   if (soonTimer) clearTimeout(soonTimer);
   soonTimer = setTimeout(() => {
     soonTimer = null;
@@ -158,6 +204,10 @@ export function scheduleSyncSoon(delayMs: number = getConfig().SYNC_PUSH_DEBOUNC
  * than the one that ran the last cycle.
  */
 export async function syncTick(opts: { initial?: boolean; now?: number } = {}): Promise<SyncStats | null> {
+  return eachRemote(() => tickOne(opts));
+}
+
+async function tickOne(opts: { initial?: boolean; now?: number }): Promise<SyncStats | null> {
   const now = opts.now ?? Date.now();
   let due = shouldRunCycle(now);
   if (!due && opts.initial) {
@@ -175,7 +225,7 @@ export async function syncTick(opts: { initial?: boolean; now?: number } = {}): 
     return null;
   }
   try {
-    return await syncCycle();
+    return await cycleOne();
   } finally {
     release();
   }
@@ -208,7 +258,7 @@ export async function flushPendingSync(timeoutMs = 5000): Promise<void> {
   if (soonTimer) {
     clearTimeout(soonTimer);
     soonTimer = null;
-    work.push(runTracked(pushToRemote()).catch(e => process.stderr.write(`[yapa-sync] Shutdown push error: ${redactSyncError(`${e}`)}\n`)));
+    work.push(runTracked(eachRemote(pushToRemote)).catch(e => process.stderr.write(`[yapa-sync] Shutdown push error: ${redactSyncError(`${e}`)}\n`)));
   } else if (inFlight) {
     work.push(inFlight.catch(() => undefined));
   }
@@ -230,8 +280,9 @@ export async function startSync(opts: { version?: string } = {}): Promise<void> 
     return;
   }
 
+  const routed = remoteConfigs();
   const kind = syncBackendKind();
-  if (!kind) {
+  if (!kind && !routed.length) {
     process.stderr.write('[yapa-sync] YAPA_SYNC_DATABASE_URL not set: sync disabled\n');
     recordSyncHealth({ status: 'disabled' });
     return;
@@ -243,15 +294,20 @@ export async function startSync(opts: { version?: string } = {}): Promise<void> 
 
   // Validate the connection (Postgres: create the schema on first run).
   // Fail open: local memory and tasks work regardless; sync retries.
-  try {
-    const backend = await getSyncBackend();
-    await backend?.prepare();
-    const what = 'the remote database';
-    process.stderr.write(`[yapa-sync] Connected to ${what} (${backend?.target})\n`);
-  } catch (e) {
-    process.stderr.write(`[yapa-sync] Sync not connected: ${redactSyncError(`${e}`)}\n`);
-    process.stderr.write('[yapa-sync] Sync will retry on next interval\n');
-  }
+  const connect = async () => {
+    try {
+      const backend = await getSyncBackend();
+      await backend?.prepare();
+      const what = getConfig().SYNC_REMOTE ? `the remote ${getConfig().SYNC_REMOTE}` : 'the remote database';
+      process.stderr.write(`[yapa-sync] Connected to ${what} (${backend?.target})\n`);
+    } catch (e) {
+      process.stderr.write(`[yapa-sync] Sync not connected${getConfig().SYNC_REMOTE ? ` to ${getConfig().SYNC_REMOTE}` : ''}: ${redactSyncError(`${e}`)}\n`);
+      process.stderr.write('[yapa-sync] Sync will retry on next interval\n');
+    }
+  };
+  // Each remote connects on its own: one being down never stops another.
+  if (kind) await connect();
+  for (const cfg of routed) await withConfig(cfg, connect);
 
   // First cycle now (non-blocking), unless another server on this machine just ran one.
   runTracked(syncTick({ initial: true })).catch(e => process.stderr.write(`[yapa-sync] Initial sync error: ${redactSyncError(`${e}`)}\n`));

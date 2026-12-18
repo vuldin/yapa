@@ -1,3 +1,4 @@
+import { withCollectionRemote } from '../sync/remotes.js';
 import { addDocument, addDocumentsBatch, getDocumentsByIds, getOrCreateCollection, metadataDelta, patchDocument, queryDocuments } from '../store/index.js';
 import { archivedMetadata } from './archive.js';
 import { detectSector } from '../lifecycle.js';
@@ -141,6 +142,14 @@ async function archiveSuperseded(collection: string, oldId: string, newId: strin
 export async function storeMemory(
   content: string,
   options: StoreOptions = {},
+): Promise<StoreMemoryResult> {
+  // Several remotes: written under the remote its collection syncs to (its username, YAPA-DATA-1).
+  return withCollectionRemote(options.collection ?? 'global', () => storeMemoryHere(content, options));
+}
+
+async function storeMemoryHere(
+  content: string,
+  options: StoreOptions,
 ): Promise<StoreMemoryResult> {
   // A collection merged away here is followed, never recreated.
   const { collection } = await resolveWriteCollection(options.collection ?? 'global');

@@ -12,6 +12,7 @@
  * granted claim's holder and expiry are also written to the task document
  * (claim-meta.ts), so local views do not need a remote/MCP read.
  */
+import { isMe } from '../sync/backend.js';
 import { getConfig, type WipCapMode, type WipStage } from '../config.js';
 import { getDocumentsByFilter, getDocumentsByIds, listCollections, patchDocument } from '../store/index.js';
 import { getDeviceId } from '../sync/device.js';
@@ -87,10 +88,10 @@ function utc(t: number, now = Math.floor(Date.now() / 1000)): string {
 }
 
 /** "alex (session 1234abcd) since 09:12 UTC" */
-export function describeHolder(l: Lease, me = getConfig().USERNAME, mySession?: string, now = Math.floor(Date.now() / 1000)): string {
+export function describeHolder(l: Lease, me?: string, mySession?: string, now = Math.floor(Date.now() / 1000)): string {
   // Claim holders are stored sanitized (claimSession), so compare sanitized.
   const mine = mySession?.replace(SESSION_SAFE, '-').slice(0, 128);
-  const who = l.holder.user === me
+  const who = (me !== undefined ? l.holder.user === me : isMe(l.holder.user))
     // Your own sessions in full: an abbreviated id gets copied back as a session name.
     ? (mine && l.holder.session === mine ? 'you (this session)' : `you (another session, ${l.holder.session})`)
     : `${l.holder.user} (session ${l.holder.session.slice(0, 8)})`;
@@ -102,7 +103,7 @@ export function describeRefusal(r: Extract<ClaimResult, { kind: 'refused' }>): s
     const why = c.lease.key === r.id ? '' : ` (overlapping ${c.overlap.join(', ')} via ${c.lease.key})`;
     return `${describeHolder(c.lease, undefined, r.session)}${why}`;
   });
-  const ownOther = r.conflicts.every(c => c.lease.holder.user === getConfig().USERNAME);
+  const ownOther = r.conflicts.every(c => isMe(c.lease.holder.user));
   return `${r.id} is being worked on by ${holders.join('; ')}; not changed.`
     + (ownOther ? ' If that other session is yours and finished or gone, retry with reclaim: true after the user confirms.' : '');
 }
@@ -150,7 +151,7 @@ export async function claimTask(id: string, collection: string, metadata: Record
       const claims = await claimsFor(collection);
       if (claims) {
         const held = claims.get(key);
-        const otherUserHolds = held !== undefined && held.holder.user !== getConfig().USERNAME;
+        const otherUserHolds = held !== undefined && !isMe(held.holder.user);
         if (!otherUserHolds) {
           const docs = (await getDocumentsByFilter(collection, { type: 'task' }, 5000).catch(() => []))
             .filter(d => d.metadata.archived !== true);
@@ -255,7 +256,7 @@ export function describeClaim(r: ClaimResult): string {
       let line: string;
       if (r.tookOverFrom) {
         const prev = r.tookOverFrom as { user?: string; session?: string; reclaim?: boolean };
-        const whose = prev.user === getConfig().USERNAME ? `your other session ${String(prev.session ?? '')}` : `${prev.user}'s expired claim`;
+        const whose = isMe(prev.user) ? `your other session ${String(prev.session ?? '')}` : `${prev.user}'s expired claim`;
         line = `Claimed ${r.id} (took over from ${whose}).`;
       } else {
         line = r.renewed ? `Claim on ${r.id} renewed.` : coordinatedLocally(r.collection) ? `Claimed ${r.id} (this machine: your other sessions see it as yours).` : `Claimed ${r.id}: teammates see it as yours.`;

@@ -1,3 +1,4 @@
+import { withCollectionRemote } from '../sync/remotes.js';
 import { specContentHash } from './spec-content.js';
 import { getConfig } from '../config.js';
 import { addDocument, getOrCreateCollection, getDocumentsByFilter, getDocumentsByIds, listCollections } from '../store/index.js';
@@ -514,6 +515,16 @@ export async function createTask(
   requested: string = 'global',
   opts: CreateTaskOptions = {},
 ): Promise<string> {
+  // Several remotes: created under the remote its collection syncs to (its username and counters).
+  return withCollectionRemote(requested, () => createTaskHere(title, options, requested, opts));
+}
+
+async function createTaskHere(
+  title: string,
+  options: TaskOptions,
+  requested: string,
+  opts: CreateTaskOptions,
+): Promise<string> {
   return (await createTaskWithMetadata(title, options, requested, opts)).id;
 }
 
@@ -528,6 +539,16 @@ export async function createTaskWithMetadata(
   options: TaskOptions = {},
   requested: string = 'global',
   opts: CreateTaskOptions = {},
+): Promise<CreatedTaskResult> {
+  // Several remotes: created under the remote its collection syncs to (its username and counters).
+  return withCollectionRemote(requested, () => createTaskWithMetadataHere(title, options, requested, opts));
+}
+
+async function createTaskWithMetadataHere(
+  title: string,
+  options: TaskOptions,
+  requested: string,
+  opts: CreateTaskOptions,
 ): Promise<CreatedTaskResult> {
   // Omitting status is intake, not a way around it: every create that does not
   // explicitly ask for a status lands in proposed, with its definition of ready

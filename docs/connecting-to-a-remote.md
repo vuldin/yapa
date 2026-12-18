@@ -39,8 +39,69 @@ in your MCP host config: `YAPA_SYNC_ENABLED=true` and
 `YAPA_SYNC_DATABASE_URL=<connection string>` (plus `YAPA_SYNC_CA_CERT` if
 needed).
 
-Under DeepSeek Harness, set `syncEnabled: true` and `syncDatabaseUrl` in the
-`yapa` plugin row's config (Plugins → YAPA → Configuration).
+Under DeepSeek Harness, turn on `syncEnabled` and enter the sync database URL
+on Plugins → YAPA → Configuration. The URL carries the database password, so
+YAPA keeps it in the DSH credential store (`~/.dsh/.credentials.yaml`, readable
+only by you) under the name `YAPA_SYNC_DATABASE_URL`, never in the profile's
+`cordis.patch.yml`. An exported `YAPA_SYNC_DATABASE_URL` works too, as a
+fallback when nothing is stored. A URL that an older YAPA wrote into the
+`yapa` row as `syncDatabaseUrl` moves into the credential store on the next
+start and is removed from the row.
+
+### Naming the remote
+
+A machine can also name its remote in the folder-rules file
+(`~/.local/share/yapa/scope.json`), with the username you use there:
+
+```json
+{ "remotes": [{ "name": "home", "username": "alex" }] }
+```
+
+The remote's database URL never goes in that file: it comes from
+`YAPA_REMOTE_HOME_DATABASE_URL` (the name in upper case), or, with a single
+remote, from the usual `YAPA_SYNC_DATABASE_URL` or the DSH credential store.
+A named remote's username replaces `YAPA_USERNAME` for its task ids and
+ownership, its status shows under its name, and its health is kept in
+`sync-health-home.json`, so another YAPA install on the same machine syncing
+somewhere else no longer overwrites it. `ca_cert` and `interval_ms` may be set
+per remote too.
+
+### Several remotes
+
+A machine can sync to several databases at once, for example a personal one
+and a team's. List each remote, each with the username you use there (two
+remotes may not share one), and assign each shared collection to exactly one:
+
+```json
+{
+  "remotes": [{ "name": "home", "username": "alex" }, { "name": "work", "username": "alex.w" }],
+  "collection_remotes": { "project-notes": "home", "project-api": "work" }
+}
+```
+
+Assign with `yapa scope assign-remote COLLECTION REMOTE` or the scope tool
+(`assign_remote`); each remote's URL comes from `YAPA_REMOTE_<NAME>_DATABASE_URL`.
+Under DeepSeek Harness, Plugins → YAPA → Configuration shows one write-only
+URL field per remote listed in the folder rules; the URL goes to the DSH
+credential store under that same name, never into the profile file.
+Then:
+
+- each collection syncs only to its remote, each remote on its own cycle and
+  health record, so one being down never stops the other;
+- a shared collection with no remote assigned stays on this machine and sync
+  status lists it; a collection first pulled from a remote is assigned to it;
+- records, task ids and claims in a collection use that remote's username,
+  and every one of your remote usernames counts as you (what waits on you,
+  your claims, your own records);
+- a remote remembers which collections are its own, and a collection another
+  remote you know claims is never pushed to the wrong one;
+- moving a collection to another remote, and merging or linking across
+  remotes, is refused.
+
+A session works on one side only: in a project on a remote, YAPA reads and
+writes only that remote's collections (never `global` or a private one); in a
+personal scope it reads anything but writes no shared collection; and a
+session stays on the side it started on.
 
 ## 2. Check the connection
 

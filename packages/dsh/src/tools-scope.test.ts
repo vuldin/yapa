@@ -115,6 +115,21 @@ describe('DSH tools judge the session\'s folder (its header cwd)', () => {
       const listed = await tools.get('yapa_memory_list').execute({ limit: 500 }, linked);
       expect(listed.results.every((r: any) => r.collection !== 'global' && !String(r.collection).startsWith('private-'))).toBe(true);
 
+      // By id (vuldin-854): a record in a personal collection is refused, whatever the tool.
+      const personalId = (await tools.get('yapa_memory_list').execute({ collection: 'global', limit: 500 }, personal)).results
+        .find((r: any) => r.content.includes('my personal gateway note')).id;
+      await expect(tools.get('yapa_memory_update').execute({ id: personalId, note: 'x' }, linked)).rejects.toThrow(/is in a personal or local-only collection/);
+      await expect(tools.get('yapa_memory_forget').execute({ id: personalId }, linked)).rejects.toThrow(/is in a personal or local-only collection/);
+      await expect(tools.get('yapa_trash').execute({ action: 'list' }, linked)).rejects.toThrow(/name a shared collection/);
+      const cols = await tools.get('yapa_collection_list').execute({}, linked);
+      expect(cols.collections.every((c: any) => c.name !== 'global' && !c.name.startsWith('private-'))).toBe(true);
+      expect(cols.hidden).toBeGreaterThan(0);
+
+      // D1: a synced project's session writes only to its remote's collections.
+      await expect(tools.get('yapa_memory_store').execute({ content: 'a preference', collection: 'global' }, linked)).rejects.toThrow(/personal or local-only/);
+      // D2: a personal session writes no shared collection.
+      await expect(tools.get('yapa_memory_store').execute({ content: 'x', collection: 'project-fenceco' }, personal)).rejects.toThrow(/scope is personal/);
+
       // A personal session still reads everything.
       const mine = await tools.get('yapa_memory_recall').execute({ query: 'gateway port 7443', collection: 'global' }, personal);
       expect(mine.results.some((r: any) => r.collection === 'global')).toBe(true);

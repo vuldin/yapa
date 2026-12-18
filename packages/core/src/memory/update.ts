@@ -7,6 +7,7 @@
  *
  * @module @yapa/core/memory/update
  */
+import { withCollectionRemote, withRecordRemote } from '../sync/remotes.js';
 import { addDocument, getDocumentsByFilter, getDocumentsByIds, listCollections, metadataDelta, patchDocument } from '../store/index.js';
 import { getConfig, SALIENCE_FLOOR, SALIENCE_MAX } from '../config.js';
 import { ARCHIVE_REASON_KEYS } from './archive.js';
@@ -68,6 +69,13 @@ async function locate(id: string, collection?: string): Promise<{ collection: st
 }
 
 export async function updateMemory(id: string, patch: MemoryUpdate, collection?: string): Promise<MemoryUpdateResult> {
+  // Several remotes: under the remote its collection syncs to (its username, claims and counters).
+  return collection
+    ? withCollectionRemote(collection, () => updateMemoryHere(id, patch, collection))
+    : withRecordRemote(id, () => updateMemoryHere(id, patch, collection));
+}
+
+async function updateMemoryHere(id: string, patch: MemoryUpdate, collection?: string): Promise<MemoryUpdateResult> {
   const found = await locate(id, collection);
   if (!found || found.doc.metadata.type !== 'memory') throw new MemoryNotFoundError(id);
   assertWritable(id, found.doc.metadata);

@@ -7,7 +7,8 @@ import type { RemoteDocument } from './backend.js';
 
 const { Pool } = pg;
 
-let pool: pg.Pool | null = null;
+/** One pool per remote target (URL + CA): several remotes may be open at once, and a query must never reach another remote's database. */
+const pools = new Map<string, { pool: pg.Pool; tls: SyncTls }>();
 
 export type SyncTls = 'off' | 'unverified' | 'verify-ca';
 
@@ -65,31 +66,36 @@ export function buildPoolConfig(databaseUrl: string, caCertPath: string): { conn
   return unverified;
 }
 
-let poolTls: SyncTls = 'off';
+const poolKey = () => {
+  const cfg = getConfig();
+  return JSON.stringify([cfg.SYNC_DATABASE_URL, cfg.SYNC_CA_CERT]);
+};
 
-/** TLS mode of the current pool (for sync status). */
+/** TLS mode of the current remote's pool (for sync status). */
 export function getSyncTlsMode(): SyncTls {
-  return poolTls;
+  return pools.get(poolKey())?.tls ?? 'off';
 }
 
+/** The pool for the remote the current config names (core config withConfig scopes it per remote). */
 export function getPool(): pg.Pool {
-  if (!pool) {
-    const cfg = getConfig();
-    const { connectionString, ssl, tls } = buildPoolConfig(cfg.SYNC_DATABASE_URL, cfg.SYNC_CA_CERT);
-    if (tls === 'unverified') {
-      process.stderr.write('[yapa-sync] TLS without server verification: set YAPA_SYNC_CA_CERT (plugin option sync_ca_cert) to the server CA\n');
-    }
-    poolTls = tls;
-    pool = new Pool({ connectionString, ssl, max: 5 });
+  const key = poolKey();
+  const open = pools.get(key);
+  if (open) return open.pool;
+  const cfg = getConfig();
+  const { connectionString, ssl, tls } = buildPoolConfig(cfg.SYNC_DATABASE_URL, cfg.SYNC_CA_CERT);
+  if (tls === 'unverified') {
+    process.stderr.write('[yapa-sync] TLS without server verification: set YAPA_SYNC_CA_CERT (plugin option sync_ca_cert) to the server CA\n');
   }
+  const pool = new Pool({ connectionString, ssl, max: 5 });
+  pools.set(key, { pool, tls });
   return pool;
 }
 
+/** Close every open pool. */
 export async function closePool(): Promise<void> {
-  if (pool) {
-    await pool.end();
-    pool = null;
-  }
+  const open = [...pools.values()];
+  pools.clear();
+  await Promise.all(open.map(p => p.pool.end()));
 }
 
 export type { RemoteDocument };
@@ -313,4 +319,61 @@ export async function checkRemoteHealth(): Promise<{ ok: boolean; error?: string
 function parseEmbedding(embeddingStr: string): number[] {
   // pgvector returns embeddings as "[0.1,0.2,...]"
   return JSON.parse(embeddingStr);
+}
+
+/**
+ * The collection home registry (several remotes, multi-remote design
+ * vuldin-845): a remote records which collections are its own, so a machine
+ * that also knows another remote never pushes one of them there. A remote
+ * stores only its own collections' names, never another remote's.
+ */
+const HOMES_SCHEMA = `
+CREATE TABLE IF NOT EXISTS yapa_remote_identity (
+  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+  remote_id text NOT NULL
+);
+CREATE TABLE IF NOT EXISTS collection_home (
+  collection text PRIMARY KEY,
+  claimed_by text NOT NULL,
+  claimed_at timestamptz NOT NULL DEFAULT now()
+);`;
+
+const homesReady = new Map<string, Promise<string>>();
+
+/** This remote's id, creating the registry tables and the id on first use. */
+export function remoteHomeId(): Promise<string> {
+  const key = poolKey();
+  let ready = homesReady.get(key);
+  if (!ready) {
+    ready = (async () => {
+      const p = getPool();
+      await p.query(HOMES_SCHEMA);
+      await p.query(`INSERT INTO yapa_remote_identity (singleton, remote_id) VALUES (true, md5(random()::text || clock_timestamp()::text)) ON CONFLICT (singleton) DO NOTHING`);
+      const r = await p.query('SELECT remote_id FROM yapa_remote_identity WHERE singleton');
+      return String(r.rows[0].remote_id);
+    })().catch(e => {
+      homesReady.delete(key);
+      throw e;
+    });
+    homesReady.set(key, ready);
+  }
+  return ready;
+}
+
+/** Which of `collections` this remote is home to. */
+export async function remoteHomesHere(collections: string[]): Promise<Set<string>> {
+  if (!collections.length) return new Set();
+  await remoteHomeId();
+  const r = await getPool().query('SELECT collection FROM collection_home WHERE collection = ANY($1::text[])', [collections]);
+  return new Set(r.rows.map((row: { collection: string }) => row.collection));
+}
+
+/** Record `collections` as this remote's own (first claim wins). */
+export async function claimRemoteHomes(collections: string[], by: string): Promise<void> {
+  if (!collections.length) return;
+  await remoteHomeId();
+  await getPool().query(
+    `INSERT INTO collection_home (collection, claimed_by) SELECT unnest($1::text[]), $2 ON CONFLICT (collection) DO NOTHING`,
+    [collections, by],
+  );
 }

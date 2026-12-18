@@ -121,8 +121,11 @@ The plugin reads, lowest to highest precedence:
 
 On DSH 0.3, a `yapa:` section left in `~/.dsh/settings.yaml` by an earlier
 install is imported once into the row by the settings migration; after that the
-row is the source. Secrets belong in the row's config or the environment, as
-with any plugin config.
+row is the source. The sync database URL is the exception: it carries the
+database password, so it is kept in the DSH credential store (entered on
+Plugins → YAPA → Configuration, or `YAPA_SYNC_DATABASE_URL` in the
+environment), never in the row. A `syncDatabaseUrl` left in the row by an
+older YAPA moves into the credential store on the next start.
 
 ```yaml
 - insert:
@@ -131,7 +134,6 @@ with any plugin config.
       config:
         username: YOUR_USERNAME            # used for task ID prefixes
         # syncEnabled: false
-        # syncDatabaseUrl: postgres://…   # optional direct PostgreSQL sync
         # remoteName: acme                 # the remote's name in the Session panel
 ```
 

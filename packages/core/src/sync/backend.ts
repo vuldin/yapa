@@ -6,6 +6,7 @@
  * push.ts, pull.ts, index.ts, task numbering, the MCP tools and the hooks only
  * talk to the remote through `getSyncBackend()`.
  */
+import { domainOf, resolveRemotes } from './remotes.js';
 import { getConfig, setConfig, type YapaConfig } from '../config.js';
 import { healthStatusFor, recordSyncHealth, redactSyncError } from './health.js';
 
@@ -238,6 +239,17 @@ export interface SyncBackend {
   maxTaskNumber(): Promise<number>;
   /** Leases and counters; only the remote database has them. */
   readonly coordination?: Coordination;
+  /**
+   * The collection home registry (several remotes, YAPA-DATA-1): this remote's
+   * own id, which collections it is home to, and claiming a collection as its
+   * own. Only the names of this remote's own collections are ever written here.
+   */
+  readonly homes?: {
+    remoteId(): Promise<string>;
+    /** For each name: whether this remote is its home. */
+    homesHere(collections: string[]): Promise<Set<string>>;
+    claim(collections: string[]): Promise<void>;
+  };
   similar(collection: string, embedding: number[], threshold?: number): Promise<SimilarMatch[]>;
   addRelatedIds(id: string, add: string[]): Promise<void>;
   health(): Promise<{ ok: boolean; error?: string }>;
@@ -266,15 +278,14 @@ export function isSyncConfigured(config: YapaConfig = getConfig()): boolean {
  * synced to that remote (YAPA-DATA-1): never `global`, `private-*` or `local-*`.
  */
 export function isRemoteLinked(collection: string, config: YapaConfig = getConfig()): boolean {
-  return isSyncableName(collection) && isSyncConfigured(config);
-}
-
-function isSyncableName(name: string): boolean {
-  return name !== 'global' && !name.startsWith('private-') && !name.startsWith('local-');
+  return domainOf(collection, config) !== '';
 }
 
 let override: SyncBackend | undefined;
-let active: { key: string; backend: SyncBackend } | undefined;
+/** One backend per remote target (URL + CA): several remotes are open at once. */
+const backends = new Map<string, SyncBackend>();
+/** Test hook: a backend per remote name (multi-remote tests). */
+const overridesByRemote = new Map<string, SyncBackend>();
 
 function keyOf(config: YapaConfig): string {
   return JSON.stringify([config.SYNC_DATABASE_URL, config.SYNC_CA_CERT]);
@@ -290,17 +301,24 @@ export async function getSyncBackend(): Promise<SyncBackend | undefined> {
 }
 
 async function selectBackend(): Promise<SyncBackend | undefined> {
-  if (override) return override;
   const config = getConfig();
+  if (config.SYNC_REMOTE && overridesByRemote.has(config.SYNC_REMOTE)) return overridesByRemote.get(config.SYNC_REMOTE);
+  if (override) return override;
   const kind = syncBackendKind(config);
   if (!kind) return undefined;
   const key = keyOf(config);
-  if (active?.key === key) return active.backend;
-  if (active) await active.backend.close().catch(() => undefined);
+  const open = backends.get(key);
+  if (open) return open;
   serverUsername = undefined;
   const backend: SyncBackend = new (await import('./postgres-backend.js')).PostgresBackend();
-  active = { key, backend };
+  backends.set(key, backend);
   return backend;
+}
+
+/** Test hook: use `backend` for the named remote (undefined removes it). */
+export function setSyncBackendForRemote(remote: string, backend: SyncBackend | undefined): void {
+  if (backend) overridesByRemote.set(remote, backend);
+  else overridesByRemote.delete(remote);
 }
 
 /** Like getSyncBackend, but throws a clear error when sync has no target. */
@@ -319,10 +337,10 @@ export function setSyncBackend(backend: SyncBackend | undefined): void {
 
 /** Close and forget the config-selected backend (connections, cached tokens). */
 export async function closeSyncBackend(): Promise<void> {
-  const b = active?.backend;
-  active = undefined;
+  const open = [...backends.values()];
+  backends.clear();
   serverUsername = undefined;
-  if (b) await b.close();
+  await Promise.all(open.map(b => b.close()));
 }
 
 /** Split `items` into chunks of at most `size`. */
@@ -390,9 +408,22 @@ export function applyServerUsername(username: string): void {
   setConfig({ ...c, USERNAME: username });
 }
 
-/** The names your documents may carry, lowercased: the effective username and the configured one it replaced. */
+/**
+ * The names your documents may carry, lowercased: the effective username, the
+ * configured one it replaced, and with several remotes the username you use on
+ * each (alex on one, alexw on another: both are you).
+ */
 export function ownUsernames(): string[] {
-  return [...new Set([getConfig().USERNAME, configuredUsername].filter((u): u is string => !!u).map(u => u.toLowerCase()))];
+  let remoteNames: string[] = [];
+  try {
+    remoteNames = resolveRemotes(getConfig()).remotes.map(r => r.username);
+  } catch { /* no remotes */ }
+  return [...new Set([getConfig().USERNAME, configuredUsername, ...remoteNames].filter((u): u is string => !!u).map(u => u.toLowerCase()))];
+}
+
+/** Is `user` you, under any of your usernames? */
+export function isMe(user: unknown): boolean {
+  return typeof user === 'string' && !!user && ownUsernames().includes(user.toLowerCase());
 }
 
 /** Whether a document's author is you, under either name. */

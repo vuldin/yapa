@@ -1,3 +1,4 @@
+import { withCollectionRemote, withRecordRemote } from '../sync/remotes.js';
 import { SPEC_ASSESSMENT_UPDATE_FIELDS, specContentDrifted, specContentHash } from './spec-content.js';
 import { getConfig } from '../config.js';
 import { captureNudge, isMemorySettled, recordForTask, validateLearned, type FollowUp, type LearnedItem, type Recorded } from './close.js';
@@ -299,6 +300,16 @@ interface UpdateHooks {
 }
 
 export async function updateTask(
+  id: string,
+  updates: TaskUpdates,
+  ctx: TaskUpdateContext = {},
+  hooks: UpdateHooks = {},
+): Promise<TaskUpdateResult> {
+  // Several remotes: under the remote its collection syncs to (its username, claims and counters).
+  return withRecordRemote(id, () => updateTaskHere(id, updates, ctx, hooks));
+}
+
+async function updateTaskHere(
   id: string,
   updates: TaskUpdates,
   ctx: TaskUpdateContext = {},
@@ -816,6 +827,17 @@ export async function completeTask(
   record: { learned?: LearnedItem[]; follow_ups?: FollowUp[] } = {},
   fields: TaskUpdates = {},
 ): Promise<CompleteResult> {
+  // Several remotes: under the remote its collection syncs to (its username, claims and counters).
+  return withRecordRemote(id, () => completeTaskHere(id, durationMinutes, ctx, record, fields));
+}
+
+async function completeTaskHere(
+  id: string,
+  durationMinutes?: number,
+  ctx: TaskUpdateContext = {},
+  record: { learned?: LearnedItem[]; follow_ups?: FollowUp[] } = {},
+  fields: TaskUpdates = {},
+): Promise<CompleteResult> {
   validateLearned(record.learned);
   let task = await getTask(id);
   if (!task) throw new Error(`Task ${id} not found`);
@@ -946,6 +968,16 @@ export interface CloseResult extends CompleteResult {
  * recurring successor. Reopening with a status update clears the closure.
  */
 export async function closeTask(
+  id: string,
+  options: CloseTaskOptions,
+  ctx: TaskUpdateContext = {},
+  record: { learned?: LearnedItem[]; follow_ups?: FollowUp[] } = {},
+): Promise<CloseResult> {
+  // Several remotes: under the remote its collection syncs to (its username, claims and counters).
+  return withRecordRemote(id, () => closeTaskHere(id, options, ctx, record));
+}
+
+async function closeTaskHere(
   id: string,
   options: CloseTaskOptions,
   ctx: TaskUpdateContext = {},

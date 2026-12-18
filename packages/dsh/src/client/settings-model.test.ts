@@ -60,7 +60,7 @@ describe('YAPA settings model', () => {
       'settings.readOnly', 'settings.save', 'settings.saving', 'settings.saved', 'settings.saveFailed',
       'settings.discard', 'settings.reset', 'settings.clear', 'settings.default', 'settings.secretHelp',
       'settings.effective', 'settings.configured', 'settings.notConfigured',
-      'settings.source.default', 'settings.source.env', 'settings.source.row', 'settings.source.override',
+      'settings.source.default', 'settings.source.env', 'settings.source.row', 'settings.source.override', 'settings.source.store',
       'settings.secretCleared', 'settings.useEnvDefault', 'settings.on', 'settings.off',
       'settings.invalidNumber', 'settings.invalidChoice',
     ]) {

@@ -227,6 +227,11 @@ export interface YapaStatusSnapshot {
     intervalMs?: number;
     unpushed?: number;
     message?: string;
+    /**
+     * Every named remote with its own state (multi-remote design, vuldin-845), when the
+     * folder rules define any; absent for the implicit single remote.
+     */
+    remotes?: Array<{ name: string; state: YapaSyncState; message?: string }>;
   };
   /** False when the session or its collection could not be resolved. */
   scopeKnown: boolean;

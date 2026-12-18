@@ -9,9 +9,10 @@
  * the Host; the client receives only a "configured" marker for them.
  */
 import type { Context } from '@deepseek-ai/cordis';
-import { recordImpact } from '@yapa/core';
+import { readScopeSettings, recordImpact, remoteUrlEnv } from '@yapa/core';
 import { resolveConfig } from './config.js';
 import { SETTING_FIELDS } from './client/settings-model.js';
+import { SYNC_URL_REF, type CredentialsLike } from './sync-secret.js';
 
 export const SETTINGS_PATH = '/api/yapa.settings';
 
@@ -32,7 +33,94 @@ function scalar(value: unknown): value is string | number | boolean {
     || (typeof value === 'number' && Number.isFinite(value));
 }
 
-export type SettingSource = 'default' | 'env' | 'row' | 'override';
+export type SettingSource = 'default' | 'env' | 'row' | 'override' | 'store';
+
+/**
+ * Secret fields kept in the Host credential store instead of the row, by the
+ * credential reference that holds each (sync-secret.ts).
+ */
+const STORED_SECRETS: Record<string, string> = { syncDatabaseUrl: SYNC_URL_REF };
+
+export interface SettingsSecrets {
+  credentials?: CredentialsLike;
+  /** Called after a stored secret changed, so the running plugin picks it up. */
+  secretChanged?: () => Promise<void> | void;
+}
+
+/** The named remotes in the folder rules: names and usernames only. */
+function namedRemotes(): Array<{ name: string; username: string }> {
+  try {
+    return (readScopeSettings().remotes ?? []).map(r => ({ name: r.name, username: r.username }));
+  } catch {
+    return [];
+  }
+}
+
+/** Mark each stored secret configured (and its source) from the credential store, never its value. */
+async function withStoredSecrets(
+  view: ReturnType<typeof publicEffective>,
+  credentials: CredentialsLike | undefined,
+): Promise<ReturnType<typeof publicEffective> & { remotes: Array<{ name: string; username: string }> }> {
+  const remotes = namedRemotes();
+  const out = { ...view, sources: { ...view.sources }, configured: { ...view.configured }, remotes };
+  // A named remote's URL field: configured when the credential store holds it.
+  for (const r of remotes) {
+    const key = `remote:${r.name}`;
+    const info = credentials ? await credentials.describe(remoteUrlEnv(r.name)).catch(() => undefined) : undefined;
+    const stored = !!info?.configured && info.writable && !/env/i.test(info.source ?? '');
+    out.configured[key] = stored;
+    out.sources[key] = stored ? 'store' : info?.configured ? 'env' : 'default';
+  }
+  for (const key of Object.keys(STORED_SECRETS)) {
+    // A value still in the row or an override wins until it moves into the store.
+    if (out.sources[key] === 'row' || out.sources[key] === 'override') continue;
+    // Only a value this page can clear counts as configured here: an exported
+    // environment value is reported by its source alone, as before.
+    const info = credentials
+      ? await credentials.describe(SYNC_URL_REF).catch(() => undefined)
+      : undefined;
+    const stored = !!info?.configured && info.writable && !/env/i.test(info.source ?? '');
+    out.configured[key] = stored;
+    if (stored) out.sources[key] = 'store';
+  }
+  return out;
+}
+
+/**
+ * Write the stored-secret operations to the credential store and return the
+ * rest for the row. Setting stores the value under its reference; unsetting
+ * removes it (an environment value then applies again).
+ */
+export async function applyStoredSecretOps(ops: unknown, credentials: CredentialsLike | undefined): Promise<{ rest: unknown[]; changed: boolean }> {
+  if (!Array.isArray(ops)) throw new Error('Invalid settings operations');
+  const rest: unknown[] = [];
+  let changed = false;
+  for (const raw of ops) {
+    const key = isRecord(raw) && Array.isArray(raw.path) && typeof raw.path[0] === 'string' ? raw.path[0] : undefined;
+    // A named remote's URL (`remote:<name>`): only for a remote the folder rules define.
+    const remoteName = key?.startsWith('remote:') ? key.slice('remote:'.length) : undefined;
+    if (remoteName !== undefined && !namedRemotes().some(r => r.name === remoteName)) throw new Error('Unknown remote');
+    const ref = remoteName !== undefined ? remoteUrlEnv(remoteName)
+      : key !== undefined && Object.hasOwn(STORED_SECRETS, key) ? STORED_SECRETS[key] : undefined;
+    if (!ref || !isRecord(raw)) {
+      rest.push(raw);
+      continue;
+    }
+    if (!credentials) throw new Error('This DSH has no credential store for the sync database URL');
+    if (raw.op === 'unset') {
+      await credentials.unset(ref);
+      changed = true;
+    } else if (raw.op === 'set' && typeof raw.value === 'string' && raw.value.trim() && raw.value.length <= MAX_TEXT) {
+      await credentials.set(ref, raw.value.trim());
+      changed = true;
+    } else {
+      throw new Error('Invalid setting value');
+    }
+    // Moving the secret out of the row: a plaintext copy there would still win.
+    if (remoteName === undefined) rest.push({ op: 'unset', path: [key] });
+  }
+  return { rest, changed };
+}
 
 const ENV_NAMES: Record<string, string> = {
   syncEnabled: 'YAPA_SYNC_ENABLED',
@@ -222,6 +310,7 @@ function headers(): { 'cache-control': string } {
 export function registerSettingsRoute(
   ctx: Context,
   getConfig: () => unknown,
+  secrets: SettingsSecrets = {},
 ): void {
   ctx.inject(['connection'], (connectionCtx) => {
     const connection = (connectionCtx as any).connection;
@@ -239,7 +328,7 @@ export function registerSettingsRoute(
             return Response.json({
               values: publicConfig(getConfig()),
               user: publicUser(override),
-              ...publicEffective(getConfig(), override),
+              ...await withStoredSecrets(publicEffective(getConfig(), override), secrets.credentials),
               writable: Boolean(entry && editor && typeof editor.edit === 'function'),
             }, { headers: headers() });
           }
@@ -267,11 +356,20 @@ export function registerSettingsRoute(
           }
 
           let nextConfig: Record<string, unknown> | undefined;
+          let secretChanged = false;
           try {
-            await editor.edit(entry, (current: unknown) => {
-              nextConfig = applyConfigOps(current, body.ops);
-              return nextConfig;
-            });
+            const { rest, changed } = await applyStoredSecretOps(body.ops, secrets.credentials);
+            secretChanged = changed;
+            const current = getConfig();
+            // Only stored secrets, and none of them in the row: no row edit, no restart.
+            const rowTouched = rest.some(op => !(isRecord(op) && op.op === 'unset' && Array.isArray(op.path)
+              && Object.hasOwn(STORED_SECRETS, String(op.path[0])) && !(isRecord(current) && Object.hasOwn(current, String(op.path[0])))));
+            if (rowTouched) {
+              await editor.edit(entry, (cur: unknown) => {
+                nextConfig = applyConfigOps(cur, rest);
+                return nextConfig;
+              });
+            }
           } catch {
             return Response.json(
               { error: 'Could not save YAPA settings' },
@@ -292,12 +390,13 @@ export function registerSettingsRoute(
             recordImpact({ kind: 'settings.changed', key, source: 'settings-page' });
           }
 
+          if (secretChanged) await Promise.resolve(secrets.secretChanged?.()).catch(() => undefined);
           const override = overrideOf(ctx, entry);
           const effectiveConfig = nextConfig ?? getConfig();
           return Response.json({
             values: publicConfig(effectiveConfig),
             user: publicUser(override),
-            ...publicEffective(effectiveConfig, override),
+            ...await withStoredSecrets(publicEffective(effectiveConfig, override), secrets.credentials),
             writable: true,
           }, { headers: headers() });
         } catch {

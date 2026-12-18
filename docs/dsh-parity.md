@@ -122,10 +122,10 @@ a documentation preference.
   less readable than the Claude Code plugin's `userConfig` labels. Add
   `.description()` if schemastery supports it, or ship a UI card once the
   client build is available.
-- **Secret config fields.** `syncDatabaseUrl` declares schemastery's
-  `role('secret')`, so form projections redact it. Confirm the
-  native form honors the role (not rendered here); storing them in the
-  credentials service would be stronger.
+- **Secret config fields.** The sync database URL lives in the DSH
+  credentials service under `YAPA_SYNC_DATABASE_URL` (vuldin-752); a
+  `syncDatabaseUrl` found in the row is moved there on start. The row field
+  remains only so older profiles still load.
 - **`yapa coord …`** (bare leases/counters for resources that aren't tasks) is
   intentionally not exposed. Revisit if agent workflows need non-task leases.
 - **No Claude Code status line.** DSH has no terminal-style status line. Instead

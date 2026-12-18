@@ -12,6 +12,7 @@
  * overlaps something claimed), then priority, then due date (earliest first,
  * none last), then how many open tasks each one unblocks, then age.
  */
+import { withCollectionRemote, withRecordRemote } from '../sync/remotes.js';
 import { staleFindings } from '../memory/sweep.js';
 import { getDocumentsByFilter } from '../store/index.js';
 import { getConfig, type WipCapMode, type WipStage } from '../config.js';
@@ -143,6 +144,11 @@ function lapsedInProgress(
 }
 
 export async function nextTasks(opts: NextOptions): Promise<NextResult> {
+  // Several remotes: under the remote its collection syncs to (its username, claims and counters).
+  return withCollectionRemote(opts.collection, () => nextTasksHere(opts));
+}
+
+async function nextTasksHere(opts: NextOptions): Promise<NextResult> {
   const queue = opts.queue ?? 'ready';
   const verificationQueue = queue === 'verification';
   const docs = (await getDocumentsByFilter(opts.collection, { type: 'task' }, 5000).catch(() => [])).filter(d => d.metadata.archived !== true);

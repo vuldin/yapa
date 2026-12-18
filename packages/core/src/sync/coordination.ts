@@ -7,6 +7,8 @@
  * shared, fall back to local coordination and say so". Other errors (bad
  * input) are real errors and are thrown as they are.
  */
+import { withConfig } from '../config.js';
+import { remoteConfigs } from './remotes.js';
 import { readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { getConfig } from '../config.js';
@@ -342,6 +344,22 @@ export async function requireCoordination(): Promise<Coordination> {
     leaseHeartbeat: async (collection, session, keys) => {
       if (collection !== undefined) return (await pick(collection)).leaseHeartbeat(collection, session, keys);
       const mine = await localCoordination().leaseHeartbeat(undefined, session);
+      // Several remotes: each one holds the leases of its own collections.
+      const routed = remoteConfigs();
+      if (routed.length && !isSyncConfigured()) {
+        const renewed = [...mine.renewed];
+        let unreachable: string | undefined;
+        for (const cfg of routed) {
+          try {
+            const theirs = await withConfig(cfg, async () => (await serviceCoordination()).leaseHeartbeat(undefined, session));
+            renewed.push(...theirs.renewed);
+          } catch (e) {
+            if (!isCoordinationUnavailable(e)) throw e;
+            unreachable = `${cfg.SYNC_REMOTE}: ${(e as Error).message}`;
+          }
+        }
+        return { renewed, lost: [], ...(unreachable ? { unreachable } : {}) };
+      }
       if (!isSyncConfigured()) return mine;
       try {
         const theirs = await (await serviceCoordination()).leaseHeartbeat(undefined, session);

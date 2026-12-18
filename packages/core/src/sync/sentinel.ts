@@ -1,3 +1,4 @@
+import { getConfig } from '../config.js';
 import { addDocument, getOrCreateCollection, getDocumentsByFilter, listCollections } from '../store/index.js';
 import { mayCreateSharedFrom, SharedCollectionNotAllowedError } from '../scope-file.js';
 import { isSyncableCollection } from './syncable.js';
@@ -24,11 +25,23 @@ const SYNC_SUBSCRIPTIONS_ID = '__sync_subscriptions__';
  * Get the timestamp of the last successful pull.
  * Returns 0 if no pull has ever been done (will pull everything).
  */
+/**
+ * With several remotes each one pulls from its own point: the sentinel of a
+ * routed remote carries its name. The single (implicit or named) remote keeps
+ * the one sentinel it always had.
+ */
+const pullRemote = () => getConfig().SYNC_REMOTE;
+
 export async function getSyncPullTimestamp(): Promise<number> {
   try {
-    const results = await getDocumentsByFilter('global', {
-      type: { $eq: 'sync_pull_sentinel' },
-    }, 1);
+    const remote = pullRemote();
+    const results = await getDocumentsByFilter('global', remote
+      ? { type: { $eq: 'sync_pull_sentinel' }, remote: { $eq: remote } }
+      : { type: { $eq: 'sync_pull_sentinel' } }, remote ? 1 : 50);
+    // Without a remote, a routed remote's own sentinel never counts.
+    const own = remote ? results : results.filter(r => !r.metadata.remote);
+    if (own.length === 0) return 0;
+    return (own[0].metadata.last_pull as number) ?? 0;
 
     if (results.length === 0) return 0;
     return (results[0].metadata.last_pull as number) ?? 0;
@@ -42,9 +55,11 @@ export async function getSyncPullTimestamp(): Promise<number> {
  */
 export async function updateSyncPullTimestamp(at: number = Math.floor(Date.now() / 1000)): Promise<void> {
   await getOrCreateCollection('global');
-  await addDocument('global', SYNC_PULL_SENTINEL_ID, 'sync pull sentinel', {
+  const remote = pullRemote();
+  await addDocument('global', remote ? `${SYNC_PULL_SENTINEL_ID}${remote}` : SYNC_PULL_SENTINEL_ID, 'sync pull sentinel', {
     type: 'sync_pull_sentinel',
     last_pull: at,
+    ...(remote ? { remote } : {}),
   });
 }
 

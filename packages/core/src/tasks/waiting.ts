@@ -13,10 +13,12 @@
  *
  * @module @yapa/core/tasks/waiting
  */
+import { isMe, ownUsernames } from '../sync/backend.js';
 import { getDocumentsByFilter, listCollections } from '../store/index.js';
 import { DEFAULT_STATUS, isOpenTyped, type MemoryKind } from '../memory/kinds.js';
 import { isSyncableCollection } from '../sync/syncable.js';
 import { isRemoteLinked } from '../sync/backend.js';
+import { domainOf } from '../sync/remotes.js';
 import { assertSessionMayRead, sessionReadable } from '../memory/session-fence.js';
 import { includesUser, ownerWaitsOn } from '../memory/owners.js';
 import { knownUsers, usersIn } from '../memory/known-users.js';
@@ -93,7 +95,9 @@ export async function waitingOn(opts: WaitingOptions = {}): Promise<WaitingResul
     return { collection, decisions, questions, tasks };
   }));
   const known = new Set(opts.collection ? await knownUsers() : [getConfig().USERNAME]);
-  if (opts.user) known.add(opts.user);
+  // Asking for yourself covers every username you use (one per remote).
+  const users = opts.user ? (isMe(opts.user) ? ownUsernames() : [opts.user]) : [];
+  for (const u of users) known.add(u);
   for (const r of read) for (const u of usersIn([...r.decisions, ...r.questions, ...r.tasks])) known.add(u);
 
   for (const { collection, decisions, questions, tasks } of read) {
@@ -140,14 +144,14 @@ export async function waitingOn(opts: WaitingOptions = {}): Promise<WaitingResul
     }
   }
 
-  const forUser = (i: WaitingItem) => !opts.user || i.for.length === 0 || includesUser(i.for, opts.user);
+  const forUser = (i: WaitingItem) => !opts.user || i.for.length === 0 || users.some(u => includesUser(i.for, u));
   const oldest = (a: WaitingItem, b: WaitingItem) => a.since - b.since;
   return {
     decisions: out.decisions.filter(forUser).sort(oldest),
     questions: out.questions.filter(forUser).sort(oldest),
     actions: out.actions.filter(forUser).sort(oldest),
     // Blocked tasks belong to whoever owns them.
-    blocked: out.blocked.filter(i => !opts.user || includesUser(i.for, opts.user)).sort(oldest),
+    blocked: out.blocked.filter(i => !opts.user || users.some(u => includesUser(i.for, u))).sort(oldest),
   };
 }
 
@@ -163,7 +167,10 @@ export async function waitingOn(opts: WaitingOptions = {}): Promise<WaitingResul
 export function fenceWaiting(w: WaitingResult, activeCollection: string): { waiting: WaitingResult; hidden: number } {
   if (!isSyncableCollection(activeCollection)) return { waiting: w, hidden: 0 };
   const linked = isRemoteLinked(activeCollection);
-  const open = (i: WaitingItem) => isSyncableCollection(i.collection) || (!linked && i.collection === 'global');
+  // A scope on a remote lists only items on that same remote.
+  const open = (i: WaitingItem) => linked
+    ? domainOf(i.collection) === domainOf(activeCollection)
+    : isSyncableCollection(i.collection) || i.collection === 'global';
   const waiting: WaitingResult = {
     decisions: w.decisions.filter(open),
     questions: w.questions.filter(open),

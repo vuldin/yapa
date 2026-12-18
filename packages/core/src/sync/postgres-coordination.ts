@@ -167,10 +167,13 @@ function toLease(row: Record<string, any>): Lease {
 const isMine = (lease: Lease, me: string, session: string) =>
   lease.holder.user === me && lease.holder.session === session;
 
-let schemaReady: Promise<void> | undefined;
+/** Per remote target: each remote database gets its own tables. */
+const schemaReadyByTarget = new Map<string, Promise<void>>();
 
-/** Create the coordination tables on a direct Postgres target, once per process. */
+/** Create the coordination tables on a direct Postgres target, once per process and target. */
 export function ensureCoordinationSchema(): Promise<void> {
+  const target = JSON.stringify([getConfig().SYNC_DATABASE_URL, getConfig().SYNC_CA_CERT]);
+  let schemaReady = schemaReadyByTarget.get(target);
   if (!schemaReady) {
     schemaReady = (async () => {
       const pool = getPool();
@@ -183,9 +186,10 @@ export function ensureCoordinationSchema(): Promise<void> {
       if (row.leases && row.lease_log && row.counters) return;
       await pool.query(COORDINATION_SCHEMA);
     })().catch(error => {
-      schemaReady = undefined;
+      schemaReadyByTarget.delete(target);
       throw error;
     });
+    schemaReadyByTarget.set(target, schemaReady);
   }
   return schemaReady;
 }

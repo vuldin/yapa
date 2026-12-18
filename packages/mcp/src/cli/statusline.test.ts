@@ -279,6 +279,20 @@ describe('the script as Claude Code runs it', () => {
     expect(r.stdout).toMatch(/^yapa@v1\.6\.0 <-> acme-sync ● sync error since \d\d:\d\d\n$/);
   });
 
+  it('names every remote from sync-remotes.json and shows the one that is not healthy (vuldin-859)', () => {
+    writeFileSync(join(d, 'sync-health.json'), JSON.stringify({ status: 'ok', at: Date.now(), last_ok_at: Date.now(), remote: 'old' }));
+    writeFileSync(join(d, 'sync-remotes.json'), JSON.stringify({ remotes: ['home'] }));
+    writeFileSync(join(d, 'sync-health-home.json'), JSON.stringify({ status: 'ok', at: Date.now(), last_ok_at: Date.now() }));
+    try {
+      expect(run().stdout).toBe('yapa@v1.6.0 <-> home ● synced just now\n');
+      writeFileSync(join(d, 'sync-remotes.json'), JSON.stringify({ remotes: ['home', 'work'] }));
+      writeFileSync(join(d, 'sync-health-work.json'), JSON.stringify({ status: 'error', at: Date.now(), since: Date.now(), message: 'Sync is off: 2 remotes are defined' }));
+      expect(run().stdout).toMatch(/^yapa@v1\.6\.0 <-> home, work ● sync error since \d\d:\d\d: Sync is off: 2 remotes are defined\n$/);
+    } finally {
+      for (const f of ['sync-remotes.json', 'sync-health-home.json', 'sync-health-work.json']) rmSync(join(d, f), { force: true });
+    }
+  });
+
   it('shows a newer release from update-check.json beside the health file', () => {
     writeFileSync(join(d, 'sync-health.json'), JSON.stringify({ status: 'ok', at: Date.now(), last_ok_at: Date.now(), remote: 'acme', label: 'acme' }));
     writeFileSync(join(d, 'update-check.json'), JSON.stringify({ current: '1.6.0', latest: '1.7.0', checked_at: Date.now() }));

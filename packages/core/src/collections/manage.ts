@@ -1,3 +1,4 @@
+import { collectionRemote } from '../sync/remotes.js';
 import { getConfig } from '../config.js';
 import { queueSyncDeletes, addLocalTombstones } from '../sync/deletes.js';
 import { moveOwnLeases } from '../sync/coordination.js';
@@ -267,6 +268,14 @@ export async function mergeCollections(from: string, into: string, opts: { dryRu
   if (!names.has(from)) throw new Error(`Collection "${from}" not found`);
   if (!names.has(into)) {
     throw new Error(`Target collection "${into}" does not exist. Confirm the name with the user and create it first (collection_create), then merge.`);
+  }
+  // D5: records never move between remotes (YAPA-DATA-1).
+  {
+    const a = collectionRemote(from)?.name;
+    const b = collectionRemote(into)?.name;
+    if (a && b && a.toLowerCase() !== b.toLowerCase()) {
+      throw new Error(`Refused: "${from}" syncs to the remote ${a} and "${into}" to ${b}; collections on different remotes are never merged.`);
+    }
   }
   if (!isSyncable(from) && isSyncable(into)) {
     throw new Error(

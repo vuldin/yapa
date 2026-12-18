@@ -41,6 +41,8 @@ import {
   type TaskListResult,
   type ProjectSpecRevision,
   taskSpecSurfaceView,
+  remoteStatuses,
+  isAnySyncConfigured,
 } from '@yapa/core';
 import type { ResolvedConfig } from './config.js';
 import { VERSION } from './version.js';
@@ -658,13 +660,29 @@ export async function buildStatusSnapshot(
   const now = opts.now ?? Date.now();
   const core = getResolved().core;
   const tasksEnabled = getResolved().tasksEnabled;
-  const configured = safe(() => isSyncConfigured(core), false);
-  const health = safe(() => readSyncHealth(core.SYNC_HEALTH_FILE), undefined as SyncHealth | undefined);
-  const state = configured ? syncStateOf(health, configured, now) : 'disabled';
+  const remoteView = safe(() => remoteStatuses(core), { remotes: [], problems: [] } as ReturnType<typeof remoteStatuses>);
+  const named = remoteView.remotes.filter(r => !r.implicit);
+  // A remote setup that keeps sync off is shown as an error, not as "sync off".
+  const remoteProblem = remoteView.problems.length ? `Sync is off: ${remoteView.problems.join('; ')}.` : undefined;
+  const configured = safe(() => isAnySyncConfigured(core), false) || !!remoteProblem;
+  // With several remotes, the process has no record of its own: the first
+  // remote that is not healthy speaks for all, else the first one.
+  const routedHealth = core.SYNC_ROUTED
+    ? (named.find(r => r.health && r.health.status !== 'ok') ?? named[0])?.health
+    : undefined;
+  const health = core.SYNC_ROUTED ? routedHealth : safe(() => readSyncHealth(core.SYNC_HEALTH_FILE), undefined as SyncHealth | undefined);
+  const state = remoteProblem ? 'error' : configured ? syncStateOf(health, configured, now) : 'disabled';
   // A health record left over from before sync was disabled must not keep
   // rendering as the current sync state.
   const visibleHealth = state === 'disabled' ? undefined : health;
-  const message = state === 'error' ? cleanText(visibleHealth?.message, 120) : undefined;
+  const message = state === 'error' ? cleanText(remoteProblem ?? visibleHealth?.message, 160) : undefined;
+  const remotes = named.length
+    ? named.map(r => {
+      const s: YapaSyncState = remoteProblem ? 'error' : r.configured ? syncStateOf(r.health, true, now) : 'disabled';
+      const m = s === 'error' ? cleanText(remoteProblem ?? r.health?.message, 160) : undefined;
+      return { name: r.name, state: s, ...(m ? { message: m } : {}) };
+    })
+    : undefined;
   const update = safe(() => readUpdateState(updateStatePath()), undefined);
   const latest = updateForDisplay(update);
 
@@ -884,6 +902,7 @@ export async function buildStatusSnapshot(
       ...(visibleHealth?.interval_ms !== undefined ? { intervalMs: visibleHealth.interval_ms } : {}),
       ...(visibleHealth?.unpushed !== undefined ? { unpushed: visibleHealth.unpushed } : {}),
       ...(message ? { message } : {}),
+      ...(remotes ? { remotes } : {}),
     },
     scopeKnown,
     tasksEnabled,

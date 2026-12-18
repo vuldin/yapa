@@ -1,3 +1,4 @@
+import { isMe } from '../sync/backend.js';
 import { getConfig } from '../config.js';
 import { deleteDocument } from '../store/index.js';
 import { findDocGroup } from './chunks.js';
@@ -33,7 +34,7 @@ export async function deleteDocumentEverywhere(id: string, opts: { force?: boole
   if (getConfig().SYNC_ENABLED && isSyncable(collection)) {
     for (const d of docs) {
       const owner = d.metadata.origin_user;
-      if (!owner || owner === getConfig().USERNAME) await queueSyncDelete(d.id, collection);
+      if (!owner || isMe(owner)) await queueSyncDelete(d.id, collection);
       else await addLocalTombstone(d.id);
     }
   }

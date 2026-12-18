@@ -24,7 +24,7 @@ import type {} from '@deepseek-ai/dsh-tools';
 import type {} from '@deepseek-ai/dsh-llm';
 import type {} from '@deepseek-ai/dsh-skill';
 import type {} from '@deepseek-ai/dsh-user-approval';
-import { setConfig, setStore, createLocalStore, isSyncConfigured, recordImpact, refreshSyncHealthNames } from '@yapa/core';
+import { getConfig, setConfig, readScopeSettings, remoteUrlEnv, setRemoteUrlSecret, setStore, createLocalStore, isSyncConfigured, recordImpact, refreshSyncHealthNames } from '@yapa/core';
 import { Config, recordActiveSettings, resolveConfig } from './config.js';
 import { SETTING_FIELDS } from './client/settings-model.js';
 import { registerTools } from './tools.js';
@@ -46,6 +46,7 @@ import { registerFlowGoalGate } from './flow-goal-gate.js';
 import { registerApprovalGate } from './approval-gate.js';
 import { registerStatusRoute } from './status.js';
 import { registerSettingsRoute } from './settings-route.js';
+import { credentialsOf, migratePlaintextSyncUrl, resolveSyncUrl, SYNC_URL_REF, type CredentialsLike } from './sync-secret.js';
 import { registerTaskStartRoute } from './task-start-route.js';
 import { registerTaskReviewRoute } from './task-review-route.js';
 import { registerSpecRoute } from './spec-route.js';
@@ -61,12 +62,25 @@ export const name = 'yapa';
 /** Services required by this plugin (all composed by dsh-base). */
 export const inject = ['tools', 'systemPrompt', 'settings', 'sessions', 'timer', 'llm', 'skills', 'approval', 'agents'];
 
+/** The named remotes in the folder rules, or none when they can't be read. */
+function safeRemotes(): Array<{ name: string; username: string }> {
+  try {
+    return readScopeSettings().remotes ?? [];
+  } catch {
+    return [];
+  }
+}
+
 export function apply(ctx: Context, config: Config): void {
   // --- Config resolution: env → cordis row ------------------------------------
   // The row config is static for this activation; the native configuration
   // form restarts the plugin for ordinary fields, which re-runs apply.
   const resolved = resolveConfig(config);
-  setConfig(resolved.core);
+  // The config as the row and environment give it; the installed one also
+  // carries the named remotes from the folder rules (core sync/remotes.ts).
+  let rawCore = resolved.core;
+  setConfig(rawCore);
+  resolved.core = getConfig();
   const toolNames = new Set<string>();
   // Keep the shared health record's remote name/disabled state current before
   // the Session panel or a status tool reads it (the Claude hooks do the same).
@@ -108,7 +122,21 @@ export function apply(ctx: Context, config: Config): void {
   registerResponseCapture(ctx, getResolved, supervisor);
   registerApprovalGate(ctx);
   registerStatusRoute(ctx, getResolved);
-  registerSettingsRoute(ctx, getConfigValues);
+  // --- The sync URL is a secret: the Host credential store holds it -----------
+  // The credentials service is not guaranteed to be up when apply runs (it
+  // wasn't at the first restart: ctx.get found nothing), so it is taken when
+  // the Host provides it (ctx.inject below); until then only the environment.
+  let credentials: CredentialsLike | undefined = credentialsOf(ctx);
+  // A URL still in the row (or a user override) is used as is until it moves
+  // into the store; moving it edits the row, which restarts the plugin.
+  const rowUrl = typeof config.syncDatabaseUrl === 'string' && config.syncDatabaseUrl.trim() ? config.syncDatabaseUrl : undefined;
+  let refreshSyncUrl: () => Promise<void> = async () => {};
+  let refreshRemoteSecrets: () => Promise<void> = async () => {};
+  const secrets: { credentials?: CredentialsLike; secretChanged: () => Promise<void> } = {
+    credentials,
+    secretChanged: async () => { await refreshRemoteSecrets(); await refreshSyncUrl(); },
+  };
+  registerSettingsRoute(ctx, getConfigValues, secrets);
   if (resolved.tasksEnabled) {
     registerTaskStartRoute(ctx);
     registerTaskReviewRoute(ctx);
@@ -122,5 +150,73 @@ export function apply(ctx: Context, config: Config): void {
 
   // --- Always-on context injection + session lifecycle + timers ---------------
   registerInjector(ctx, getResolved, supervisor, flowRouter);
-  registerLifecycle(ctx, getResolved);
+  const lifecycle = registerLifecycle(ctx, getResolved);
+
+  const install = (next: typeof rawCore) => {
+    rawCore = next;
+    setConfig(rawCore);
+    resolved.core = getConfig();
+    lifecycle.syncChanged();
+  };
+  refreshSyncUrl = async () => {
+    if (rowUrl) return;
+    const url = (await resolveSyncUrl(credentials).catch(() => undefined)) ?? '';
+    if (url === rawCore.SYNC_DATABASE_URL) return;
+    install({ ...rawCore, SYNC_DATABASE_URL: url });
+  };
+  // Named remotes' URLs from the credential store (YAPA_REMOTE_<NAME>_DATABASE_URL),
+  // held in memory by core, never put in the environment.
+  refreshRemoteSecrets = async () => {
+    const specs = safeRemotes();
+    for (const spec of specs) {
+      const ref = remoteUrlEnv(spec.name);
+      const hit = credentials ? await credentials.resolve(ref).catch(() => undefined) : undefined;
+      setRemoteUrlSecret(ref, hit?.value ?? '');
+    }
+    if (specs.length) install(rawCore);
+  };
+  let migrated = false;
+  const useCredentials = () => {
+    void refreshRemoteSecrets().then(() => refreshSyncUrl());
+    if (!rowUrl || migrated || !credentials) return;
+    migrated = true;
+    void migratePlaintextSyncUrl(rowUrl, credentials, async () => {
+      const editor = (ctx as any).get?.('configEditor');
+      const entry = (ctx as any).fiber?.entry;
+      if (!editor || entry === undefined) throw new Error('the profile cannot be edited here');
+      await editor.edit(entry, (current: Record<string, unknown>) => {
+        const next = { ...current };
+        delete next.syncDatabaseUrl;
+        return next;
+      });
+    });
+  };
+  useCredentials();
+  try {
+    ctx.inject(['credentials'], (child) => {
+      const svc = credentialsOf(child) ?? ((child as any).credentials as CredentialsLike | undefined);
+      if (!svc || svc === credentials) return;
+      credentials = svc;
+      secrets.credentials = svc;
+      useCredentials();
+    });
+  } catch {
+    // no credentials service in this composition: the environment only
+  }
+  if (rowUrl && !credentials) {
+    // Reported once the Host had its chance to provide a store.
+    setTimeout(() => {
+      if (!credentials) void migratePlaintextSyncUrl(rowUrl, undefined, async () => {});
+    }, 10_000).unref?.();
+  }
+  // A key stored or removed elsewhere (another session's settings page, the
+  // Host's credential UI) reaches the next sync without a restart.
+  try {
+    (ctx as any).on?.('credentials/reference-updated', (ref: unknown) => {
+      if (String(ref) === SYNC_URL_REF) void refreshSyncUrl();
+      else if (/^YAPA_REMOTE_[A-Z0-9_]+_DATABASE_URL$/.test(String(ref))) void refreshRemoteSecrets();
+    });
+  } catch {
+    // no such event in this composition
+  }
 }

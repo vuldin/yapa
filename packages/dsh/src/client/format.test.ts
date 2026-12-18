@@ -196,6 +196,15 @@ describe('sync state', () => {
     }, now, 'en', t)).toEqual({ tone: 'success', text: 'Synced 2m ago · 3 to push' });
   });
 
+  it('names every named remote before the state (vuldin-859)', () => {
+    expect(syncView({
+      state: 'ok', configured: true, at: now, lastOkAt: now, remotes: [{ name: 'home', state: 'ok' }],
+    }, now, 'en', t).text).toBe('home · Synced just now');
+    expect(syncView({
+      state: 'error', configured: true, at: now, message: 'Sync is off', remotes: [{ name: 'home', state: 'error' }, { name: 'work', state: 'error' }],
+    }, now, 'en', t)).toMatchObject({ tone: 'warn', text: 'home, work · Sync error', detail: 'Sync is off' });
+  });
+
   it('renders a legacy signed-out record as the sync error state', () => {
     expect(syncView({
       state: 'signed_out', configured: true, at: now, message: 'token expired',

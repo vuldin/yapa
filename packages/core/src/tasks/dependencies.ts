@@ -1,3 +1,4 @@
+import { domainOf } from '../sync/remotes.js';
 import { getTask, updateTask } from './update.js';
 import { withDocLock } from '../doc-lock.js';
 import { assertWritable, isReadOnlyDoc } from '../sync/syncable.js';
@@ -28,6 +29,10 @@ export async function addDependency(taskId: string, dependsOnId: string): Promis
     throw new Error('One or both tasks not found');
   }
   assertWritable(taskId, task.metadata);
+  // D5: a task on one remote never depends on a task on another (YAPA-DATA-1).
+  if (domainOf(task.collection) && domainOf(dep.collection) && domainOf(task.collection) !== domainOf(dep.collection)) {
+    throw new Error(`Refused: ${taskId} and ${dependsOnId} are on different remotes (${domainOf(task.collection)}, ${domainOf(dep.collection)}); a dependency between them would show one side's task to the other.`);
+  }
 
   await editEdges(taskId, 'depends_on', cur => (cur.includes(dependsOnId) ? undefined : [...cur, dependsOnId]));
 

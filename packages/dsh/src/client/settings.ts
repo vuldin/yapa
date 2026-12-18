@@ -4,6 +4,7 @@ import {
   SETTING_FIELDS,
   SETTING_GROUPS,
   buildSettingsOps,
+  remoteFields,
   settingBooleanValue,
   settingEffectiveSource,
   settingEffectiveValue,
@@ -61,6 +62,8 @@ interface SettingsRemote {
   sources?: Record<string, unknown>;
   configured?: Record<string, unknown>;
   writable?: boolean;
+  /** Named remotes from the folder rules, names and usernames only. */
+  remotes?: unknown;
 }
 
 interface YapaSettingsProps {
@@ -126,6 +129,7 @@ function YapaSettingsForm(props: YapaSettingsProps & { t: Translate }): any {
             sources: body.sources,
             configured: body.configured,
             writable: body.writable === true,
+            remotes: body.remotes,
           });
           setLoadState('ready');
         })
@@ -158,7 +162,9 @@ function YapaSettingsForm(props: YapaSettingsProps & { t: Translate }): any {
   };
   const viewState: SettingsStateView = state;
   const edit = { drafts, clears };
-  const plan = buildSettingsOps(SETTING_FIELDS, edit);
+  // Named remotes each get a write-only URL field (kept in the credential store).
+  const allFields = [...SETTING_FIELDS, ...remoteFields(remote?.remotes, t as any)];
+  const plan = buildSettingsOps(allFields, edit);
   const hasChanges = Object.keys(drafts).length > 0 || Object.keys(clears).length > 0;
 
   const editField = (field: SettingField, value: SettingDraft): void => {
@@ -197,7 +203,7 @@ function YapaSettingsForm(props: YapaSettingsProps & { t: Translate }): any {
     setMessage(null);
   };
   const save = (): void => {
-    const latest = buildSettingsOps(SETTING_FIELDS, {
+    const latest = buildSettingsOps(allFields, {
       drafts: draftsRef.current,
       clears: clearsRef.current,
     });
@@ -222,6 +228,7 @@ function YapaSettingsForm(props: YapaSettingsProps & { t: Translate }): any {
             sources: body.sources,
             configured: body.configured,
             writable: body.writable === true,
+            remotes: body.remotes,
           });
         }
         const emptyDrafts = {};
@@ -243,8 +250,8 @@ function YapaSettingsForm(props: YapaSettingsProps & { t: Translate }): any {
     ]);
 
   const fieldRow = (field: SettingField): any => {
-    const label = t(`settings.field.${field.key}`);
-    const help = t(`settings.field.${field.key}.help`);
+    const label = field.label ?? t(`settings.field.${field.key}`);
+    const help = field.help ?? t(`settings.field.${field.key}.help`);
     const overridden = settingIsOverridden(field, viewState);
     const invalid = plan.error?.key === field.key;
     const cleared = clears[field.key] === true;
@@ -373,9 +380,11 @@ function YapaSettingsForm(props: YapaSettingsProps & { t: Translate }): any {
     ]);
   }
 
-  const sections = GROUP_FIELDS.map(({ group, fields }) => fields.length === 0
-    ? null
-    : section(t(group.labelKey), fields.map(fieldRow)));
+  const dynamic = allFields.slice(SETTING_FIELDS.length);
+  const sections = GROUP_FIELDS.map(({ group, fields }) => {
+    const all = [...fields, ...dynamic.filter(f => f.group === group.key)];
+    return all.length === 0 ? null : section(t(group.labelKey), all.map(fieldRow));
+  });
 
   return h('div', { className: 'yapa-settings' }, [
     h('style', { key: 'style' }, CSS),

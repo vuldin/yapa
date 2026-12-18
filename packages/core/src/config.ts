@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { homedir, tmpdir, userInfo } from 'os';
 import { join as pathJoin } from 'path';
 
@@ -139,6 +140,18 @@ export interface YapaConfig {
   STATUS_LABEL: string;
   /** What the team's sync remote is called: the status line shows `yapa@vX <-> NAME`. Empty: none. */
   REMOTE_NAME: string;
+  /**
+   * Set on the config one named remote's sync runs under (sync/remotes.ts):
+   * that remote's name. Empty for the implicit single remote and outside a
+   * remote's scope.
+   */
+  SYNC_REMOTE: string;
+  /**
+   * True when this machine has several remotes and each shared collection
+   * syncs only to the remote it is assigned to (scope.json collection_remotes).
+   * False with one remote: every shared collection syncs to it.
+   */
+  SYNC_ROUTED: boolean;
   /** Add YAPA's status line to Claude Code settings at session start (until the user removes it). */
   STATUSLINE: boolean;
   /** Check daily for a newer YAPA release. */
@@ -345,6 +358,8 @@ export function createConfig(env: Record<string, string | undefined> = process.e
     SYNC_HEALTH_FILE: ((v: string) => (v === 'off' ? '' : v))(get(env, 'SYNC_HEALTH_FILE', process.env.VITEST ? '' : pathJoin(homedir(), '.local', 'share', 'yapa', 'sync-health.json'))),
     STATUS_LABEL: get(env, 'STATUS_LABEL', 'yapa').trim().slice(0, 32) || 'yapa',
     // The old option replaced the word yapa; any name it set other than yapa is the remote's.
+    SYNC_REMOTE: '',
+    SYNC_ROUTED: false,
     REMOTE_NAME: (get(env, 'REMOTE_NAME', '').trim()
       || ((l: string) => (l && l !== 'yapa' ? l : ''))(get(env, 'STATUS_LABEL', '').trim())).replace(/[\x00-\x1f\x7f]/g, '').slice(0, 32),
     STATUSLINE: get(env, 'STATUSLINE', process.env.VITEST ? 'false' : 'true') !== 'false',
@@ -401,14 +416,42 @@ export function createConfig(env: Record<string, string | undefined> = process.e
 // ---------------------------------------------------------------------------
 
 let active: YapaConfig | undefined;
+let transform: ((config: YapaConfig) => YapaConfig) | undefined;
 
-export function getConfig(): YapaConfig {
-  active ??= createConfig();
+/**
+ * Derive the installed config once more as it is installed: sync/remotes.ts
+ * applies the named remotes from the folder-rules file this way, so every
+ * host gets the same effective sync settings. While the transform runs,
+ * getConfig() returns the config as given, so the transform may read it.
+ */
+export function installConfigTransform(fn: (config: YapaConfig) => YapaConfig): void {
+  transform = fn;
+}
+
+function install(config: YapaConfig): YapaConfig {
+  active = config;
+  if (transform) active = transform(config);
   return active;
 }
 
+const scoped = new AsyncLocalStorage<YapaConfig>();
+
+export function getConfig(): YapaConfig {
+  return scoped.getStore() ?? active ?? install(createConfig());
+}
+
+/**
+ * Run `fn` (and everything it awaits) under `config` instead of the installed
+ * one: how one remote's sync, or an operation on one collection, sees that
+ * remote's URL, username and health record while the rest of the process
+ * keeps its own. The installed config is unchanged.
+ */
+export function withConfig<T>(config: YapaConfig, fn: () => T): T {
+  return scoped.run(config, fn);
+}
+
 export function setConfig(config: YapaConfig): void {
-  active = config;
+  install(config);
 }
 
 /** Test hook: drop the installed config so the next read re-resolves env. */

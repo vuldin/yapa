@@ -22,6 +22,32 @@ export interface SettingField {
   readonly envDerived?: boolean;
   readonly defaultValue?: string | number | boolean;
   readonly options?: readonly string[];
+  /** A field the page builds at run time (a named remote's URL): its label and help, already worded. */
+  readonly label?: string;
+  readonly help?: string;
+}
+
+/** A named remote the Host lists (scope.json `remotes`): never its URL. */
+export interface SettingsRemoteEntry {
+  readonly name: string;
+  readonly username: string;
+}
+
+/** The page key of a named remote's URL field. */
+export const remoteFieldKey = (name: string) => `remote:${name}`;
+
+/** One write-only URL field per named remote, in the sync group. */
+export function remoteFields(remotes: unknown, t: (key: string, vars?: Record<string, unknown>) => string): SettingField[] {
+  if (!Array.isArray(remotes)) return [];
+  return remotes
+    .filter((r): r is SettingsRemoteEntry => !!r && typeof r.name === 'string' && typeof r.username === 'string')
+    .map(r => ({
+      key: remoteFieldKey(r.name),
+      group: 'sync' as const,
+      kind: 'secret' as const,
+      label: t('settings.remoteUrl', { name: r.name }),
+      help: t('settings.remoteUrl.help', { name: r.name, username: r.username }),
+    }));
 }
 
 export const SETTING_GROUPS: readonly { key: SettingGroupKey; labelKey: string }[] = [
@@ -112,10 +138,14 @@ export function settingSecretConfigured(field: SettingField, state: SettingsStat
   return typeof value === 'string' && value !== '';
 }
 
-/** True when the user layer carries an explicit override for this field. */
+/**
+ * True when the user layer carries an explicit override for this field, or a
+ * secret is held in the Host credential store: either one can be cleared here.
+ */
 export function settingIsOverridden(field: SettingField, state: SettingsStateView): boolean {
   const user = record(state.user);
-  return user !== undefined && Object.hasOwn(user, field.key);
+  if (user !== undefined && Object.hasOwn(user, field.key)) return true;
+  return field.kind === 'secret' && settingEffectiveSource(field, state) === 'store';
 }
 
 /** Display text for a non-boolean field. Secret values are never read back. */

@@ -32,14 +32,44 @@ export interface ScopeSettings {
   collection_map: Record<string, string>;
   /** Collections whose canonical records live in the project's own files. */
   records_elsewhere: string[];
+  /**
+   * Named sync remotes (multi-remote design, vuldin-845). Absent when none are defined:
+   * then `YAPA_SYNC_DATABASE_URL` alone is one implicit remote. A remote's
+   * database URL is a secret and never lives here: it comes from
+   * `YAPA_REMOTE_<NAME>_DATABASE_URL` (sync/remotes.ts).
+   */
+  remotes?: RemoteSpec[];
+  /**
+   * Shared collection → the remote it syncs to, when several remotes are
+   * defined (YAPA-DATA-1: each shared collection syncs to exactly one).
+   * Absent when empty.
+   */
+  collection_remotes?: Record<string, string>;
 }
+
+/** One named remote as the scope file holds it: no secrets. */
+export interface RemoteSpec {
+  /** Short id shown in status, e.g. `home`, `work`. */
+  name: string;
+  /** This person's username on that remote; task ids are `<username>-<n>`. */
+  username: string;
+  /** Optional CA certificate file for the remote's TLS. */
+  ca_cert?: string;
+  /** Optional sync interval for this remote, in ms. */
+  interval_ms?: number;
+}
+
+/** Remote name rule: it also names an environment variable and a file. */
+export const REMOTE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/;
 
 export type ScopeEdit =
   | { op: 'add_root' | 'remove_root'; dir: string }
   | { op: 'add_customer' | 'remove_customer'; name: string }
   | { op: 'map'; dir: string; collection: string }
   | { op: 'unmap'; dir: string }
-  | { op: 'add_records_elsewhere' | 'remove_records_elsewhere'; collection: string };
+  | { op: 'add_records_elsewhere' | 'remove_records_elsewhere'; collection: string }
+  | { op: 'assign_remote'; collection: string; remote: string }
+  | { op: 'unassign_remote'; collection: string };
 
 /** Collection name rule. */
 const COLLECTION_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{1,61}[A-Za-z0-9]$/;
@@ -77,9 +107,32 @@ function parse(text: string, file: string): ScopeSettings {
   if (!map || typeof map !== 'object' || Array.isArray(map) || Object.values(map).some(x => typeof x !== 'string')) {
     throw new ScopeFileError(`${file}: "collection_map" must map folders to collection names`);
   }
+  const remotesRaw = o.remotes ?? [];
+  if (!Array.isArray(remotesRaw)) throw new ScopeFileError(`${file}: "remotes" must be a list of remotes`);
+  const remotes: RemoteSpec[] = remotesRaw.map((r, i) => {
+    if (!r || typeof r !== 'object' || Array.isArray(r)) throw new ScopeFileError(`${file}: remotes[${i}] must be an object`);
+    const x = r as Record<string, unknown>;
+    if (typeof x.name !== 'string' || typeof x.username !== 'string') throw new ScopeFileError(`${file}: remotes[${i}] needs a "name" and a "username"`);
+    if (x.database_url !== undefined || x.url !== undefined) {
+      throw new ScopeFileError(`${file}: remotes[${i}] holds a database URL; put it in YAPA_REMOTE_<NAME>_DATABASE_URL instead, never in this file`);
+    }
+    if (x.ca_cert !== undefined && typeof x.ca_cert !== 'string') throw new ScopeFileError(`${file}: remotes[${i}].ca_cert must be a path`);
+    if (x.interval_ms !== undefined && (typeof x.interval_ms !== 'number' || !(x.interval_ms > 0))) throw new ScopeFileError(`${file}: remotes[${i}].interval_ms must be a positive number`);
+    return {
+      name: x.name, username: x.username,
+      ...(x.ca_cert !== undefined ? { ca_cert: x.ca_cert as string } : {}),
+      ...(x.interval_ms !== undefined ? { interval_ms: x.interval_ms as number } : {}),
+    };
+  });
+  const routes = o.collection_remotes ?? {};
+  if (!routes || typeof routes !== 'object' || Array.isArray(routes) || Object.values(routes).some(x => typeof x !== 'string')) {
+    throw new ScopeFileError(`${file}: "collection_remotes" must map collection names to remote names`);
+  }
   return normalize({
     project_roots: strings('project_roots'), customers: strings('customers'), collection_map: map as Record<string, string>,
     records_elsewhere: strings('records_elsewhere'),
+    ...(remotes.length ? { remotes } : {}),
+    ...(Object.keys(routes).length ? { collection_remotes: routes as Record<string, string> } : {}),
   }, file);
 }
 
@@ -99,11 +152,31 @@ function normalize(s: ScopeSettings, file: string): ScopeSettings {
   for (const name of records_elsewhere) {
     if (!COLLECTION_NAME_RE.test(name)) throw new ScopeFileError(`${file}: "${name}" in records_elsewhere is not a valid collection name`);
   }
+  const remotes = (s.remotes ?? []).map(r => {
+    const name = r.name.trim();
+    const username = r.username.trim();
+    if (!REMOTE_NAME_RE.test(name)) throw new ScopeFileError(`${file}: remote name "${r.name}" may use letters, digits, - and _ (up to 32)`);
+    if (!username) throw new ScopeFileError(`${file}: remote "${name}" needs a username`);
+    return { ...r, name, username, ...(r.ca_cert !== undefined ? { ca_cert: abs(r.ca_cert, 'remotes.ca_cert') } : {}) };
+  });
+  const collection_remotes: Record<string, string> = {};
+  for (const [c, r] of Object.entries(s.collection_remotes ?? {})) {
+    const name = c.trim();
+    const remote = r.trim();
+    if (!COLLECTION_NAME_RE.test(name)) throw new ScopeFileError(`${file}: "${name}" in collection_remotes is not a valid collection name`);
+    if (!isSyncableCollection(name)) throw new ScopeFileError(`${file}: "${name}" never leaves this machine, so it has no remote`);
+    if (!REMOTE_NAME_RE.test(remote)) throw new ScopeFileError(`${file}: "${remote}" (for ${name}) is not a valid remote name`);
+    collection_remotes[name] = remote;
+  }
   return {
     project_roots: [...new Set(s.project_roots.map(r => abs(r, 'project_roots')))].sort(),
     customers: [...new Set(s.customers.map(c => c.trim()).filter(Boolean))].sort(),
     collection_map: Object.fromEntries(Object.entries(collection_map).sort(([a], [b]) => a.localeCompare(b))),
     records_elsewhere: [...new Set(records_elsewhere)].sort(),
+    ...(remotes.length ? { remotes } : {}),
+    ...(Object.keys(collection_remotes).length
+      ? { collection_remotes: Object.fromEntries(Object.entries(collection_remotes).sort(([a], [b]) => a.localeCompare(b))) }
+      : {}),
   };
 }
 
@@ -113,6 +186,8 @@ const warned = new Set<string>();
 const copy = (s: ScopeSettings): ScopeSettings => ({
   project_roots: [...s.project_roots], customers: [...s.customers], collection_map: { ...s.collection_map },
   records_elsewhere: [...s.records_elsewhere],
+  ...(s.remotes ? { remotes: s.remotes.map(r => ({ ...r })) } : {}),
+  ...(s.collection_remotes ? { collection_remotes: { ...s.collection_remotes } } : {}),
 });
 
 /**
@@ -260,6 +335,28 @@ export async function editScopeSettings(edit: ScopeEdit, opts: { file?: string; 
         break;
       }
       case 'remove_records_elsewhere': s.records_elsewhere = s.records_elsewhere.filter(c => c !== edit.collection.trim()); break;
+      case 'assign_remote': {
+        const name = edit.collection.trim();
+        const remote = edit.remote.trim();
+        if (!COLLECTION_NAME_RE.test(name)) throw new ScopeFileError(`"${name}" is not a valid collection name`);
+        if (!isSyncableCollection(name)) throw new ScopeFileError(`"${name}" never leaves this machine, so it has no remote`);
+        const known = (s.remotes ?? []).find(r => r.name.toLowerCase() === remote.toLowerCase());
+        if (!known) throw new ScopeFileError(`no remote named "${remote}" is defined${s.remotes?.length ? ` (defined: ${s.remotes.map(r => r.name).join(', ')})` : ''}`);
+        const current = s.collection_remotes?.[name];
+        // D5: moving a collection's records between remotes is not supported yet.
+        if (current && current.toLowerCase() !== known.name.toLowerCase()) {
+          throw new ScopeFileError(`"${name}" already syncs to "${current}"; moving a collection to another remote is not supported yet`);
+        }
+        s.collection_remotes = { ...(s.collection_remotes ?? {}), [name]: known.name };
+        break;
+      }
+      case 'unassign_remote': {
+        const next = { ...(s.collection_remotes ?? {}) };
+        delete next[edit.collection.trim()];
+        s.collection_remotes = Object.keys(next).length ? next : undefined;
+        if (!s.collection_remotes) delete s.collection_remotes;
+        break;
+      }
     }
     const after = normalize(s, file);
     const changed = JSON.stringify(after) !== JSON.stringify(before);
@@ -458,6 +555,12 @@ export function formatScopeSettings(s: ScopeSettings, file: string = getConfig()
   lines.push(`- collection_map:${map.length ? '' : ' (none)'}`);
   for (const [dir, c] of map) lines.push(`  - ${dir} → ${c}${isSyncableCollection(c) ? ' (shared)' : ' (local only)'}`);
   lines.push(`- records_elsewhere: ${s.records_elsewhere.length ? `${s.records_elsewhere.join(', ')} (only what the project publishes with an external_ref is typed there; the rest is stored as notes)` : '(none)'}`);
+  if (s.remotes?.length) {
+    lines.push(`- remotes: ${s.remotes.map(r => `${r.name} (as ${r.username})`).join(', ')}`);
+    const routes = Object.entries(s.collection_remotes ?? {});
+    lines.push(`- collection_remotes:${routes.length ? '' : ' (none)'}`);
+    for (const [c, r] of routes) lines.push(`  - ${c} → ${r}`);
+  }
   return lines.join('\n');
 }
 

@@ -1,3 +1,5 @@
+import { isMe } from '../sync/backend.js';
+import { withCollectionRemote, withRecordRemote } from '../sync/remotes.js';
 import { getConfig } from '../config.js';
 import { randomBytes } from 'crypto';
 import {
@@ -37,6 +39,11 @@ const DRAFT_TYPE = 'journal_draft';
  * e.g. the DSH plugin, pass their own per-session key).
  */
 export async function journalAppend(entry: string, collection?: string, sessionId?: string): Promise<string> {
+  // Several remotes: under the remote its collection syncs to (its username, claims and counters).
+  return withCollectionRemote(collection ?? 'global', () => journalAppendHere(entry, collection, sessionId));
+}
+
+async function journalAppendHere(entry: string, collection?: string, sessionId?: string): Promise<string> {
   // A collection merged away here is followed, never recreated.
   const { collection: col } = await resolveWriteCollection(collection ?? 'global');
   const sid = sessionId ?? SESSION_ID;
@@ -97,6 +104,13 @@ export interface ConsolidateResult {
  * salience 1.5, then delete the drafts. Returns null if there are no drafts.
  */
 export async function journalConsolidate(
+  input: ConsolidateInput = {},
+): Promise<ConsolidateResult | null> {
+  // Several remotes: under the remote its collection syncs to (its username, claims and counters).
+  return withCollectionRemote(input.collection ?? 'global', () => journalConsolidateHere(input));
+}
+
+async function journalConsolidateHere(
   input: ConsolidateInput = {},
 ): Promise<ConsolidateResult | null> {
   const { collection: col } = await resolveWriteCollection(input.collection ?? 'global');
@@ -164,7 +178,7 @@ export async function consolidateStaleDrafts(maxAgeSeconds = 24 * 3600): Promise
       if (!sid) continue;
       // Only this user's drafts: a draft copied in from someone else (e.g. by
       // an older sync) must never be rolled up under this user's name.
-      if (d.metadata.username && d.metadata.username !== getConfig().USERNAME) continue;
+      if (d.metadata.username && !isMe(d.metadata.username)) continue;
       sessions.set(sid, Math.max(sessions.get(sid) ?? 0, d.metadata.created_at ?? 0));
     }
     for (const [sid, newest] of sessions) {
