@@ -330,7 +330,7 @@ export function createConfig(env: Record<string, string | undefined> = process.e
       return Number.isFinite(n) ? Math.max(0, n) : 14;
     })(),
     TASK_RECONCILE_BATCH: Math.max(1, parseInt(get(env, 'TASK_RECONCILE_BATCH', '10'), 10) || 10),
-    TASK_VERIFICATION_STRICT: get(env, 'TASK_VERIFICATION_STRICT', 'false') === 'true',
+    TASK_VERIFICATION_STRICT: get(env, 'TASK_VERIFICATION_STRICT', 'true') === 'true',
     TASK_DEPENDENCY_STRICT: get(env, 'TASK_DEPENDENCY_STRICT', 'false') === 'true',
     CLAIM_GATE: get(env, 'CLAIM_GATE', 'warn').trim().toLowerCase() === 'off' ? 'off' : 'warn',
     CLAIM_GATE_DENY: get(env, 'CLAIM_GATE_DENY', '').split(',').map(s => s.trim()).filter(Boolean),

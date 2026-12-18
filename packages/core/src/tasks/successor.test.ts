@@ -49,7 +49,7 @@ let dir: string;
 const C = 'private-successor';
 beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), 'yapa-successor-'));
-  setConfig(createConfig({ YAPA_USERNAME: 'tester' }));
+  setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_TASK_VERIFICATION_STRICT: 'false' }));
   setStore(createLocalStore(dir));
 });
 afterAll(async () => {

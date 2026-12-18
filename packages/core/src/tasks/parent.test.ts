@@ -20,6 +20,7 @@ beforeAll(() => {
     YAPA_USERNAME: 'tester',
     YAPA_LOCAL_STORE_PATH: join(root, 'store'),
     YAPA_IMPACT_ENABLED: 'false',
+    YAPA_TASK_VERIFICATION_STRICT: 'false',
   }));
   setStore(createLocalStore(join(root, 'store')));
 });

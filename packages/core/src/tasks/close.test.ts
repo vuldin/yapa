@@ -30,7 +30,7 @@ const createTask = (
 
 beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), 'yapa-close-test-'));
-  setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'true', YAPA_COMPACTION_THRESHOLD: '100000' }));
+  setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'true', YAPA_COMPACTION_THRESHOLD: '100000', YAPA_TASK_VERIFICATION_STRICT: 'false' }));
   setStore(createLocalStore(dir));
 });
 

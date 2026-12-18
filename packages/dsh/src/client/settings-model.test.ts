@@ -16,7 +16,7 @@ const EXPECTED_FIELDS = [
   'username',
   'syncEnabled', 'syncDatabaseUrl', 'remoteName', 'syncIntervalMs', 'syncSessionSummaries',
   'captureMinChars', 'captureMaxMemories',
-  'tasksEnabled',
+  'tasksEnabled', 'taskVerificationStrict',
   'recallResults', 'maxContextBytes',
 ].sort();
 

@@ -83,9 +83,10 @@ need no database: memories and tasks live in `~/.local/share/yapa/store`.
   explanation and value descriptions; secret values are write-only.
 - A **YAPA** section in the DSH Session panel: version, sync (when sync is
   configured), the session's collection, then **Claimed by this session**,
-  **Needs a person** (expanded: blocked, tagged `needs-human` or
-  `needs:<user>`, waiting on an open decision or question, or behind a spec
-  gate that waits on a person) and **Other open tasks** (collapsed). The two
+  **Needs a person** (collapsed: blocked, tagged `needs-human` or
+  `needs:<user>`, waiting on an open decision or question, behind a spec
+  gate that waits on a person, or an open spec-change request awaiting
+  approval) and **Other open tasks** (collapsed). The two
   lists hold every unclaimed open task, the same in every session, paged 15
   entries at a time on the Host. Claims held by other sessions are not
   listed. Claimed tasks
@@ -125,7 +126,9 @@ need no database: memories and tasks live in `~/.local/share/yapa/store`.
   priority, while one of its children can be claimed, with its children that
   don't need a person indented under it; a child shown without its parent
   carries an **Under …** reference. Parent and child rows keep their own
-  **Expand** action and card.
+  **Expand** action and card. A parent without a claimable child is left out
+  (its children stand on their own), except that a parent that itself needs
+  a person is listed alone under Needs a person.
   Task rows are two lines: the title, then a fixed priority glyph column
   (`⇑` critical, `↑` high,
   `–` medium, `↓` low), an ID column sized to the longest visible ID, and a

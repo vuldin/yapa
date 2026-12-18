@@ -14,6 +14,7 @@ Set at install (`claude plugin install yapa@yapa --config key=value`, repeatable
 | `statusline` | on | Add YAPA's status line to `~/.claude/settings.json` at session start (an existing one is kept; removing YAPA's keeps it removed) |
 | `status_label` | _(empty)_ | Deprecated: use `remote_name` (still read when that is empty) |
 | `response_capture` | on | After each turn: capture durable findings (typed: finding, decision made, limitation, question, idea) and record what the turn settles in open decisions, questions and findings (see hooks below) |
+| `task_verification_strict` | on | Refuse completing a task as done unless it passed through `verifying` with acceptance `evidence`; `false` warns instead of refusing |
 | `janitor_enabled` | on | Once a day, judge up to 20 pairs of your near-duplicate memories and archive or merge the duplicates ([The janitor](memory.md#the-janitor)) |
 | `summary_harvest_enabled` | on | After each context compaction, harvest the summary's durable facts into ordinary memories, which sync; an hourly job retries what didn't finish ([Session summaries](memory.md#session-summaries)) |
 | `summary_harvest_backlog` | `review` | Session summaries stored before 1.21: `review` waits for `yapa memory harvest-summaries` (they are kept until then); `auto` lets the hourly job harvest them ([Session summaries](memory.md#session-summaries)) |
@@ -67,7 +68,7 @@ Storage is always the embedded local store and embeddings always run in-process 
 | `YAPA_CAPTURE_TASK_DEDUPE_DISTANCE` | Cosine distance under which an existing open task counts as the same work (creation dedupe in every path; identical normalized titles always match) | `0.05` |
 | `YAPA_TASK_RECONCILE_AGE_DAYS` | Open tasks (including lapsed `in_progress` ones with no live claim) not reviewed for this many days (or never) join the `cleanup:reconcile` batch | `14` |
 | `YAPA_TASK_RECONCILE_BATCH` | Tasks named in one `cleanup:reconcile` batch | `10` |
-| `YAPA_TASK_VERIFICATION_STRICT` | Require a task to pass through `verifying` with acceptance `evidence` before completion; `false` warns instead of refusing | `false` |
+| `YAPA_TASK_VERIFICATION_STRICT` | Require a task to pass through `verifying` with acceptance `evidence` before completion; `false` warns instead of refusing | `true` |
 | `YAPA_TASK_DEPENDENCY_STRICT` | Refuse completing an ordinary task while its `depends_on` dependencies are open; `false` warns instead. Program/flow parents always refuse while required children are open | `false` |
 | `YAPA_WIP_CAPS` | Opt-in per-collection, per-stage WIP caps as JSON, for example `{"project-yapa":{"in_progress":2,"verifying":1}}`. Caps count only the current user's live claims in that collection; `task_next` omits work at a full cap and says why | `{}` (off) |
 | `YAPA_WIP_CAP_MODE` | What an explicit claim past a configured WIP cap does: `warn` claims with a warning, `hard` refuses before taking a lease | `warn` |

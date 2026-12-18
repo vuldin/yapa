@@ -17,7 +17,7 @@ import type {} from '@deepseek-ai/dsh-tools';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import {
   claimBeforeWork,
-  closeTask,
+  completeSupervisedTask,
   createTaskWithMetadata,
   getTask,
   getWorkstreamFlow,
@@ -854,7 +854,7 @@ export class TaskSupervisor {
       return;
     }
     try {
-      const closed = await closeTask(id, { resolution: 'done', reason }, { session: state.sessionId, actor: 'supervisor' });
+      const closed = await completeSupervisedTask(id, { reason, evidence: reason }, { session: state.sessionId, actor: 'supervisor' });
       if (closed.verificationWarning) log(`Task supervisor: ${closed.verificationWarning}`);
     } catch (e) {
       log(`could not close ${id} on goal completion: ${e}`);

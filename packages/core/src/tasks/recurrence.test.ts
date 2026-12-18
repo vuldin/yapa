@@ -166,7 +166,7 @@ describe('recurring tasks over the store', () => {
 
   beforeAll(async () => {
     dir = await mkdtemp(join(tmpdir(), 'yapa-recurrence-test-'));
-    setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'true' }));
+    setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'true', YAPA_TASK_VERIFICATION_STRICT: 'false' }));
     setStore(createLocalStore(dir));
   });
   afterAll(async () => {

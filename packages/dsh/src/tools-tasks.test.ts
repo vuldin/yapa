@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { addDependency, createConfig, createLocalStore, createTask, ensureWorkstreamFlow, getTask, patchDocument, resetConfig, resetStore, setConfig, setStore, storeMemory, updateTask } from '@yapa/core';
+import { addDependency, createConfig, createLocalStore, createTask, ensureWorkstreamFlow, getConfig, getTask, patchDocument, resetConfig, resetStore, setConfig, setStore, storeMemory, updateTask } from '@yapa/core';
 import { registerTools } from './tools.js';
 
 let dir: string;
@@ -18,7 +18,7 @@ const createReady = (args: Record<string, any>, ex: any = exec) => run('yapa_tas
 
 beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), 'yapa-dsh-tasks-'));
-  setConfig(createConfig({ YAPA_USERNAME: 'tester' }));
+  setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_TASK_VERIFICATION_STRICT: 'false' }));
   setStore(createLocalStore(join(dir, 'store')));
   registerTools({ tools: { register: (def: any) => { tools.set(def.name, def); return () => {}; } } } as any);
 });
@@ -384,7 +384,25 @@ describe('DSH task verification', () => {
     });
   });
 
-  it('warns when completion skips verifying or evidence in the default mode', async () => {
+  it('refuses completion that skips the verifying lane or evidence by default', async () => {
+    const C = 'private-verification-dsh-default';
+    const previous = getConfig();
+    setConfig(createConfig({ YAPA_USERNAME: 'tester' }));
+    try {
+      const made = await createReady({ title: 'complete without evidence', collection: C });
+      const id = made.value.id;
+      await run('yapa_task_update', { id, status: 'in_progress' });
+      await expect(run('yapa_task_complete', { id, evidence: 'tests pass' })).rejects.toThrow(/verification lane/);
+      await run('yapa_task_update', { id, status: 'verifying' });
+      const done = await run('yapa_task_complete', { id, evidence: 'tests pass' });
+      expect(done.text).not.toContain('Definition of done warning');
+      expect((await getTask(id))?.metadata).toMatchObject({ status: 'complete', evidence: 'tests pass' });
+    } finally {
+      setConfig(previous);
+    }
+  });
+
+  it('warns when completion skips verifying or evidence with strict verification off', async () => {
     const C = 'private-verification-dsh-warn';
     const made = await createReady({ title: 'complete without evidence', collection: C });
     const id = made.value.id;
