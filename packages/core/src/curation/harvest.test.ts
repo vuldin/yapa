@@ -56,7 +56,7 @@ async function summary(text = FIXTURE, meta: Record<string, any> = {}): Promise<
 }
 
 const durable = [
-  { content: 'The acme importer stalls when its batch size exceeds 500 rows, because the upstream API caps a page at 500.', tags: ['importer'], sector: 'semantic', salience: 3, kind: 'finding', rationale: 'root cause' },
+  { content: 'The acme importer stalls when its batch size exceeds 500 rows, because the upstream API caps a page at 500.', tags: ['importer'], sector: 'semantic', salience: 3, kind: 'finding', needs_action: true, rationale: 'root cause' },
   { content: 'The acme staging cluster runs three brokers.', tags: ['cluster'], sector: 'semantic', salience: 2, rationale: 'config' },
 ];
 
@@ -114,7 +114,7 @@ describe('harvestSummary', () => {
     const docs = await harvested();
     expect(docs.map(d => d.content).sort()).toEqual(durable.map(d => d.content).sort());
     for (const d of docs) {
-      expect(d.metadata).toMatchObject({ source: 'summary-harvest', harvested_from: s.id, session_id: 'sess-1', extractor_prompt_version: 'summary-v2', is_synced: false });
+      expect(d.metadata).toMatchObject({ source: 'summary-harvest', harvested_from: s.id, session_id: 'sess-1', extractor_prompt_version: 'summary-v3', is_synced: false });
       expect(d.metadata.tags).toContain('auto-capture');
       expect(d.metadata.salience).toBeLessThanOrEqual(2); // clamped to CAPTURE_MAX_SALIENCE
       expect(d.content).not.toMatch(/user said|scratch|search tool|importer\.ts/);
@@ -122,7 +122,7 @@ describe('harvestSummary', () => {
     expect(docs.find(d => d.content.includes('stalls'))!.metadata.kind).toBe('finding');
 
     const [sum] = await getDocumentsByIds(C, [s.id]);
-    expect(sum.metadata).toMatchObject({ harvest: 'done', harvest_attempts: 1, harvest_prompt_version: 'summary-v2' });
+    expect(sum.metadata).toMatchObject({ harvest: 'done', harvest_attempts: 1, harvest_prompt_version: 'summary-v3' });
     expect(sum.metadata.harvested_ids.sort()).toEqual(docs.map(d => d.id).sort());
     expect(typeof sum.metadata.harvested_at).toBe('number');
 
@@ -326,10 +326,10 @@ describe('applying a reviewed plan', () => {
     expect((await harvestSummary(C, b.id, { call: never })).state).toBe('failed');
   });
 
-  it('the summary prompt asks for up to 15 candidates (prompt version summary-v2)', async () => {
+  it('the summary prompt asks for up to 15 candidates (prompt version summary-v3)', async () => {
     const { SUMMARY_EXTRACTOR_PROMPT_VERSION } = await import('./extractor.js');
     expect(SUMMARY_EXTRACTOR_SYSTEM_PROMPT).toContain('Return 0 to 15 candidates');
-    expect(SUMMARY_EXTRACTOR_PROMPT_VERSION).toBe('summary-v2');
+    expect(SUMMARY_EXTRACTOR_PROMPT_VERSION).toBe('summary-v3');
   });
 
   it('is safe to apply again after a partial failure, and a failed backlog summary stays in the review queue', async () => {

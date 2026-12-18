@@ -15,7 +15,7 @@
 
 import { callCurationLLM } from './provider.js';
 
-export const EXTRACTOR_PROMPT_VERSION = 'v12';
+export const EXTRACTOR_PROMPT_VERSION = 'v13';
 /** Max open-collection task lines included in the extractor prompt. */
 export const OPEN_TASK_PROMPT_LIMIT = 100;
 
@@ -46,7 +46,8 @@ RULES
 - sector is "semantic" for durable facts/patterns, "episodic" for events, decisions, and things tied to a moment in time.
 - tags: 1-4 short lowercase tags for categorization.
 - kind (optional; omit for an ordinary fact or preference):
-  - "finding": a result, a root cause, a retraction of something believed before, or a methodology trap, that stays true after the work moves on. Progress is never a finding.
+  - "finding": a result, a root cause, a retraction of something believed before, or a methodology trap, that stays true after the work moves on. Progress is never a finding, nor is an observation of how things are.
+    With every finding give "needs_action": true ONLY when someone must still act on it (a defect to fix, something to check, a question it raises that must be decided). A result or root cause that is simply known now, a fix that was made, or what was observed is needs_action false: it is stored as an ordinary memory, so an open finding always means someone must act.
   - "decision": a choice that WAS MADE in this turn (by the user, or agreed with them). A release, a merge or a deploy is an event, not a decision.
   - "limitation": something the system cannot do yet, and what would change that
   - "question": an open question that someone outside this conversation (a person or another team) has to answer
@@ -108,6 +109,8 @@ Return valid JSON only. No commentary. No markdown fences. An object with three 
       "sector": "semantic" | "episodic",
       "salience": <number 1.0-3.0>,
       "kind": "finding" | "decision" | "limitation" | "question" | "idea" (optional),
+    "needs_action": true | false (findings only),
+      "needs_action": true | false (findings only),
       "owner": "<name>" (optional, questions only),
       "rationale": "<one short sentence: why this is durable>"
     }
@@ -350,7 +353,7 @@ export class ExtractorParseError extends Error {
   }
 }
 
-export const SUMMARY_EXTRACTOR_PROMPT_VERSION = 'summary-v2';
+export const SUMMARY_EXTRACTOR_PROMPT_VERSION = 'summary-v3';
 
 export const SUMMARY_EXTRACTOR_SYSTEM_PROMPT = `You are a memory extractor for a long-term memory system shared by a team. You are given ONE PART of a summary of a long working session, written when the session's context was compacted. The raw summary never leaves this machine, so the durable knowledge in it must be pulled out now or it is lost to the team.
 
@@ -382,7 +385,8 @@ RULES
 - sector is "semantic" for durable facts/patterns, "episodic" for events, decisions, commitments and things tied to a moment in time.
 - tags: 1-4 short lowercase tags for categorization.
 - kind (optional; omit for an ordinary fact, preference or commitment):
-  - "finding": a result, a root cause, a retraction of something believed before, or a methodology trap, that stays true after the work moves on. Progress is never a finding.
+  - "finding": a result, a root cause, a retraction of something believed before, or a methodology trap, that stays true after the work moves on. Progress is never a finding, nor is an observation of how things are.
+    With every finding give "needs_action": true ONLY when someone must still act on it (a defect to fix, something to check, a question it raises that must be decided). A result or root cause that is simply known now, a fix that was made, or what was observed is needs_action false: it is stored as an ordinary memory, so an open finding always means someone must act.
   - "decision": a choice that WAS MADE (by the user, or agreed with them). A release, a merge or a deploy is an event, not a decision.
   - "limitation": something a system cannot do yet, and what would change that
   - "question": an open question that someone outside the session (a person or another team) has to answer
@@ -499,7 +503,13 @@ export function parseExtractorTurn(
       ? tagsRaw.filter((t): t is string => typeof t === 'string' && !!t.trim()).map(t => t.trim().toLowerCase()).slice(0, 4)
       : [];
 
-    const kind = (EXTRACTED_KINDS as readonly string[]).includes((entry as any).kind) ? (entry as any).kind as ExtractedMemory['kind'] : undefined;
+    let kind = (EXTRACTED_KINDS as readonly string[]).includes((entry as any).kind) ? (entry as any).kind as ExtractedMemory['kind'] : undefined;
+    // An open finding means someone must act (vuldin-882): a finding nobody
+    // has to act on is kept as an ordinary memory, tagged `finding`.
+    if (kind === 'finding' && (entry as any).needs_action !== true) {
+      kind = undefined;
+      if (!tags.includes('finding')) tags.splice(Math.min(tags.length, 3), tags.length >= 4 ? 1 : 0, 'finding');
+    }
     const owner = kind === 'question' && typeof (entry as any).owner === 'string' && (entry as any).owner.trim() ? (entry as any).owner.trim() : undefined;
 
     results.push({
