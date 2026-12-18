@@ -137,6 +137,8 @@ import {
   SessionFenceError,
   assertSessionMayRead,
   describeChildClosure,
+  demotionLine,
+  demotionSweep,
   outdatedLabelFor,
   TaskParentClaimError,
 } from '@yapa/core';
@@ -632,8 +634,11 @@ export function registerTools(server: McpServer): void {
           ...(collection && { collection }),
           ...(maxPairs !== undefined && { maxPairs: Math.max(1, Math.min(200, maxPairs)) }),
         });
+        const maxDemotions = getConfig().JANITOR_MAX_DEMOTIONS;
+        const demotion = maxDemotions > 0 ? await demotionSweep({ ...(collection && { collection }), maxJudgements: maxDemotions }) : undefined;
         const last = readJanitorRecord();
         const text = `Janitor sweep complete: ${stats.pairsConsidered} pairs judged across ${stats.collectionsScanned} collection(s) — ${stats.skippedDuplicates} duplicates archived, ${stats.superseded} superseded, ${stats.keptDistinct} kept distinct, ${stats.skippedNotOwned} left as teammates', ${stats.errors} error(s).`
+          + (demotion ? `\nDemotion: ${demotionLine(demotion)}.` : '')
           + (last ? `\nLast automatic run: ${new Date(last.finished_at).toISOString()}.` : getConfig().JANITOR_ENABLED ? '\nNo automatic run yet.' : '\nAutomatic runs are off.');
         return { content: [{ type: 'text' as const, text }] };
       } catch (e) {

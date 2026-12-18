@@ -25,6 +25,12 @@ export interface CandidateDecision {
   /** What would be stored: the candidate, or the resolver's merged rewrite on a supersede. */
   content: string;
   supersedes?: string;
+  /**
+   * With action add: an existing typed memory this candidate makes outdated.
+   * It is kept, marked outdated and pointed at the new memory, instead of
+   * being archived like an untyped one (YAPA-MEMORY-1, vuldin-770).
+   */
+  demotes?: string;
   rationale?: string;
   /** The resolver decided (absent when there were no near neighbors). */
   resolved?: boolean;
@@ -66,9 +72,12 @@ export async function decideCandidate(
   if (decision.action === 'skip') return { action: 'skip', rationale: decision.rationale, resolved: true, ...base };
   if (decision.action === 'supersede' && decision.targetId) {
     // A typed memory (a finding, a decision, ...) was recorded on purpose and
-    // may be waited on: a restatement of it is a duplicate, never a replacement.
+    // may be waited on, so it is never archived or merged away: the new fact
+    // is stored on its own and the typed memory is marked outdated, keeping
+    // its id and status (vuldin-770). Before, the update was dropped as a
+    // restatement and the stale memory stayed current.
     if (isMemoryKind(neighbors.find(n => n.id === decision.targetId)?.metadata?.kind)) {
-      return { action: 'skip', rationale: `restates typed memory ${decision.targetId}`, resolved: true, ...base };
+      return { action: 'add', demotes: decision.targetId, rationale: decision.rationale, resolved: true, ...base };
     }
     return {
       ...base,
@@ -114,4 +123,32 @@ export function candidateStoreOptions(
       }),
     },
   };
+}
+
+/** Who capture and harvest record as having demoted a memory. */
+export const DEMOTED_BY_CAPTURE = 'yapa:capture';
+
+/**
+ * After storing a candidate whose decision demotes an older typed memory,
+ * mark that memory outdated, replaced by the new one. Best effort: returns
+ * whether it was demoted.
+ */
+export async function demoteForCandidate(
+  collection: string,
+  decision: CandidateDecision,
+  storedIds: readonly string[],
+  log: (msg: string) => void,
+): Promise<boolean> {
+  if (!decision.demotes || !storedIds.length) return false;
+  const newId = storedIds.length > 1 ? String(storedIds[0]).replace(/-0$/, '') : storedIds[0];
+  try {
+    const { updateMemory } = await import('../memory/update.js');
+    await updateMemory(decision.demotes, {
+      outdated: { reason: decision.rationale?.trim() || 'a newer memory updates it', replaced_by: newId, by: DEMOTED_BY_CAPTURE },
+    }, collection);
+    return true;
+  } catch (e) {
+    log(`Could not mark ${decision.demotes} outdated in ${collection}: ${e}`);
+    return false;
+  }
 }

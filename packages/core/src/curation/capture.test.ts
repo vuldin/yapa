@@ -132,7 +132,7 @@ describe('captureTurn', () => {
     expect(await captureTurn(input, options, empty)).toEqual({ stored: 0, skipped: 0, superseded: 0 });
   });
 
-  it('stores a typed candidate (a decision as made) linked to the session\'s task, and never replaces a typed memory', async () => {
+  it('stores a typed candidate (a decision as made) linked to the session\'s task, and never replaces a typed memory: an update is stored beside it', async () => {
     const d = deps({
       extractMemories: vi.fn(async () => [{ content: 'We use a shared cache', tags: [], salience: 2, sector: 'episodic', rationale: 'decided', kind: 'decision' }]) as any,
     });
@@ -145,8 +145,13 @@ describe('captureTurn', () => {
       resolveConflict: vi.fn(async () => ({ action: 'supersede', targetId: 'dec', mergedContent: 'x', rationale: 'r' })) as any,
     });
     const r = await captureTurn(input, options, typedNeighbor);
-    expect(r).toMatchObject({ stored: 0, skipped: 1, superseded: 0 });
-    expect(typedNeighbor.storeMemory).not.toHaveBeenCalled();
+    // An update to a typed memory is stored on its own, never as a
+    // replacement: the typed memory keeps its id and is marked outdated
+    // (vuldin-770; the marking itself is covered in demote.test.ts).
+    expect(r).toMatchObject({ stored: 1, skipped: 0, superseded: 0 });
+    const [content, storeOpts] = vi.mocked(typedNeighbor.storeMemory).mock.calls[0] as any;
+    expect(content).toBe('acme API listens on port 9000');
+    expect(storeOpts.supersedes).toBeUndefined();
   });
 });
 

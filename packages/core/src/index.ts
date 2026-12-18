@@ -67,6 +67,7 @@ export * from './collections/move.js';
 export * from './curation/extractor.js';
 export * from './curation/resolver.js';
 export * from './curation/janitor.js';
+export * from './curation/demote.js';
 export * from './curation/janitor-schedule.js';
 export * from './curation/findings-sweep-schedule.js';
 export * from './curation/compaction-schedule.js';

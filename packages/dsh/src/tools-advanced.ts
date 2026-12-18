@@ -11,6 +11,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import {
+  demotionLine, demotionSweep,
   getSyncBackend,
   formatSyncStats,
   emptyPullStats,
@@ -78,10 +79,15 @@ export function registerAdvancedTools(ctx: Context, onRegister?: (name: string) 
           ...(args.collection && { collection: args.collection }),
           ...(args.maxPairs !== undefined && { maxPairs: Math.max(1, Math.min(200, args.maxPairs)) }),
         });
+        const maxDemotions = getConfig().JANITOR_MAX_DEMOTIONS;
+        const demotion = maxDemotions > 0
+          ? await demotionSweep({ ...(args.collection && { collection: args.collection }), maxJudgements: maxDemotions })
+          : undefined;
         return {
           message: `Janitor sweep complete: ${stats.pairsConsidered} pairs judged across ${stats.collectionsScanned} collection(s) — `
             + `${stats.skippedDuplicates} duplicates archived, ${stats.superseded} superseded, `
-            + `${stats.keptDistinct} kept distinct, ${stats.errors} error(s).`,
+            + `${stats.keptDistinct} kept distinct, ${stats.errors} error(s).`
+            + (demotion ? `\nDemotion: ${demotionLine(demotion)}.` : ''),
           stats: JSON.parse(JSON.stringify(stats)),
         };
       } catch (e) {

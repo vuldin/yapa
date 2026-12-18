@@ -84,6 +84,8 @@ export interface YapaConfig {
   JANITOR_ENABLED: boolean;
   /** Resolver calls per janitor run. */
   JANITOR_MAX_PAIRS: number;
+  /** Model judgements per janitor run for automatic demotion of outdated memories (0 turns it off). */
+  JANITOR_MAX_DEMOTIONS: number;
   JANITOR_INTERVAL_MS: number;
   CONTRADICTION_MAX_RESULTS: number;
 
@@ -304,6 +306,7 @@ export function createConfig(env: Record<string, string | undefined> = process.e
     CONTRADICTION_DISTANCE_THRESHOLD: parseFloat(get(env, 'CONTRADICTION_DISTANCE_THRESHOLD', '0.25')),
     JANITOR_ENABLED: get(env, 'JANITOR_ENABLED', 'true') !== 'false',
     JANITOR_MAX_PAIRS: Math.max(1, parseInt(get(env, 'JANITOR_MAX_PAIRS', '20'), 10) || 20),
+    JANITOR_MAX_DEMOTIONS: Math.max(0, parseInt(get(env, 'JANITOR_MAX_DEMOTIONS', '20'), 10) || 0),
     JANITOR_INTERVAL_MS: Math.max(3_600_000, parseInt(get(env, 'JANITOR_INTERVAL_MS', '86400000'), 10) || 86_400_000),
     CONTRADICTION_MAX_RESULTS: parseInt(get(env, 'CONTRADICTION_MAX_RESULTS', '3'), 10),
 

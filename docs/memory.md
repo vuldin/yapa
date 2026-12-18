@@ -50,7 +50,33 @@ existed.
 Contradiction handling is also automatic. The capture after each turn routes
 every auto-captured candidate with near neighbors through a conservative LLM
 resolver (skip / add / supersede). The resolver only supersedes when a fact
-clearly changed; when unsure it keeps both.
+clearly changed; when unsure it keeps both. When the memory a candidate
+updates is typed (a finding, decision, limitation or question), it is never
+replaced: the candidate is stored on its own and the typed memory is marked
+outdated, pointing at it (see [Outdated memories](#salience)).
+
+### Automatic demotion
+
+Memories that later knowledge made outdated are demoted without anyone
+reviewing them one by one:
+- **Completing a task** resolves the open findings that led to it: findings
+  linked to the task (its `memory_ids` or `waits_on`) and recorded before
+  work on it started get status `resolved` with disposition `task`. Findings
+  recorded while the task was worked, or with its completion, keep their own
+  status. The completion reply names them.
+- **The daily janitor run** also looks for outdated memories, typed ones
+  included. Memories created or changed since the last run look for older
+  neighbours (cosine distance under 0.45), each older memory gathers its own
+  closest newer neighbours, and a memory that names a task completed as done
+  since the last run gets that task and its evidence. The model then judges,
+  once per older memory, whether a newer item makes it outdated, partly
+  outdated or neither. Only "outdated" demotes it (marked outdated with the
+  reason and the newer memory, by `yapa:demotion-sweep`); partly outdated,
+  unsure or an error keeps it. Only your own memories are demoted, never
+  pinned, read-only or project-published ones, and judgements that kept a
+  memory are not repeated. Up to `YAPA_JANITOR_MAX_DEMOTIONS` (20) judgements
+  a run; 0 turns it off. `yapa janitor status` and `janitor_now` report what
+  it demoted, and `memory_update` `restore: true` undoes any of it.
 
 ### The janitor
 
@@ -91,6 +117,7 @@ Tunables:
 | `YAPA_CONTRADICTION_MAX_RESULTS` | `3` | Max conflicts surfaced per write |
 | `YAPA_JANITOR_ENABLED` | `true` | Run the janitor daily in the background |
 | `YAPA_JANITOR_MAX_PAIRS` | `20` | Pairs the janitor judges per run |
+| `YAPA_JANITOR_MAX_DEMOTIONS` | `20` | Outdated-memory judgements per janitor run (0 turns automatic demotion off) |
 | `YAPA_JANITOR_INTERVAL_MS` | `86400000` | Time between janitor runs (at least an hour) |
 
 ### Automatic findings sweep
