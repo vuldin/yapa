@@ -43,9 +43,10 @@ vi.mock('./scope.js', async importOriginal => {
 
 import {
   briefQuestionsFor, createConfig, createLocalStore, ensureWorkstreamFlow, getTask, listTasks, resetConfig, resetStore,
-  setConfig, setStore, updateTask,
+  completeTask, setConfig, setStore, updateTask,
 } from '@yapa/core';
 import { FlowRouter } from './flow-router.js';
+import { sessionParent } from './parent-scope.js';
 import { resolveConfig } from './config.js';
 
 let dir: string;
@@ -54,7 +55,7 @@ let toolResult: (exec: any, result: any) => void;
 let router: FlowRouter;
 let tasksEnabled = true;
 let scopeFile: string;
-const goalState: { current?: any; created: any[] } = { created: [] };
+const goalState: { current?: any; created: any[]; completed: any[] } = { created: [], completed: [] };
 
 function agent(id: string, cwd: string, session?: any) {
   return { id, session: session ?? { id, header: { cwd } } };
@@ -165,6 +166,11 @@ beforeAll(() => {
         return goalState.current;
       },
       resume: vi.fn(() => goalState.current),
+      complete: vi.fn((_agent: any, ref: any) => {
+        goalState.current = { ...goalState.current, phase: 'complete', revision: ref.revision + 1 };
+        goalState.completed.push(ref);
+        return goalState.current;
+      }),
     } : undefined,
   };
   router = new FlowRouter(ctx as any, () => resolveConfig({ tasksEnabled }));
@@ -185,6 +191,7 @@ beforeEach(() => {
   tasksEnabled = true;
   goalState.current = undefined;
   goalState.created.length = 0;
+  goalState.completed.length = 0;
 });
 
 afterAll(() => {
@@ -321,7 +328,10 @@ describe('DSH flow router', () => {
     await routePrompt('agent-workstream', 'please simplify YAPA');
     const tasks = await listTasks({ collection: 'project-acme', includeComplete: true });
     const parent = tasks.find(t => t.metadata.program === true);
-    expect(parent?.metadata).toMatchObject({ flow_kind: 'workstream', status: 'in_progress' });
+    // The parent is the session's scope, never its claim (YAPA-FLOW-1).
+    expect(parent?.metadata).toMatchObject({ flow_kind: 'workstream', status: 'pending' });
+    expect(parent?.metadata.claim).toBeUndefined();
+    expect(sessionParent('agent-workstream')).toBe(parent!.id);
     expect(tasks.filter(t => t.metadata.flow_kind === 'workstream' && t.metadata.flow_role)).toHaveLength(3);
     expect(router.flowForSession('agent-workstream')).toMatchObject({ kind: 'workstream', id: parent!.id });
   });
@@ -600,7 +610,8 @@ describe('DSH flow router', () => {
     expect(parentAfter?.metadata.flow_brief).toMatchObject({ constraints: 'no new deps', access: 'local repo' });
     expect(goalState.created).toHaveLength(1);
     expect(goalState.created[0].objective).toContain(flow!.id);
-    expect((await getTask(flow!.id))?.metadata).toMatchObject({ status: 'in_progress', claim: { session: 'agent-clarify' } });
+    expect((await getTask(flow!.id))?.metadata).toMatchObject({ status: 'pending' });
+    expect(sessionParent('agent-clarify')).toBe(flow!.id);
   });
 
   it('selecting an existing flow parent with a continuation cue activates it and arms its goal without classification', async () => {
@@ -621,6 +632,48 @@ describe('DSH flow router', () => {
     expect(router.flowForSession('agent-select')).toMatchObject({ id: flow!.id });
     expect(goalState.created).toHaveLength(1);
     expect(goalState.created[0].objective).toContain(flow!.id);
+  });
+
+  it('lets several sessions select the same parent, and ends a linked goal once the last child closes', async () => {
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'Shared flow', value: 'v', acceptance: 'a', size_hint: 'program tracker',
+      non_goals: 'none', constraints: 'follow project rules', access: 'local repo', human_actions: 'none',
+    });
+    await routePrompt('agent-share-a', 'please rework the shared thing');
+    const flow = router.flowForSession('agent-share-a')!;
+    expect(sessionParent('agent-share-a')).toBe(flow.id);
+
+    // A second session selects the same parent: not exclusive, nothing claimed.
+    goalState.current = undefined;
+    classify.mockClear();
+    await routePrompt('agent-share-b', `work on ${flow.id}`);
+    expect(classify).not.toHaveBeenCalled();
+    expect(router.flowForSession('agent-share-b')).toMatchObject({ id: flow.id });
+    expect(sessionParent('agent-share-b')).toBe(flow.id);
+    expect(router.takeNotice('agent-share-b')).toMatch(new RegExp(`Selected parent ${flow.id} as this session's scope.*must cover all of its acceptance`));
+    expect((await getTask(flow.id))?.metadata.status).toBe('pending');
+
+    // Both sessions close children; the session closing the last one completes the parent.
+    const flowKey = (await getTask(flow.id))!.metadata.flow_key;
+    const children = (await listTasks({ collection: 'project-acme', includeComplete: true }))
+      .filter(t => t.metadata.flow_key === flowKey && t.metadata.flow_role);
+    const order = ['documentation', 'tests', 'verification'];
+    children.sort((a, b) => order.indexOf(a.metadata.flow_role) - order.indexOf(b.metadata.flow_role));
+    expect(children).toHaveLength(3);
+    for (const [i, child] of children.entries()) {
+      const session = i === 0 ? 'agent-share-a' : 'agent-share-b';
+      await updateTask(child.id, { status: 'verifying', evidence: `checked ${child.id}` }, { session });
+      await completeTask(child.id, undefined, { session }, {}, { evidence: `checked ${child.id}` });
+    }
+    expect((await getTask(flow.id))?.metadata).toMatchObject({ status: 'complete', resolution: 'done' });
+
+    // On the next step the session's linked goal ends and its scope is released.
+    classify.mockResolvedValue({ kind: 'answer' });
+    await routePrompt('agent-share-b', 'how did that go?');
+    expect(goalState.completed).toHaveLength(1);
+    expect(goalState.current.phase).toBe('complete');
+    expect(sessionParent('agent-share-b')).toBeUndefined();
+    expect(router.flowForSession('agent-share-b')).toBeUndefined();
   });
 
   it('does not hijack an unrelated new request that merely mentions an active flow parent', async () => {
@@ -711,7 +764,9 @@ describe('DSH flow router', () => {
     const parent = (await getTask(flow!.id))!.metadata;
     expect(parent.flow_phase).toBe('plan');
     expect(parent.flow_brief).toMatchObject({ constraints: 'no new deps', access: 'local repo only', human_actions: 'Deploy' });
-    expect(parent).toMatchObject({ status: 'in_progress', claim: { session: 'agent-card' } });
+    expect(parent).toMatchObject({ status: 'pending' });
+    expect(parent.claim).toBeUndefined();
+    expect(sessionParent('agent-card')).toBe(flow!.id);
     expect(goalState.created).toHaveLength(1);
     expect(goalState.created[0].objective).toContain(flow!.id);
     const tasksAfter = await listTasks({ collection: 'project-acme', includeComplete: true });

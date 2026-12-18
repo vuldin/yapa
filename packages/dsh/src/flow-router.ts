@@ -21,13 +21,14 @@ import type { SessionEvent, UserMessage } from '@deepseek-ai/dsh-session';
 import type {} from '@deepseek-ai/dsh-tools';
 import {
   briefQuestionsFor, classifyFlowRequest, ensureChangeFlow, ensureWorkstreamFlow,
-  extractFlowBriefAnswers, FLOW_BRIEF_FIELDS, getTask, getWorkstreamFlow, isTaskClosed,
+  extractFlowBriefAnswers, FLOW_BRIEF_FIELDS, describeParentCoverage, getTask, getWorkstreamFlow, isTaskClosed, isTaskDone, parentCoverage,
   isWorkflowInstruction, isWorkstreamFlowParent, listTasks, taskIdsInText, updateWorkstreamBrief, workstreamParentsOfTask,
 } from '@yapa/core';
 import type { FlowBrief, FlowBriefField } from '@yapa/core';
 import type { ResolvedConfig } from './config.js';
 import { detectCollection, ensureSessionScope } from './scope.js';
-import { claimFlowParent, ensureFlowGoal } from './flow-goal.js';
+import { completeFlowGoal, ensureFlowGoal, selectFlowParent } from './flow-goal.js';
+import { clearSessionParent, setSessionParent } from './parent-scope.js';
 
 const log = (msg: string): void => { process.stderr.write(`[yapa] Flow router: ${msg}\n`); };
 const CONTINUATION_CUE = /\b(?:continue|resume|work\s+on|pick\s+up|take\s+over|claim|proceed\s+with|finish|complete|handle|tackle|start)\b|\blet(?:'s|\s+us)\s+(?:do|work\s+on|continue|resume|start)\b/i;
@@ -610,6 +611,7 @@ export class FlowRouter implements FlowStateViewer {
     const active = await this.activeFlowFromStore(collection, agent.id).catch(() => undefined);
     this.hydrated.add(agent.id);
     if (active) this.active.set(agent.id, active);
+    if (active?.kind === 'workstream') setSessionParent(agent.id, active.id, collection);
   }
 
   /** Drop a completed/missing active flow from memory before the injector or enforcer sees it. */
@@ -625,6 +627,12 @@ export class FlowRouter implements FlowStateViewer {
       return;
     }
     if (parent && !isTaskClosed(parent.metadata)) return;
+    // The parent completed (possibly by another session closing its last
+    // child): every goal linked to it ends with it.
+    if (parent && active.kind === 'workstream' && isTaskDone(parent.metadata) && completeFlowGoal(this.ctx, agent, active.id)) {
+      this.notices.set(agent.id, `Parent ${active.id} is complete: every child task is closed. Its goal for this session was completed.`);
+    }
+    clearSessionParent(agent.id, active.id);
     this.active.delete(agent.id);
     this.activated.delete(agent.id);
   }
@@ -781,9 +789,10 @@ export class FlowRouter implements FlowStateViewer {
   }
 
   /**
-   * Make a flow the session's active flow, claim its parent through the
-   * normal claim path (cascading to direct children), and arm its stable
-   * pointer goal once the brief is complete.
+   * Make a flow the session's active flow and arm its stable pointer goal
+   * once the brief is complete. The parent is the session's scope, never its
+   * claim (YAPA-FLOW-1): other sessions may select the same parent, and each
+   * claims the parent's children one at a time.
    */
   private async activateFlow(agent: Agent, flow: ActiveFlow, opts: { resumePaused?: boolean } = {}): Promise<void> {
     let parentTask;
@@ -796,6 +805,7 @@ export class FlowRouter implements FlowStateViewer {
       parentKnown = false;
     }
     if (parentKnown && (!parentTask || isTaskClosed(parentTask.metadata))) {
+      clearSessionParent(agent.id, flow.id);
       this.active.delete(agent.id);
       this.activated.delete(agent.id);
       return;
@@ -806,21 +816,28 @@ export class FlowRouter implements FlowStateViewer {
       return;
     }
     if (!opts.resumePaused && this.activated.get(agent.id) === flow.id) return;
-    const claimed = await claimFlowParent(agent.id, flow.id);
-    if (!claimed) {
-      this.notices.set(agent.id, `Could not claim flow parent ${flow.id} for this session (it may be held elsewhere or not ready).`);
+    const selectable = await selectFlowParent(flow.id);
+    if (!selectable) {
+      this.notices.set(agent.id, `Flow parent ${flow.id} cannot be selected as this session's scope (it is closed, proposed or not a parent).`);
     }
     const view = await getWorkstreamFlow(flow.id).catch(() => null);
     if (!view || view.phase === 'clarify') {
       if (view) this.activated.delete(agent.id);
       return;
     }
-    if (!claimed) return;
+    if (!selectable) return;
+    setSessionParent(agent.id, flow.id, parentTask?.collection ?? view.collection);
     const result = await ensureFlowGoal(this.ctx, agent, flow.id, flow.title, opts);
     if (result === 'conflict') {
       this.notices.set(agent.id, 'A different goal is active; this flow goal was not armed. Complete or pause the current goal first.');
     } else if (result === 'failed') {
       this.notices.set(agent.id, `The goal for flow ${flow.id} could not be armed; check the goal state or retry.`);
+    } else {
+      // Selecting a parent surfaces whether its children cover its work.
+      const coverage = await parentCoverage(flow.id).catch(() => null);
+      if (coverage) {
+        this.notices.set(agent.id, `Selected parent ${flow.id} as this session's scope: yapa_task_next offers only its children that no other session holds; claim them one at a time. ${describeParentCoverage(coverage)}`);
+      }
     }
     if (result !== 'conflict' && result !== 'failed' && result !== 'unavailable') {
       this.activated.set(agent.id, flow.id);

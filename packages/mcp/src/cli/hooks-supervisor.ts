@@ -21,6 +21,7 @@ import {
   isFileChangingTool,
   isTaskClosed,
   isWorkstreamFlowParent,
+  isProgramTask,
   listCollections,
   listTasks,
   localClaimsFor,
@@ -232,6 +233,9 @@ async function claimPrimary(state: SupervisorState): Promise<void> {
     return;
   }
   state.collection = task.collection;
+  // A parent is the session's scope, never its claim: the claim gate claims
+  // its next child when work starts.
+  if (isProgramTask(task.metadata)) return;
   if (task.metadata.status !== 'pending') return;
   try {
     await updateTask(id, { status: 'in_progress' }, { session: state.sessionId, actor: 'supervisor' });
@@ -328,7 +332,8 @@ async function workSignal(state: SupervisorState): Promise<void> {
 async function adoptPromptTask(state: SupervisorState, task: TaskResult): Promise<void> {
   if (state.primaryTaskId || !task || isTaskClosed(task.metadata)) return;
   if (task.metadata.status !== 'pending' && task.metadata.status !== 'in_progress') return;
-  try {
+  // A parent is selected as the session's scope, not claimed.
+  if (!isProgramTask(task.metadata)) try {
     await updateTask(task.id, { status: 'in_progress' }, { session: state.sessionId, actor: 'supervisor' });
   } catch (e) {
     if (e instanceof TaskClaimedError) log(`prompt matched ${task.id}, but it is held by someone else: ${e.message}`);

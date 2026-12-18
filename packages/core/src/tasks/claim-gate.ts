@@ -15,9 +15,10 @@
  */
 import { getConfig } from '../config.js';
 import { getActiveProjectSpec } from '../specs/store.js';
-import { isTaskClosed } from './status.js';
+import { isProgramTask, isTaskClosed } from './status.js';
 import { listTasks } from './list.js';
 import { getTask, updateTask } from './update.js';
+import { nextTasks } from './next.js';
 
 /** Tools that change files. Shell tools are a work signal but are not gated (a read-only command must not warn or be denied). */
 export const FILE_CHANGING_TOOLS = new Set([
@@ -85,6 +86,22 @@ export async function claimBeforeWork(input: ClaimGateInput): Promise<ClaimGateR
     for (const id of [...new Set(input.candidateIds)]) {
       const task = await getTask(id).catch(() => null);
       if (!task || task.collection !== collection || isTaskClosed(task.metadata)) continue;
+      // A parent is the session's scope, never its claim: the work is one of
+      // its children, so claim the next one nobody else holds.
+      if (isProgramTask(task.metadata)) {
+        try {
+          const next = await nextTasks({ collection, parent: task.id, claim: true, session: sessionId });
+          const claimed = next.claimed;
+          if (claimed && claimed.kind !== 'refused') return { action: 'allow', claimed: true, holding: claimed.id };
+          const held = next.skipped.filter(s => s.reason.startsWith('claimed by')).map(s => s.id);
+          reasons.push(next.parent && next.parent.open === 0
+            ? `parent ${task.id} has no open child tasks`
+            : `parent ${task.id} has no child task ready for this session${held.length ? ` (${held.join(', ')} held by other sessions)` : ''}`);
+        } catch (e) {
+          reasons.push(`parent ${task.id}: no child could be claimed: ${e instanceof Error ? e.message : String(e)}`);
+        }
+        continue;
+      }
       if (isActive(task.metadata.status)) {
         if (heldBy(task.metadata, sessionId)) return { action: 'allow', holding: task.id };
         reasons.push(`${task.id} is already in progress for another session`);

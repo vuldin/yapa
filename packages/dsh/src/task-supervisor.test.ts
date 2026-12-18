@@ -193,7 +193,7 @@ describe('DSH task supervisor', () => {
     expect((await listTasks({ collection: task!.collection })).filter(t => t.title === 'Deploy the podcast service')).toHaveLength(1);
   });
 
-  it('adopts and claims an active flow parent from a goal signal instead of creating an umbrella', async () => {
+  it('adopts an active flow parent from a goal signal as the session scope, without claiming it or creating an umbrella', async () => {
     const cwd = join(dir, 'projects', 'flow-goal');
     mkdirSync(cwd, { recursive: true });
     const flow = await ensureWorkstreamFlow({ brief: BRIEF, collection: 'project-flow-goal', title: 'Goal-signal flow', key: 'sup-goal' });
@@ -205,11 +205,13 @@ describe('DSH task supervisor', () => {
     await supervisor.whenIdle();
     expect(supervisor.activeTaskId('sess-flow-goal')).toBe(flow.parentId);
     const parent = await getTask(flow.parentId);
-    expect(parent?.metadata).toMatchObject({ status: 'in_progress', claim: { session: 'sess-flow-goal' } });
+    // A parent is the session's scope, never its claim, and claims no children.
+    expect(parent?.metadata.status).toBe('pending');
+    expect(parent?.metadata.claim).toBeUndefined();
     const tasks = await listTasks({ collection: 'project-flow-goal', includeComplete: true });
     expect(tasks).toHaveLength(4);
     expect(tasks.filter(t => t.metadata.created_by_actor === 'supervisor')).toHaveLength(0);
-    expect(tasks.filter(t => Object.values(flow.final).includes(t.id)).every(t => t.metadata.status === 'in_progress')).toBe(true);
+    expect(tasks.filter(t => Object.values(flow.final).includes(t.id)).every(t => t.metadata.status === 'pending')).toBe(true);
   });
 
   it('adopts an active flow parent from a todo signal and from a work signal without creating umbrellas', async () => {
@@ -239,8 +241,8 @@ describe('DSH task supervisor', () => {
 
     expect(supervisor.activeTaskId('sess-flow-todo')).toBe(todoFlow.parentId);
     expect(supervisor.activeTaskId('sess-flow-work')).toBe(workFlow.parentId);
-    expect((await getTask(todoFlow.parentId))?.metadata.status).toBe('in_progress');
-    expect((await getTask(workFlow.parentId))?.metadata.status).toBe('in_progress');
+    expect((await getTask(todoFlow.parentId))?.metadata.status).toBe('pending');
+    expect((await getTask(workFlow.parentId))?.metadata.status).toBe('pending');
     expect((await listTasks({ collection: 'project-flow-todo', includeComplete: true }))
       .filter(t => t.metadata.created_by_actor === 'supervisor')).toHaveLength(0);
     expect((await listTasks({ collection: 'project-flow-work', includeComplete: true }))

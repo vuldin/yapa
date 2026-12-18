@@ -23,7 +23,7 @@ import {
   TaskExperimentError, TaskIntakeError, TaskResolutionError, isExperimentTask, isTaskClosed, missingDefinitionOfReady,
   missingExperimentDefinition, taskResolution, TASK_FLOW_KINDS, TASK_FLOW_PHASES, TASK_FLOW_ROLES, TaskFlowError,
   isProgramTask, TASK_DOR_FIELDS,
-  TaskDependencyError,
+  TaskDependencyError, TaskParentClaimError,
   type ExperimentOutcome, type TaskResolution,
 } from './status.js';
 import { recordImpact } from '../impact/ledger.js';
@@ -87,6 +87,8 @@ export interface TaskUpdateResult {
   dependencyWarning?: string;
   /** WIP-cap warning from a claim made past a configured cap in warn mode. */
   wipWarning?: string;
+  /** Parents this closure affected: completed, or why they stay open (tasks/parent.ts). */
+  parentCompletions?: import('./parent.js').ParentCompletion[];
 }
 
 /** Who is acting, recorded on a closure for the audit trail. */
@@ -322,6 +324,11 @@ export async function updateTask(
   }
   const prevStatus = task.metadata.status;
   const result: TaskUpdateResult = { id, collection: task.collection };
+  // A parent task is a tracker, never a work item: it is selected as a
+  // session's scope and its children are claimed instead (YAPA-FLOW-1).
+  if ((updates.status === 'in_progress' || updates.status === 'verifying') && isProgramTask(task.metadata)) {
+    throw new TaskParentClaimError(task.id);
+  }
   // is_recurring false stops the series, as recurrence_pattern "none" does; true sets the task's own pattern again.
   if (updates.is_recurring === false && updates.recurrence_pattern === undefined) updates = { ...updates, recurrence_pattern: 'none' };
   if (updates.is_recurring === true && updates.recurrence_pattern === undefined && !isRecurring(task.metadata)) {
@@ -525,7 +532,9 @@ export async function updateTask(
     let dependencyWarning: string | undefined;
     if (doneClose) {
       const evidence = typeof updatedMetadata.evidence === 'string' ? updatedMetadata.evidence.trim() : '';
-      const fromVerifying = transitionFrom === 'verifying';
+      // A parent is never claimed, so it has no verification lane of its
+      // own: its children's verified evidence is its verification.
+      const fromVerifying = transitionFrom === 'verifying' || isProgramTask(updatedMetadata);
       if (getConfig().TASK_VERIFICATION_STRICT && (!fromVerifying || !evidence)) {
         const missing = [
           !fromVerifying ? 'the verification lane (status verifying)' : '',
@@ -692,6 +701,25 @@ export async function updateTask(
     if (cascade.claimed.length) result.claimedDependencies = cascade.claimed;
     if (cascade.failures.length) result.dependencyClaimFailures = cascade.failures;
   }
+  // A child closed: its parents complete once every child is closed, whichever
+  // session closes the last one. Best effort; the child's closure stands.
+  if (beforeStatus !== 'complete' && afterStatus === 'complete') {
+    const parentIds = metadataList(prev.metadata?.blocks);
+    if (parentIds.length) {
+      try {
+        const { completeParentIfFinished } = await import('./parent.js');
+        const completions: import('./parent.js').ParentCompletion[] = [];
+        for (const parentId of parentIds) {
+          const parent = await getTask(parentId).catch(() => null);
+          if (!parent || !isProgramTask(parent.metadata) || isTaskClosed(parent.metadata)) continue;
+          completions.push(await completeParentIfFinished(parentId, { session: ctx.session, actor: ctx.actor }));
+        }
+        if (completions.length) result.parentCompletions = completions;
+      } catch {
+        // Parent completion never undoes or fails the child's closure.
+      }
+    }
+  }
   return result;
 }
 
@@ -716,6 +744,7 @@ async function claimDirectDependencies(
     if (
       !dependency
       || isTaskClosed(dependency.metadata)
+      || isProgramTask(dependency.metadata)
       || dependency.metadata.status === 'in_progress'
       || dependency.metadata.status === 'blocked'
       || dependency.metadata.status === 'proposed'
@@ -756,6 +785,8 @@ export interface CompleteResult {
   metadata?: Record<string, any>;
   /** The collection the task is in. */
   collection?: string;
+  /** Parents this closure affected: completed, or why they stay open (tasks/parent.ts). */
+  parentCompletions?: import('./parent.js').ParentCompletion[];
 }
 
 interface Successor { id: string; due_date: number; opens_at: number; status: string; created: boolean }
@@ -824,6 +855,7 @@ export async function completeTask(
     ...(u.release ? { release: u.release } : {}), ...(recorded ? { recorded } : {}), ...(nudge ? { nudge } : {}),
     ...(u.verificationWarning ? { verificationWarning: u.verificationWarning } : {}),
     ...(u.dependencyWarning ? { dependencyWarning: u.dependencyWarning } : {}),
+    ...(u.parentCompletions ? { parentCompletions: u.parentCompletions } : {}),
     ...(successor?.created ? { regeneratedId: successor.id, next: { due_date: successor.due_date, opens_at: successor.opens_at } } : {}),
     ...(successor && !successor.created && successor.status !== 'complete' ? { existingNext: successor.id } : {}),
   };
@@ -912,6 +944,7 @@ export async function closeTask(
     resolution,
     ...(u.release ? { release: u.release } : {}),
     ...(recorded ? { recorded } : {}),
+    ...(u.parentCompletions ? { parentCompletions: u.parentCompletions } : {}),
   };
 }
 

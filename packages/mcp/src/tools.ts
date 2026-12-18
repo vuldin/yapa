@@ -136,6 +136,8 @@ import {
   isWorkstreamFlowParent,
   SessionFenceError,
   assertSessionMayRead,
+  describeChildClosure,
+  TaskParentClaimError,
 } from '@yapa/core';
 
 // Tools whose writes should reach the shared remote within seconds instead of
@@ -305,7 +307,7 @@ async function readScope(): Promise<string | undefined> {
 }
 
 function typedError(e: unknown) {
-  if (e instanceof SessionFenceError || e instanceof TaskWipCapError || e instanceof TypedMemoryError || e instanceof MemoryNotFoundError || e instanceof RecordsElsewhereError || e instanceof RecurrenceError || e instanceof TaskResolutionError || e instanceof TaskDefinitionOfDoneError || e instanceof TaskDefinitionOfReadyError || e instanceof TaskExperimentError || e instanceof TaskIntakeError || e instanceof TaskDependencyError || e instanceof TaskFlowError || e instanceof TaskSpecAdmissionError) {
+  if (e instanceof SessionFenceError || e instanceof TaskWipCapError || e instanceof TypedMemoryError || e instanceof MemoryNotFoundError || e instanceof RecordsElsewhereError || e instanceof RecurrenceError || e instanceof TaskResolutionError || e instanceof TaskDefinitionOfDoneError || e instanceof TaskDefinitionOfReadyError || e instanceof TaskExperimentError || e instanceof TaskIntakeError || e instanceof TaskDependencyError || e instanceof TaskFlowError || e instanceof TaskSpecAdmissionError || e instanceof TaskParentClaimError) {
     return { content: [{ type: 'text' as const, text: e.message }], isError: true };
   }
   throw e;
@@ -957,7 +959,8 @@ export function registerTools(server: McpServer): void {
           const { status: _s, duration_minutes: minutes, ...rest } = updates;
           const c = await completeTask(id, minutes, actionCtx, { learned, follow_ups }, rest);
           recordLastWrite(c.collection);
-          return { content: [{ type: 'text' as const, text: completedText(id, c, { durationMinutes: minutes, seriesChanged: changesSeries }) }] };
+          const parentLines = await describeChildClosure(c.parentCompletions, actionCtx.session).catch(() => [] as string[]);
+          return { content: [{ type: 'text' as const, text: [completedText(id, c, { durationMinutes: minutes, seriesChanged: changesSeries }), ...parentLines].join('\n') }] };
         } else {
           r = await updateTask(id, updates, actionCtx);
         }
@@ -1015,7 +1018,8 @@ export function registerTools(server: McpServer): void {
       } catch (e) {
         return typedError(e);
       }
-      return { content: [{ type: 'text' as const, text: completedText(id, result, { durationMinutes }) }] };
+      const parentLines = await describeChildClosure(result.parentCompletions, currentSession()).catch(() => [] as string[]);
+      return { content: [{ type: 'text' as const, text: [completedText(id, result, { durationMinutes }), ...parentLines].join('\n') }] };
     },
   );
 
@@ -1041,7 +1045,8 @@ export function registerTools(server: McpServer): void {
           { learned, follow_ups },
         );
         recordLastWrite(result.collection!);
-        return { content: [{ type: 'text' as const, text: closedTaskText(id, result) }] };
+        const parentLines = await describeChildClosure(result.parentCompletions, session).catch(() => [] as string[]);
+        return { content: [{ type: 'text' as const, text: [closedTaskText(id, result), ...parentLines].join('\n') }] };
       } catch (e) {
         return typedError(e);
       }
@@ -1050,9 +1055,10 @@ export function registerTools(server: McpServer): void {
 
   server.tool(
     'task_next',
-    'The ready queue for a collection: pending tasks whose dependencies are complete, that wait on no open decision, need no person (needs-human) and that nobody has claimed, best first (priority, due date, how many tasks each unblocks, age; tasks near live claims last), with the reason each other open task was skipped. Pending tasks whose spec check is missing, stale or non-conforming are offered and the claim runs a fresh check; tasks behind a human-next spec gate are skipped. A configured WIP cap omits work from a full stage and says why. queue: "verification" reads the separate verification queue of unclaimed verifying tasks. claim: true also claims the first task, trying the next one if someone else got it first.',
+    'The ready queue for a collection: pending tasks whose dependencies are complete, that wait on no open decision, need no person (needs-human) and that nobody has claimed, best first (priority, due date, how many tasks each unblocks, age; tasks near live claims last), with the reason each other open task was skipped. Pending tasks whose spec check is missing, stale or non-conforming are offered and the claim runs a fresh check; tasks behind a human-next spec gate are skipped. A configured WIP cap omits work from a full stage and says why. queue: "verification" reads the separate verification queue of unclaimed verifying tasks. claim: true also claims the first task, trying the next one if someone else got it first. parent scopes the queue to one parent task (a program or flow parent): only its open, workable children that no other session holds; parents themselves are never claimed, and several sessions may share one parent.',
     {
       collection: z.string().describe('Collection to pick from'),
+      parent: z.string().optional().describe('Only this parent task\'s children: select a parent as the session\'s scope and claim its children one at a time'),
       queue: z.enum(['ready', 'verification']).optional().describe('Queue to read: ready (default) or verification'),
       tags: z.array(z.string()).optional().describe('Only tasks carrying all of these tags'),
       exclude_tags: z.array(z.string()).optional().describe('Skip tasks carrying any of these tags'),
@@ -1061,11 +1067,17 @@ export function registerTools(server: McpServer): void {
       include_cleanup: z.boolean().optional().describe('List cleanup items even when tasks are ready'),
       limit: z.number().int().min(1).max(50).optional().describe('Ready tasks to show (default 5). Display-only: the whole queue is evaluated (including claim selection and the remaining count), and this caps only the rendered ready rows.'),
     },
-    async ({ collection, queue, tags, exclude_tags, claim, auto_only, include_cleanup, limit }) => {
-      const r = await nextTasks({ collection, queue, tags, excludeTags: exclude_tags, claim, autoOnly: auto_only, includeCleanup: include_cleanup });
+    async ({ collection, parent, queue, tags, exclude_tags, claim, auto_only, include_cleanup, limit }) => {
+      let r;
+      try {
+        r = await nextTasks({ collection, ...(parent ? { parent } : {}), queue, tags, excludeTags: exclude_tags, claim, autoOnly: auto_only, includeCleanup: include_cleanup });
+      } catch (e) {
+        return typedError(e);
+      }
       if (r.claimed) recordLastWrite(collection);
       const lines: string[] = [];
       const verification = r.queue === 'verification';
+      if (r.parent) lines.push(`_Scoped to parent ${r.parent.id} (${r.parent.title}): ${r.parent.open} of ${r.parent.children} child task(s) open. Other sessions may work its other children._`);
       if (!r.claimsKnown) lines.push('_Claims could not be read (offline or unavailable): teammates may already be on some of these._');
       if (r.wipCap) lines.push(`_WIP cap reached for ${r.wipCap.stage} in ${r.wipCap.collection}: ${r.wipCap.count}/${r.wipCap.limit} live claim(s) for ${r.wipCap.user} (${r.wipCap.mode} mode); work over the cap is omitted._`);
       if (claim) {
@@ -1086,7 +1098,7 @@ export function registerTools(server: McpServer): void {
         }
         if (r.ready.length > shown.length) lines.push(`- _…${r.ready.length - shown.length} more_`);
       } else if (!claim) {
-        lines.push(verification ? 'No verifying tasks.' : 'No ready tasks.');
+        lines.push(verification ? 'No verifying tasks.' : r.parent ? `No child of ${r.parent.id} is ready for this session.` : 'No ready tasks.');
       }
       if (r.cleanup.length) {
         lines.push('', `**Cleanup** (claimed as a lease on its key; when done: lease action release, key <key>, collection ${collection}):`);

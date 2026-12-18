@@ -81,6 +81,26 @@ describe('DSH flow enforcement', () => {
     expect(await preExecute({ name: 'apply_patch', agent: { id: 'sess-a' } }, next)).toEqual({ kind: 'allow' });
   });
 
+  it('steers each session only to its own active child or to children no other session holds', async () => {
+    const C = 'private-enforce-shared';
+    const flow = await ensureWorkstreamFlow({ brief: BRIEF, collection: C, title: 'Shared flow', key: 'enforce-shared' });
+    const impl = await createTask('Implementation work', DOR, C);
+    await attachImplementationChild(flow.parentId, impl);
+    flows.set('sess-x', { kind: 'workstream', id: flow.parentId, title: flow.title });
+    flows.set('sess-y', { kind: 'workstream', id: flow.parentId, title: flow.title });
+    // sess-x holds the only ready child (the final children wait on it).
+    await updateTask(impl, { status: 'in_progress' }, { session: 'sess-x' });
+
+    const steerX = vi.fn();
+    await turnStopping({ agent: { id: 'sess-x', steer: steerX }, turn: 1, signal: new AbortController().signal });
+    expect(steerX.mock.calls[0][0].content[0].text).toMatch(new RegExp(`has active child ${impl}`));
+
+    // sess-y is not steered to sess-x's child, and nothing else is ready for it.
+    const steerY = vi.fn();
+    await turnStopping({ agent: { id: 'sess-y', steer: steerY }, turn: 1, signal: new AbortController().signal });
+    expect(steerY).not.toHaveBeenCalled();
+  });
+
   it('steers at most twice per turn back to a flow in plan, and resets on the next turn', async () => {
     const C = 'private-enforce-steer';
     const flow = await ensureWorkstreamFlow({ brief: BRIEF, collection: C, title: 'Steer flow', key: 'enforce-2' });

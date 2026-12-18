@@ -347,11 +347,13 @@ The task document also carries a shared claim's holder, session and expiry in it
 
 Completing, closing, blocking, resetting to pending or deleting the task releases the claim. Moving between `in_progress` and `verifying` keeps or renews the claim. The hooks renew this session's claims while it is active, and a claim lapses one TTL (2 h by default) after the session goes quiet. Its task then shows `no live claim` and is offered again by the ready or verification queue. If another session takes a claim over, the next prompt says so.
 
-Claiming a task also claims its **direct blocking tasks**: if A blocks B (B depends on A), claiming B claims A as well (both tasks show in the claim list). It never claims the tasks that depend on it, so working on a child does not claim its umbrella. A prerequisite that is already in progress, closed, missing, blocked, or claimed elsewhere is left alone. The cascade is direct only, not recursive, and comes from the task's `depends_on` list. The claim is the same lease a caller would get from claiming that prerequisite directly, so an ordinary refusal does not undo the successful claim on B.
+Claiming a task also claims its **direct blocking tasks**: if A blocks B (B depends on A), claiming B claims A as well (both tasks show in the claim list). It never claims the tasks that depend on it, so working on a child does not claim its umbrella. A prerequisite that is already in progress, closed, missing, blocked, claimed elsewhere, or a parent task is left alone. The cascade is direct only, not recursive, and comes from the task's `depends_on` list. The claim is the same lease a caller would get from claiming that prerequisite directly, so an ordinary refusal does not undo the successful claim on B.
+
+A parent task is never claimed at all: see [Parent tasks are scopes, not claims](#parent-tasks-are-scopes-not-claims).
 
 Opt-in **WIP caps** can limit a collection's `in_progress` or `verifying` stage through `YAPA_WIP_CAPS` (for example `{"project-yapa":{"in_progress":2,"verifying":1}}`). A cap counts only the current user's live claims in that collection across sessions; other users' claims, blocked tasks and program parents do not count, and renewing or reclaiming a held task does not use another slot. `task_next` omits work when the cap is full and says why. An explicit claim still succeeds with a warning in the default `YAPA_WIP_CAP_MODE=warn`; `hard` refuses it before taking a lease. Dependency-cascade claims are subject to the same cap and do not overflow it even in warn mode. When live claims cannot be read (offline or unavailable), the cap cannot be counted and the claim proceeds as an explicitly reported unshared claim.
 
-`task_next` is the ready queue: pending tasks whose dependencies are complete and that nobody holds, best first (priority, due date, how many tasks each unblocks, age). Proposed intake tasks are skipped until accepted; pending tasks that need a spec check are offered, and the claim attempt runs the check; pending tasks behind a human-next spec gate, `verifying` tasks awaiting acceptance evidence, and tasks that wait on an open decision or need a person are skipped, and why is reported. `queue: "verification"` reads the separate verification queue of unclaimed `verifying` tasks instead. A task's `claim_scope` (soft scope such as `repo:infra`) ranks it last while something overlapping is claimed. The MCP and DSH tools' `limit` caps only the rendered ready rows; the full queue is still evaluated (including claim selection), and the "…N more" line counts what was hidden. Scripts get the same through `yapa task list|next|claim|release|show` (JSON output; exit 0 done, 3 refused, 4 not shared). To accept a proposed task from the CLI, use `yapa task release ID --status pending --value ... --acceptance ... --size-hint ...`. For resources that are not tasks, use bare leases (`lease` / `yapa coord`).
+`task_next` is the ready queue: pending tasks whose dependencies are complete and that nobody holds, best first (priority, due date, how many tasks each unblocks, age). `parent` scopes it to one parent task's children (in DSH a session that selected a parent is scoped to it by default; `parent: ""` reads the whole collection). Proposed intake tasks are skipped until accepted; pending tasks that need a spec check are offered, and the claim attempt runs the check; pending tasks behind a human-next spec gate, `verifying` tasks awaiting acceptance evidence, and tasks that wait on an open decision or need a person are skipped, and why is reported. `queue: "verification"` reads the separate verification queue of unclaimed `verifying` tasks instead. A task's `claim_scope` (soft scope such as `repo:infra`) ranks it last while something overlapping is claimed. The MCP and DSH tools' `limit` caps only the rendered ready rows; the full queue is still evaluated (including claim selection), and the "…N more" line counts what was hidden. Scripts get the same through `yapa task list|next|claim|release|show` (JSON output; exit 0 done, 3 refused, 4 not shared). To accept a proposed task from the CLI, use `yapa task release ID --status pending --value ... --acceptance ... --size-hint ...`. For resources that are not tasks, use bare leases (`lease` / `yapa coord`).
 
 **Direct Postgres coordinates too.** The direct PostgreSQL backend creates the same `leases`, `lease_log` and `counters` tables on first use, so claims and task-id allocation are coordinated across sessions and machines sharing that database. These tables are separate from the remote database's schema migrations; no remote database is required.
 
@@ -399,6 +401,57 @@ tracker cannot distort the delivery metrics.
 Legacy tasks tagged `program` (from before the explicit marker) are treated
 as program parents too, including workstream flow reuse, final-child gating
 and the same plan/clarify handling as an explicit `program: true` parent.
+
+## Parent tasks are scopes, not claims
+
+A parent task (a program or flow parent, including a legacy task tagged
+`program`) is a tracker, not a work item. This is YAPA's default in every
+project; no project spec needs to restate it.
+
+- **Never claimed.** Setting a parent to `in_progress` or `verifying` is
+  refused with a message saying to select it as a scope instead, and nothing
+  is written. Claiming other work never claims a parent (the dependency
+  cascade skips parents), and selecting a parent claims none of its children.
+- **Selected as a scope.** A session selects a parent (in DSH, a prompt that
+  names it with a continuation cue such as "work on vuldin-269", or a new
+  workstream). In DSH this links the parent to the session's goal (the stable
+  pointer goal described below) and scopes the session's `yapa_task_next` to
+  the parent's children. With MCP tools and the CLI, pass `parent` /
+  `--parent` to `task_next`.
+- **Shared.** Selecting a parent is not exclusive. Several sessions may select
+  the same parent and work its children at the same time. Each child is
+  claimed on its own, one session per child, and each session's scoped queue
+  offers only the parent's open, workable children that no other session
+  holds. When work starts (a file-changing tool) under a parent scope, the
+  claim gate claims the next such child rather than the parent.
+- **Children cover the parent.** A parent's children are its direct
+  `depends_on` tasks, and together they must cover all of its acceptance, so
+  that "every child is closed" means "the parent is done". When a parent is
+  selected, the session is shown its acceptance and child count and asked to
+  add a child for any part no child covers; a parent with no children is
+  called out and never completes on its own.
+- **Continuing.** When a session completes or closes a child, the reply names
+  the next open child nobody holds. When the remaining children are held by
+  other sessions, or cannot be taken (blocked, needs a person, waiting on a
+  dependency), the reply lists them and says the parent is not finished; they
+  are not skipped silently.
+- **Completing.** When every child is closed, whichever session closes the
+  last one, the parent completes as done on its own. Each child completed as
+  done must carry recorded evidence (otherwise the parent stays open and the
+  reply names the children missing it), and at least one child must be done
+  (a parent whose children were all cancelled stays open). The parent's
+  evidence is the record of its children: each child's id, resolution and
+  evidence or close reason. Because a parent is never claimed, it has no
+  verification lane of its own; its children's verified evidence satisfies
+  strict verification. A parent that is itself a child completes its own
+  parent the same way.
+- **Goals end with the parent.** In DSH, every session whose goal points at
+  the parent completes that goal on its next step after the parent completes,
+  and its scope is released.
+
+Claude Code has no host goal API, so there the parent is the session's
+supervised task and scope (it is not claimed), and continuation is driven by
+the tool replies above rather than by a goal.
 
 ## Workstream flows
 
@@ -489,23 +542,24 @@ children and moves the flow to `execute` in one step. At turn end,
 twice per session turn, so the flow cannot loop forever.
 
 When a session works a workstream, its active flow parent is the canonical
-session task: the task supervisor adopts and claims that parent instead of
-creating a duplicate session umbrella. Claiming the parent uses the normal
-claim path, so its direct children are claimed with it.
+session task: the task supervisor adopts that parent as the session's scope
+instead of creating a duplicate session umbrella. It does not claim the
+parent; the session claims the parent's children one at a time.
 
 Choosing/working a flow parent (for example a prompt naming the parent with a
-continuation cue) or creating a workstream flow also claims the parent and
-arms a DSH goal whose objective is the stable pointer to that parent. An
+continuation cue) or creating a workstream flow selects the parent as the
+session's scope and arms a DSH goal whose objective is the stable pointer to
+that parent. An
 already active/armed goal for the same flow is reused, a disarmed same-flow
 goal is resumed, and a paused/blocked one resumes when the parent is selected.
 An unrelated active goal is never replaced (a notice says so); a completed
-goal can be replaced. A flow still in `clarify` claims its parent but waits to
-arm the goal until the brief is complete.
+goal can be replaced. A flow still in `clarify` waits to arm the goal until
+the brief is complete.
 
 Goal completion is gated as well: an `update_goal` with action `complete`
 whose current objective names a workstream parent (or one of its children) is
-refused while that parent or any required child is still open. Complete the
-flow parent with acceptance evidence first. A stable flow pointer that cannot
+refused while that parent or any required child is still open. Close the
+remaining children with evidence first; the parent completes with the last one. A stable flow pointer that cannot
 be resolved to its parent is refused rather than silently allowed.
 
 ## Ask classification and change flows

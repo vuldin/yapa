@@ -68,6 +68,7 @@ One pass over a collection's ready queue, alongside other sessions and teammates
 Set once:
 - **Collection:** the one the user named, else the \`**Scope:**\` line in the injected YAPA context. Pass it on every call.
 - **Unattended?** If no person is watching (a goal or loop run, or the user said so), pass \`auto_only: true\` to \`yapa_task_next\`: only tasks tagged \`auto\` are offered.
+- **Parent scope:** a parent task (program or flow parent) is never claimed. When the session selected one (or the user named one to work), \`yapa_task_next\` offers only its children that no other session holds; claim them one at a time. Each completion names the next child or says which children other sessions hold. The parent completes by itself when its last child closes, with its children's evidence, so record evidence on every child you complete.
 
 ## The loop
 

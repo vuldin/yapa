@@ -25,7 +25,7 @@ import { describeWaits, openWaits } from './close.js';
 import { taskNeedsPeople } from './waiting.js';
 import { isUpcoming } from './recurrence.js';
 import { metadataList } from '../metadata-adapter.js';
-import { isFinalFlowRole, isProgramTask, isTaskClosed, missingDefinitionOfReady, TaskDefinitionOfReadyError } from './status.js';
+import { isFinalFlowRole, isProgramTask, isTaskClosed, missingDefinitionOfReady, TaskDefinitionOfReadyError, TaskFlowError } from './status.js';
 import { isWorkstreamFlowParent } from '../flows/workstream.js';
 import { wipCapFor, wipCapSkipReason, wipUsage } from './wip.js';
 import { evaluateTaskSpecAdmission, isSpecExemptTask, TaskSpecAdmissionError } from '../specs/admission.js';
@@ -50,6 +50,12 @@ export interface NextOptions extends ClaimOptions {
   cleanupKey?: string;
   /** Which queue to read: ready work (default) or the verification queue of verifying tasks. */
   queue?: 'ready' | 'verification';
+  /**
+   * Scope the queue to one parent task: only its open, workable children
+   * (direct `depends_on`) that nobody else holds are offered. Selecting a
+   * parent is not exclusive; several sessions may share it.
+   */
+  parent?: string;
 }
 
 /**
@@ -91,6 +97,8 @@ export interface ReadyTask {
 export interface NextResult {
   /** The queue this result came from. */
   queue: 'ready' | 'verification';
+  /** The parent this queue was scoped to, when one was. */
+  parent?: { id: string; title: string; children: number; open: number };
   ready: ReadyTask[];
   skipped: Array<{ id: string; reason: string; spec?: TaskSpecSurfaceView }>;
   /** False when live claims could not be read (offline): readiness then ignores claims. */
@@ -179,7 +187,24 @@ export async function nextTasks(opts: NextOptions): Promise<NextResult> {
     return depCache.get(id);
   };
 
-  const candidates = verificationQueue ? open.filter(d => d.metadata.status === 'verifying') : open;
+  let scoped = open;
+  let parentScope: NextResult['parent'];
+  if (opts.parent) {
+    const parent = byId.get(opts.parent) ?? await getTask(opts.parent).catch(() => null);
+    if (!parent) throw new TaskFlowError(`Task ${opts.parent} not found: the queue cannot be scoped to it`);
+    if (!isProgramTask(parent.metadata)) {
+      throw new TaskFlowError(`${opts.parent} is not a parent task (a program or flow parent); its queue cannot be scoped to it`);
+    }
+    const childIds = new Set(metadataList(parent.metadata.depends_on));
+    scoped = open.filter(d => childIds.has(d.id));
+    parentScope = {
+      id: parent.id,
+      title: 'title' in parent ? String(parent.title) : String((parent as { content?: string }).content ?? ''),
+      children: childIds.size,
+      open: scoped.length,
+    };
+  }
+  const candidates = verificationQueue ? scoped.filter(d => d.metadata.status === 'verifying') : scoped;
   for (const d of candidates) {
     const tags = metadataList(d.metadata.tags);
     if (isProgramTask(d.metadata)) {
@@ -346,10 +371,12 @@ export async function nextTasks(opts: NextOptions): Promise<NextResult> {
     skipped,
     claimsKnown: claims !== undefined,
     ...(wipCap ? { wipCap } : {}),
+    ...(parentScope ? { parent: parentScope } : {}),
     cleanup: [],
   };
   const session = claimSession(opts.session);
-  if (!verificationQueue) {
+  // A parent-scoped queue is that parent's children only: no collection upkeep.
+  if (!verificationQueue && !parentScope) {
     if (opts.cleanupKey) result.cleanup = await cleanupItems(opts.collection, open, claims, [opts.cleanupKey], session, local, expired);
     else if (!ready.length || opts.includeCleanup) result.cleanup = await cleanupItems(opts.collection, open, claims, undefined, session, local, expired);
     else result.cleanup = (await cleanupItems(opts.collection, open, claims, ['cleanup:findings'], session, local, expired))
@@ -357,7 +384,8 @@ export async function nextTasks(opts: NextOptions): Promise<NextResult> {
   }
   if (!opts.claim) return result;
 
-  const { collection: _c, tags: _t, excludeTags: _x, claim: _k, autoOnly: _a, includeCleanup: _i, cleanupKey: _ck, queue: _q, ...claimOpts } = opts;
+  const { collection: _c, tags: _t, excludeTags: _x, claim: _k, autoOnly: _a, includeCleanup: _i, cleanupKey: _ck, queue: _q, parent: _p, ...claimOpts } = opts;
+  if (parentScope && !verificationQueue && !ready.length) return result;
   if (verificationQueue || !opts.cleanupKey) {
     const claimStatus: 'verifying' | 'in_progress' = verificationQueue ? 'verifying' : 'in_progress';
     const specRefused = new Set<string>();

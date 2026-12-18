@@ -23,7 +23,7 @@ import { EXIT } from '../coord.js';
 export const TASK_USAGE =
   'Usage: yapa task list    [--collection C] [--status S] [--tag a,b] [--include-complete] [--include-upcoming]\n' +
   '       yapa task audit   --collection C [--md]              read-only task-accuracy audit\n' +
-  '       yapa task next    --collection C [--queue ready|verification] [--tag a,b] [--exclude-tag a,b] [--auto-only] [--include-cleanup] [--claim [claim options]]\n' +
+  '       yapa task next    --collection C [--parent ID] [--queue ready|verification] [--tag a,b] [--exclude-tag a,b] [--auto-only] [--include-cleanup] [--claim [claim options]]\n' +
   '       yapa task claim   ID|cleanup:KIND [--collection C] [--session S] [--scope a,b] [--ttl SECONDS] [--title T] [--reclaim]\n' +
   '       yapa task close   ID --resolution cancelled|duplicate|superseded [--duplicate-of T] [--superseded-by T] [--reason R]\n' +
   '                         [--learned-file F] [--follow-ups-file F] [--session S]\n' +
@@ -231,13 +231,14 @@ async function dispatch(sub: string | undefined, args: string[]): Promise<TaskCl
       if (!collection) throw new UsageError('--collection is required');
       const queue = flag(args, '--queue');
       if (queue && !['ready', 'verification'].includes(queue)) throw new UsageError('--queue must be ready or verification');
+      const parent = flag(args, '--parent');
       const r = await nextTasks({
-        collection, tags: list(flag(args, '--tag')), excludeTags: list(flag(args, '--exclude-tag')), claim: args.includes('--claim'),
+        collection, ...(parent ? { parent } : {}), tags: list(flag(args, '--tag')), excludeTags: list(flag(args, '--exclude-tag')), claim: args.includes('--claim'),
         autoOnly: args.includes('--auto-only'), includeCleanup: args.includes('--include-cleanup'),
         ...(queue ? { queue: queue as 'ready' | 'verification' } : {}), ...claimOpts,
       });
       if (r.claimed) recordLastWrite(collection);
-      const json = { ok: true, queue: r.queue, claims_known: r.claimsKnown, wip_cap: r.wipCap ?? null, ready: r.ready, skipped: r.skipped, cleanup: r.cleanup, claimed: claimJson(r.claimed) };
+      const json = { ok: true, queue: r.queue, parent: r.parent ?? null, claims_known: r.claimsKnown, wip_cap: r.wipCap ?? null, ready: r.ready, skipped: r.skipped, cleanup: r.cleanup, claimed: claimJson(r.claimed) };
       const noun = r.queue === 'verification' ? 'to verify' : 'ready';
       const capText = r.wipCap ? `WIP cap reached for ${r.wipCap.stage} in ${r.wipCap.collection}: ${r.wipCap.count}/${r.wipCap.limit} live claim(s) for ${r.wipCap.user}` : `nothing ${noun}`;
       if (!args.includes('--claim')) {

@@ -113,7 +113,9 @@ distinct from abandonment (see decisions). Leaning on the factory's definition:
   policy, but they do not silently accept work or bypass WIP limits. A claim
   follows the dependency chain upward: claiming a task claims its direct
   blocking tasks (`depends_on`), never its dependents; working on a child
-  does not claim its umbrella.
+  does not claim its umbrella. A parent is never claimed: it is a shared
+  session scope whose children are claimed one at a time, and it completes
+  when its last child closes ([details](tasks.md#parent-tasks-are-scopes-not-claims)).
 - **Human judgment:** accept/refuse and final verification outcomes stay owned
   decisions. YAPA surfaces them as decisions/questions/approvals (as it already
   does), instead of making the human a reviewer of every generated change.
@@ -285,7 +287,8 @@ children, not delivery work. `task_next` never offers them, and both the WIP
 snapshot and the ledger windows exclude them from the flow report, so they do
 not inflate WIP, blocked counts, throughput, lead/cycle time, intake or
 rework. They remain in the task store and task lists. Their required child
-tasks are ordinary work and do count.
+tasks are ordinary work and do count. Parents are never claimed (`vuldin-786`),
+so they never enter WIP; they complete when their last child closes.
 
 Still proposed: delivery lead (accepted → done) and verification time.
 
@@ -358,8 +361,10 @@ Recorded 2026-12-14:
 7. **Claim cascade** (`vuldin-275`): claiming a task claims its direct
    blocking tasks (`depends_on`), never its direct dependents. The cascade
    is direct only and non-recursive; a blocked prerequisite is left alone.
-   Working on a child does not claim its umbrella; claiming an umbrella
-   claims its direct blockers.
+   Working on a child does not claim its umbrella. Since `vuldin-786` a
+   program/flow parent is never claimed at all (spec revision 8,
+   YAPA-FLOW-1): sessions select it as a shared scope, claim its children
+   one at a time, and the parent completes when its last child closes.
 
 ## Not this
 

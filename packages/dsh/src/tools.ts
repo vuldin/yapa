@@ -12,6 +12,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { detectCollection, ensureSessionScope } from './scope.js';
+import { sessionParent } from './parent-scope.js';
 import {
   addDependency,
   attachImplementationChild,
@@ -79,6 +80,7 @@ import {
   formatTaskAudit,
   isProgramTask,
   isWorkstreamFlowParent,
+  describeChildClosure,
   describeClaim,
   getConfig,
   DISPOSITIONS,
@@ -430,6 +432,12 @@ const completionProps = {
   opens_at: { type: 'number' },
   summary: { type: 'string' },
 } as const;
+
+/** Append what a child's closure did to its parents, and this session's next step under them. */
+async function withParentLines<T extends { summary: string }>(out: T, completions: CompleteResult['parentCompletions'], session?: string): Promise<T> {
+  const lines = await describeChildClosure(completions, session).catch(() => [] as string[]);
+  return lines.length ? { ...out, summary: `${out.summary}\n${lines.join('\n')}` } : out;
+}
 
 function completion(id: string, result: CompleteResult, seriesChanged = false) {
   return {
@@ -1413,7 +1421,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
           { learned: args.learned, follow_ups: args.follow_ups },
           rest,
         );
-        return { id: args.id, completed: true, ...completion(args.id, c, changesSeries) };
+        return withParentLines({ id: args.id, completed: true, ...completion(args.id, c, changesSeries) }, c.parentCompletions, exec.agent?.id);
       } else {
         r = await updateTask(args.id, updates, claimCtx);
       }
@@ -1466,7 +1474,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
           ...(args.outcome !== undefined ? { outcome: args.outcome } : {}),
         },
       );
-      return { id: args.id, ...completion(args.id, result) };
+      return withParentLines({ id: args.id, ...completion(args.id, result) }, result.parentCompletions, exec.agent?.id);
     },
     presentCall: args => ({ card: 'generic', title: `Complete task ${args.id}`, kind: 'edit' }),
   }));
@@ -1510,7 +1518,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
         { session: exec.agent?.id, actor: 'agent' },
         { learned: args.learned, follow_ups: args.follow_ups },
       );
-      return { id: args.id, resolution: args.resolution, summary: closedTaskText(args.id, result) };
+      return withParentLines({ id: args.id, resolution: args.resolution, summary: closedTaskText(args.id, result) }, result.parentCompletions, exec.agent?.id);
     },
     presentCall: args => ({ card: 'generic', title: `Close task ${args.id} as ${args.resolution}`, kind: 'edit' }),
   }));
@@ -1521,9 +1529,11 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
       'The ready queue for a collection: pending tasks whose dependencies are complete, that wait on no open decision, '
       + 'need no person (needs-human) and that nobody has claimed, best first, with why others were skipped and cleanup '
       + 'items when nothing is ready. Pending tasks whose spec check is missing, stale or non-conforming are offered and the claim runs a fresh check; tasks behind a human-next spec gate are skipped. queue: "verification" reads the separate verification queue of unclaimed verifying tasks. '
-      + 'claim: true claims the first task (or cleanup item).',
+      + 'claim: true claims the first task (or cleanup item). '
+      + 'parent scopes the queue to one parent task: only its open, workable children that no other session holds. A session that selected a parent is scoped to it by default; pass parent: "" for the whole collection. Parents themselves are never claimed.',
     parameters: {
       collection: { type: 'string', required: true },
+      parent: { type: 'string', description: 'Only this parent task\'s children (default: the parent this session selected, if any; "" for the whole collection)' },
       queue: { type: 'string', enum: ['ready', 'verification'], description: 'Queue to read: ready (default) or verification' },
       tags: { type: 'array', items: { type: 'string' }, description: 'Only tasks carrying all of these tags' },
       exclude_tags: { type: 'array', items: { type: 'string' }, description: 'Skip tasks carrying any of these tags' },
@@ -1542,8 +1552,10 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
       render: (_args, v) => text(v.summary),
     },
     async execute(args, exec) {
+      const parent = args.parent !== undefined ? (args.parent.trim() || undefined) : sessionParent(exec.agent?.id, args.collection);
       const r = await nextTasks({
         collection: args.collection,
+        ...(parent ? { parent } : {}),
         queue: args.queue as 'ready' | 'verification' | undefined,
         tags: args.tags,
         excludeTags: args.exclude_tags,
@@ -1555,6 +1567,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
       });
       const lines: string[] = [];
       const verification = r.queue === 'verification';
+      if (r.parent) lines.push(`_Scoped to parent ${r.parent.id} (${r.parent.title}): ${r.parent.open} of ${r.parent.children} child task(s) open. Other sessions may work its other children._`);
       if (r.wipCap) lines.push(`_WIP cap reached for ${r.wipCap.stage} in ${r.wipCap.collection}: ${r.wipCap.count}/${r.wipCap.limit} live claim(s) for ${r.wipCap.user} (${r.wipCap.mode} mode); work over the cap is omitted._`);
       if (args.claim) {
         lines.push(r.claimed
@@ -1566,7 +1579,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
           const shown = r.ready.slice(0, args.limit ?? 5);
           lines.push('', verification ? '**Verification queue:**' : '**Ready:**', ...shown.map(t => `- **${t.id}** [${t.priority}] ${t.title}${t.unblocks ? ` (unblocks ${t.unblocks})` : ''}${taskSpecBriefText(t.spec)}`));
           if (r.ready.length > shown.length) lines.push(`- _…${r.ready.length - shown.length} more_`);
-        } else if (!args.claim) lines.push(verification ? 'No verifying tasks.' : 'No ready tasks.');
+        } else if (!args.claim) lines.push(verification ? 'No verifying tasks.' : r.parent ? `No child of ${r.parent.id} is ready for this session.` : 'No ready tasks.');
       }
       if (r.cleanup.length) {
         lines.push('', '**Cleanup:**', ...r.cleanup.flatMap(c => [

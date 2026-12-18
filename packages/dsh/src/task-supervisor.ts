@@ -24,6 +24,7 @@ import {
   isFileChangingTool,
   isTaskClosed,
   isWorkstreamFlowParent,
+  isProgramTask,
   listTasks,
   localClaimsFor,
   matchOpenTask,
@@ -687,7 +688,9 @@ export class TaskSupervisor {
   private async adoptPromptTask(state: SessionState, task: TaskResult): Promise<void> {
     if (state.disposed || state.primaryTaskId || !task || isTaskClosed(task.metadata)) return;
     if (task.metadata.status !== 'pending' && task.metadata.status !== 'in_progress') return;
-    try {
+    // A parent is the session's scope, not a claim: its children are claimed
+    // as work starts (the claim gate takes the next one nobody else holds).
+    if (!isProgramTask(task.metadata)) try {
       await updateTask(task.id, { status: 'in_progress' }, { session: state.sessionId, actor: 'supervisor' });
     } catch (e) {
       if (e instanceof TaskClaimedError) {
@@ -782,6 +785,9 @@ export class TaskSupervisor {
       return;
     }
     state.collection = task.collection;
+    // A parent is never claimed: it scopes the session, and the claim gate
+    // claims its next child when work starts.
+    if (isProgramTask(task.metadata)) return;
     if (task.metadata.status !== 'pending') {
       // An in-progress primary is normally already this session's; any other
       // status means the session works without a claim, which must not pass

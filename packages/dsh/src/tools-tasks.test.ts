@@ -430,3 +430,46 @@ describe('DSH task accuracy audit', () => {
     expect(r.text).toContain('Definition of ready missing**: 1');
   });
 });
+
+describe('DSH parent task scopes', () => {
+  const C = 'project-acme-parent-tools';
+  const ex = (id: string) => ({ ...exec, agent: { id } });
+
+  it('refuses a parent claim, scopes the queue to the selected parent, and reports the next child and the parent\'s completion', async () => {
+    const { setSessionParent, clearSessionParent } = await import('./parent-scope.js');
+    const parent = await createTask('parent tracker', { ...ready, status: 'pending', program: true }, C);
+    const a = await createTask('child a', { ...ready, status: 'pending' } as any, C);
+    const b = await createTask('child b', { ...ready, status: 'pending' } as any, C);
+    const other = await createTask('unrelated', { ...ready, status: 'pending' } as any, C);
+    await addDependency(parent, a);
+    await addDependency(parent, b);
+
+    await expect(run('yapa_task_update', { id: parent, status: 'in_progress' }, ex('tools-a'))).rejects.toThrow(/parent task/);
+    expect(tools.get('yapa_task_next').parameters.properties.parent).toBeDefined();
+
+    // The session's selected parent scopes its queue by default; "" opts out.
+    setSessionParent('tools-a', parent, C);
+    const scoped = await run('yapa_task_next', { collection: C }, ex('tools-a'));
+    expect(scoped.text).toContain(`Scoped to parent ${parent}`);
+    expect(scoped.text).not.toContain(other);
+    const whole = await run('yapa_task_next', { collection: C, parent: '' }, ex('tools-a'));
+    expect(whole.text).toContain(other);
+
+    // Two sessions each claim a different child.
+    const first = await run('yapa_task_next', { collection: C, parent, claim: true }, ex('tools-a'));
+    const second = await run('yapa_task_next', { collection: C, parent, claim: true }, ex('tools-b'));
+    expect([first.value.claimed, second.value.claimed].sort()).toEqual([a, b].sort());
+
+    // Closing one child names what is left, held by the other session.
+    await updateTask(first.value.claimed, { status: 'verifying', evidence: 'ok' }, { session: 'tools-a' });
+    const done1 = await run('yapa_task_complete', { id: first.value.claimed, evidence: 'ok' }, ex('tools-a'));
+    expect(done1.text).toMatch(new RegExp(`No child of ${parent} is ready for this session; the parent is not finished\\. Remaining children held by other sessions: ${second.value.claimed}`));
+
+    // The other session closes the last child and the parent completes.
+    await updateTask(second.value.claimed, { status: 'verifying', evidence: 'ok too' }, { session: 'tools-b' });
+    const done2 = await run('yapa_task_complete', { id: second.value.claimed, evidence: 'ok too' }, ex('tools-b'));
+    expect(done2.text).toContain(`Parent ${parent} completed`);
+    expect((await getTask(parent))?.metadata.status).toBe('complete');
+    clearSessionParent('tools-a');
+  });
+});
