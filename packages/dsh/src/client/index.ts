@@ -264,9 +264,9 @@ export function YapaSection(props: YapaSectionProps): any {
 
   const [snapshot, setSnapshot]: [YapaStatusSnapshot | null, any] = React.useState(null);
   const [failed, setFailed] = React.useState(false);
-  // Needs a person starts expanded; Other open tasks starts collapsed in every session.
+  // Both open-task lists start collapsed in every session.
   const [showOpen, setShowOpen] = React.useState(false);
-  const [showNeedsHuman, setShowNeedsHuman] = React.useState(true);
+  const [showNeedsHuman, setShowNeedsHuman] = React.useState(false);
   const [pages, setPages] = React.useState({ needs: 1, others: 1 } as { needs: number; others: number });
   const pagesRef = React.useRef(pages);
   pagesRef.current = pages;
@@ -294,7 +294,7 @@ export function YapaSection(props: YapaSectionProps): any {
     setSpecNotice(null);
     pagesRef.current = { needs: 1, others: 1 };
     setPages(pagesRef.current);
-    setShowNeedsHuman(true);
+    setShowNeedsHuman(false);
     setShowOpen(false);
   }, [sessionId]);
   React.useEffect(() => {

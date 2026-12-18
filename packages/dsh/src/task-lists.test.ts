@@ -19,11 +19,15 @@ describe('session panel task lists', () => {
       t('settled', { waitsOn: ['mem-done'] }),
       t('spec-human', { status: 'proposed', specGate: { kind: 'spec-change', reason: 'r', nextActor: 'human' } }),
       t('spec-agent', { status: 'proposed', specGate: { kind: 'spec-check', reason: 'r', nextActor: 'agent' } }),
+      t('spec-request', { specChangeRequest: { revisionId: 'spec-rev-1', clauses: ['SCOPE-2'] } }),
+      t('spec-request-published', {
+        specChangeRequest: { revisionId: 'spec-rev-1', clauses: ['SCOPE-2'], publishedRevisionId: 'spec-rev-2' },
+      }),
       t('plain'),
     ];
     const { needsHuman: human, others } = buildTaskEntries(inputs(tasks, { openWaitIds: ['mem-d'] }));
-    expect(human.map(e => e.task.id).sort()).toEqual(['blocked', 'decision', 'for-josh', 'spec-human', 'tagged']);
-    expect(others.map(e => e.task.id).sort()).toEqual(['plain', 'settled', 'spec-agent']);
+    expect(human.map(e => e.task.id).sort()).toEqual(['blocked', 'decision', 'for-josh', 'spec-human', 'spec-request', 'tagged']);
+    expect(others.map(e => e.task.id).sort()).toEqual(['plain', 'settled', 'spec-agent', 'spec-request-published']);
     expect(needsHuman(t('x', { tags: ['auto'] }), new Set())).toBe(false);
   });
 
@@ -41,16 +45,17 @@ describe('session panel task lists', () => {
     expect(human.map(e => e.task.id)).toEqual(['c3']);
   });
 
-  it('lets children stand alone when none is claimable, and keeps a childless parent visible', () => {
+  it('lets children stand alone when none is claimable, and leaves out a parent with no visible or claimable child', () => {
     const tasks = [
       t('parent', { program: true }),
       t('c1', { parentId: 'parent', dependsOn: ['other'] }),
       t('other', { status: 'in_progress', claim: { kind: 'none', shared: true } }),
       t('empty', { program: true }),
+      t('blocked-parent', { program: true, status: 'blocked' }),
     ];
-    const { others } = buildTaskEntries(inputs(tasks));
-    expect(others.map(e => e.task.id).sort()).toEqual(['c1', 'empty', 'other']);
-    expect(others.find(e => e.task.id === 'empty')!.children).toBeUndefined();
+    const { needsHuman: human, others } = buildTaskEntries(inputs(tasks));
+    expect(others.map(e => e.task.id).sort()).toEqual(['c1', 'other']);
+    expect(human.map(e => e.task.id)).toEqual(['blocked-parent']);
   });
 
   it('gives a nested program its own entry, never a child row (no duplicates)', () => {

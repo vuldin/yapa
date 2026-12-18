@@ -6,17 +6,18 @@
  * one page per list, so the browser never receives the whole backlog.
  *
  * - Needs Human: blocked tasks, tasks tagged `needs-human` or `needs:<user>`,
- *   tasks waiting on an open decision or question, and tasks whose spec gate
- *   waits on a person.
+ *   tasks waiting on an open decision or question, tasks whose spec gate
+ *   waits on a person, and open spec-change requests (a person must approve
+ *   and publish the revision before the request can complete).
  * - Others: every other open task this session may see.
  *
  * A program (parent) task is not work: it appears as one entry in Others,
  * ranked by its own priority, while at least one of its children can be
  * claimed, with its children that do not need a person grouped under it.
  * Otherwise its children stand on their own and the parent is left out,
- * unless it has no visible child (so nothing silently disappears) or itself
- * needs a person (then it is listed alone under Needs Human). A program
- * nested under another program always gets its own entry.
+ * unless it itself needs a person (then it is listed alone under Needs
+ * Human). A program with no visible or claimable child is left out. A
+ * program nested under another program always gets its own entry.
  *
  * @module yapa/task-lists
  */
@@ -48,6 +49,7 @@ export function needsHuman(task: YapaTaskView, openWaitIds: ReadonlySet<string>)
   const tags = task.tags ?? [];
   if (tags.includes('needs-human') || tags.some(tag => tag.startsWith('needs:'))) return true;
   if (task.specGate?.nextActor === 'human') return true;
+  if (task.specChangeRequest && !task.specChangeRequest.publishedRevisionId) return true;
   return (task.waitsOn ?? []).some(id => openWaitIds.has(id));
 }
 
@@ -96,11 +98,12 @@ export function buildTaskEntries(inputs: TaskListInputs): { needsHuman: YapaTask
       const agentChildren = children.filter(child => !needsHuman(child, inputs.openWaitIds)).sort(compareTasks);
       for (const child of agentChildren) grouped.add(child.id);
       (parentNeedsHuman ? human : others).push({ task: parent, children: agentChildren });
-    } else if (children.length === 0 || parentNeedsHuman) {
-      // Childless (nothing silently disappears) or waiting on a person: listed alone.
+    } else if (parentNeedsHuman) {
+      // Waiting on a person: listed alone (children that need a person stand on their own too).
       (parentNeedsHuman ? human : others).push({ task: parent });
     }
-    // Otherwise its children stand on their own and the parent is left out.
+    // Otherwise its children stand on their own and the parent is left out,
+    // including a parent with no visible or claimable child.
   }
   // Pass 2: every other task stands alone.
   for (const task of inputs.tasks) {
