@@ -29,6 +29,11 @@ describe('resolveConfig', () => {
     expect(r.SYNC_SESSION_SUMMARIES).toBe(true);
   });
 
+  it('maps strict verification onto core config, defaulting on', () => {
+    expect(resolveConfig({}).core.TASK_VERIFICATION_STRICT).toBe(true);
+    expect(resolveConfig({ taskVerificationStrict: false }).core.TASK_VERIFICATION_STRICT).toBe(false);
+  });
+
   it('maps remoteName onto the core remote name shown in the Session panel', () => {
     expect(resolveConfig({ remoteName: '  acme  ' }).core.REMOTE_NAME).toBe('acme');
     expect(resolveConfig({ remoteName: '   ' }).core.REMOTE_NAME).toBe('');

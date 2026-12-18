@@ -15,12 +15,12 @@ let root: string;
 let storeDir: string;
 let impactDir: string;
 
-const env = (strict = false) => ({
+const env = (strict?: boolean) => ({
   YAPA_USERNAME: 'tester',
   YAPA_IMPACT_ENABLED: 'true',
   YAPA_IMPACT_DIR: impactDir,
   YAPA_LOCAL_STORE_PATH: storeDir,
-  YAPA_TASK_VERIFICATION_STRICT: strict ? 'true' : 'false',
+  ...(strict === undefined ? {} : { YAPA_TASK_VERIFICATION_STRICT: strict ? 'true' : 'false' }),
 });
 const ready = {
   status: 'pending' as const,
@@ -98,29 +98,47 @@ describe('verification lane', () => {
     expect((await nextTasks({ collection: C })).ready.map(t => t.id)).not.toContain(id);
   });
 
-  it('warns on unverified completion and records evidence when it is supplied', async () => {
-    const C = 'private-verification-warn';
-    const warnedId = await createTask('unverified completion', ready, C);
-    await updateTask(warnedId, { status: 'in_progress' }, { actor: 'agent' });
-    await updateTask(warnedId, { status: 'verifying' }, { actor: 'agent' });
-    const warned = await completeTask(warnedId, undefined, { actor: 'agent' });
-    expect(warned.verificationWarning).toMatch(/acceptance evidence/);
-    expect((await getTask(warnedId))?.metadata.verified_at).toBeUndefined();
+  it('refuses unverified completion by default when strict verification is not configured', async () => {
+    const C = 'private-verification-default';
+    const id = await createTask('default strict completion', ready, C);
+    await updateTask(id, { status: 'in_progress' }, { actor: 'agent' });
+    await expect(completeTask(id, undefined, { actor: 'agent' }, {}, { evidence: 'tests pass' }))
+      .rejects.toThrow(/verification lane.*acceptance evidence/);
+    expect((await getTask(id))?.metadata.status).toBe('in_progress');
+    await updateTask(id, { status: 'verifying' }, { actor: 'agent' });
+    const done = await completeTask(id, undefined, { actor: 'agent' }, {}, { evidence: 'tests pass' });
+    expect(done.verificationWarning).toBeUndefined();
+    expect((await getTask(id))?.metadata).toMatchObject({ status: 'complete', evidence: 'tests pass' });
+  });
 
-    const evidencedId = await createTask('verified completion', ready, C);
-    await updateTask(evidencedId, { status: 'in_progress' }, { actor: 'agent' });
-    await updateTask(evidencedId, { status: 'verifying' }, { actor: 'agent' });
-    const verified = await completeTask(evidencedId, undefined, { actor: 'agent', session: 'sess-verify' }, {}, { evidence: 'npm test: 887 passed' });
-    expect(verified.verificationWarning).toBeUndefined();
-    expect((await getTask(evidencedId))?.metadata).toMatchObject({
-      status: 'complete',
-      evidence: 'npm test: 887 passed',
-      verified_by_actor: 'agent',
-      verified_by_session: 'sess-verify',
-    });
-    expect(typeof (await getTask(evidencedId))?.metadata.verified_at).toBe('number');
-    const again = await completeTask(evidencedId, undefined, { actor: 'agent' });
-    expect(again.verificationWarning).toBeUndefined();
+  it('warns on unverified completion when strict verification is turned off, and records evidence when supplied', async () => {
+    const C = 'private-verification-warn';
+    setConfig(createConfig(env(false)));
+    try {
+      const warnedId = await createTask('unverified completion', ready, C);
+      await updateTask(warnedId, { status: 'in_progress' }, { actor: 'agent' });
+      await updateTask(warnedId, { status: 'verifying' }, { actor: 'agent' });
+      const warned = await completeTask(warnedId, undefined, { actor: 'agent' });
+      expect(warned.verificationWarning).toMatch(/acceptance evidence/);
+      expect((await getTask(warnedId))?.metadata.verified_at).toBeUndefined();
+
+      const evidencedId = await createTask('verified completion', ready, C);
+      await updateTask(evidencedId, { status: 'in_progress' }, { actor: 'agent' });
+      await updateTask(evidencedId, { status: 'verifying' }, { actor: 'agent' });
+      const verified = await completeTask(evidencedId, undefined, { actor: 'agent', session: 'sess-verify' }, {}, { evidence: 'npm test: 887 passed' });
+      expect(verified.verificationWarning).toBeUndefined();
+      expect((await getTask(evidencedId))?.metadata).toMatchObject({
+        status: 'complete',
+        evidence: 'npm test: 887 passed',
+        verified_by_actor: 'agent',
+        verified_by_session: 'sess-verify',
+      });
+      expect(typeof (await getTask(evidencedId))?.metadata.verified_at).toBe('number');
+      const again = await completeTask(evidencedId, undefined, { actor: 'agent' });
+      expect(again.verificationWarning).toBeUndefined();
+    } finally {
+      setConfig(createConfig(env()));
+    }
   });
 
   it('strict mode requires the verifying lane and acceptance evidence', async () => {
@@ -130,7 +148,7 @@ describe('verification lane', () => {
       const id = await createTask('strict completion', ready, C);
       await updateTask(id, { status: 'in_progress' }, { actor: 'agent' });
       await expect(completeTask(id, undefined, { actor: 'agent' }, {}, { evidence: 'tests pass' }))
-        .rejects.toThrow(/verifying with acceptance evidence.*ask the user to change the YAPA_TASK_VERIFICATION_STRICT setting/);
+        .rejects.toThrow(/Move the task through verifying with acceptance evidence.*YAPA_TASK_VERIFICATION_STRICT=false/);
       await updateTask(id, { status: 'verifying' }, { actor: 'agent' });
       await expect(completeTask(id, undefined, { actor: 'agent' }))
         .rejects.toThrow(TaskDefinitionOfDoneError);

@@ -65,6 +65,12 @@
       "description": "After each turn, a small model (claude -p haiku, or your configured curation provider) stores durable findings, typed as findings, decisions, questions and so on, and records what the turn settles in open decisions and questions. Off: only what the agent stores itself.",
       "default": true
     },
+    "task_verification_strict": {
+      "type": "boolean",
+      "title": "Require verification evidence",
+      "description": "Refuse to complete a task as done unless it passed through verifying with acceptance evidence. Off warns instead of refusing.",
+      "default": true
+    },
     "janitor_enabled": {
       "type": "boolean",
       "title": "Daily duplicate janitor",

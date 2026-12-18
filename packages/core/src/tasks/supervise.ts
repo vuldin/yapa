@@ -11,7 +11,7 @@
 import type { ExtractedPrimary, ExtractedWork } from '../curation/extractor.js';
 import { createTaskWithMetadata } from './create.js';
 import { TaskClaimedError } from './claim.js';
-import { closeTask, getTask, updateTask, type TaskResult } from './update.js';
+import { closeTask, getTask, updateTask, type CloseResult, type TaskResult, type TaskUpdateContext } from './update.js';
 import { isTaskClosed } from './status.js';
 import { fillReadyFieldsDeterministic } from './ready-fields.js';
 import { attachImplementationChild } from '../flows/workstream.js';
@@ -42,6 +42,20 @@ export interface WorkApplyResult {
 }
 
 const ownedBy = (task: TaskResult, sessionId: string) => task.metadata.created_by_session === sessionId;
+
+/**
+ * Complete a task from the supervisor with evidence. The completion is marked
+ * as verified through the lane in the same write (ordinary tasks get
+ * `verifying_at`; a program parent has no lane of its own), so no half-moved
+ * verifying task can be left behind when a later gate refuses the close.
+ */
+export async function completeSupervisedTask(
+  id: string,
+  options: { reason: string; evidence: string },
+  ctx: TaskUpdateContext = {},
+): Promise<CloseResult> {
+  return closeTask(id, { resolution: 'done', reason: options.reason, evidence: options.evidence }, { ...ctx, verifiedBySupervisor: true });
+}
 
 function workNotes(item: ExtractedWork, sessionId: string, turn?: number): string {
   return [
@@ -109,7 +123,7 @@ export async function applyWorkItems(
         return;
       }
       const reason = item.evidence?.trim() || item.notes?.trim() || 'Completed work confirmed by the session supervisor.';
-      const closed = await closeTask(task.id, { resolution: 'done', reason, evidence: reason }, ctx);
+      const closed = await completeSupervisedTask(task.id, { reason, evidence: reason }, ctx);
       if (closed.verificationWarning) log(`Task supervisor: ${closed.verificationWarning}`);
       out.closed.push(task.id);
       out.written.push({ collection, id: task.id });
@@ -230,7 +244,7 @@ export async function applyWorkItems(
         : null;
       if (task) {
         const reason = opts.primary.evidence?.trim() || 'The session supervisor marked the primary task complete.';
-        await closeTask(task.id, { resolution: 'done', reason }, ctx);
+        await completeSupervisedTask(task.id, { reason, evidence: reason }, ctx);
         out.closed.push(task.id);
         out.written.push({ collection, id: task.id });
       }

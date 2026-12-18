@@ -106,6 +106,7 @@ const env = {
   YAPA_DEVICE_ID: 'dev-test',
   YAPA_UPDATE_CHECK: 'false',
   YAPA_IMPACT_ENABLED: 'false',
+  YAPA_TASK_VERIFICATION_STRICT: 'false',
 };
 
 function run(args: string[]): Promise<string> {

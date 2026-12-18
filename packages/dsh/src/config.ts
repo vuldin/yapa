@@ -68,6 +68,8 @@ export interface Config {
   collectionMap?: string[];
   /** Enable YAPA durable tasks: tools, skills, waiting, supervisor, schedules, routes and task rules. */
   tasksEnabled?: boolean;
+  /** Require the verifying lane and acceptance evidence before a done completion (YAPA_TASK_VERIFICATION_STRICT; default true). */
+  taskVerificationStrict?: boolean;
   /** Number of memories recalled per injection. */
   recallResults?: number;
   /** Hard cap on injected context size. */
@@ -90,6 +92,7 @@ export const Config: z<Config> = z.object({
   customers: z.array(z.string()),
   collectionMap: z.array(z.string()),
   tasksEnabled: z.boolean(),
+  taskVerificationStrict: z.boolean(),
   recallResults: z.number(),
   maxContextBytes: z.number(),
   captureMinChars: z.number(),
@@ -237,6 +240,7 @@ export function resolveConfig(plugin: Config, settings?: Partial<Config>): Resol
     ...(merged.syncIntervalMs !== undefined && { SYNC_INTERVAL_MS: merged.syncIntervalMs }),
     ...(merged.remoteName !== undefined && { REMOTE_NAME: merged.remoteName.trim() }),
     ...(merged.syncSessionSummaries !== undefined && { SYNC_SESSION_SUMMARIES: merged.syncSessionSummaries }),
+    ...(merged.taskVerificationStrict !== undefined && { TASK_VERIFICATION_STRICT: merged.taskVerificationStrict }),
   };
   return {
     core,

@@ -28,7 +28,7 @@ const flows = new Map<string, any>();
 
 beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), 'yapa-flow-enforce-'));
-  setConfig(createConfig({ YAPA_USERNAME: 'tester' }));
+  setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_TASK_VERIFICATION_STRICT: 'false' }));
   setStore(createLocalStore(join(dir, 'store')));
   const ctx = {
     on: (name: string, fn: any) => {

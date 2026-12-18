@@ -354,11 +354,10 @@ The same task carries the verification state; a separate review task is only
 needed when a different owner must verify. `reviewed_at` and `verified_commit`
 remain backlog-reconciliation metadata and are not this gate.
 
-The definition-of-done gate is warn-first by default: completing without the
-verification pass or acceptance evidence succeeds with a warning. Set
-`YAPA_TASK_VERIFICATION_STRICT=true` to require both: completion is refused
-unless the task came through `verifying` with non-empty evidence. Evidence can
-be supplied with `task_update` / `task_complete` (`evidence`) or
+The definition-of-done gate is strict by default: completing without the
+verification pass or acceptance evidence is refused with a clear message.
+Set `YAPA_TASK_VERIFICATION_STRICT=false` to warn instead of refusing.
+Evidence can be supplied with `task_update` / `task_complete` (`evidence`) or
 `yapa task release --status complete --evidence "..."`; the CLI accepts
 `--status verifying` to move a task into the lane.
 

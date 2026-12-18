@@ -46,7 +46,7 @@ const C = 'private-retry';
 const successorsOf = async (id: string) => (await getDocumentsByFilter(C, { type: 'task' }, 1000)).filter(d => d.metadata.previous_occurrence === id);
 beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), 'yapa-regen-retry-'));
-  setConfig(createConfig({ YAPA_USERNAME: 'tester' }));
+  setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_TASK_VERIFICATION_STRICT: 'false' }));
   setStore(createLocalStore(dir));
 });
 afterAll(async () => {

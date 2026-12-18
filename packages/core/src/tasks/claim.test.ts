@@ -104,6 +104,7 @@ beforeAll(async () => {
   setConfig(createConfig({
     YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'true', YAPA_SYNC_DATABASE_URL: 'postgres://u:p@127.0.0.1:9/db',
     YAPA_LEASE_STATE_DIR: join(dir, 'leases'), YAPA_LOCAL_COORD_DIR: join(dir, 'coord'),
+    YAPA_TASK_VERIFICATION_STRICT: 'false',
   }));
   setStore(createLocalStore(join(dir, 'store')));
 });

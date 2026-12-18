@@ -35,6 +35,7 @@ beforeAll(() => {
   setConfig(createConfig({
     YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'false', YAPA_SCOPE_FILE: scopeFile,
     YAPA_LOCAL_COORD_DIR: join(dir, 'coord'), YAPA_LEASE_STATE_DIR: join(dir, 'leases'),
+    YAPA_TASK_VERIFICATION_STRICT: 'false',
   }));
   setStore(createLocalStore(join(dir, 'store')));
 });
@@ -548,22 +549,30 @@ describe('DSH task supervisor', () => {
     expect((await listTasks({ collection: 'project-notask-one' })).filter(t => t.metadata.created_by_session === sid)).toEqual([]);
   });
 
-  it('uses a goal to create the umbrella and closes it when the goal completes', async () => {
-    const { supervisor, toolResult, cwdOf } = setup();
-    const sid = 'sess-goal';
-    const cwd = cwdOf('goal-one');
-    toolResult(sid, cwd, 'create_goal', { objective: 'Ship the unified feed' }, {});
-    await supervisor.whenIdle();
-    const id = supervisor.activeTaskId(sid);
-    expect(id).toBeDefined();
-    expect((await getTask(id!))?.metadata).toMatchObject({ status: 'in_progress', title: 'Ship the unified feed' });
-    expect(await supervisor.workContext(sid).then(c => c?.goal?.objective)).toBe('Ship the unified feed');
+  it('uses a goal to create the umbrella and closes it through verification when the goal completes', async () => {
+    const previous = getConfig();
+    setConfig({ ...previous, TASK_VERIFICATION_STRICT: true });
+    try {
+      const { supervisor, toolResult, cwdOf } = setup();
+      const sid = 'sess-goal';
+      const cwd = cwdOf('goal-one');
+      toolResult(sid, cwd, 'create_goal', { objective: 'Ship the unified feed' }, {});
+      await supervisor.whenIdle();
+      const id = supervisor.activeTaskId(sid);
+      expect(id).toBeDefined();
+      expect((await getTask(id!))?.metadata).toMatchObject({ status: 'in_progress', title: 'Ship the unified feed' });
+      expect(await supervisor.workContext(sid).then(c => c?.goal?.objective)).toBe('Ship the unified feed');
 
-    toolResult(sid, cwd, 'update_goal', { action: 'complete' }, {});
-    await supervisor.whenIdle();
-    const done = await getTask(id!);
-    expect(done?.metadata).toMatchObject({ status: 'complete', resolution: 'done', close_reason: 'Goal completed.' });
-    expect(supervisor.activeTaskId(sid)).toBeUndefined();
+      toolResult(sid, cwd, 'update_goal', { action: 'complete' }, {});
+      await supervisor.whenIdle();
+      const done = await getTask(id!);
+      expect(done?.metadata).toMatchObject({ status: 'complete', resolution: 'done', close_reason: 'Goal completed.' });
+      expect(done?.metadata.verifying_at).toEqual(expect.any(Number));
+      expect(done?.metadata.evidence).toBe('Goal completed.');
+      expect(supervisor.activeTaskId(sid)).toBeUndefined();
+    } finally {
+      setConfig(previous);
+    }
   });
 
   it('releases the session claim on unfinished owned work when the session ends', async () => {

@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setConfig, resetConfig, createConfig } from '../config.js';
+import { getConfig, setConfig, resetConfig, createConfig } from '../config.js';
 import { setStore, resetStore, createLocalStore } from '../store/index.js';
 import { createTask as createTaskRaw } from './create.js';
 import { getTask, updateTask } from './update.js';
@@ -44,6 +44,12 @@ afterAll(async () => {
 const work = (title: string, over: Partial<ExtractedWork> = {}): ExtractedWork => ({
   title, state: 'planned', certain: false, tags: [], ...over,
 });
+
+/** Complete an ordinary fixture task through the verification lane (strict by default). */
+const finishTask = async (id: string) => {
+  await updateTask(id, { status: 'verifying' });
+  await updateTask(id, { status: 'complete', evidence: 'test fixture' });
+};
 
 describe('applyWorkItems', () => {
   const FLOW_BRIEF = { outcome: 'v', acceptance: 'a', non_goals: 'none', constraints: 'c', access: 'local', human_actions: 'none' };
@@ -114,9 +120,11 @@ describe('applyWorkItems', () => {
     const C2 = 'private-supervise-flow-closed';
     const flow = await ensureWorkstreamFlow({ brief: FLOW_BRIEF, collection: C2, title: 'Closed supervised flow', key: 'supervise-flow-closed' });
     for (const id of [flow.final.documentation!, flow.final.tests!, flow.final.verification!]) {
-      await updateTask(id, { status: 'complete' });
+      await finishTask(id);
     }
-    await updateTask(flow.parentId, { status: 'complete' });
+    if ((await getTask(flow.parentId))?.metadata.status !== 'complete') {
+      await updateTask(flow.parentId, { status: 'complete', evidence: 'test fixture' });
+    }
     const stale = await createTask('Stale in-progress step', {
       status: 'in_progress', created_by_session: S,
       value: 'stale', acceptance: 'stale', size_hint: 'small',
@@ -296,7 +304,7 @@ describe('applyWorkItems', () => {
 
   it('does not create a duplicate when a work item references an already closed task', async () => {
     const closed = await createTask('Work already recorded by the agent', {}, C);
-    await updateTask(closed, { status: 'complete' });
+    await finishTask(closed);
     const r = await applyWorkItems(C, S, [
       work('Work already recorded by the agent', { state: 'done', certain: true, task_id: closed, evidence: 'done' }),
     ], { allowTaskIds: [closed], turn: 2 });
@@ -304,5 +312,52 @@ describe('applyWorkItems', () => {
     expect(r.closed).toEqual([]);
     const all = await listTasks({ collection: C, includeComplete: true });
     expect(all.filter(t => t.title === 'Work already recorded by the agent')).toHaveLength(1);
+  });
+
+  it('closes a program parent without a verifying lane under strict verification', async () => {
+    const C4 = 'private-supervise-program-parent';
+    const parent = await createTask('Program tracker', { program: true }, C4);
+    const r = await applyWorkItems(C4, S, [
+      work('Program tracker', { state: 'done', certain: true, task_id: parent, evidence: 'all children verified' }),
+    ], { allowTaskIds: [parent], turn: 2 });
+    expect(r.closed).toEqual([parent]);
+    const done = await getTask(parent);
+    expect(done?.metadata).toMatchObject({ status: 'complete', resolution: 'done' });
+    expect(done?.metadata.evidence).toBe('all children verified');
+    expect(done?.metadata.verifying_at).toBeUndefined();
+  });
+
+  it('marks an ordinary supervised completion as verified through the lane with evidence', async () => {
+    const C4b = 'private-supervise-verified';
+    const task = await createTask('Verified work', {}, C4b);
+    const r = await applyWorkItems(C4b, S, [
+      work('Verified work', { state: 'done', certain: true, task_id: task, evidence: 'tests passed' }),
+    ], { allowTaskIds: [task], turn: 2 });
+    expect(r.closed).toEqual([task]);
+    const done = await getTask(task);
+    expect(done?.metadata).toMatchObject({
+      status: 'complete', evidence: 'tests passed', verified_by_actor: 'supervisor',
+    });
+    expect(done?.metadata.verifying_at).toEqual(expect.any(Number));
+  });
+
+  it('leaves the task unchanged when a supervised completion is refused', async () => {
+    const C5 = 'private-supervise-refused';
+    const prerequisite = await createTask('Open prerequisite', {}, C5);
+    const task = await createTask('Depends on the prerequisite', {
+      status: 'in_progress', created_by_session: S, depends_on: [prerequisite],
+    }, C5);
+    const previous = getConfig();
+    setConfig({ ...previous, TASK_DEPENDENCY_STRICT: true });
+    try {
+      const r = await applyWorkItems(C5, S, [
+        work('Depends on the prerequisite', { state: 'done', certain: true, task_id: task, evidence: 'done' }),
+      ], { allowTaskIds: [task], turn: 2 });
+      expect(r.closed).toEqual([]);
+      expect(r.skipped).toBe(1);
+      expect((await getTask(task))?.metadata.status).toBe('in_progress');
+    } finally {
+      setConfig(previous);
+    }
   });
 });

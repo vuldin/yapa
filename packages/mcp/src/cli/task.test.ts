@@ -19,7 +19,7 @@ const createTask = (
 beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), 'yapa-task-cli-'));
   // No remote database: claims are coordinated on this machine.
-  setConfig(createConfig({ YAPA_USERNAME: 'josh', YAPA_SYNC_ENABLED: 'false', YAPA_LOCAL_COORD_DIR: join(dir, 'coord'), YAPA_LEASE_STATE_DIR: join(dir, 'leases') }));
+  setConfig(createConfig({ YAPA_USERNAME: 'josh', YAPA_SYNC_ENABLED: 'false', YAPA_LOCAL_COORD_DIR: join(dir, 'coord'), YAPA_LEASE_STATE_DIR: join(dir, 'leases'), YAPA_TASK_VERIFICATION_STRICT: 'false' }));
   setStore(createLocalStore(join(dir, 'store')));
 });
 
@@ -108,7 +108,7 @@ describe('yapa task', () => {
       expect(refused.exit).not.toBe(0);
       expect(refused.text).toMatch(/definition of done is missing/);
       expect(refused.text).toMatch(/verifying with acceptance evidence/);
-      expect(refused.text).toMatch(/ask the user to change the YAPA_TASK_VERIFICATION_STRICT setting/);
+      expect(refused.text).toMatch(/YAPA_TASK_VERIFICATION_STRICT=false/);
       expect((await getTask(id))?.metadata.status).toBe('in_progress');
     } finally {
       setConfig(previous);
