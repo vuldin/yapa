@@ -152,6 +152,16 @@ describe('task start details', () => {
     expect(byKey.notes).toBe('line one\nline two');
   });
 
+  it('leaves a parent task\'s status and claim as they are, and says it is the session scope (vuldin-872)', () => {
+    const parent = { ...task, program: true };
+    const lines = taskDetailLines(parent, 'project-yapa', now, 'en', t);
+    const approved = approvedTaskDetailLines(lines, t, { program: true });
+    expect(approved).toEqual(lines);
+    const prompt = taskStartPrompt(parent, 'project-yapa', approved);
+    expect(prompt).toContain('It is a parent task, so it is not claimed');
+    expect(prompt).not.toContain('The task is now claimed for this session.');
+  });
+
   it('builds a refinement prompt for a proposed task that keeps it proposed', () => {
     const prompt = taskReviewPrompt('user-1');
     expect(prompt).toContain('proposed YAPA task user-1');
