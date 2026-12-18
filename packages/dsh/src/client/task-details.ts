@@ -197,7 +197,11 @@ export function taskReviewPrompt(taskId: string): string {
 export function approvedTaskDetailLines(
   lines: readonly TaskDetailLine[],
   t: Translate,
+  opts: { program?: boolean } = {},
 ): TaskDetailLine[] {
+  // A parent is selected as the session's scope, not claimed or started:
+  // its details stay as they are (vuldin-872).
+  if (opts.program) return [...lines];
   return lines.map(line => {
     if (line.key === 'status') return { ...line, value: t('taskStatus.in_progress') };
     if (line.key === 'claim') return { ...line, value: t('tasks.start.claimedForSession') };

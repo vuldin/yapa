@@ -1012,7 +1012,7 @@ export function YapaTaskDock(props: any): any {
     }
     const prompt = kind === 'review'
       ? taskReviewPrompt(card.task.id)
-      : taskStartPrompt(card.task, card.collection, approvedTaskDetailLines(lines, translate));
+      : taskStartPrompt(card.task, card.collection, approvedTaskDetailLines(lines, translate, { program: card.task.program }));
     const request: TaskStartRequest = {
       taskId: card.task.id,
       collection: card.collection,
