@@ -69,18 +69,38 @@ per remote too.
 ### Several remotes
 
 A machine can sync to several databases at once, for example a personal one
-and a team's. List each remote, each with the username you use there (two
-remotes may not share one), and assign each shared collection to exactly one:
+and a team's. List each remote with the username you use there (two remotes
+may not share one) and the project roots whose projects sync to it:
 
 ```json
 {
-  "remotes": [{ "name": "home", "username": "alex" }, { "name": "work", "username": "alex.w" }],
-  "collection_remotes": { "project-notes": "home", "project-api": "work" }
+  "remotes": [
+    { "name": "home", "username": "alex", "project_roots": ["~/projects"] },
+    { "name": "work", "username": "alex.w", "project_roots": ["~/work"] }
+  ]
 }
 ```
 
-Assign with `yapa scope assign-remote COLLECTION REMOTE` or the scope tool
-(`assign_remote`); each remote's URL comes from `YAPA_REMOTE_<NAME>_DATABASE_URL`.
+A folder under a remote's root is a project (`project-<folder>`, or
+`customer-<name>` for a customer folder) and syncs to that remote: listing the
+root is your consent for the shared projects under it. When roots nest, the
+innermost one decides. The first session in a project records the assignment
+in `collection_remotes`, so it stays when the folder moves later. A root may
+belong to one remote only, and a folder you mapped to a `private-*` or
+`local-*` collection stays on this machine wherever it lies.
+
+A collection can also be assigned explicitly, which wins over the roots
+(`"collection_remotes": { "project-api": "work" }`).
+
+**Upgrading:** as soon as any remote lists `project_roots`, even a single
+remote, a shared collection syncs only when its folder is under one of those
+roots or it is assigned in `collection_remotes`. A shared collection that is
+neither stays on this machine and is kept on its own, so assign your existing
+shared collections (or check that their folders are under a root) before you
+add the roots. A shared collection with no remote assigned is also kept on its
+own on setups with several remotes; earlier it could draw on every collection.
+Assign by hand with `yapa scope assign-remote COLLECTION REMOTE` or the scope
+tool (`assign_remote`). Each remote's URL comes from `YAPA_REMOTE_<NAME>_DATABASE_URL`.
 Under DeepSeek Harness, Plugins → YAPA → Configuration shows one write-only
 URL field per remote listed in the folder rules; the URL goes to the DSH
 credential store under that same name, never into the profile file.
@@ -88,8 +108,13 @@ Then:
 
 - each collection syncs only to its remote, each remote on its own cycle and
   health record, so one being down never stops the other;
-- a shared collection with no remote assigned stays on this machine and sync
-  status lists it; a collection first pulled from a remote is assigned to it;
+- a shared collection with no remote (assigned by neither a root nor by hand,
+  for example a project under a top-level `project_roots` folder) stays on
+  this machine and sync status lists it; a collection first pulled from a
+  remote is assigned to it;
+- a project with no remote is kept on its own until it gets one: nothing from
+  any other collection enters its recall or context, and its sessions write
+  nowhere else, so nothing reaches a remote through it once it is assigned;
 - records, task ids and claims in a collection use that remote's username,
   and every one of your remote usernames counts as you (what waits on you,
   your claims, your own records);

@@ -30,7 +30,7 @@
  *
  * @module @yapa/core/scope
  */
-import { collectionMapEntries, editScopeSettings, formatScopeSettings, matchCollectionMap, mayCreateSharedFrom, pathWithin, readScopeSettings, scopePath, type ScopeEdit } from './scope-file.js';
+import { collectionMapEntries, editScopeSettings, formatScopeSettings, matchCollectionMap, mayCreateSharedFrom, pathWithin, readScopeSettings, scopePath, type ScopeEdit, allProjectRoots } from './scope-file.js';
 import { listCollections } from './store/index.js';
 import { getCollectionRedirects, getLeftCollections, resolveCollectionRedirect } from './sync/sentinel.js';
 import { isSyncableCollection, looksPrivateButShared } from './sync/syncable.js';
@@ -72,8 +72,14 @@ export async function detectCollection(
   map?: string[],
 ): Promise<CollectionDetection> {
   const s = roots && customers && map ? undefined : readScopeSettings();
-  const d = await detect(cwd, roots ?? s!.project_roots, customers ?? s!.customers, map ?? collectionMapEntries(s!));
+  const d = await detect(cwd, roots ?? allProjectRoots(s!), customers ?? s!.customers, map ?? collectionMapEntries(s!));
   if (d.collection !== 'global' && (await getLeftCollections()).includes(d.collection)) d.left = true;
+  // A project under a remote's root is that remote's: recorded once, so the
+  // assignment stays when the folder moves and sync can route it by name.
+  if (cwd && s && !d.ambiguous && !d.left && !s.collection_remotes?.[d.collection] && s.remotes?.some(r => r.project_roots?.length)) {
+    const { recordFolderRemote } = await import('./sync/remotes.js');
+    await recordFolderRemote(cwd, d.collection).catch(() => undefined);
+  }
   return d;
 }
 
@@ -81,7 +87,9 @@ async function detect(cwd: string | undefined, roots: string[], customers: strin
   if (!cwd) return { collection: 'global' };
   const mapped = matchCollectionMap(cwd, map);
   if (mapped) return follow({ collection: mapped, mapped: true }, await getCollectionRedirects());
-  for (const rawRoot of roots) {
+  // The innermost root first: a root nested in another (one remote's folder
+  // inside another's) names the projects under it.
+  for (const rawRoot of [...roots].sort((x, y) => y.length - x.length)) {
     const root = rawRoot.replace(/\/+$/, '') || '/';
     // Path-boundary match: root /a/proj must not claim /a/projects-x.
     if (!pathWithin(cwd, root)) continue;
@@ -168,7 +176,7 @@ export async function runScopeAction(
     const s = readScopeSettings({ strict: true });
     const d = await detectCollection(folder);
     const mappedTargets = new Set(Object.values(s.collection_map).filter(c => isSyncableCollection(c)));
-    const shared = s.project_roots.some(r => pathWithin(folder, r))
+    const shared = allProjectRoots(s).some(r => pathWithin(folder, r))
       ? 'may create new shared collections (it is under a project root)'
       : d.mapped && isSyncableCollection(d.collection) && mayCreateSharedFrom(folder, d.collection, s)
         ? `may create only its mapped shared collection, ${d.collection}`
