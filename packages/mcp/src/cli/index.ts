@@ -6,7 +6,7 @@ import { setImpactContext } from '@yapa/core';
 import { YAPA_VERSION } from '../version.js';
 
 const USAGE =
-  'Usage: yapa hook <session-start|user-prompt-submit|post-tool-use|stop|post-compact|session-end>\n' +
+  'Usage: yapa hook <session-start|user-prompt-submit|pre-tool-use|post-tool-use|stop|post-compact|session-end>\n' +
   '         (reads Claude Code hook JSON from stdin)\n' +
   '       yapa hooks install [--settings <path>]    add YAPA hooks to Claude Code settings\n' +
   '       yapa hooks uninstall [--settings <path>]  remove them\n' +
@@ -96,7 +96,12 @@ async function runHook(name: string): Promise<void> {
     case 'session-end':
       return hooks.sessionEnd(input);
     default:
-      usage();
+      // A hook name this build does not know: hooks.json is newer than the
+      // bundle. Exit 2 here would make Claude Code block every PreToolUse
+      // call, so warn and let the tool run.
+      process.stderr.write(`[yapa] unknown hook "${name}": this YAPA build is older than its hooks.json; skipping\n`);
+      process.stdout.write('{}');
+      return;
   }
 }
 
