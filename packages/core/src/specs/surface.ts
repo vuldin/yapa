@@ -31,6 +31,8 @@ export interface ProjectSpecClauseView {
   id: string;
   title: string;
   authority: string;
+  /** Baseline clause id this clause overrides, when the marker is present. */
+  overrides?: string;
   body: string;
 }
 
@@ -72,6 +74,7 @@ export function projectSpecReadView(project: string, revision: ProjectSpecRevisi
       id: clause.id,
       title: clause.title,
       authority: clause.authority,
+      ...(clause.overrides ? { overrides: clause.overrides } : {}),
       body: bodies.get(clause.id) ?? '',
     })),
     content: revision.content,
@@ -90,6 +93,41 @@ export interface TaskSpecSurfaceView {
   reason?: string;
   /** A pending task created before the project first got its spec copy. */
   legacy?: boolean;
+  /** Overrides in the active spec that touch clauses this check cites. */
+  overrides?: TaskSpecClauseOverride[];
+}
+
+/** A local project clause overriding a baseline clause, for display next to checks. */
+export interface TaskSpecClauseOverride {
+  clause: string;
+  by: string[];
+}
+
+/** The active spec's override clauses, keyed by the baseline clause they override. */
+export function specClauseOverrides(activeSpec: ProjectSpecRevision | null | undefined): Map<string, string[]> {
+  const map = new Map<string, string[]>();
+  if (!activeSpec) return map;
+  for (const block of parseSpecDocument(activeSpec.content).blocks) {
+    if (!block.overrides) continue;
+    const list = map.get(block.overrides) ?? [];
+    list.push(block.id);
+    map.set(block.overrides, list);
+  }
+  return map;
+}
+
+/** One clause id for display, naming the overriding clause when one applies. */
+export function taskSpecClauseText(clause: string, overrides?: readonly TaskSpecClauseOverride[]): string {
+  const by = overrides?.find(entry => entry.clause === clause)?.by;
+  return by?.length ? `${clause} (overridden by ${by.join(', ')})` : clause;
+}
+
+/** A clause list for display, with override annotations. */
+export function taskSpecClausesText(
+  clauses: readonly string[] | undefined,
+  overrides?: readonly TaskSpecClauseOverride[],
+): string {
+  return (clauses ?? []).map(clause => taskSpecClauseText(clause, overrides)).join(', ');
 }
 
 export interface TaskSpecSurfaceOptions {
@@ -165,6 +203,14 @@ export function taskSpecSurfaceView(
       next_actor: defaultNextActor(admission.gate),
     };
   }
+  let overrides: TaskSpecClauseOverride[] | undefined;
+  if (check && activeSpec) {
+    const map = specClauseOverrides(activeSpec);
+    const found = [...new Set(check.clauses)]
+      .map(clause => ({ clause, by: map.get(clause) ?? [] }))
+      .filter(entry => entry.by.length);
+    if (found.length) overrides = found;
+  }
   return {
     applicable: admission.applicable,
     ready: admission.ready,
@@ -173,5 +219,6 @@ export function taskSpecSurfaceView(
     ...(gate ? { gate } : {}),
     ...(admission.reason ? { reason: admission.reason } : {}),
     ...(legacy ? { legacy: true } : {}),
+    ...(overrides ? { overrides } : {}),
   };
 }

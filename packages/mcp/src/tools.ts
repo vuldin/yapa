@@ -73,6 +73,7 @@ import {
   recordedSpecChangeTarget,
   specChangeTargetPlainText,
   taskSpecSurfaceView,
+  taskSpecClausesText,
   taskSpecOutcomeLabel,
   type TaskSpecSurfaceView,
   recordLastWrite,
@@ -264,7 +265,7 @@ function taskSpecBrief(view: TaskSpecSurfaceView | undefined): string {
   if (!view) return '';
   const parts: string[] = [];
   if (view.check) {
-    parts.push(`spec check ${taskSpecOutcomeLabel(view.check.outcome)} @ ${view.check.revision} (${view.check.clauses.join(', ')})`);
+    parts.push(`spec check ${taskSpecOutcomeLabel(view.check.outcome)} @ ${view.check.revision} (${taskSpecClausesText(view.check.clauses, view.overrides)})`);
   } else if (view.applicable && !view.ready) {
     parts.push('spec check missing');
   } else if (view.applicable) {
@@ -283,8 +284,8 @@ function taskSpecDetailLines(view: TaskSpecSurfaceView | undefined): string[] {
   const lines: string[] = [];
   if (view.revision) lines.push(`Spec revision: ${view.revision}`);
   if (view.check) {
-    lines.push(`Spec check: ${taskSpecOutcomeLabel(view.check.outcome)} @ ${view.check.revision}; clauses: ${view.check.clauses.join(', ')}`
-      + (view.check.revise?.length ? `; revise: ${view.check.revise.join(', ')}` : '')
+    lines.push(`Spec check: ${taskSpecOutcomeLabel(view.check.outcome)} @ ${view.check.revision}; clauses: ${taskSpecClausesText(view.check.clauses, view.overrides)}`
+      + (view.check.revise?.length ? `; revise: ${taskSpecClausesText(view.check.revise, view.overrides)}` : '')
       + (view.check.rationale ? ` — ${view.check.rationale}` : ''));
   } else if (view.applicable) {
     lines.push(`Spec check: none${view.reason ? ` — ${view.reason}` : ''}`);
@@ -689,7 +690,7 @@ export function registerTools(server: McpServer): void {
           '',
           '**Clauses:**',
           ...spec.clauses.flatMap(clause => [
-            `- **${clause.id}** ${clause.title} [${clause.authority}]`,
+            `- **${clause.id}** ${clause.title} [${clause.authority}]${clause.overrides ? ` overrides ${clause.overrides}` : ''}`,
             ...(clause.body ? [`  ${clause.body.replace(/\n/g, '\n  ')}`] : []),
           ]),
           '',

@@ -123,7 +123,7 @@ describe('task classification', () => {
       id: 'spec-rev-2',
       project: 'project-demo',
       sequence: 2,
-      content: '',
+      content: '### DEMO-SCOPE-1 — Local scope {authority=human-only} {overrides=SCOPE-2}\nLocal scope.\n',
       contentHash: '',
       clauses: [{ id: 'SCOPE-2', title: 'Spec silence is not permission', authority: 'human-only' }],
       origin: 'human-approved',
@@ -157,6 +157,7 @@ describe('task classification', () => {
     expect(byId.get('ready')).toMatchObject({
       specCheck: {
         revision: 'spec-rev-2', outcome: 'conforms', clauses: ['SCOPE-2'],
+        overrides: [{ clause: 'SCOPE-2', by: ['DEMO-SCOPE-1'] }],
         rationale: 'Needs a new rule.', assessor: 'agent:test', assessedAt: 1_800_000_000,
       },
       specAdmission: { applicable: true, ready: true, revision: 'spec-rev-2' },

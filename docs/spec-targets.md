@@ -108,6 +108,28 @@ spec: YAPA-DATA-1" vs "Change the baseline spec: ADMISSION-1".
   clauses without a prefix are refused in a project revision, so an id alone
   shows whether a clause came from the baseline.
 
+### Local overrides
+
+A project that truly needs to differ may override one baseline clause with a
+project clause whose heading carries `{overrides=<BASELINE-ID>}` and
+`{authority=human-only}`:
+
+```
+### DEMO-SCOPE-1 — Local scope {authority=human-only} {overrides=SCOPE-2}
+This project keeps its data on this machine.
+```
+
+The target must be an existing baseline-derived clause and the overriding
+clause must be human-only; publication refuses an unknown target or another
+authority. Only a human-approved project revision may add or change an
+override clause — not an implicit change, an agent lane or an agent-delegated
+revision. Every spec check that cites the overridden clause shows the
+override (for example `SCOPE-2 (overridden by DEMO-SCOPE-1)`) in DSH, MCP and
+CLI output and the DSH task card, and a baseline-upgrade offer that lists the
+overridden clause shows the conflict with the override clause. The offer
+helper returns only the differing baseline clauses plus those conflicts;
+upgrades are never applied automatically.
+
 ## 4. The baseline-change path
 
 The baseline is YAPA code, so changing it is YAPA product work in project-yapa.

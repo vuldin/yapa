@@ -282,6 +282,7 @@ export function classifyTasks(
           outcome: specView.check.outcome,
           clauses: specView.check.clauses,
           ...(specView.check.revise?.length ? { revise: specView.check.revise } : {}),
+          ...(specView.overrides ? { overrides: specView.overrides } : {}),
           rationale: specView.check.rationale,
           assessor: specView.check.assessor,
           assessedAt: specView.check.assessed_at,
