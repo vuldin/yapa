@@ -472,7 +472,9 @@ export function YapaSection(props: YapaSectionProps): any {
         : group === 'lineage'
           ? taskMeta(task, 'open', now, locale, translate, { includePriority: false, includeId: false })
           : group === 'parent'
-            ? taskMeta(task, 'claimed', now, locale, translate, {
+            // In the tree, a claimed row names its holder ("you (this
+            // session)"), so the session's claimed child stands out.
+            ? taskMeta(task, 'open', now, locale, translate, {
               includePriority: false,
               includeId: false,
               includePendingStatus: true,
@@ -728,7 +730,10 @@ export function YapaSection(props: YapaSectionProps): any {
     };
     collectHierarchyIds(hierarchyRoots);
     const treeOpenCount = openVisibleTasks.filter(task => hierarchyTaskIds.has(task.id)).length;
-    const claimedTasksForPanel = claimedTasks.filter(task => !hierarchyTaskIds.has(task.id));
+    // This session's claims always show in the Claimed section, also when
+    // the task sits in a parent's tree: working a parent's children one at a
+    // time, the claimed child is the session's current work (vuldin-885).
+    const claimedTasksForPanel = claimedTasks;
     const claimedCount = claimedTasksForPanel.length;
     const openCount = Math.max(0, snapshot.open.total - treeOpenCount);
     const withoutTreeTasks = (group: YapaTaskGroup): YapaTaskGroup => {

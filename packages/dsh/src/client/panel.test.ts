@@ -368,13 +368,38 @@ describe('client Session panel rendering', () => {
     await until(() => textOf(panel.tree).includes(t('tasks.parentCount', { count: 1 })));
     const text = textOf(panel.tree);
     expect(text).toContain(t('tasks.parentCount', { count: 1 }));
-    expect(text).not.toContain(t('tasks.claimedCount', { count: 2 }));
+    // The session's claims also show in the Claimed section (vuldin-885).
+    expect(text).toContain(t('tasks.claimedCount', { count: 2 }));
     const order = ['Parent workstream', 'Claimed child', 'Pending child', 'Blocked child'].map(title => text.indexOf(title));
     expect(order.every(index => index >= 0)).toBe(true);
     expect(order).toEqual([...order].sort((a, b) => a - b));
     expect(text.split('Pending child').length - 1).toBe(1);
     expect(text).not.toContain('Unrelated open');
     expect(text).toContain(t('tasks.openCount', { count: 1 }));
+  });
+
+  it('shows a claimed child of an open parent in the Claimed section and marks it in the tree (vuldin-885)', async () => {
+    const mine = { kind: 'mine', mine: true, shared: true, user: 'tester', session: 'session-panel' };
+    snapshotBody = {
+      ...baseSnapshot,
+      claimed: {
+        total: 1,
+        tasks: [{ id: 'child-claimed', title: 'Claimed child', status: 'in_progress', priority: 'high', parentId: 'parent-1', claim: mine }],
+      },
+      open: {
+        total: 2,
+        tasks: [
+          { id: 'parent-1', title: 'Selected parent', status: 'pending', priority: 'high' },
+          { id: 'child-pending', title: 'Pending child', status: 'pending', parentId: 'parent-1' },
+        ],
+      },
+    };
+    const panel = renderPanel();
+    await until(() => textOf(panel.tree).includes(t('tasks.claimedCount', { count: 1 })));
+    const text = textOf(panel.tree);
+    expect(text).toContain(t('tasks.parentCount', { count: 1 }));
+    expect(text).toContain(t('tasks.claimedCount', { count: 1 }));
+    expect(text).toContain(t('tasks.claim.youThis'));
   });
 
   it('keeps the open list collapsed until toggled and shows the remaining open count', async () => {
