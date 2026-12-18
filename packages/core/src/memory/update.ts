@@ -17,6 +17,7 @@ import { normalizeTyped, type TypedFields } from './kinds.js';
 import { linkMemoryToTasks } from './links.js';
 import { pushMark } from './summaries.js';
 import { assertMayType } from './records-elsewhere.js';
+import { statusEndsIt } from '../lifecycle.js';
 import { clearOutdatedPatch, isOutdated, OUTDATED_KEYS, outdatedPatch, type OutdatedMark } from './outdated.js';
 
 export interface MemoryUpdate extends TypedFields {
@@ -111,6 +112,12 @@ export async function updateMemory(id: string, patch: MemoryUpdate, collection?:
       metadata = { ...d.metadata, ...typed, ...(tags ? { tags } : {}), updated_at: now };
       if (pushMark(d.metadata).is_synced === false) metadata.is_synced = false;
       if (salience !== undefined) Object.assign(metadata, { salience: Math.min(Math.max(salience, SALIENCE_FLOOR), SALIENCE_MAX), decayed_at: now });
+      // Ending what a typed memory was about (a finding resolved, a decision
+      // superseded, ...) halves its salience now; an explicit salience wins.
+      else if (typed.status !== undefined && typed.status !== d.metadata.status && statusEndsIt(metadata.kind, typed.status)) {
+        metadata.salience = Math.max(Number(d.metadata.salience ?? 1) * 0.5, SALIENCE_FLOOR);
+        metadata.decayed_at = now;
+      }
       if (pinned === true) metadata.pinned = true;
       if (pinned === false) delete metadata.pinned;
       // Decay skips a pinned memory, so its time pinned never counts later.

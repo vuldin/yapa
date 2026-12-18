@@ -59,3 +59,46 @@ export function detectSector(content: string): 'semantic' | 'episodic' {
   const semanticSignals = /\b(my|i am|i'm|i prefer|remember|always|never|they use|they have|their|runs on|version)\b/i;
   return semanticSignals.test(content) ? 'semantic' : 'episodic';
 }
+
+/**
+ * How fast a memory decays, by kind and status (vuldin-881): 0 holds it
+ * (it still governs work or waits on someone: an accepted, needed or
+ * proposed decision, an open or accepted limitation, an open question), 3
+ * fades it three times as fast (work that is over: a finding resolved with
+ * no action, a superseded or rejected decision, a closed limitation, a
+ * dropped idea), 1 is the normal pace.
+ */
+export function decayPace(metadata: Record<string, any> | undefined | null): 0 | 1 | 3 {
+  const kind = metadata?.kind;
+  const status = metadata?.status;
+  switch (kind) {
+    case 'decision':
+      if (status === 'accepted' || status === 'needed' || status === 'proposed' || status === undefined) return 0;
+      if (status === 'superseded' || status === 'rejected') return 3;
+      return 1;
+    case 'limitation':
+      if (status === 'open' || status === 'accepted' || status === undefined) return 0;
+      if (status === 'closed') return 3;
+      return 1;
+    case 'question':
+      return status === 'open' || status === undefined ? 0 : 1;
+    case 'finding':
+      return status === 'resolved' && metadata?.disposition === 'no-action' ? 3 : 1;
+    case 'idea':
+      return status === 'dropped' ? 3 : 1;
+    default:
+      return 1;
+  }
+}
+
+/**
+ * Whether moving a typed memory to `status` ends what it was about, so its
+ * salience is halved at that moment (vuldin-881): a finding resolved, a
+ * decision superseded or rejected, a limitation closed, an idea dropped.
+ */
+export function statusEndsIt(kind: unknown, status: unknown): boolean {
+  return (kind === 'finding' && status === 'resolved')
+    || (kind === 'decision' && (status === 'superseded' || status === 'rejected'))
+    || (kind === 'limitation' && status === 'closed')
+    || (kind === 'idea' && status === 'dropped');
+}
