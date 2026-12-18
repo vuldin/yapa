@@ -14,6 +14,7 @@ import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { detectCollection, ensureSessionScope } from './scope.js';
 import { sessionParent } from './parent-scope.js';
+import { withSyncOnWrite } from './sync-on-write.js';
 import {
   addDependency,
   attachImplementationChild,
@@ -452,7 +453,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
     const toolName = String(def?.name ?? '');
     if (!tasksEnabled && (toolName.startsWith('yapa_task_') || toolName === 'yapa_project_spec')) return;
     if (typeof def?.name === 'string') onRegister?.(def.name);
-    ctx.tools.register(fenceTool(def));
+    ctx.tools.register(withSyncOnWrite(fenceTool(def)));
   };
   // --- Status -------------------------------------------------------------
 

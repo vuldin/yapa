@@ -33,6 +33,7 @@ import { createHash } from 'node:crypto';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import { defineTool } from '@deepseek-ai/dsh-tools';
+import { withSyncOnWrite } from './sync-on-write.js';
 import type {} from '@deepseek-ai/dsh-user-approval';
 import {
   analyzeSpecRevision,
@@ -302,7 +303,7 @@ export function registerSpecPublish(
     },
   });
   onRegister?.(propose.name);
-  disposers.push(ctx.tools.register(propose));
+  disposers.push(ctx.tools.register(withSyncOnWrite(propose)));
 
   const publish = defineTool({
     name: SPEC_PUBLISH_TOOL,
@@ -349,7 +350,7 @@ export function registerSpecPublish(
     presentCall: args => ({ card: 'generic', title: `Publish spec change ${args.proposal_id}`, kind: 'edit' }),
   });
   onRegister?.(publish.name);
-  disposers.push(ctx.tools.register(publish));
+  disposers.push(ctx.tools.register(withSyncOnWrite(publish)));
 
   registerProposalsRoute(ctx, proposals, decisions);
 
