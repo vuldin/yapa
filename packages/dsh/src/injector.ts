@@ -274,6 +274,7 @@ export function registerInjector(
       let reuseCandidates: Array<{ hit: RecallResult; preview: string; fresh: boolean }> = [];
       if (doRecall && promptMessage) {
         const results = await recallMemory(promptText, {
+          automatic: true,
           collection,
           nResults: resolved.recallResults,
           crossCollection: resolved.core.CROSS_COLLECTION_RESULTS,

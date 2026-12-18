@@ -60,6 +60,8 @@ export interface YapaConfig {
   SALIENCE_RANKING_WEIGHT: number;
   /** Only recall hits closer than this cosine distance count as "use" and boost salience. */
   SALIENCE_BOOST_MAX_DISTANCE: number;
+  /** Automatic (per-prompt) recall leaves out memories below this salience; explicit recall still finds them. */
+  RECALL_MIN_SALIENCE: number;
   /** Cap on boosts per memory per UTC day, so one busy session can't pin a memory at the max. */
   SALIENCE_MAX_BOOSTS_PER_DAY: number;
   /** Extra recall hits drawn from OTHER collections (cross-customer answers); 0 disables. */
@@ -288,6 +290,7 @@ export function createConfig(env: Record<string, string | undefined> = process.e
     // squared-L2 distances legacy Chroma collections reported.
     SALIENCE_RANKING_WEIGHT: parseFloat(get(env, 'SALIENCE_RANKING_WEIGHT', '0.15')),
     SALIENCE_BOOST_MAX_DISTANCE: parseFloat(get(env, 'SALIENCE_BOOST_MAX_DISTANCE', '0.5')),
+    RECALL_MIN_SALIENCE: parseFloat(get(env, 'RECALL_MIN_SALIENCE', '0.1')),
     SALIENCE_MAX_BOOSTS_PER_DAY: parseInt(get(env, 'SALIENCE_MAX_BOOSTS_PER_DAY', '3'), 10),
     CROSS_COLLECTION_RESULTS: parseInt(get(env, 'CROSS_COLLECTION_RESULTS', '2'), 10),
     CROSS_COLLECTION_MAX_DISTANCE: parseFloat(get(env, 'CROSS_COLLECTION_MAX_DISTANCE', '0.45')),

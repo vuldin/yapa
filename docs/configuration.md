@@ -47,6 +47,7 @@ Storage is always the embedded local store and embeddings always run in-process 
 | `YAPA_SALIENCE_DECAY_RATE` | Per-day decay multiplier for episodic memories (semantic: its square root) | `0.98` |
 | `YAPA_SALIENCE_RANKING_WEIGHT` | How much salience influences retrieval ranking (0.0 = pure distance, higher = salience-dominant) | `0.15` |
 | `YAPA_SALIENCE_BOOST_MAX_DISTANCE` | Recall hits closer than this cosine distance count as a use and boost salience | `0.5` |
+| `YAPA_RECALL_MIN_SALIENCE` | Automatic (per-prompt) recall leaves out memories below this salience (outdated memories are always left out); explicit `memory_recall` still returns them | `0.1` |
 | `YAPA_SALIENCE_MAX_BOOSTS_PER_DAY` | Max boosts per memory per UTC day | `3` |
 | `YAPA_SESSION_SUMMARY_RETENTION_DAYS` | Days your own compaction summaries are kept; the daily decay sweep archives older ones (still reachable with `memory_list` `include_archived`, or `memory_recall` with `include_archived` and `include_sessions`). `0` keeps them forever. A summary not harvested yet is kept until it is. "Your own" means written under your username: set `YAPA_USERNAME` to the name you use for sync | `90` |
 | `YAPA_MEMORY_EXPIRY_DAYS` | Days without a recall or change after which the daily decay sweep archives your own ordinary notes, once their salience is below `YAPA_MEMORY_EXPIRY_MAX_SALIENCE`. Typed, pinned and read-only memories, session summaries, teammates' memories and notes an open task links to are kept. `0` turns it off. See [Expiry](memory.md#expiry) | `180` |

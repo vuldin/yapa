@@ -37,8 +37,12 @@ export interface OutdatedInfo {
 
 /** A hand demotion note: "2026-12-17 vuldin: OUTDATED: <reason>" or "… OUTDATED (<context>). <reason>". */
 const LEGACY_NOTE = /(?:^|\n)\d{4}-\d{2}-\d{2} [^:\n]+: OUTDATED\b[:.\s(]*([^\n]*)/;
-/** Hand demotions set salience to the floor; allow for rounding. */
-const LEGACY_MAX_SALIENCE = 0.1;
+/**
+ * Hand demotions set salience to the floor, but recall kept boosting them
+ * (mem-…-adg2qg rose from 0.05 to 0.15 within a day), so anything still well
+ * below the starting salience with an OUTDATED note counts.
+ */
+const LEGACY_MAX_SALIENCE = 0.5;
 
 /** Whether a memory is outdated: the explicit state, or a hand demotion not restored since. */
 export function isOutdated(metadata: Record<string, any> | undefined | null, content?: string): boolean {
@@ -106,4 +110,10 @@ export function clearOutdatedPatch(current: Record<string, any>, now: number): R
     salience: Number.isFinite(prev) && prev > SALIENCE_FLOOR ? prev : Math.max(Number(current.salience ?? 0), SALIENCE_START),
     decayed_at: now,
   };
+}
+
+/** The outdated label for a memory, or '' when it is current: shown wherever it is listed. */
+export function outdatedLabelFor(metadata: Record<string, any> | undefined | null, content?: string): string {
+  const info = outdatedInfo(metadata, content);
+  return info ? `[${outdatedLabel(info)}]` : '';
 }

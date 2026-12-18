@@ -137,6 +137,7 @@ import {
   SessionFenceError,
   assertSessionMayRead,
   describeChildClosure,
+  outdatedLabelFor,
   TaskParentClaimError,
 } from '@yapa/core';
 
@@ -306,6 +307,11 @@ async function readScope(): Promise<string | undefined> {
   return (await detectCollection(sessionFolder()).catch(() => undefined))?.collection;
 }
 
+/** A memory's labels for recall and lists: its kind/status, and outdated with its reason and replacement. */
+function memoryLabel(r: { metadata: Record<string, any>; content: string }): string {
+  return [typedLabel(r.metadata), outdatedLabelFor(r.metadata, r.content)].filter(Boolean).join(' ');
+}
+
 function typedError(e: unknown) {
   if (e instanceof SessionFenceError || e instanceof TaskWipCapError || e instanceof TypedMemoryError || e instanceof MemoryNotFoundError || e instanceof RecordsElsewhereError || e instanceof RecurrenceError || e instanceof TaskResolutionError || e instanceof TaskDefinitionOfDoneError || e instanceof TaskDefinitionOfReadyError || e instanceof TaskExperimentError || e instanceof TaskIntakeError || e instanceof TaskDependencyError || e instanceof TaskFlowError || e instanceof TaskSpecAdmissionError || e instanceof TaskParentClaimError) {
     return { content: [{ type: 'text' as const, text: e.message }], isError: true };
@@ -407,7 +413,7 @@ export function registerTools(server: McpServer): void {
         return { content: [{ type: 'text' as const, text: 'No memories found.' }] };
       }
       const text = results.map(r =>
-        `**${r.id}**${typedLabel(r.metadata) ? ` ${typedLabel(r.metadata)}` : ''} (${r.collection ?? 'unknown'}, salience: ${r.metadata.salience?.toFixed(2) ?? '?'}${r.metadata.pinned ? ', pinned' : ''}${r.metadata.archived ? ', archived' : ''}, distance: ${r.distance.toFixed(3)})\n${r.content}`
+        `**${r.id}**${memoryLabel(r) ? ` ${memoryLabel(r)}` : ''} (${r.collection ?? 'unknown'}, salience: ${r.metadata.salience?.toFixed(2) ?? '?'}${r.metadata.pinned ? ', pinned' : ''}${r.metadata.archived ? ', archived' : ''}, distance: ${r.distance.toFixed(3)})\n${r.content}`
       ).join('\n\n---\n\n');
       return { content: [{ type: 'text' as const, text }] };
     },
@@ -464,7 +470,7 @@ export function registerTools(server: McpServer): void {
         return { content: [{ type: 'text' as const, text: 'No memories found.' }] };
       }
       const text = results.map(r => {
-        const label = typedLabel(r.metadata) ? ` ${typedLabel(r.metadata)}` : '';
+        const label = memoryLabel(r) ? ` ${memoryLabel(r)}` : '';
         return `- **${r.id}**${label} [${r.collection}] (salience: ${r.metadata.salience?.toFixed(2) ?? '?'}${r.metadata.pinned ? ', pinned' : ''}${r.metadata.archived ? ', archived' : ''}, sector: ${r.metadata.sector ?? '?'}): ${r.content.slice(0, 100)}${r.content.length > 100 ? '...' : ''}`;
       }).join('\n');
       return { content: [{ type: 'text' as const, text }] };

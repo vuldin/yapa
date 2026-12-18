@@ -43,6 +43,13 @@ export interface RecallOptions {
    */
   crossCollection?: number;
   /**
+   * Automatic (per-prompt) recall: memories marked outdated, and memories
+   * below RECALL_MIN_SALIENCE, are never returned, so a demoted memory is not
+   * presented as current knowledge (YAPA-MEMORY-1). Explicit recall (the
+   * default) still returns them, ranked after current ones.
+   */
+  automatic?: boolean;
+  /**
    * The asking session's scope. A scope linked to the remote never reads
    * `global`, `private-*` or `local-*` (session-fence.ts): naming one throws
    * SessionFenceError, and a search with no collection skips them.
@@ -105,9 +112,13 @@ export async function recallMemory(
   // What may be returned at all: archived memories (unless asked for),
   // session summaries (unless asked for) and tag misses are dropped BEFORE
   // the result count is taken, so they never use up a slot (vuldin-760).
+  const minSalience = getConfig().RECALL_MIN_SALIENCE;
+  const current = (d: { metadata: Record<string, any>; content?: string }) => !isOutdated(d.metadata, d.content)
+    && !(Number(d.metadata.salience ?? 1) < minSalience);
   const kept = <T extends { metadata: Record<string, any>; content?: string }>(docs: T[]) => tagged(docs.filter(d =>
     (includeArchived || d.metadata.archived !== true)
-    && (sessions || !isSessionSummary(d.metadata, d.content)))) as T[];
+    && (sessions || !isSessionSummary(d.metadata, d.content))
+    && (!options.automatic || current(d)))) as T[];
   // Fetch more until enough are left or the store runs out.
   const enough = async <T extends { metadata: Record<string, any>; content?: string }>(want: number, get: (n: number) => Promise<T[]>): Promise<T[]> => {
     for (let n = want * 2; ; n *= 2) {
@@ -120,8 +131,11 @@ export async function recallMemory(
   // is sliced from it: ranking only the n closest by distance could never
   // bring a salient memory in or push a demoted one out (vuldin-759).
   const pool = nResults * RECALL_POOL_FACTOR;
-  const ranked = <T extends { distance: number; metadata: Record<string, any> }>(docs: T[]) =>
-    [...docs].sort((a, b) => rankScore(a.distance, a.metadata.salience) - rankScore(b.distance, b.metadata.salience));
+  // An outdated memory never outranks current knowledge (YAPA-MEMORY-1):
+  // explicit recall still returns it, after every current hit.
+  const ranked = <T extends { distance: number; metadata: Record<string, any>; content?: string }>(docs: T[]) =>
+    [...docs].sort((a, b) => Number(isOutdated(a.metadata, a.content)) - Number(isOutdated(b.metadata, b.content))
+      || rankScore(a.distance, a.metadata.salience) - rankScore(b.distance, b.metadata.salience));
 
   let results: RecallResult[];
 

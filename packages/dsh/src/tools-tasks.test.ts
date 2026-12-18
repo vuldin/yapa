@@ -479,7 +479,7 @@ describe('DSH yapa_memory_update outdated (vuldin-879)', () => {
     const C = 'project-acme-outdated-dsh';
     const old = (await storeMemory('The plugin package is named yapa-dsh', { collection: C, salience: 2.5 })).ids[0];
     const now = (await storeMemory('The plugin package is named @vuldin/yapa', { collection: C })).ids[0];
-    const ex = { ...exec, agent: { id: 'sess-dsh-outdated' } };
+    const ex = { ...exec, agent: { id: 'sess-dsh-outdated', session: { header: {} } } };
     const r = await run('yapa_memory_update', { id: old, outdated: 'renamed', replaced_by: now }, ex);
     expect(r.text).toBe(`Updated ${old} in ${C} [outdated]`);
     const { getDocumentsByIds } = await import('@yapa/core');
@@ -487,6 +487,9 @@ describe('DSH yapa_memory_update outdated (vuldin-879)', () => {
       outdated: true, outdated_by: 'agent:sess-dsh-outdated', outdated_replaced_by: now, salience: 0.05,
     });
     await expect(run('yapa_memory_update', { id: old, replaced_by: now }, ex)).rejects.toThrow(/goes with outdated/);
+    const recalled = await run('yapa_memory_recall', { query: 'plugin package name', collection: C, n_results: 5 }, ex);
+    expect(recalled.text).toContain(`**${old}** [outdated: renamed (see ${now})]`);
+    expect(recalled.text.indexOf(`**${now}**`)).toBeLessThan(recalled.text.indexOf(`**${old}**`));
     await run('yapa_memory_update', { id: old, restore: true }, ex);
     expect((await getDocumentsByIds(C, [old]))[0].metadata).toMatchObject({ outdated: false, salience: 2.5 });
   });

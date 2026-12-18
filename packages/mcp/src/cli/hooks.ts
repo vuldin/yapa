@@ -1061,7 +1061,7 @@ export async function userPromptSubmit(input: UserPromptSubmitInput): Promise<vo
   let recallRepeats = 0;
   let reuseEntries: Array<{ hit: RecallResult; preview: string }> = [];
   try {
-    const recall = await recallMemory(prompt, { collection, nResults: 3, crossCollection: getConfig().CROSS_COLLECTION_RESULTS });
+    const recall = await recallMemory(prompt, { automatic: true, collection, nResults: 3, crossCollection: getConfig().CROSS_COLLECTION_RESULTS });
     if (recall.length === 0 && !notice && !down && !claimNotices.length && !activeTask) {
       emit({});
       return;

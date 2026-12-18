@@ -74,7 +74,7 @@ describe('marking a memory outdated (vuldin-879)', () => {
   it('is never boosted by recall', async () => {
     const id = (await storeMemory('The staging cluster runs in us-east-1', { collection: C, salience: 2 })).ids[0];
     await updateMemory(id, { outdated: { reason: 'staging moved to us-west-2' } });
-    const hits = await recallMemory('which region does the staging cluster run in?', { collection: C, nResults: 3 });
+    const hits = await recallMemory('which region does the staging cluster run in?', { collection: C, nResults: 20 });
     expect(hits.map(h => h.id)).toContain(id);
     await settleRecallBoosts();
     expect((await meta(id)).metadata.salience).toBe(SALIENCE_FLOOR);
@@ -91,6 +91,10 @@ describe('memories demoted by hand before the outdated state (vuldin-879)', () =
     expect(isOutdated(hand.metadata, hand.content)).toBe(true);
     expect(outdatedInfo(hand.metadata, hand.content)).toMatchObject({ legacy: true, reason: expect.stringContaining('the janitor now covers typed memories') });
 
+    // Recall kept boosting hand demotions (adg2qg rose to 0.15): still outdated.
+    expect(isOutdated({ ...hand.metadata, salience: 0.15 }, hand.content)).toBe(true);
+    // One someone raised back to a normal salience by hand is not.
+    expect(isOutdated({ ...hand.metadata, salience: 1 }, hand.content)).toBe(false);
     // A floor-salience memory without the note is just low, not outdated.
     expect(isOutdated({ salience: 0.05 }, 'an ordinary faded note')).toBe(false);
     // A memory that merely mentions the word is not outdated either.
@@ -101,5 +105,26 @@ describe('memories demoted by hand before the outdated state (vuldin-879)', () =
     const back = await updateMemory(id, { outdated: false });
     expect(back.metadata).toMatchObject({ outdated: false, salience: 1 });
     expect(isOutdated(back.metadata, (await meta(id)).content)).toBe(false);
+  });
+});
+
+describe('recall honors the outdated state and the salience floor (vuldin-880)', () => {
+  const R = 'project-acme-outdated-recall';
+  it('keeps outdated and below-floor memories out of automatic recall, and ranks outdated ones last in explicit recall', async () => {
+    const old = (await storeMemory('The DSH plugin package is named yapa-dsh', { collection: R, salience: 5 })).ids[0];
+    const current = (await storeMemory('YAPA ships to DSH as the @vuldin/yapa bundle', { collection: R, salience: 1 })).ids[0];
+    const faded = (await storeMemory('The DSH plugin package name was discussed on a call', { collection: R, salience: 0.06 })).ids[0];
+    await updateMemory(old, { outdated: { reason: 'renamed to @vuldin/yapa', replaced_by: current } });
+
+    const probe = 'DSH plugin package name';
+    const auto = await recallMemory(probe, { collection: R, nResults: 3, automatic: true, boost: false });
+    expect(auto.map(h => h.id)).not.toContain(old);
+    expect(auto.map(h => h.id)).not.toContain(faded);
+    expect(auto[0].id).toBe(current);
+
+    const explicit = await recallMemory(probe, { collection: R, nResults: 3, boost: false });
+    expect(explicit.map(h => h.id)).toEqual(expect.arrayContaining([old, current, faded]));
+    expect(explicit.at(-1)?.id).toBe(old);
+    expect(explicit[0].id).not.toBe(old);
   });
 });

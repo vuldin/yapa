@@ -81,6 +81,7 @@ import {
   isProgramTask,
   isWorkstreamFlowParent,
   describeChildClosure,
+  outdatedLabelFor,
   describeClaim,
   getConfig,
   DISPOSITIONS,
@@ -448,6 +449,11 @@ function completion(id: string, result: CompleteResult, seriesChanged = false) {
   };
 }
 
+/** A memory's labels for recall and lists: its kind/status, and outdated with its reason and replacement. */
+function memoryLabel(r: { metadata: Record<string, any>; content: string }): string {
+  return [typedLabel(r.metadata), outdatedLabelFor(r.metadata, r.content)].filter(Boolean).join(' ');
+}
+
 export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (name: string) => void): void {
   const registerTool = (def: any) => {
     const toolName = String(def?.name ?? '');
@@ -722,7 +728,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
           ...(r.collection !== undefined && { collection: r.collection }),
           distance: r.distance,
           ...(typeof r.metadata.salience === 'number' && { salience: r.metadata.salience }),
-          ...(typedLabel(r.metadata) && { label: typedLabel(r.metadata) }),
+          ...(memoryLabel(r) && { label: memoryLabel(r) }),
         })),
       };
     },
@@ -844,7 +850,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
           content: r.content,
           ...(r.collection !== undefined && { collection: r.collection }),
           ...(typeof r.metadata.salience === 'number' && { salience: r.metadata.salience }),
-          ...(typedLabel(r.metadata) && { label: typedLabel(r.metadata) }),
+          ...(memoryLabel(r) && { label: memoryLabel(r) }),
         })),
       };
     },
