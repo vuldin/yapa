@@ -20,7 +20,7 @@ import { listTasks } from './list.js';
 import { getTask, updateTask } from './update.js';
 import { nextTasks } from './next.js';
 
-/** Tools that change files. Shell tools are a work signal but are not gated (a read-only command must not warn or be denied). */
+/** Tools that change files. Shell tools are gated only for state-changing commands (isStateChangingCommand); a read-only command must not warn or be denied. */
 export const FILE_CHANGING_TOOLS = new Set([
   'apply_patch', 'edit', 'write', 'write_file', 'create_file', 'multi_edit', 'multiedit',
   'notebook_edit', 'notebookedit', 'delete_file', 'str_replace',
@@ -28,6 +28,38 @@ export const FILE_CHANGING_TOOLS = new Set([
 
 export function isFileChangingTool(name: string): boolean {
   return FILE_CHANGING_TOOLS.has(name.trim().toLowerCase().replace(/^mcp__[^_]+__/, ''));
+}
+
+/** Shell tools whose command can change project state. */
+const SHELL_TOOLS = new Set(['bash', 'shell', 'exec', 'run_command', 'terminal', 'powershell', 'pwsh']);
+
+/**
+ * Commands that record or publish work: git commit/push/merge/rebase/
+ * cherry-pick/tag/revert/am/apply/reset, and opening or merging a pull
+ * request. Read-only commands (status, log, diff, tests, builds) are not
+ * matched, so they are never gated (vuldin-872).
+ */
+const STATE_CHANGING_COMMAND = /(?:^|[;&|(\s"'`])(?:git\s+(?:-[^\s]+\s+(?:[^\s-][^\s]*\s+)?)*(?:commit|push|merge|rebase|cherry-pick|tag|revert|am|apply|reset|stash\s+(?:push|pop|apply|drop))\b|gh\s+pr\s+(?:create|merge)\b)/;
+
+/** The command a shell tool call runs, from its arguments (string or object form). */
+function commandOf(args: unknown): string {
+  let a: unknown = args;
+  if (typeof a === 'string') { try { a = JSON.parse(a); } catch { return a as string; } }
+  if (!a || typeof a !== 'object') return '';
+  const o = a as Record<string, unknown>;
+  const c = o.command ?? o.cmd ?? o.script;
+  return Array.isArray(c) ? c.join(' ') : typeof c === 'string' ? c : '';
+}
+
+/** A shell tool call whose command changes project state (see STATE_CHANGING_COMMAND). */
+export function isStateChangingCommand(name: string, args: unknown): boolean {
+  if (!SHELL_TOOLS.has(name.trim().toLowerCase().replace(/^mcp__[^_]+__/, ''))) return false;
+  return STATE_CHANGING_COMMAND.test(commandOf(args));
+}
+
+/** A tool call that is work on the session's task: a file change, or a state-changing shell command. */
+export function isWorkToolCall(name: string, args?: unknown): boolean {
+  return isFileChangingTool(name) || isStateChangingCommand(name, args);
 }
 
 export interface ClaimGateInput {

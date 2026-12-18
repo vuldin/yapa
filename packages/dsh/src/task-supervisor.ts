@@ -21,7 +21,7 @@ import {
   createTaskWithMetadata,
   getTask,
   getWorkstreamFlow,
-  isFileChangingTool,
+  isWorkToolCall,
   isTaskClosed,
   isWorkstreamFlowParent,
   isProgramTask,
@@ -226,8 +226,8 @@ export class TaskSupervisor {
    * deny decision when the project opted into denying, otherwise undefined
    * (the tool proceeds; a warning may be queued for its result).
    */
-  private async claimGate(exec: { name?: string; agent?: any; token?: unknown; callId?: unknown }): Promise<{ kind: 'deny'; reason: string } | undefined> {
-    if (!this.getResolved().tasksEnabled || !isFileChangingTool(String(exec.name ?? ''))) return undefined;
+  private async claimGate(exec: { name?: string; agent?: any; token?: unknown; callId?: unknown; arguments?: unknown }): Promise<{ kind: 'deny'; reason: string } | undefined> {
+    if (!this.getResolved().tasksEnabled || !isWorkToolCall(String(exec.name ?? ''), exec.arguments)) return undefined;
     const sessionId: string | undefined = exec.agent?.id;
     if (!sessionId) return undefined;
     const state = this.stateFor(sessionId, exec.agent?.session?.header?.cwd);
@@ -488,7 +488,12 @@ export class TaskSupervisor {
       // file-changing tool through the claim gate), never on creation, and
       // the candidate expires with the turn. Follow-ups created after the
       // work therefore never get claimed.
-      if (id && !state.primaryTaskId && value?.status !== 'proposed' && !state.pendingAgentTaskId) {
+      // Several tasks filed in one turn are a plan or backlog, not the work at
+      // hand: none of them is a candidate (vuldin-872).
+      const filed = state.turn !== undefined ? state.createdByTurn.get(state.turn) : undefined;
+      if (filed && filed.size > 1) {
+        if (state.pendingAgentTaskId && filed.has(state.pendingAgentTaskId)) state.pendingAgentTaskId = undefined;
+      } else if (id && !state.primaryTaskId && value?.status !== 'proposed' && !state.pendingAgentTaskId) {
         state.pendingAgentTaskId = id;
       }
       return;
@@ -562,6 +567,12 @@ export class TaskSupervisor {
     // in claimPrimary so a fresh one can start.
     if (state.primaryTaskId) await this.claimPrimary(state);
     if (state.primaryTaskId) return;
+    // A goal that names a task (or a parent) is about that task: it wins over
+    // whatever was filed this turn (vuldin-872).
+    if (kind === 'goal' && (await this.adoptFlowParent(state) || await this.adoptGoalTask(state))) {
+      await this.claimPrimary(state);
+      return;
+    }
     if (state.pendingAgentTaskId) {
       state.primaryTaskId = state.pendingAgentTaskId;
       state.pendingAgentTaskId = undefined;
@@ -580,6 +591,28 @@ export class TaskSupervisor {
     if (todoDone) return;
     await this.createUmbrella(state, kind === 'goal' ? state.goal?.objective : undefined);
     await this.claimPrimary(state);
+  }
+
+  /**
+   * The first open task the goal names in this session's collection becomes
+   * the session's task: a parent as its scope (claimPrimary never claims a
+   * parent; the claim gate claims its next child), any other task as the
+   * task to claim.
+   */
+  private async adoptGoalTask(state: SessionState): Promise<boolean> {
+    if (state.primaryTaskId || !state.goal?.objective) return false;
+    const { collection } = await this.collectionFor(state);
+    for (const id of taskIdsInText(state.goal.objective)) {
+      const task = await getTask(id).catch(() => null);
+      if (!task || task.collection !== collection || isTaskClosed(task.metadata)) continue;
+      if (!isProgramTask(task.metadata) && task.metadata.status !== 'pending' && task.metadata.status !== 'in_progress') continue;
+      state.primaryTaskId = task.id;
+      state.primarySource = isProgramTask(task.metadata) ? 'flow' : 'agent';
+      state.collection = task.collection;
+      if (state.pendingAgentTaskId === task.id) state.pendingAgentTaskId = undefined;
+      return true;
+    }
+    return false;
   }
 
   /**

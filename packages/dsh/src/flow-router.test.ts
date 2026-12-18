@@ -676,6 +676,20 @@ describe('DSH flow router', () => {
     expect(router.flowForSession('agent-share-b')).toBeUndefined();
   });
 
+  it('adopts a parent selected from the task card on the next step and arms its goal (vuldin-872)', async () => {
+    const { setSessionParent } = await import('./parent-scope.js');
+    const flow = await ensureWorkstreamFlow({
+      brief: { outcome: 'v', acceptance: 'a', non_goals: 'none', constraints: 'c', access: 'local', human_actions: 'none' },
+      collection: 'project-acme', title: 'Card-selected flow', key: 'card-selected',
+    });
+    setSessionParent('agent-card-select', flow.parentId, 'project-acme');
+    classify.mockResolvedValue({ kind: 'answer' });
+    await routePrompt('agent-card-select', 'The user approved starting YAPA task "Card-selected flow".');
+    expect(router.flowForSession('agent-card-select')).toMatchObject({ kind: 'workstream', id: flow.parentId });
+    expect(goalState.created.at(-1)?.objective).toContain(flow.parentId);
+    expect((await getTask(flow.parentId))?.metadata.status).toBe('pending');
+  });
+
   it('does not hijack an unrelated new request that merely mentions an active flow parent', async () => {
     classify.mockResolvedValueOnce({
       kind: 'workstream', title: 'Mentioned flow', value: 'v', acceptance: 'a', size_hint: 'program tracker',

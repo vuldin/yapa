@@ -1184,6 +1184,53 @@ describe('task supervisor in Claude Code hooks', () => {
     expect(String((await getTask(made.id))?.metadata.tags)).not.toContain('supervisor');
   });
 
+  it('claims before a git commit run through Bash, and treats several tasks filed in one turn as a plan (vuldin-872)', async () => {
+    configure({ YAPA_SYNC_ENABLED: 'false' });
+    const cwd = cwdFor('sup-shell');
+    const sid = 'sup-shell';
+    capture();
+    await userPromptSubmit({ session_id: sid, cwd, prompt: 'land the branch' });
+    restore();
+    const ready = { status: 'pending', value: 'v', acceptance: 'a', size_hint: 'small', created_by_session: sid };
+    const one = await createTaskWithMetadata('Land the branch', ready, 'project-sup-shell');
+    capture();
+    await postToolUse({
+      session_id: sid, cwd, tool_name: 'mcp__yapa__task_create', tool_input: { title: 'Land the branch' },
+      tool_response: { content: [{ type: 'text', text: `Created task ${one.id}: "Land the branch" [pending]` }] },
+    });
+    restore();
+    capture();
+    await preToolUse({ session_id: sid, cwd, tool_name: 'Bash', tool_input: { command: 'git status' } });
+    restore();
+    expect((await getTask(one.id))?.metadata.status).toBe('pending');
+    capture();
+    await preToolUse({ session_id: sid, cwd, tool_name: 'Bash', tool_input: { command: 'git commit -am "land"' } });
+    restore();
+    expect((await getTask(one.id))?.metadata.status).toBe('in_progress');
+
+    // A second session files two tasks in one turn: neither becomes its candidate.
+    const sid2 = 'sup-shell-plan';
+    capture();
+    await userPromptSubmit({ session_id: sid2, cwd, prompt: 'plan the next steps' });
+    restore();
+    const filed: string[] = [];
+    for (const title of ['Step one later', 'Step two later']) {
+      const made = await createTaskWithMetadata(title, { ...ready, created_by_session: sid2 }, 'project-sup-shell');
+      capture();
+      await postToolUse({
+        session_id: sid2, cwd, tool_name: 'mcp__yapa__task_create', tool_input: { title },
+        tool_response: { content: [{ type: 'text', text: `Created task ${made.id}: "${title}" [pending]` }] },
+      });
+      restore();
+      filed.push(made.id);
+    }
+    expect(readSupervisorState(sid2).pendingAgentTaskId).toBeUndefined();
+    capture();
+    await preToolUse({ session_id: sid2, cwd, tool_name: 'Edit', tool_input: { file_path: '/repo/x.ts' } });
+    restore();
+    for (const id of filed) expect((await getTask(id))?.metadata.status).toBe('pending');
+  });
+
   it('does not claim a follow-up created in an earlier turn when later edits are unrelated (vuldin-780)', async () => {
     configure({ YAPA_SYNC_ENABLED: 'false' });
     const cwd = cwdFor('sup-followups');

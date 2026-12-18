@@ -228,9 +228,11 @@ export function captureNudge(taskId: string, metadata: Record<string, any>, reco
 export function releaseText(r: ReleaseResult | undefined, opts: { fullSession?: boolean } = {}): string {
   if (!r) return '';
   if (r.kind === 'released') return 'Claim released.';
+  if (r.kind === 'released_other') return `Claim released (it was held by your other session ${r.lease.holder.session}).`;
   if (r.kind === 'held_by_other') {
-    const s = r.lease.holder.session;
-    return `Note: ${r.lease.holder.user} (session ${opts.fullSession ? s : s.slice(0, 8)}) still holds a claim on it.`;
+    // The whole session id: an abbreviated one gets copied back as a session name.
+    void opts;
+    return `Note: ${r.lease.holder.user} (session ${r.lease.holder.session}) still holds a claim on it.`;
   }
   if (r.kind === 'unshared') return `Release not shared (${r.reason}); the claim lapses on its own.`;
   return '';
@@ -273,6 +275,7 @@ export function completedText(id: string, result: CompleteResult, opts: { durati
   if (opts.seriesChanged && result.metadata) {
     lines.push(isRecurring(result.metadata) ? `${recurrenceSentence(result.metadata)}.` : 'Series stopped: no next occurrence.');
   }
+  if (result.claimNote) lines.push(result.claimNote);
   if (result.verificationWarning) lines.push(result.verificationWarning);
   if (result.dependencyWarning) lines.push(result.dependencyWarning);
   lines.push(releaseText(result.release), closeText(result));

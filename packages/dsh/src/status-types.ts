@@ -64,6 +64,8 @@ export interface YapaTaskView {
   id: string;
   title: string;
   status: string;
+  /** A parent (program/flow) task: selected as a session's scope, never claimed. */
+  program?: boolean;
   priority?: string;
   /** Epoch ms. */
   dueDate?: number;

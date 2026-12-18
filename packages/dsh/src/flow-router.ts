@@ -28,7 +28,7 @@ import type { FlowBrief, FlowBriefField } from '@yapa/core';
 import type { ResolvedConfig } from './config.js';
 import { detectCollection, ensureSessionScope } from './scope.js';
 import { completeFlowGoal, ensureFlowGoal, selectFlowParent } from './flow-goal.js';
-import { clearSessionParent, setSessionParent } from './parent-scope.js';
+import { clearSessionParent, sessionParent, setSessionParent } from './parent-scope.js';
 
 const log = (msg: string): void => { process.stderr.write(`[yapa] Flow router: ${msg}\n`); };
 const CONTINUATION_CUE = /\b(?:continue|resume|work\s+on|pick\s+up|take\s+over|claim|proceed\s+with|finish|complete|handle|tackle|start)\b|\blet(?:'s|\s+us)\s+(?:do|work\s+on|continue|resume|start)\b/i;
@@ -367,6 +367,7 @@ export class FlowRouter implements FlowStateViewer {
       try {
         await this.hydrate(agent);
         await this.clearClosedActiveFlow(agent);
+        await this.adoptSelectedParent(agent);
       } catch (e) {
         log(`could not restore the session's active flow (non-fatal): ${e}`);
       }
@@ -612,6 +613,19 @@ export class FlowRouter implements FlowStateViewer {
     this.hydrated.add(agent.id);
     if (active) this.active.set(agent.id, active);
     if (active?.kind === 'workstream') setSessionParent(agent.id, active.id, collection);
+  }
+
+  /**
+   * A parent selected outside a prompt (the Session panel's task card) becomes
+   * the session's active flow, with its goal armed, on the next step: the
+   * agent does not have to select it again (vuldin-872).
+   */
+  private async adoptSelectedParent(agent: Agent): Promise<void> {
+    const selected = sessionParent(agent.id);
+    if (!selected || this.active.get(agent.id)?.id === selected) return;
+    const task = await getTask(selected).catch(() => null);
+    if (!task || isTaskClosed(task.metadata) || !isWorkstreamFlowParent(task.metadata)) return;
+    await this.activateFlow(agent, { kind: 'workstream', id: task.id, title: task.title }, { resumePaused: true });
   }
 
   /** Drop a completed/missing active flow from memory before the injector or enforcer sees it. */

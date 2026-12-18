@@ -695,6 +695,14 @@ export async function updateTask(
   const outcome = updates.status !== undefined ? RELEASE_OUTCOME[updates.status] : undefined;
   if (outcome && (prevStatus === 'in_progress' || prevStatus === 'verifying')) {
     result.release = await releaseTaskClaim(task.id, task.collection, outcome, ctx.session).catch(() => undefined);
+    // A closed task keeps no live lease: one your other (finished) session
+    // still holds ends with it. A teammate's lease is left to them.
+    if (result.release?.kind === 'held_by_other' && updates.status === 'complete'
+        && result.release.lease.holder.user === getConfig().USERNAME) {
+      const lease = result.release.lease;
+      const freed = await releaseTaskClaim(task.id, task.collection, outcome, lease.holder.session).catch(() => undefined);
+      if (freed?.kind === 'released') result.release = { kind: 'released_other', lease };
+    }
   }
   if (updates.status === 'in_progress' && result.claim && ctx.claimDependencies !== false) {
     const cascade = await claimDirectDependencies(result.id, metadataList(result.metadata?.depends_on), ctx);
@@ -787,6 +795,8 @@ export interface CompleteResult {
   collection?: string;
   /** Parents this closure affected: completed, or why they stay open (tasks/parent.ts). */
   parentCompletions?: import('./parent.js').ParentCompletion[];
+  /** What claiming for completion did, when the task was not this session's claim before (vuldin-872). */
+  claimNote?: string;
 }
 
 interface Successor { id: string; due_date: number; opens_at: number; status: string; created: boolean }
@@ -805,12 +815,16 @@ export async function completeTask(
   fields: TaskUpdates = {},
 ): Promise<CompleteResult> {
   validateLearned(record.learned);
-  const task = await getTask(id);
+  let task = await getTask(id);
   if (!task) throw new Error(`Task ${id} not found`);
   const closed = taskResolution(task.metadata);
   if (closed && closed !== 'done') {
     throw new TaskResolutionError(`${id} is closed as ${closed}; reopen it (status pending) before completing it`);
   }
+  const prevStatus = String(task.metadata.status ?? 'pending');
+  const claimed = await claimForCompletion(task, ctx);
+  const claimNote = claimed?.note;
+  if (claimed) task = (await getTask(id)) ?? task;
   // The series lives where the task is. A collection removed from this machine refuses the completion before anything is written.
   const collection = task.collection;
   await resolveWriteCollection(collection);
@@ -826,6 +840,14 @@ export async function completeTask(
   let closing = false;
   let successor: Successor | undefined;
   const closedAt = Math.floor(Date.now() / 1000);
+  // A claim taken only to complete the task is given back when the
+  // completion itself is refused, so the task is left as it was.
+  const giveBack = async (e: unknown): Promise<never> => {
+    if (claimed?.claimed) {
+      await updateTask(id, { status: prevStatus as TaskOptions['status'] }, { ...ctx, claimDependencies: false }).catch(() => undefined);
+    }
+    throw e;
+  };
   const u = await updateTask(id, { ...given, status: 'complete' }, ctx, {
     beforeWrite: async ({ current, content, metadata }) => {
       // Already complete: only the fields passed (nothing at all without any), and no next occurrence.
@@ -845,7 +867,7 @@ export async function completeTask(
         ?? await createSuccessor(collection, task.id, content, { ...metadata, ...close }, nextId ?? await localFreeTaskId());
       return { ...close, next_occurrence: successor.id };
     },
-  });
+  }).catch(giveBack);
   const recorded = record.learned?.length || record.follow_ups?.length
     ? await recordForTask({ id: task.id, collection }, record)
     : undefined;
@@ -856,9 +878,40 @@ export async function completeTask(
     ...(u.verificationWarning ? { verificationWarning: u.verificationWarning } : {}),
     ...(u.dependencyWarning ? { dependencyWarning: u.dependencyWarning } : {}),
     ...(u.parentCompletions ? { parentCompletions: u.parentCompletions } : {}),
+    ...(claimNote ? { claimNote } : {}),
     ...(successor?.created ? { regeneratedId: successor.id, next: { due_date: successor.due_date, opens_at: successor.opens_at } } : {}),
     ...(successor && !successor.created && successor.status !== 'complete' ? { existingNext: successor.id } : {}),
   };
+}
+
+/** Whether this session holds the task's claim (carried lease or unshared marker). */
+function heldByThisSession(metadata: Record<string, any>, session: string): boolean {
+  let claim = metadata.claim as { session?: string } | string | undefined;
+  if (typeof claim === 'string') { try { claim = JSON.parse(claim) as { session?: string }; } catch { claim = undefined; } }
+  return (claim as { session?: string } | undefined)?.session === session || metadata.claim_unshared === session;
+}
+
+/**
+ * Claiming follows from what an agent does (vuldin-872): an agent completing
+ * a task it never claimed claims it first, through the normal path
+ * (admission and the claim lease), so the work is on the record as this
+ * session's and nobody else starts it meanwhile. The verification rules
+ * then apply as for any completion (a warning, or a refusal in strict mode,
+ * without the verifying lane). Nothing here bypasses a gate: when the claim
+ * is refused the completion goes on as before and the reply says why
+ * (YAPA-FLOW-1: warn first). Parents, proposed tasks and non-agent actors are
+ * left alone. Returns the note for the reply and whether a claim was taken, or undefined when it did nothing.
+ */
+async function claimForCompletion(task: TaskResult, ctx: TaskUpdateContext): Promise<{ note: string; claimed: boolean } | undefined> {
+  if (ctx.actor !== 'agent' || isProgramTask(task.metadata) || isTaskClosed(task.metadata)) return undefined;
+  const status = String(task.metadata.status ?? 'pending');
+  if (status !== 'pending' && status !== 'blocked') return undefined;
+  try {
+    await updateTask(task.id, { status: 'in_progress' }, { ...ctx, claimDependencies: false });
+    return { note: `${task.id} was not claimed while it was worked: YAPA claimed it for this session before completing it.`, claimed: true };
+  } catch (e) {
+    return { note: `${task.id} was completed without a claim: claiming it was refused (${e instanceof Error ? e.message : String(e)}).`, claimed: false };
+  }
 }
 
 export interface CloseTaskOptions {

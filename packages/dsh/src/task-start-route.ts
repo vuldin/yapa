@@ -4,12 +4,14 @@
  * The panel only offers this action for unclaimed open tasks. Once the user
  * approves, the client sends the target Session id here; `updateTask` moves
  * the task to in_progress and takes the claim (including the normal refusal
- * when another session already holds it). The client then sends the work
+ * when another session already holds it). A parent task is not claimed: it
+ * becomes that Session's scope instead. The client then sends the work
  * prompt to that Session.
  */
 import type { Context } from '@deepseek-ai/cordis';
+import { setSessionParent } from './parent-scope.js';
 import {
-  getTask, isTaskClosed, TaskClaimedError, TaskDefinitionOfReadyError, TaskIntakeError, TaskSpecAdmissionError, updateTask,
+  getTask, isProgramTask, isTaskClosed, TaskClaimedError, TaskDefinitionOfReadyError, TaskIntakeError, TaskSpecAdmissionError, updateTask,
 } from '@yapa/core';
 
 export const TASK_START_PATH = '/api/yapa.task-start';
@@ -72,6 +74,13 @@ export function registerTaskStartRoute(ctx: Context): void {
               error: 'Task is awaiting verification',
               message: 'This task is in the verification lane and cannot be started as new work.',
             }, { status: 409, headers: headers() });
+          }
+          // A parent is never claimed: starting it selects it as the
+          // session's scope, and the session claims its children one at a
+          // time (YAPA-FLOW-1, vuldin-786/872).
+          if (isProgramTask(task.metadata)) {
+            setSessionParent(sessionId, task.id, task.collection);
+            return Response.json({ id: task.id, collection: task.collection, scope: 'parent' }, { headers: headers() });
           }
           const updated = await updateTask(taskId, { status: 'in_progress' }, {
             session: sessionId,

@@ -48,6 +48,8 @@ export type ClaimResult =
 
 export type ReleaseResult =
   | { kind: 'local' | 'released' | 'not_held' }
+  /** Closing the task also ended a lease another of your sessions still held on it. */
+  | { kind: 'released_other'; lease: Lease }
   | { kind: 'held_by_other'; lease: Lease }
   | { kind: 'unshared'; reason: string };
 

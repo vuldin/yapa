@@ -331,6 +331,7 @@ export function classifyTasks(
       ...(cleanText(meta.verified_commit, 80) ? { verifiedCommit: cleanText(meta.verified_commit, 80) } : {}),
       ...(stringList(meta.claim_scope) ? { claimScope: stringList(meta.claim_scope) } : {}),
       ...(opts.parents?.get(task.id) ? { parentId: opts.parents.get(task.id) } : {}),
+      ...(isProgramTask(meta) ? { program: true } : {}),
       ...(typeof meta.duration_minutes === 'number' && Number.isFinite(meta.duration_minutes)
         ? { durationMinutes: meta.duration_minutes }
         : {}),
