@@ -18,7 +18,7 @@ import {
 import { TaskSpecAdmissionError, type TaskSpecCheck, type TaskSpecCheckOutcome } from '../specs/admission.js';
 import { setHostLLMCaller } from '../curation/provider.js';
 import { createTaskWithMetadata } from './create.js';
-import { getTask, updateTask } from './update.js';
+import { closeTask, getTask, updateTask } from './update.js';
 import { nextTasks } from './next.js';
 import { applyWorkItems } from './supervise.js';
 import { TaskDefinitionOfReadyError } from './status.js';
@@ -321,6 +321,95 @@ describe('task spec admission enforcement', () => {
     expect((await getTask(legacy.id))?.metadata).toMatchObject({
       status: 'in_progress',
       spec_check: { revision: revision.id, outcome: 'conforms' },
+    });
+  });
+
+  describe('re-checks a task edited after its check (vuldin-743)', () => {
+    const gateOf = (m: Record<string, any>) => (typeof m.spec_gate === 'string' ? JSON.parse(m.spec_gate) : m.spec_gate);
+
+    it('accepting re-checks a task whose text an earlier call changed', async () => {
+      const project = 'private-spec-recheck-edit';
+      const revision = await install(project);
+      setHostLLMCaller(model('needs-spec-change'));
+      const task = await propose(project, 'Add an override flag for personal reads');
+      expect(gateOf((await getTask(task.id))!.metadata)).toMatchObject({ kind: 'spec-change' });
+
+      // The owner drops the override: the text changes in one call, acceptance comes later.
+      await updateTask(task.id, { acceptance: 'Personal reads are refused; there is no override.' });
+      setHostLLMCaller(model('conforms'));
+      await updateTask(task.id, { status: 'pending' });
+      expect((await getTask(task.id))!.metadata).toMatchObject({
+        status: 'pending', spec_check: { revision: revision.id, outcome: 'conforms' },
+      });
+    });
+
+    it('accepting re-checks an unclear task once its text is clarified', async () => {
+      const project = 'private-spec-recheck-unclear';
+      await install(project);
+      setHostLLMCaller(model('unclear'));
+      const task = await propose(project, 'Bring the gate up to date');
+      setHostLLMCaller(async () => { throw new Error('the model must not be called before the edit'); });
+      await expect(updateTask(task.id, { status: 'pending' })).rejects.toMatchObject({ gate: 'spec-clarity' });
+
+      await updateTask(task.id, { value: 'Re-check a task edited after its check, restoring ADMISSION-1.' });
+      setHostLLMCaller(model('conforms'));
+      await updateTask(task.id, { status: 'pending' });
+      expect((await getTask(task.id))!.metadata.status).toBe('pending');
+    });
+
+    it('accepting re-checks a task whose spec-change request was cancelled', async () => {
+      const project = 'private-spec-recheck-withdrawn';
+      await install(project);
+      setHostLLMCaller(model('needs-spec-change'));
+      const task = await propose(project, 'Task whose request is withdrawn');
+      const request = gateOf((await getTask(task.id))!.metadata).target as string;
+      expect(request).toBeTruthy();
+      await closeTask(request, { resolution: 'cancelled', reason: 'the owner reshaped the task' });
+
+      setHostLLMCaller(model('conforms'));
+      await updateTask(task.id, { status: 'pending' });
+      const after = (await getTask(task.id))!.metadata;
+      expect(after.status).toBe('pending');
+      expect(String(after.depends_on ?? '')).not.toContain(request);
+    });
+
+    it('does not call the model again when neither the task nor the spec changed', async () => {
+      const project = 'private-spec-recheck-unchanged';
+      await install(project);
+      setHostLLMCaller(model('needs-spec-change'));
+      const task = await propose(project, 'Task judged once');
+      setHostLLMCaller(async () => { throw new Error('the model must not be called'); });
+      await expect(updateTask(task.id, { status: 'pending' })).rejects.toMatchObject({ gate: 'spec-change' });
+    });
+
+    it('accepting re-checks a check made against an older revision', async () => {
+      const project = 'private-spec-recheck-stale';
+      const v1 = await install(project);
+      const task = await propose(project, 'Task checked under v1', { spec_check: check(v1, 'needs-spec-change') });
+      const v2 = await installHumanRevision(
+        project, v1.id,
+        `${DEFAULT_PROJECT_SPEC.content}\n### EXTRA-2 — Extra rule {authority=human-only}\nKeep the newer rule.\n`,
+      );
+      setHostLLMCaller(model('conforms'));
+      await updateTask(task.id, { status: 'pending' });
+      expect((await getTask(task.id))!.metadata).toMatchObject({ status: 'pending', spec_check: { revision: v2.id } });
+    });
+
+    it('claiming re-checks a pending task edited since its check, but not an unchanged one', async () => {
+      const project = 'private-spec-recheck-claim';
+      const revision = await install(project);
+      const edited = await createTaskWithMetadata('Pending task edited later', { status: 'pending', ...dor, spec_check: check(revision) }, project);
+      await updateTask(edited.id, { notes: 'Scope widened after the check.' });
+      let calls = 0;
+      setHostLLMCaller(async () => { calls++; return model('conforms')(); });
+      await updateTask(edited.id, { status: 'in_progress' }, { session: 'recheck-claim' });
+      expect(calls).toBe(1);
+      expect((await getTask(edited.id))!.metadata.spec_check.assessed_at).not.toBe(1_800_000_000);
+
+      // Fingerprinted by that check: a second claim cycle does not ask again.
+      await updateTask(edited.id, { status: 'pending' }, { session: 'recheck-claim' });
+      await updateTask(edited.id, { status: 'in_progress' }, { session: 'recheck-claim' });
+      expect(calls).toBe(1);
     });
   });
 

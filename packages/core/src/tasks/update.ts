@@ -1,3 +1,4 @@
+import { SPEC_ASSESSMENT_UPDATE_FIELDS, specContentDrifted, specContentHash } from './spec-content.js';
 import { getConfig } from '../config.js';
 import { captureNudge, isMemorySettled, recordForTask, validateLearned, type FollowUp, type LearnedItem, type Recorded } from './close.js';
 import { getDocumentsByFilter, getDocumentsByIds, listCollections, addDocument, metadataDelta, patchDocument } from '../store/index.js';
@@ -150,7 +151,6 @@ function admissionFailure(gate: TaskAdmissionGate | undefined, metadata: Record<
  * the regular admission guard and queue selection see the same result.
  * Returns the refreshed task only when it is claimable.
  */
-const SPEC_ASSESSMENT_UPDATE_FIELDS = ['value', 'acceptance', 'non_goals', 'notes', 'priority', 'task_type', 'tags'] as const;
 
 async function preparePendingTaskForClaim(task: TaskResult, updates: TaskUpdates): Promise<TaskResult> {
   const metadata = task.metadata;
@@ -161,8 +161,10 @@ async function preparePendingTaskForClaim(task: TaskResult, updates: TaskUpdates
   const merged: Record<string, any> = { ...metadata, ...updates };
   // The assessment describes a task's content; a claim that changes that
   // content in the same call must not reuse the check for the old text.
+  // ...or that an earlier call changed since the check was recorded.
   const specChanged = updates.title !== undefined
-    || SPEC_ASSESSMENT_UPDATE_FIELDS.some(key => updates[key] !== undefined);
+    || SPEC_ASSESSMENT_UPDATE_FIELDS.some(key => updates[key] !== undefined)
+    || specContentDrifted(task.title, metadata);
   const admission = evaluateTaskSpecAdmission(metadata.spec_check, active);
   const missing = missingDefinitionOfReady(merged);
   if (admission.ready && !missing.length && !metadata.spec_gate && !specChanged) return task;
@@ -228,6 +230,12 @@ async function needsAcceptanceAssessment(task: TaskResult, updates: TaskUpdates)
   if (specChanged) return true;
   const check = task.metadata.spec_check;
   if (check == null || !validateTaskSpecCheck(check, active).valid) return true;
+  // Edited in an earlier call since the check was recorded: the check
+  // describes the old text (vuldin-743).
+  if (specContentDrifted(task.title, task.metadata)) return true;
+  // The spec-change request the gate waited on was closed without a revision
+  // (cancelled, duplicate, superseded): judge the task again.
+  if (await specChangeRequestWithdrawn(task)) return true;
   // A person settled the decision a conflict gate waited on (CONFLICT-1: reject,
   // reshape or revise): the recorded check describes the task as it was, so
   // judge it again rather than refusing it forever.
@@ -246,6 +254,19 @@ async function humanGateSettled(task: TaskResult): Promise<boolean> {
   }
   if (!gate || gate.kind !== 'human-decision' || !gate.target) return false;
   return isMemorySettled(gate.target, task.collection).catch(() => false);
+}
+
+/** Is the task's spec-change gate waiting on a request that was closed without being done? */
+async function specChangeRequestWithdrawn(task: TaskResult): Promise<boolean> {
+  let gate = task.metadata.spec_gate as TaskAdmissionGate | string | undefined;
+  if (typeof gate === 'string') {
+    try { gate = JSON.parse(gate) as TaskAdmissionGate; } catch { return false; }
+  }
+  if (!gate || gate.kind !== 'spec-change' || !gate.target) return false;
+  const request = await getTask(gate.target).catch(() => null);
+  if (!request) return false;
+  const resolution = request.metadata.resolution;
+  return request.metadata.status === 'complete' && !!resolution && resolution !== 'done';
 }
 
 /** Keep both sides of the spec-change request dependency in sync after a claim-time refresh. */
@@ -308,6 +329,10 @@ export async function updateTask(
     updates = { ...updates, recurrence_pattern: task.metadata.recurrence_pattern };
   }
 
+  // Set when this call re-assessed the task: the fresh check describes the
+  // content this call writes, so its fingerprint is taken after the write's merge.
+  let checkedThisCall = false;
+
   // Intake gate: proposed work neither starts nor completes as done until it
   // is accepted into ready with its definition of ready and spec admission.
   // No actor is exempt (YAPA-FLOW-1: every path that starts or completes a
@@ -327,6 +352,7 @@ export async function updateTask(
       // check supplied with this call is validated as before.
       if (updates.spec_check === undefined && await needsAcceptanceAssessment(task, updates)) {
         task = await preparePendingTaskForClaim(task, updates);
+        checkedThisCall = true;
       } else {
         await assertTaskSpecAdmission(task.collection, { ...task.metadata, ...updates });
       }
@@ -353,7 +379,9 @@ export async function updateTask(
     // so another session cannot start the task and then have this preflight
     // write over its in_progress state.
     try {
+      const before = task.metadata.spec_check;
       task = await preparePendingTaskForClaim(task, updates);
+      if (task.metadata.spec_check !== before) checkedThisCall = true;
       await assertTaskSpecAdmissionForWork(task.collection, { ...task.metadata, ...updates });
     } catch (e) {
       if (result.claim?.kind === 'granted' && !result.claim.renewed) {
@@ -384,6 +412,11 @@ export async function updateTask(
       ...recurrenceChanges(t.id, cur.metadata, updates as RecurrenceUpdate),
       updated_at: writeAt,
     };
+    // A check written now describes the content written with it (vuldin-743).
+    if (fields.spec_check !== undefined || checkedThisCall) {
+      if (updatedMetadata.spec_check) updatedMetadata.spec_checked_content = specContentHash(updates.title ?? cur.content, updatedMetadata);
+      else updatedMetadata.spec_checked_content = '';
+    }
     // First completion wins, judged on the task as it is now (two sessions
     // completing it at once keep the earlier close time).
     if (updates.completed_at != null && cur.metadata.completed_at != null) updatedMetadata.completed_at = cur.metadata.completed_at;

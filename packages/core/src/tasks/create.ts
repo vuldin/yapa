@@ -1,3 +1,4 @@
+import { specContentHash } from './spec-content.js';
 import { getConfig } from '../config.js';
 import { addDocument, getOrCreateCollection, getDocumentsByFilter, getDocumentsByIds, listCollections } from '../store/index.js';
 import { getSyncBackend, isSyncConfigured } from '../sync/backend.js';
@@ -797,6 +798,8 @@ async function writeTask(collection: string, id: string, title: string, options:
     ...(options.duplicate_of ? { duplicate_of: options.duplicate_of } : {}),
     ...(options.superseded_by ? { superseded_by: options.superseded_by } : {}),
   };
+  // What the spec check described, so a later edit makes it stale (vuldin-743).
+  if (metadata.spec_check) metadata.spec_checked_content = specContentHash(title, metadata);
   if (recurring) {
     const pattern = options.recurrence_pattern!;
     const due = options.due_date && options.due_date > 0 ? options.due_date : todayDue(options.recurrence_tz);
