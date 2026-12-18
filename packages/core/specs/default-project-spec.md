@@ -34,6 +34,16 @@ This spec defines required outcomes, constraints, and external contracts. It doe
 
 ## Work and decisions
 
+### WORKTREE-1 — Concurrent sessions use isolated worktrees {authority=human-only}
+When more than one session works on a git-backed project at the same time, each session works in its own git worktree and branch, so no session's edits, commits, or branch and checkout operations change another session's files or branch. Sessions outside a git repository are unaffected. A session's worktree is cleaned up when the session ends; uncommitted work is never silently discarded, and deleting it needs a person's approval.
+
+### LIFECYCLE-1 — Changes follow an explicit integration lifecycle {authority=human-only}
+Every change to a project's tracked files is integrated through these steps: a per-session git worktree and branch, commit, push, pull request, gates (spec check, tests/CI, independent review, protected-path check), merge, verification that the merged commit is on the remote main branch, and cleanup. By default a person must perform the merge; a project's own clauses may delegate the merge of gate-passing code to an agent, but changes to specs, releases, or protected paths always require a person. A task is complete only when its change is merged; a change that cannot be merged leaves the task incomplete and routed to a person. The lifecycle policy is machine-readable:
+
+```yapa-lifecycle
+{"steps":["worktree","commit","push","pull_request","gates","merge","verify_merged","cleanup"],"human":["merge"],"agent":["worktree","commit","push","pull_request","gates","verify_merged","cleanup"],"always_human":["spec","release","protected_paths"]}
+```
+
 ### CONFLICT-1 — Conflicts need the owner's decision {authority=human-only}
 A task that conflicts with a protected clause cannot be approved by an agent or resolved by unilaterally editing the spec. A person must decide to reject it, reshape it, or revise the spec. A revision resolving a conflict must be a general rule at the right level, not a one-off exception for one task.
 

@@ -1,0 +1,185 @@
+import { describe, expect, it, beforeEach, afterEach } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createConfig, resetConfig, setConfig } from '../config.js';
+import { createLocalStore, resetStore, setStore } from '../store/index.js';
+import { createTask } from './create.js';
+import { completeTask, getTask, updateTask } from './update.js';
+import { TaskMergeRequiredError } from './status.js';
+import { runTaskIntegration } from './integration.js';
+import { ensureSessionWorktree } from '../worktrees/git.js';
+import { writeSessionWorktreeRecord } from '../worktrees/registry.js';
+import { DEFAULT_PROJECT_SPEC_CONTENT } from '../specs/default-project-spec.generated.js';
+import { parseLifecyclePolicy } from '../specs/lifecycle.js';
+import type { PullRequestService } from '../worktrees/integration.js';
+
+let root: string;
+let repo: string;
+let origin: string;
+const C = 'project-task-integration';
+
+function git(args: string[], cwd = repo): string {
+  return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+}
+
+function init(): void {
+  repo = join(root, 'repo');
+  origin = join(root, 'origin.git');
+  mkdirSync(repo, { recursive: true });
+  git(['init', '-q', '-b', 'main'], repo);
+  git(['config', 'user.email', 'test@example.com'], repo);
+  git(['config', 'user.name', 'Test'], repo);
+  writeFileSync(join(repo, 'README.md'), 'hello\n');
+  git(['add', 'README.md'], repo);
+  git(['commit', '-q', '-m', 'initial'], repo);
+  git(['init', '--bare', '-q', origin], repo);
+  git(['remote', 'add', 'origin', origin], repo);
+  git(['push', '-q', '-u', 'origin', 'main'], repo);
+}
+
+const YAPA_POLICY = parseLifecyclePolicy(`${DEFAULT_PROJECT_SPEC_CONTENT}
+### YAPA-LIFECYCLE-1 — Test code merge policy {authority=human-only}
+\`\`\`yapa-lifecycle
+{"agent":["merge:code"],"protected_paths":["package.json"]}
+\`\`\`
+`);
+
+class FakePr implements PullRequestService {
+  mergeCalls = 0;
+  private branch = '';
+  private base = '';
+  async open(input: { cwd: string; branch: string; baseBranch: string }) {
+    this.branch = input.branch;
+    this.base = input.baseBranch;
+    return { url: 'https://example.test/pull/5', number: 5 };
+  }
+  async merge(input: { cwd: string }) {
+    this.mergeCalls += 1;
+    execFileSync('git', ['push', 'origin', `${this.branch}:${this.base}`], { cwd: input.cwd, encoding: 'utf8' });
+  }
+  async view() {
+    return { merged: true, mergeCommit: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim(), state: 'MERGED' };
+  }
+}
+
+const DOR = { status: 'pending' as const, value: 'v', acceptance: 'a', size_hint: '<= 1 day' };
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'yapa-task-integration-'));
+  init();
+  setStore(createLocalStore(join(root, 'store')));
+  setConfig(createConfig({
+    YAPA_USERNAME: 'tester',
+    YAPA_LOCAL_STORE_PATH: join(root, 'store'),
+    YAPA_TASK_VERIFICATION_STRICT: 'false',
+  }));
+});
+
+afterEach(() => {
+  resetStore();
+  resetConfig();
+  rmSync(root, { recursive: true, force: true });
+});
+
+describe('merge-gated task lifecycle', () => {
+  it('refuses completion of a task whose integration is not merged, then admits it after merge evidence', async () => {
+    const id = await createTask('Unmerged task', DOR, C);
+    await updateTask(id, { status: 'verifying', evidence: 'tests pass', integration: { status: 'needs-human', reason: 'human merge required' } }, { session: 'sess', actor: 'agent' });
+    await expect(completeTask(id, undefined, { session: 'sess', actor: 'agent' })).rejects.toBeInstanceOf(TaskMergeRequiredError);
+    expect((await getTask(id))?.metadata.status).not.toBe('complete');
+    await updateTask(id, { integration: { status: 'merged', branch: 'test-branch', mergeCommit: 'abc', commit: 'def' } }, { session: 'sess', actor: 'agent' });
+    const done = await completeTask(id, undefined, { session: 'sess', actor: 'agent' });
+    expect(done.metadata).toMatchObject({ status: 'complete', resolution: 'done', integration: { status: 'merged', mergeCommit: 'abc' } });
+  });
+
+  it('records verified merge evidence and permits completion after the agent merge policy passes', async () => {
+    const id = await createTask('Merged task', DOR, C);
+    const worktree = await ensureSessionWorktree({ folder: repo, sessionId: 'sess-merged' });
+    writeFileSync(join(worktree!.path, 'code.txt'), 'change\n');
+    writeSessionWorktreeRecord({ sessionId: 'sess-merged', path: worktree!.path, branch: worktree!.branch, repositoryRoot: repo, createdAt: 1 });
+    const pr = new FakePr();
+    const result = await runTaskIntegration({
+      taskId: id,
+      sessionId: 'sess-merged',
+      gates: { testsPassed: true, reviewPassed: true },
+      baseBranch: 'main',
+      policy: YAPA_POLICY,
+      pullRequests: pr,
+    });
+    expect(result.outcome.status).toBe('merged');
+    const task = await getTask(id);
+    expect(task?.metadata.integration).toMatchObject({
+      status: 'merged', branch: worktree!.branch, worktree: worktree!.path, pullRequest: 'https://example.test/pull/5',
+    });
+    if (result.outcome.status !== 'merged') throw new Error('expected merged');
+    expect(task?.metadata.integration.mergeCommit).toBe(result.outcome.mergeCommit);
+    await updateTask(id, { status: 'verifying', evidence: 'tests pass' }, { session: 'sess-merged', actor: 'agent' });
+    await expect(completeTask(id, undefined, { session: 'sess-merged', actor: 'agent' })).resolves.toMatchObject({
+      metadata: { status: 'complete' },
+    });
+  });
+
+  it('blocks a human-required merge and tags the task needs-human instead of completing it', async () => {
+    const id = await createTask('Human merge task', DOR, C);
+    const worktree = await ensureSessionWorktree({ folder: repo, sessionId: 'sess-human' });
+    writeFileSync(join(worktree!.path, 'code.txt'), 'change\n');
+    const result = await runTaskIntegration({
+      taskId: id,
+      sessionId: 'sess-human',
+      gates: { testsPassed: true, reviewPassed: true },
+      baseBranch: 'main',
+      policy: parseLifecyclePolicy(DEFAULT_PROJECT_SPEC_CONTENT),
+      pullRequests: new FakePr(),
+      worktree: { path: worktree!.path, branch: worktree!.branch, repositoryRoot: repo },
+    });
+    expect(result.outcome.status).toBe('needs-human');
+    const task = await getTask(id);
+    expect(task?.metadata).toMatchObject({ status: 'blocked', integration: { status: 'needs-human' } });
+    expect(task?.metadata.tags).toContain('needs-human');
+    await expect(completeTask(id, undefined, { session: 'sess-human', actor: 'agent' })).rejects.toBeInstanceOf(TaskMergeRequiredError);
+  });
+
+  it('blocks on failed gates and records the block reason', async () => {
+    const id = await createTask('Failing gate task', DOR, C);
+    const worktree = await ensureSessionWorktree({ folder: repo, sessionId: 'sess-gates' });
+    writeFileSync(join(worktree!.path, 'code.txt'), 'change\n');
+    const pr = new FakePr();
+    const result = await runTaskIntegration({
+      taskId: id,
+      sessionId: 'sess-gates',
+      gates: { testsPassed: false, reviewPassed: true },
+      baseBranch: 'main',
+      policy: YAPA_POLICY,
+      pullRequests: pr,
+      worktree: { path: worktree!.path, branch: worktree!.branch, repositoryRoot: repo },
+    });
+    expect(result.outcome).toMatchObject({ status: 'blocked', stage: 'gates' });
+    expect(pr.mergeCalls).toBe(0);
+    const task = await getTask(id);
+    expect(task?.metadata).toMatchObject({ status: 'blocked', integration: { status: 'blocked' } });
+    expect(task?.metadata.tags).toContain('needs-human');
+    expect(String(task?.metadata.integration.reason)).toContain('required tests');
+  });
+
+  it('blocks completion when a session worktree has unintegrated changes without integration metadata', async () => {
+    const id = await createTask('Unintegrated worktree task', DOR, C);
+    const worktree = await ensureSessionWorktree({ folder: repo, sessionId: 'sess-unintegrated' });
+    const baseCommit = git(['rev-parse', 'HEAD'], worktree!.path);
+    writeFileSync(join(worktree!.path, 'code.txt'), 'change\n');
+    writeSessionWorktreeRecord({
+      sessionId: 'sess-unintegrated', path: worktree!.path, branch: worktree!.branch, repositoryRoot: repo, baseCommit, createdAt: 1,
+    });
+    await updateTask(id, { status: 'verifying', evidence: 'tests pass' }, { session: 'sess-unintegrated', actor: 'agent' });
+    await expect(completeTask(id, undefined, { session: 'sess-unintegrated', actor: 'agent' })).rejects.toBeInstanceOf(TaskMergeRequiredError);
+    expect((await getTask(id))?.metadata.status).not.toBe('complete');
+  });
+
+  it('refuses a self-asserted merged integration without merge evidence', async () => {
+    const id = await createTask('Forged merge evidence', DOR, C);
+    await updateTask(id, { status: 'verifying', evidence: 'tests pass' }, { session: 'sess', actor: 'agent' });
+    await expect(updateTask(id, { integration: { status: 'merged' as any } }, { session: 'sess', actor: 'agent' }))
+      .rejects.toThrow(/merge evidence|branch and mergeCommit/);
+  });
+});

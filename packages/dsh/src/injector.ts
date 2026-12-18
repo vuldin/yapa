@@ -73,6 +73,7 @@ import {
 } from '@yapa/core';
 import type { ResolvedConfig } from './config.js';
 import { takeCaptureNotice } from './response-capture.js';
+import type { SessionWorktreeViewer } from './session-worktree.js';
 import { detectCollection, ensureSessionScope, isDetectionStale, scopeFileVersion, scopeNotes, type CollectionDetection } from './scope.js';
 import type { TaskSupervisor } from './task-supervisor.js';
 import type { FlowStateViewer } from './flow-router.js';
@@ -121,6 +122,7 @@ export function registerInjector(
   getResolved: () => ResolvedConfig,
   supervisor?: TaskSupervisor,
   flowRouter?: FlowStateViewer,
+  sessionWorktrees?: SessionWorktreeViewer,
 ): void {
   const states = new Map<string, AgentState>();
 
@@ -255,7 +257,8 @@ export function registerInjector(
         }
       }
 
-      if (!doRecall && !doTasks && !waitingLines.length && !captureNotice && !claimNotices.length && !active && !flow && !flowNotice) return decision;
+      const worktreeLines = sessionWorktrees?.contextLines(agent.id) ?? [];
+      if (!doRecall && !doTasks && !waitingLines.length && !captureNotice && !claimNotices.length && !active && !flow && !flowNotice && !worktreeLines.length) return decision;
       const lines: string[] = ['# YAPA Context', ''];
       if (detection.ambiguous) {
         lines.push(
@@ -270,6 +273,7 @@ export function registerInjector(
       if (captureNotice) lines.push('', `## Auto-capture\n${captureNotice}`);
       if (flowNotice) lines.push('', `**YAPA flow:** ${flowNotice}`);
       for (const n of claimNotices) lines.push('', `**YAPA claim:** ${n}`);
+      if (worktreeLines.length) lines.push('', ...worktreeLines);
 
       let fresh: RecallResult[] = [];
       let recallRepeats = 0;

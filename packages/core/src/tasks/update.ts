@@ -19,14 +19,18 @@ import {
   isRecurrencePattern, metaTime, opensAtOf, SERIES_PARAMS, seriesChanged, seriesZone, storedZone, todayDue, type RecurrencePattern, type RecurrenceUpdate,
 } from './recurrence.js';
 import { metadataList } from '../metadata-adapter.js';
+import { readSessionWorktreeRecord } from '../worktrees/registry.js';
+import { worktreeHasChangesSinceBase } from '../worktrees/git.js';
 import {
   CLOSE_RESOLUTIONS, EXPERIMENT_OUTCOMES, TASK_RESOLUTIONS, TASK_TYPES, TaskDefinitionOfDoneError, TaskDefinitionOfReadyError,
   TaskExperimentError, TaskIntakeError, TaskResolutionError, isExperimentTask, isTaskClosed, missingDefinitionOfReady,
   missingExperimentDefinition, taskResolution, TASK_FLOW_KINDS, TASK_FLOW_PHASES, TASK_FLOW_ROLES, TaskFlowError,
   isProgramTask, TASK_DOR_FIELDS,
   TaskDependencyError, TaskParentClaimError,
+  TaskMergeRequiredError,
   type ExperimentOutcome, type TaskResolution,
 } from './status.js';
+import type { TaskIntegrationState } from './integration-state.js';
 import { recordImpact } from '../impact/ledger.js';
 import {
   assertTaskSpecAdmission, assertTaskSpecAdmissionForWork, evaluateTaskSpecAdmission, isSpecExemptTask,
@@ -333,6 +337,15 @@ async function updateTaskHere(
   if (updates.outcome !== undefined && !EXPERIMENT_OUTCOMES.includes(updates.outcome)) {
     throw new TaskExperimentError(`outcome must be one of ${EXPERIMENT_OUTCOMES.join(', ')}`);
   }
+  if (updates.integration !== undefined) {
+    const state = updates.integration as TaskIntegrationState | undefined;
+    if (!state || typeof state !== 'object' || !['required', 'merged', 'needs-human', 'blocked'].includes(String(state.status))) {
+      throw new Error('integration state must have a valid status');
+    }
+    if (state.status === 'merged' && (!state.mergeCommit?.trim() || !state.branch?.trim())) {
+      throw new Error('a merged integration needs its branch and mergeCommit evidence');
+    }
+  }
   const prevStatus = task.metadata.status;
   const result: TaskUpdateResult = { id, collection: task.collection };
   // A parent task is a tracker, never a work item: it is selected as a
@@ -410,7 +423,7 @@ async function updateTaskHere(
   }
 
   // Structural fields that should trigger re-sync (not salience/accessed_at)
-  const structuralKeys = ['status', 'priority', 'title', 'notes', 'value', 'acceptance', 'non_goals', 'size_hint', 'task_type', 'program', 'flow_kind', 'flow_key', 'flow_role', 'flow_phase', 'flow_brief', 'hypothesis', 'discard_criteria', 'tags', 'due_date', 'reviewed_at', 'verified_commit', 'customer', 'project', 'depends_on', 'blocks', ...SERIES_PARAMS, 'completed_at', 'duration_minutes', 'claim_scope', 'blockedReason', 'waits_on', 'memory_ids', 'started_at', 'blocked_at', 'evidence', 'verifying_at', 'verified_at', 'verified_by_actor', 'verified_by_session', 'spec_check', 'spec_gate', 'spec_change_request', ...CLOSURE_FIELDS];
+  const structuralKeys = ['status', 'priority', 'title', 'notes', 'value', 'acceptance', 'non_goals', 'size_hint', 'task_type', 'program', 'flow_kind', 'flow_key', 'flow_role', 'flow_phase', 'flow_brief', 'hypothesis', 'discard_criteria', 'tags', 'due_date', 'reviewed_at', 'verified_commit', 'customer', 'project', 'depends_on', 'blocks', ...SERIES_PARAMS, 'completed_at', 'duration_minutes', 'claim_scope', 'blockedReason', 'waits_on', 'memory_ids', 'started_at', 'blocked_at', 'evidence', 'verifying_at', 'verified_at', 'verified_by_actor', 'verified_by_session', 'spec_check', 'spec_gate', 'spec_change_request', 'integration', ...CLOSURE_FIELDS];
   const hasStructuralChange = getConfig().SYNC_ENABLED && Object.keys(updates).some(k => structuralKeys.includes(k));
 
   // The write itself, under the task's lock and over the task as it is now:
@@ -525,6 +538,19 @@ async function updateTaskHere(
     }
     if (doneClose) {
       await assertSpecChangeRequestCompletionAllowed(t.collection, updatedMetadata);
+      const integration = updatedMetadata.integration as TaskIntegrationState | undefined;
+      if (integration && integration.status !== 'merged') {
+        throw new TaskMergeRequiredError(t.id, integration);
+      }
+      if (!integration && ctx.session) {
+        const worktree = readSessionWorktreeRecord(ctx.session);
+        if (worktree && await worktreeHasChangesSinceBase(worktree.path, worktree.baseCommit)) {
+          throw new TaskMergeRequiredError(t.id, {
+            status: 'required',
+            reason: 'the session worktree has uncommitted or unintegrated changes',
+          });
+        }
+      }
     }
     const experiment = isExperimentTask(updatedMetadata);
     if (experiment && transitionTo !== 'proposed' && !nonDoneClose) {

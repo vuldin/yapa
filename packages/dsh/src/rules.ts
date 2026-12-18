@@ -30,6 +30,9 @@ YAPA stores data in the embedded local store (no server or external database). I
 
 When in doubt: if the work outlives this conversation, it is a yapa task (possibly in ADDITION to a todo entry).
 
+### Session worktree
+In a git repository each YAPA session has its own git worktree and branch; the injected context names this session's checkout. Do all edits and git commands there, never in the shared checkout other sessions use. Never delete uncommitted changes or remove a worktree that has them without the user's approval.
+
 ### Per-prompt routine
 1. **Scope** — the injected context names the active collection (e.g. \`customer-{name}\`, \`project-{name}\`, \`global\`). If the injected scope is flagged AMBIGUOUS (both a \`customer-\` and a \`project-\` collection exist for the folder), ask the user which one to use BEFORE storing anything, then pass that collection explicitly for the rest of the session. If scope is otherwise genuinely ambiguous, ask the user once and remember the answer for the session.
 2. **Recall** — already injected for each new human prompt. Call \`yapa_memory_recall\` yourself only for a different/more specific query.
