@@ -93,7 +93,9 @@ appear only when `remote_name` is set. The sync states:
 
 **In DeepSeek Harness** there is no Claude Code style status line. The
 bundle's client half shows the same signals in the **YAPA** section of the
-Session panel: version, sync state and time, remote name, the session's
+Session panel: version, sync state and time, the name of the one remote the
+session's collection syncs to (with several remotes; "Local only" when it
+syncs to none), the session's
 collection, capture health and a release hint. Opening or polling the panel
 refreshes the release check when the cached check is more than five minutes
 old, so a newer release appears on the version line as

@@ -907,3 +907,62 @@ describe('status route', () => {
     expect(body.open.total).toBe(1);
   });
 });
+
+describe('sync row with several remotes (vuldin-1048)', () => {
+  const urlEnv = ['YAPA_REMOTE_NAS_DATABASE_URL', 'YAPA_REMOTE_WORK_DATABASE_URL'] as const;
+  let saved: Record<string, string | undefined>;
+  beforeEach(() => {
+    saved = Object.fromEntries(urlEnv.map(k => [k, process.env[k]]));
+    process.env.YAPA_REMOTE_NAS_DATABASE_URL = 'postgres://u:pw@nas/yapa';
+    process.env.YAPA_REMOTE_WORK_DATABASE_URL = 'postgres://u:pw@work/yapa';
+    writeFileSync(join(dir, 'scope.json'), JSON.stringify({
+      project_roots: [join(dir, 'loose')],
+      remotes: [
+        { name: 'nas', username: 'tester', project_roots: [join(dir, 'projects')] },
+        { name: 'work', username: 'testerw', project_roots: [join(dir, 'work')] },
+      ],
+    }));
+    for (const d of ['projects/yapa', 'work/healthedge', 'loose/scratch']) mkdirSync(join(dir, d), { recursive: true });
+  });
+  afterEach(() => {
+    for (const k of urlEnv) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  });
+  const snapshotFor = (cwd: string | undefined) => buildStatusSnapshot(
+    { sessions: { get: () => (cwd ? { header: { cwd } } : undefined) } },
+    () => resolveConfig({ syncEnabled: true }),
+    { sessionId: 'ds-sess', now: 1_000_000_000 },
+  );
+
+  it('names only the remote the session\'s collection syncs to', async () => {
+    const work = await snapshotFor(join(dir, 'work', 'healthedge'));
+    expect(work.scope?.collection).toBe('project-healthedge');
+    expect(work.sync.remotes?.map(r => r.name)).toEqual(['work']);
+    const nas = await snapshotFor(join(dir, 'projects', 'yapa'));
+    expect(nas.sync.remotes?.map(r => r.name)).toEqual(['nas']);
+  });
+
+  it('names no remote for a collection that syncs nowhere', async () => {
+    const loose = await snapshotFor(join(dir, 'loose', 'scratch'));
+    expect(loose.scope?.collection).toBe('project-scratch');
+    expect(loose.sync.remotes).toBeUndefined();
+    expect(loose.sync).toMatchObject({ state: 'disabled', configured: false });
+  });
+
+  it('shows an error naming the setting when the collection\'s remote has no URL', async () => {
+    delete process.env.YAPA_REMOTE_WORK_DATABASE_URL;
+    const work = await snapshotFor(join(dir, 'work', 'healthedge'));
+    expect(work.sync).toMatchObject({
+      state: 'error', configured: true,
+      message: expect.stringContaining('YAPA_REMOTE_WORK_DATABASE_URL'),
+      remotes: [{ name: 'work', state: 'error' }],
+    });
+  });
+
+  it('lists every remote while no session collection is known', async () => {
+    const none = await snapshotFor(undefined);
+    expect(none.sync.remotes?.map(r => r.name)).toEqual(['nas', 'work']);
+  });
+});
