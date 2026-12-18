@@ -1,7 +1,21 @@
 import { addDocument, getOrCreateCollection, getDocumentsByFilter, listCollections } from '../store/index.js';
 import { mayCreateSharedFrom, SharedCollectionNotAllowedError } from '../scope-file.js';
 import { isSyncableCollection } from './syncable.js';
+import { generateEmbedding } from '../embeddings.js';
 import { withDocLock } from '../doc-lock.js';
+
+/**
+ * A sentinel's read-modify-write under its document lock. The write embeds
+ * the sentinel's (constant) text, and a process's first embedding loads the
+ * model: seconds, far more on a busy machine. Embedding it before the lock
+ * (memoized, so the write inside reuses it) keeps that load out of the
+ * cross-process lock, so concurrent processes don't queue behind each
+ * other's model loads and time out (vuldin-876).
+ */
+async function withSentinelLock<T>(id: string, content: string, fn: () => Promise<T>): Promise<T> {
+  await generateEmbedding(content).catch(() => undefined);
+  return withDocLock('global', id, fn);
+}
 
 const SYNC_PULL_SENTINEL_ID = '__sync_pull_sentinel__';
 const SYNC_SUBSCRIPTIONS_ID = '__sync_subscriptions__';
@@ -66,7 +80,7 @@ export async function updateSyncSubscriptions(collections: string[]): Promise<vo
 
 /** Subscribe to `names` (read and written under the subscriptions lock). Returns the list before and the names added. */
 export async function addSyncSubscriptions(names: string[]): Promise<{ before: string[]; added: string[] }> {
-  return withDocLock('global', SYNC_SUBSCRIPTIONS_ID, async () => {
+  return withSentinelLock(SYNC_SUBSCRIPTIONS_ID, 'sync subscriptions', async () => {
     const before = await getSyncSubscriptions();
     const added = [...new Set(names)].filter(n => !before.includes(n));
     if (added.length) await updateSyncSubscriptions([...before, ...added]);
@@ -76,7 +90,7 @@ export async function addSyncSubscriptions(names: string[]): Promise<{ before: s
 
 /** Unsubscribe from `names` under the subscriptions lock. Returns the list before and the names removed. */
 export async function removeSyncSubscriptions(names: string[]): Promise<{ before: string[]; removed: string[] }> {
-  return withDocLock('global', SYNC_SUBSCRIPTIONS_ID, async () => {
+  return withSentinelLock(SYNC_SUBSCRIPTIONS_ID, 'sync subscriptions', async () => {
     const before = await getSyncSubscriptions();
     const drop = new Set(names);
     const removed = before.filter(n => drop.has(n));
@@ -122,7 +136,7 @@ async function writeCollectionRedirects(redirects: Record<string, string>): Prom
 /** Record that `from` was merged into `into`. `into` is live again, so a redirect away from it is dropped. */
 export async function addCollectionRedirect(from: string, into: string): Promise<void> {
   if (from === into || from === 'global') return;
-  await withDocLock('global', COLLECTION_REDIRECTS_ID, async () => {
+  await withSentinelLock(COLLECTION_REDIRECTS_ID, 'collection redirects', async () => {
     const redirects = await getCollectionRedirects();
     redirects[from] = into;
     delete redirects[into];
@@ -132,7 +146,7 @@ export async function addCollectionRedirect(from: string, into: string): Promise
 
 /** Forget the redirect for `name` (the user wants that collection back). No-op without one. */
 export async function clearCollectionRedirect(name: string): Promise<void> {
-  await withDocLock('global', COLLECTION_REDIRECTS_ID, async () => {
+  await withSentinelLock(COLLECTION_REDIRECTS_ID, 'collection redirects', async () => {
     const redirects = await getCollectionRedirects();
     if (!Object.hasOwn(redirects, name)) return;
     delete redirects[name];
@@ -170,7 +184,7 @@ async function writeLeftCollections(names: string[]): Promise<void> {
 
 /** Record that this machine left the shared collection `name`. */
 export async function addLeftCollection(name: string): Promise<void> {
-  await withDocLock('global', COLLECTIONS_LEFT_ID, async () => {
+  await withSentinelLock(COLLECTIONS_LEFT_ID, 'collections removed from this machine', async () => {
     const left = await getLeftCollections();
     if (!left.includes(name)) await writeLeftCollections([...left, name]);
   });
@@ -178,7 +192,7 @@ export async function addLeftCollection(name: string): Promise<void> {
 
 /** Follow `name` again (the user subscribed to it or created it). No-op when not left. */
 export async function clearLeftCollection(name: string): Promise<void> {
-  await withDocLock('global', COLLECTIONS_LEFT_ID, async () => {
+  await withSentinelLock(COLLECTIONS_LEFT_ID, 'collections removed from this machine', async () => {
     const left = await getLeftCollections();
     if (left.includes(name)) await writeLeftCollections(left.filter(n => n !== name));
   });
@@ -288,14 +302,14 @@ async function writePendingBackfills(names: string[]): Promise<void> {
 }
 
 export async function addPendingBackfill(name: string): Promise<void> {
-  await withDocLock('global', COLLECTIONS_BACKFILL_ID, async () => {
+  await withSentinelLock(COLLECTIONS_BACKFILL_ID, 'collections to backfill', async () => {
     const p = await getPendingBackfills();
     if (!p.includes(name)) await writePendingBackfills([...p, name]);
   });
 }
 
 export async function clearPendingBackfill(name: string): Promise<void> {
-  await withDocLock('global', COLLECTIONS_BACKFILL_ID, async () => {
+  await withSentinelLock(COLLECTIONS_BACKFILL_ID, 'collections to backfill', async () => {
     const p = await getPendingBackfills();
     if (p.includes(name)) await writePendingBackfills(p.filter(n => n !== name));
   });
