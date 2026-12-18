@@ -1,0 +1,137 @@
+/**
+ * The session panel's two open-task lists: Needs Human and Others.
+ *
+ * Every session sees the same lists in the same order: nothing here depends
+ * on which session created a task. The Host builds every entry and returns
+ * one page per list, so the browser never receives the whole backlog.
+ *
+ * - Needs Human: blocked tasks, tasks tagged `needs-human` or `needs:<user>`,
+ *   tasks waiting on an open decision or question, and tasks whose spec gate
+ *   waits on a person.
+ * - Others: every other open task this session may see.
+ *
+ * A program (parent) task is not work: it appears as one entry in Others,
+ * ranked by its own priority, while at least one of its children can be
+ * claimed, with its children that do not need a person grouped under it.
+ * Otherwise its children stand on their own and the parent is left out,
+ * unless it has no visible child (so nothing silently disappears) or itself
+ * needs a person (then it is listed alone under Needs Human). A program
+ * nested under another program always gets its own entry.
+ *
+ * @module yapa/task-lists
+ */
+import type { YapaTaskEntry, YapaTaskListPage, YapaTaskView } from './status-types.js';
+
+export const DEFAULT_TASK_PAGE_SIZE = 20;
+export const MAX_TASK_PAGE_SIZE = 100;
+
+const PRIORITY_RANK: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
+
+export interface TaskListInputs {
+  /** Unclaimed open tasks this session may see (claims held elsewhere already removed). */
+  tasks: readonly YapaTaskView[];
+  /** Ids of every task that is not closed (for dependency checks). */
+  openTaskIds: ReadonlySet<string>;
+  /** Ids from `waits_on` that are still open decisions or questions. */
+  openWaitIds: ReadonlySet<string>;
+}
+
+export interface TaskListPaging {
+  needsHumanPage?: number;
+  othersPage?: number;
+  pageSize?: number;
+}
+
+/** Whether a task's next step belongs to a person. */
+export function needsHuman(task: YapaTaskView, openWaitIds: ReadonlySet<string>): boolean {
+  if (task.status === 'blocked') return true;
+  const tags = task.tags ?? [];
+  if (tags.includes('needs-human') || tags.some(tag => tag.startsWith('needs:'))) return true;
+  if (task.specGate?.nextActor === 'human') return true;
+  return (task.waitsOn ?? []).some(id => openWaitIds.has(id));
+}
+
+/** Whether an agent could claim the task now (the ready queue's own checks run again at claim). */
+export function claimable(task: YapaTaskView, inputs: Pick<TaskListInputs, 'openTaskIds' | 'openWaitIds'>): boolean {
+  if (task.program || task.status !== 'pending' || task.claim?.kind === 'mine') return false;
+  if (needsHuman(task, inputs.openWaitIds)) return false;
+  return !(task.dependsOn ?? []).some(id => inputs.openTaskIds.has(id));
+}
+
+/** Priority first (critical..low), then the earliest due date, then the oldest. */
+export function compareTasks(a: YapaTaskView, b: YapaTaskView): number {
+  const pa = PRIORITY_RANK[a.priority ?? 'medium'] ?? 2;
+  const pb = PRIORITY_RANK[b.priority ?? 'medium'] ?? 2;
+  if (pa !== pb) return pa - pb;
+  const da = a.dueDate ?? Number.POSITIVE_INFINITY;
+  const db = b.dueDate ?? Number.POSITIVE_INFINITY;
+  if (da !== db) return da - db;
+  const ca = a.createdAt ?? 0;
+  const cb = b.createdAt ?? 0;
+  if (ca !== cb) return ca - cb;
+  return a.id.localeCompare(b.id);
+}
+
+/** Split the open tasks into ordered Needs Human and Others entries (unpaged). */
+export function buildTaskEntries(inputs: TaskListInputs): { needsHuman: YapaTaskEntry[]; others: YapaTaskEntry[] } {
+  const human: YapaTaskEntry[] = [];
+  const others: YapaTaskEntry[] = [];
+  const byId = new Map(inputs.tasks.map(task => [task.id, task]));
+  // Work children (not programs) of each visible program parent. A program
+  // nested under another program is never a child row: it gets its own entry.
+  const childrenOf = new Map<string, YapaTaskView[]>();
+  for (const task of inputs.tasks) {
+    if (task.program || !task.parentId || !byId.get(task.parentId)?.program) continue;
+    const list = childrenOf.get(task.parentId) ?? [];
+    list.push(task);
+    childrenOf.set(task.parentId, list);
+  }
+  // Pass 1: decide each program's entry, independent of list order.
+  const grouped = new Set<string>();
+  for (const parent of inputs.tasks) {
+    if (!parent.program) continue;
+    const children = childrenOf.get(parent.id) ?? [];
+    const parentNeedsHuman = needsHuman(parent, inputs.openWaitIds);
+    if (children.some(child => claimable(child, inputs))) {
+      const agentChildren = children.filter(child => !needsHuman(child, inputs.openWaitIds)).sort(compareTasks);
+      for (const child of agentChildren) grouped.add(child.id);
+      (parentNeedsHuman ? human : others).push({ task: parent, children: agentChildren });
+    } else if (children.length === 0 || parentNeedsHuman) {
+      // Childless (nothing silently disappears) or waiting on a person: listed alone.
+      (parentNeedsHuman ? human : others).push({ task: parent });
+    }
+    // Otherwise its children stand on their own and the parent is left out.
+  }
+  // Pass 2: every other task stands alone.
+  for (const task of inputs.tasks) {
+    if (task.program || grouped.has(task.id)) continue;
+    (needsHuman(task, inputs.openWaitIds) ? human : others).push({ task });
+  }
+  const byPriority = (a: YapaTaskEntry, b: YapaTaskEntry) => compareTasks(a.task, b.task);
+  return { needsHuman: human.sort(byPriority), others: others.sort(byPriority) };
+}
+
+/** One page of a list; page numbers are 1-based and clamped to the list. */
+export function pageEntries(entries: readonly YapaTaskEntry[], page: number | undefined, pageSize: number | undefined): YapaTaskListPage {
+  const size = Math.min(MAX_TASK_PAGE_SIZE, Math.max(1, Math.floor(pageSize ?? DEFAULT_TASK_PAGE_SIZE) || DEFAULT_TASK_PAGE_SIZE));
+  const pages = Math.max(1, Math.ceil(entries.length / size));
+  const current = Math.min(pages, Math.max(1, Math.floor(page ?? 1) || 1));
+  const taskCount = entries.reduce((sum, entry) => sum + 1 + (entry.children?.length ?? 0), 0);
+  return {
+    total: entries.length,
+    taskCount,
+    page: current,
+    pageSize: size,
+    pages,
+    entries: entries.slice((current - 1) * size, current * size),
+  };
+}
+
+/** Both lists, one page each. */
+export function buildTaskLists(inputs: TaskListInputs, paging: TaskListPaging = {}): { needsHuman: YapaTaskListPage; others: YapaTaskListPage } {
+  const entries = buildTaskEntries(inputs);
+  return {
+    needsHuman: pageEntries(entries.needsHuman, paging.needsHumanPage, paging.pageSize),
+    others: pageEntries(entries.others, paging.othersPage, paging.pageSize),
+  };
+}

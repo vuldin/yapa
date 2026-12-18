@@ -1,18 +1,12 @@
 import { describe, it, expect } from 'vitest';
-import type { YapaFlowSummary, YapaTaskClaim, YapaTaskView } from '../status-types.js';
+import type { YapaTaskClaim, YapaTaskView } from '../status-types.js';
 import {
   claimView,
   collectionView,
   formatAgo,
   formatDate,
-  formatFlowDuration,
   formatSince,
-  flowProjectView,
-  flowRows,
-  flowStaleLine,
-  FLOW_STALE_MS,
   nestTasksByParent,
-  openGroupMore,
   priorityGlyph,
   showSyncRow,
   syncView,
@@ -20,22 +14,12 @@ import {
   taskIdColumnChars,
   taskParentReference,
   taskUiEnabled,
-  visibleOpenGroups,
-  visibleOpenStates,
   versionView,
 } from './format.js';
 import { en, zh } from './locales.js';
 
 const t = (key: string, params?: Record<string, string | number>): string => {
   let value = (en as Record<string, string>)[key] ?? key;
-  for (const [name, replacement] of Object.entries(params ?? {})) {
-    value = value.replaceAll(`{${name}}`, String(replacement));
-  }
-  return value;
-};
-
-const zhT = (key: string, params?: Record<string, string | number>): string => {
-  let value = (zh as Record<string, string>)[key] ?? key;
   for (const [name, replacement] of Object.entries(params ?? {})) {
     value = value.replaceAll(`{${name}}`, String(replacement));
   }
@@ -71,74 +55,8 @@ describe('relative and absolute time', () => {
   });
 });
 
-describe('flow panel formatting', () => {
-  const flow: YapaFlowSummary = {
-    windowDays: 7,
-    generatedAt: now,
-    wip: {
-      total: 2,
-      inProgress: 1,
-      verifying: 1,
-      age: { p50: 3600, p85: 7200, count: 2 },
-    },
-    blocked: { total: 1, age: { p50: 600, p85: 900, count: 1 } },
-    throughput: { total: 3 },
-    lead: { p50: 180, p85: 240, count: 3 },
-    cycle: { p50: 300, p85: 360, count: 3 },
-    rework: { done: 3, reopened: 1, duplicate: 0, superseded: 0, rate: 0.25 },
-  };
-
-  it('formats compact durations', () => {
-    expect(formatFlowDuration(59)).toBe('59s');
-    expect(formatFlowDuration(60)).toBe('1m');
-    expect(formatFlowDuration(3600)).toBe('1.0h');
-    expect(formatFlowDuration(90000)).toBe('1.0d');
-    expect(formatFlowDuration(null)).toBe('');
-  });
-
-  it('renders the five-metric panel and cross-project row', () => {
-    const rows = flowRows(flow, t);
-    expect(rows.map(row => row.key)).toEqual(['wip', 'blocked', 'throughput', 'lead', 'cycle', 'rework']);
-    expect(rows.find(row => row.key === 'wip')).toMatchObject({
-      value: '2 (1 in progress · 1 verifying)',
-      detail: 'age p50 1.0h · p85 2.0h (n=2)',
-    });
-    expect(rows.find(row => row.key === 'rework')?.value).toContain('25%');
-    expect(flowProjectView(flow, t)).toEqual({
-      value: 'WIP 2 · blocked 1 · 3 done in 7d',
-      detail: 'age p50 1.0h · p85 2.0h (n=2) · lead p50 3m · p85 4m (n=3) · cycle p50 5m · p85 6m (n=3) · rework 25%',
-    });
-  });
-
-  it('shows no data for an empty flow report', () => {
-    const empty: YapaFlowSummary = {
-      windowDays: 7,
-      generatedAt: now,
-      wip: { total: 0, inProgress: 0, verifying: 0, age: { p50: null, p85: null, count: 0 } },
-      blocked: { total: 0, age: { p50: null, p85: null, count: 0 } },
-      throughput: { total: 0 },
-      lead: { p50: null, p85: null, count: 0 },
-      cycle: { p50: null, p85: null, count: 0 },
-      rework: { done: 0, reopened: 0, duplicate: 0, superseded: 0, rate: null },
-    };
-    const rows = flowRows(empty, t);
-    expect(rows.find(row => row.key === 'wip')?.detail).toBe('age no data');
-    expect(rows.find(row => row.key === 'blocked')?.detail).toBe('age no data');
-    expect(rows.find(row => row.key === 'lead')?.value).toBe('no data');
-    expect(rows.find(row => row.key === 'cycle')?.value).toBe('no data');
-    expect(rows.find(row => row.key === 'rework')?.value).toContain('no data');
-  });
-
-  it('marks only stale flow or portfolio data', () => {
-    expect(flowStaleLine(now, now, 'en', t)).toBeUndefined();
-    expect(flowStaleLine(now - FLOW_STALE_MS, now, 'en', t)).toBeUndefined();
-    expect(flowStaleLine(now - FLOW_STALE_MS - 1, now, 'en', t)).toMatch(/^Flow data not refreshed since /);
-    expect(flowStaleLine(now - FLOW_STALE_MS - 1, now, 'zh', zhT)).toMatch(/^流程数据自 .+ 起未刷新$/);
-  });
-});
-
 describe('task UI visibility', () => {
-  it('hides task and flow UI only when tasksEnabled is false', () => {
+  it('hides task UI only when tasksEnabled is false', () => {
     expect(taskUiEnabled({ tasksEnabled: true })).toBe(true);
     expect(taskUiEnabled({ tasksEnabled: false })).toBe(false);
   });
@@ -334,158 +252,5 @@ describe('other panel rows', () => {
   it('shows the Sync row only when sync is configured', () => {
     expect(showSyncRow({ configured: true })).toBe(true);
     expect(showSyncRow({ configured: false })).toBe(false);
-  });
-});
-
-describe('open-task groups', () => {
-  const group = (total: number) => ({ total, tasks: [] });
-
-  it('shows subgroup headings only when both groups have tasks', () => {
-    const onlyOther = visibleOpenGroups({
-      total: 5, tasks: [], openedBySession: group(0), other: group(5),
-    });
-    expect(onlyOther).toMatchObject({ headings: false, groups: [{ key: 'other' }] });
-    expect(onlyOther?.groups).toHaveLength(1);
-
-    const both = visibleOpenGroups({
-      total: 7, tasks: [], openedBySession: group(2), other: group(5),
-    });
-    expect(both).toMatchObject({ headings: true });
-    expect(both?.groups.map(item => item.key)).toEqual(['opened', 'other']);
-
-    const onlyOpened = visibleOpenGroups({
-      total: 3, tasks: [], openedBySession: group(3), other: group(0),
-    });
-    expect(onlyOpened).toMatchObject({ headings: false, groups: [{ key: 'opened' }] });
-
-    const partial = visibleOpenGroups({ total: 4, tasks: [], other: group(4) });
-    expect(partial).toMatchObject({ headings: false, groups: [{ key: 'other' }] });
-  });
-
-  it('returns undefined for an older Host without the grouped shape', () => {
-    expect(visibleOpenGroups({ total: 2, tasks: [] })).toBeUndefined();
-  });
-
-  it('renders both subgroup headings and their per-group more lines when both sides exist', () => {
-    const groups = visibleOpenGroups({
-      total: 9,
-      tasks: [],
-      openedBySession: { total: 5, tasks: [task({ id: 'opened-1' })] },
-      other: { total: 4, tasks: [task({ id: 'other-1' }), task({ id: 'other-2' })] },
-    });
-    expect(groups).toMatchObject({ headings: true });
-    expect(groups?.groups.map(group => ({
-      key: group.key, heading: group.heading, moreKey: group.moreKey,
-    }))).toEqual([
-      { key: 'opened', heading: 'tasks.openedBySessionCount', moreKey: 'tasks.moreOpened' },
-      { key: 'other', heading: 'tasks.otherOpenCount', moreKey: 'tasks.moreOtherOpen' },
-    ]);
-    expect(groups?.groups.map(group => openGroupMore(group.group))).toEqual([4, 2]);
-    expect(en['tasks.moreOpened']).toContain('{count}');
-    expect(en['tasks.moreOtherOpen']).toContain('{count}');
-  });
-
-  it('suppresses headings for an openedBySession-only group with truncated rows', () => {
-    const groups = visibleOpenGroups({
-      total: 5,
-      tasks: [],
-      openedBySession: {
-        total: 5,
-        tasks: [task({ id: 'opened-1' }), task({ id: 'opened-2' })],
-      },
-      other: { total: 0, tasks: [] },
-    });
-    expect(groups).toMatchObject({ headings: false });
-    expect(groups?.groups.map(group => ({ key: group.key, moreKey: group.moreKey }))).toEqual([
-      { key: 'opened', moreKey: 'tasks.moreOpened' },
-    ]);
-    expect(groups ? openGroupMore(groups.groups[0].group) : -1).toBe(3);
-  });
-
-  it('counts the rows hidden below each group cap', () => {
-    const rows = [
-      { id: 'a', title: 'A', status: 'pending' },
-      { id: 'b', title: 'B', status: 'pending' },
-    ];
-    expect(openGroupMore({ total: 5, tasks: rows })).toBe(3);
-    expect(openGroupMore({ total: 2, tasks: rows })).toBe(0);
-  });
-});
-
-describe('open-task state sections', () => {
-  it('returns lifecycle sections from byState and keeps opener headings only when both sides exist', () => {
-    const open: any = {
-      total: 3,
-      tasks: [],
-      openedBySession: { total: 1, tasks: [] },
-      other: { total: 2, tasks: [] },
-      byState: [
-        {
-          state: 'proposed', total: 1,
-          openedBySession: { total: 1, tasks: [] },
-          other: { total: 0, tasks: [] },
-        },
-        {
-          state: 'pending', total: 2,
-          openedBySession: { total: 1, tasks: [] },
-          other: { total: 1, tasks: [] },
-        },
-        {
-          state: 'blocked', total: 0,
-          openedBySession: { total: 0, tasks: [] },
-          other: { total: 0, tasks: [] },
-        },
-      ],
-    };
-    const view = visibleOpenStates(open);
-    expect(view?.states.map(state => state.key)).toEqual(['proposed', 'pending']);
-    expect(view?.states[0]).toMatchObject({
-      headingKey: 'tasks.state.proposed',
-      total: 1,
-      headings: false,
-    });
-    expect(view?.states[1]).toMatchObject({
-      headingKey: 'tasks.state.ready',
-      total: 2,
-      headings: true,
-    });
-    expect(visibleOpenStates({} as any)).toBeUndefined();
-  });
-
-  it('tolerates an older byState payload without opener group fields', () => {
-    const view = visibleOpenStates({
-      total: 2, tasks: [],
-      byState: [{ state: 'pending', total: 2 }] as any,
-    });
-    expect(view?.states).toEqual([{
-      key: 'pending',
-      headingKey: 'tasks.state.ready',
-      total: 2,
-      openedBySession: { total: 0, tasks: [] },
-      other: { total: 0, tasks: [] },
-      headings: false,
-    }]);
-  });
-
-  it('keeps state totals while suppressing headings for a truncated openedBySession-only state group', () => {
-    const view = visibleOpenStates({
-      total: 4, tasks: [],
-      byState: [{
-        state: 'pending', total: 4,
-        openedBySession: {
-          total: 4,
-          tasks: [task({ id: 'opened-1' }), task({ id: 'opened-2' })],
-        },
-        other: { total: 0, tasks: [] },
-      }],
-    });
-    expect(view?.states[0]).toMatchObject({
-      key: 'pending',
-      total: 4,
-      headings: false,
-      openedBySession: { total: 4, tasks: [{ id: 'opened-1' }, { id: 'opened-2' }] },
-      other: { total: 0, tasks: [] },
-    });
-    expect(view ? openGroupMore(view.states[0].openedBySession) : -1).toBe(2);
   });
 });

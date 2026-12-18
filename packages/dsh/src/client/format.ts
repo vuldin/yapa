@@ -1,11 +1,7 @@
 /** Pure display formatting for the YAPA Session panel section. */
 import type {
-  YapaFlowPercentiles,
-  YapaFlowSummary,
-  YapaOpenTasks,
   YapaStatusSnapshot,
   YapaTaskClaim,
-  YapaTaskGroup,
   YapaTaskView,
 } from '../status-types.js';
 
@@ -18,108 +14,6 @@ const PRIORITY_GLYPHS: Record<string, string> = {
   medium: '–',
   low: '↓',
 };
-
-/** Compact duration for a flow metric; the report measures these in seconds. */
-export function formatFlowDuration(seconds: number | null | undefined): string {
-  if (seconds == null || !Number.isFinite(seconds)) return '';
-  const s = Math.max(0, Math.round(seconds));
-  if (s < 60) return `${s}s`;
-  if (s < 3_600) return `${Math.round(s / 60)}m`;
-  if (s < 86_400) return `${(s / 3_600).toFixed(1)}h`;
-  return `${(s / 86_400).toFixed(1)}d`;
-}
-
-function flowPercentiles(p: YapaFlowPercentiles, t: Translate): string {
-  if (!p.count || p.p50 === null || p.p85 === null) return t('flow.noData');
-  return t('flow.percentiles', {
-    p50: formatFlowDuration(p.p50),
-    p85: formatFlowDuration(p.p85),
-    count: p.count,
-  });
-}
-
-export interface FlowRowView {
-  key: 'wip' | 'blocked' | 'throughput' | 'lead' | 'cycle' | 'rework';
-  label: string;
-  value: string;
-  detail?: string;
-}
-
-/** The per-project flow rows shown in the Session panel. */
-export function flowRows(flow: YapaFlowSummary, t: Translate): FlowRowView[] {
-  const rate = flow.rework.rate === null
-    ? t('flow.noData')
-    : `${Math.round(flow.rework.rate * 100)}%`;
-  return [
-    {
-      key: 'wip',
-      label: t('flow.wip'),
-      value: t('flow.wipValue', {
-        total: flow.wip.total,
-        inProgress: flow.wip.inProgress,
-        verifying: flow.wip.verifying,
-      }),
-      detail: t('flow.age', { value: flowPercentiles(flow.wip.age, t) }),
-    },
-    {
-      key: 'blocked',
-      label: t('flow.blocked'),
-      value: t('flow.blockedValue', { total: flow.blocked.total }),
-      detail: t('flow.age', { value: flowPercentiles(flow.blocked.age, t) }),
-    },
-    {
-      key: 'throughput',
-      label: t('flow.throughput'),
-      value: t('flow.throughputValue', { count: flow.throughput.total, days: flow.windowDays }),
-    },
-    { key: 'lead', label: t('flow.lead'), value: flowPercentiles(flow.lead, t) },
-    { key: 'cycle', label: t('flow.cycle'), value: flowPercentiles(flow.cycle, t) },
-    {
-      key: 'rework',
-      label: t('flow.rework'),
-      value: t('flow.reworkValue', {
-        rate,
-        done: flow.rework.done,
-        reopened: flow.rework.reopened,
-        duplicate: flow.rework.duplicate,
-        superseded: flow.rework.superseded,
-      }),
-    },
-  ];
-}
-
-/** One compact cross-project row. */
-export function flowProjectView(flow: YapaFlowSummary, t: Translate): { value: string; detail: string } {
-  const age = flowPercentiles(flow.wip.age, t);
-  const lead = flowPercentiles(flow.lead, t);
-  const cycle = flowPercentiles(flow.cycle, t);
-  const rate = flow.rework.rate === null
-    ? t('flow.noData')
-    : `${Math.round(flow.rework.rate * 100)}%`;
-  return {
-    value: t('flow.projectValue', {
-      wip: flow.wip.total,
-      blocked: flow.blocked.total,
-      done: flow.throughput.total,
-      days: flow.windowDays,
-    }),
-    detail: t('flow.projectDetail', { age, lead, cycle, rework: rate }),
-  };
-}
-
-/** A flow report older than this is called stale in the panel. */
-export const FLOW_STALE_MS = 5 * 60_000;
-
-/** Localized staleness line for flow or portfolio data, or undefined while fresh. */
-export function flowStaleLine(
-  generatedAt: number,
-  now: number,
-  locale: string,
-  t: Translate,
-): string | undefined {
-  if (!Number.isFinite(generatedAt) || now - generatedAt <= FLOW_STALE_MS) return undefined;
-  return t('flow.staleAt', { time: formatSince(generatedAt, now, locale) });
-}
 
 /** Single fixed-width glyph for a task priority; empty when none is recorded. */
 export function priorityGlyph(priority: string | undefined): string {
@@ -306,7 +200,7 @@ export function collectionView(scope: YapaStatusSnapshot['scope'], t: Translate)
   ].filter(Boolean).join(' ');
 }
 
-/** Task and flow UI in the Session panel follows the Host's tasksEnabled flag (default true for older Hosts). */
+/** Task UI in the Session panel follows the Host's tasksEnabled flag (default true for older Hosts). */
 export function taskUiEnabled(snapshot: Pick<YapaStatusSnapshot, 'tasksEnabled'>): boolean {
   return snapshot.tasksEnabled !== false;
 }
@@ -374,77 +268,4 @@ export function taskMeta(
   }
   if (options.includeId !== false) parts.push(task.id);
   return parts.filter(Boolean).join(' · ');
-}
-
-export interface OpenTaskGroupView {
-  key: 'opened' | 'other';
-  heading: string;
-  moreKey: string;
-  group: YapaTaskGroup;
-}
-
-const OPEN_STATE_HEADINGS: Record<string, string> = {
-  proposed: 'tasks.state.proposed',
-  pending: 'tasks.state.ready',
-  in_progress: 'tasks.state.inProgress',
-  blocked: 'tasks.state.blocked',
-  verifying: 'tasks.state.verifying',
-};
-
-export interface OpenTaskStateView {
-  key: string;
-  headingKey?: string;
-  total: number;
-  openedBySession: YapaTaskGroup;
-  other: YapaTaskGroup;
-  headings: boolean;
-}
-
-/**
- * Lifecycle sections for the unclaimed tasks. Returns undefined for an older
- * Host that does not provide the by-state breakdown so the caller can keep the
- * flat/opener-only grouping.
- */
-export function visibleOpenStates(
-  open: Partial<YapaOpenTasks> | undefined,
-): { states: OpenTaskStateView[] } | undefined {
-  if (!open?.byState?.length) return undefined;
-  return {
-    states: open.byState
-      .filter(group => group.total > 0)
-      .map(group => ({
-        key: group.state,
-        ...(OPEN_STATE_HEADINGS[group.state] ? { headingKey: OPEN_STATE_HEADINGS[group.state] } : {}),
-        total: group.total,
-        openedBySession: group.openedBySession ?? { total: 0, tasks: [] },
-        other: group.other ?? { total: 0, tasks: [] },
-        headings: (group.openedBySession?.total ?? 0) > 0 && (group.other?.total ?? 0) > 0,
-      })),
-  };
-}
-
-/**
- * The open-task groups to render. Both heading keys are used only when both
- * groups have tasks: with a single group, the "Open tasks" toggle is already
- * the complete label and a subgroup title would be noise. Older Hosts without
- * the split return undefined so the caller keeps the flat list.
- */
-export function visibleOpenGroups(open: Partial<YapaOpenTasks> | undefined): {
-  groups: OpenTaskGroupView[];
-  headings: boolean;
-} | undefined {
-  const opened = open?.openedBySession;
-  const other = open?.other;
-  if (!opened && !other) return undefined;
-  const all: OpenTaskGroupView[] = [
-    { key: 'opened', heading: 'tasks.openedBySessionCount', moreKey: 'tasks.moreOpened', group: opened ?? { total: 0, tasks: [] } },
-    { key: 'other', heading: 'tasks.otherOpenCount', moreKey: 'tasks.moreOtherOpen', group: other ?? { total: 0, tasks: [] } },
-  ];
-  const groups = all.filter(item => item.group.total > 0);
-  return { groups, headings: groups.length > 1 };
-}
-
-/** Rows still hidden under a group's cap; its total can exceed the task array. */
-export function openGroupMore(group: YapaTaskGroup): number {
-  return Math.max(0, group.total - group.tasks.length);
 }

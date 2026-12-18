@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,18 +15,22 @@ import {
 } from '@yapa/core';
 import { resolveConfig } from './config.js';
 import { VERSION } from './version.js';
+import type { YapaStatusSnapshot, YapaTaskView } from './status-types.js';
 import {
   __testing,
   buildStatusSnapshot,
-  capTasksKeepingParents,
   classifyTasks,
-  groupOpenByState,
-  PORTFOLIO_LIMIT,
   parentIdsByChild,
   registerStatusRoute,
   STATUS_PATH,
   updateForDisplay,
 } from './status.js';
+
+/** Every task row the snapshot's two open-task lists carry on their current page. */
+function listTasks(snapshot: { lists?: YapaStatusSnapshot['lists'] }): YapaTaskView[] {
+  return [...(snapshot.lists?.needsHuman.entries ?? []), ...(snapshot.lists?.others.entries ?? [])]
+    .flatMap(entry => [entry.task, ...(entry.children ?? [])]);
+}
 
 const ENV_KEYS = [
   'YAPA_SYNC_HEALTH_FILE',
@@ -277,37 +281,6 @@ describe('task classification', () => {
     ]);
   });
 
-  it('groups unclaimed tasks into lifecycle sections while keeping the opener split', () => {
-    const view = (id: string, status: string) => ({ id, title: id, status });
-    const groups = groupOpenByState(
-      [view('a', 'proposed'), view('b', 'pending')],
-      [
-        view('c', 'pending'),
-        view('d', 'in_progress'),
-        view('e', 'blocked'),
-        view('f', 'verifying'),
-      ],
-    );
-    expect(groups.map(group => group.state)).toEqual([
-      'proposed', 'pending', 'in_progress', 'blocked', 'verifying',
-    ]);
-    expect(groups[0]).toMatchObject({
-      total: 1,
-      openedBySession: { total: 1 },
-      other: { total: 0 },
-    });
-    expect(groups[1]).toMatchObject({
-      total: 2,
-      openedBySession: { total: 1 },
-      other: { total: 1 },
-    });
-    expect(groups[2]).toMatchObject({
-      total: 1,
-      openedBySession: { total: 0 },
-      other: { total: 1 },
-    });
-  });
-
   it('hides in-progress work when claims are unreadable, except this session\'s local held marker', () => {
     const tasks = [
       task('a', { status: 'pending' }),
@@ -327,22 +300,6 @@ describe('task classification', () => {
     expect(claimed[1].claim).toMatchObject({ kind: 'mine', mine: true });
     expect([...claimed, ...open].map(t => t.id)).not.toContain('b');
     expect([...claimed, ...open].map(t => t.id)).not.toContain('c');
-  });
-
-  it('groups open tasks by the session that created them', () => {
-    const tasks = [
-      task('mine-1', { status: 'pending', created_by_session: 'ds-sess' }),
-      task('mine-2', { status: 'in_progress', created_by_session: 'ds-sess' }),
-      task('other-1', { status: 'pending', created_by_session: 'other-sess' }),
-      task('other-2', { status: 'pending' }),
-      task('claimed-mine', { status: 'in_progress', claim_unshared: 'ds-sess', created_by_session: 'ds-sess' }),
-      task('hidden-other', { status: 'in_progress', claim_unshared: 'other-sess', created_by_session: 'ds-sess' }),
-    ];
-    const { claimed, open, openedBySession, otherOpen } = classifyTasks(tasks, new Map(), { sessionId: 'ds-sess' });
-    expect(claimed.map(t => t.id)).toEqual(['claimed-mine']);
-    expect(openedBySession.map(t => t.id)).toEqual(['mine-1', 'mine-2']);
-    expect(otherOpen.map(t => t.id)).toEqual(['other-1', 'other-2']);
-    expect(open.map(t => t.id)).toEqual(['mine-1', 'mine-2', 'other-1', 'other-2']);
   });
 
   it('exposes definition-of-ready and experiment details and proposed missing fields', () => {
@@ -386,13 +343,8 @@ describe('status snapshot', () => {
     expect(snapshot.tasksKnown).toBe(false);
     expect(snapshot.scope).toBeUndefined();
     expect(snapshot.claimed).toEqual({ total: 0, tasks: [] });
-    expect(snapshot.open).toEqual({
-      total: 0,
-      tasks: [],
-      openedBySession: { total: 0, tasks: [] },
-      other: { total: 0, tasks: [] },
-      byState: [],
-    });
+    expect(snapshot.open).toEqual({ total: 0, tasks: [] });
+    expect(snapshot.lists).toBeUndefined();
   });
 
   it('shows healthy sync, update state, scope, and its session\'s claimed task', async () => {
@@ -441,9 +393,8 @@ describe('status snapshot', () => {
       claim: { kind: 'unshared', mine: true },
     });
     expect(snapshot.open.total).toBe(1);
-    expect(snapshot.open.tasks[0]).toMatchObject({ id: 'task-open', title: 'Open work' });
-    expect(snapshot.open.openedBySession.total).toBe(0);
-    expect(snapshot.open.other.total).toBe(1);
+    expect(snapshot.open.tasks).toEqual([]);
+    expect(snapshot.lists?.others.entries[0].task).toMatchObject({ id: 'task-open', title: 'Open work' });
   });
 
   it('applies the stale-ok rule and preserves the last check time', async () => {
@@ -460,157 +411,68 @@ describe('status snapshot', () => {
     expect(snapshot.sync.at).toBe(now - 20 * 60_000);
   });
 
-  it('surfaces the current collection flow and a read-only cross-project portfolio', async () => {
+  it('classifies waits on decisions by the ready queue rule: other collections and superseded decisions', async () => {
     const now = 1_000_000_000;
     writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
     mkdirSync(join(dir, 'projects', 'alpha'), { recursive: true });
-    const at = Math.floor(now / 1000);
-    await getStore().addDocument('project-alpha', 'alpha-wip', 'Alpha WIP', {
-      type: 'task', status: 'in_progress', priority: 'high', started_at: at,
+    const store = getStore();
+    await store.addDocument('project-other', 'mem-open', 'Pick a port', { type: 'memory', kind: 'decision', status: 'needed' });
+    await store.addDocument('project-alpha', 'mem-old', 'Old question', {
+      type: 'memory', kind: 'decision', status: 'needed', archived: true, superseded_by: 'mem-new',
     });
-    await getStore().addDocument('project-beta', 'beta-blocked', 'Beta blocked', {
-      type: 'task', status: 'blocked', priority: 'medium', blocked_at: at,
-    });
-    await getStore().addDocument('project-notes', 'notes-1', 'Only a memory', {
-      type: 'memory', kind: 'finding', status: 'open',
-    });
-    await getStore().addDocument('project-idle', 'idle-done', 'Finished long ago', {
-      type: 'task', status: 'complete', resolution: 'done',
-      created_at: at - 30 * 86_400, completed_at: at - 30 * 86_400,
-    });
-
+    await store.addDocument('project-alpha', 'mem-new', 'Settled', { type: 'memory', kind: 'decision', status: 'accepted' });
+    await store.addDocument('project-alpha', 'w-1', 'Waits elsewhere', { type: 'task', status: 'pending', priority: 'medium', waits_on: ['mem-open'] });
+    await store.addDocument('project-alpha', 'w-2', 'Waits on superseded', { type: 'task', status: 'pending', priority: 'medium', waits_on: ['mem-old'] });
     const snapshot = await buildStatusSnapshot(
-      { sessions: { get: () => undefined } },
-      () => resolveConfig({}),
-      { sessionId: 'ds-flow', cwd: join(dir, 'projects', 'alpha'), localUser: 'tester', now },
+      { sessions: { get: () => undefined } }, () => resolveConfig({}),
+      { sessionId: 'ds-w', cwd: join(dir, 'projects', 'alpha'), localUser: 'tester', now },
     );
-
-    expect(snapshot.flow).toMatchObject({
-      windowDays: 7,
-      wip: { total: 1, inProgress: 1, verifying: 0 },
-      blocked: { total: 0 },
-    });
-    expect(snapshot.portfolio?.total).toBe(1);
-    const portfolio = snapshot.portfolio?.collections ?? [];
-    expect(portfolio.map(row => row.collection)).toEqual(['project-beta']);
-    expect(portfolio.map(row => row.collection)).not.toContain('project-alpha');
-    expect(portfolio.map(row => row.collection)).not.toContain('project-notes');
-    expect(portfolio.map(row => row.collection)).not.toContain('project-idle');
-    expect(portfolio.find(row => row.collection === 'project-beta')).toMatchObject({
-      wip: { total: 0 },
-      blocked: { total: 1 },
-    });
+    expect(snapshot.lists!.needsHuman.entries.map(e => e.task.id)).toEqual(['w-1']);
+    expect(snapshot.lists!.others.entries.map(e => e.task.id)).toEqual(['w-2']);
   });
 
-  it('caps the portfolio at PORTFOLIO_LIMIT after sorting active collections', async () => {
+  it('returns the same uncapped, paged Needs Human / Others lists to every session, with a parent entry', async () => {
     const now = 1_000_000_000;
-    const at = Math.floor(now / 1000);
     writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
     mkdirSync(join(dir, 'projects', 'alpha'), { recursive: true });
-    for (let i = 1; i <= 13; i++) {
-      const name = `project-cap-${String(i).padStart(2, '0')}`;
-      await getStore().addDocument(name, `cap-${i}`, `Cap ${i}`, {
-        type: 'task', status: 'blocked', priority: 'medium', blocked_at: at,
+    const store = getStore();
+    const COUNT = 300;
+    for (let i = 0; i < COUNT; i++) {
+      await store.addDocument('project-alpha', `t-${i}`, `Task ${i}`, {
+        type: 'task', status: i % 10 === 0 ? 'blocked' : 'pending', priority: i % 3 === 0 ? 'high' : 'low',
+        created_at: 100 + i, created_by_session: i % 2 ? 'ds-a' : 'ds-other',
+        ...(i % 25 === 1 ? { tags: ['needs-human'] } : {}),
       });
     }
-    await getStore().addDocument('project-z-heavy', 'heavy-1', 'Heavy one', {
-      type: 'task', status: 'in_progress', priority: 'high', started_at: at,
+    await store.addDocument('project-alpha', 'p-1', 'Parent', {
+      type: 'task', status: 'pending', priority: 'critical', program: true, depends_on: ['t-3', 't-5'], created_at: 50,
     });
-    await getStore().addDocument('project-z-heavy', 'heavy-2', 'Heavy two', {
-      type: 'task', status: 'in_progress', priority: 'high', started_at: at,
-    });
-
-    const snapshot = await buildStatusSnapshot(
-      { sessions: { get: () => undefined } },
-      () => resolveConfig({}),
-      { sessionId: 'ds-flow', cwd: join(dir, 'projects', 'alpha'), localUser: 'tester', now },
+    const snap = (sessionId: string, othersPage?: number) => buildStatusSnapshot(
+      { sessions: { get: () => undefined } }, () => resolveConfig({}),
+      { sessionId, cwd: join(dir, 'projects', 'alpha'), localUser: 'tester', now, othersPage, pageSize: 20 },
     );
-
-    expect(snapshot.portfolio?.total).toBe(14);
-    const collections = snapshot.portfolio?.collections ?? [];
-    expect(collections).toHaveLength(PORTFOLIO_LIMIT);
-    expect(collections[0]).toMatchObject({ collection: 'project-z-heavy', wip: { total: 2 } });
-    expect(collections.slice(1).map(row => row.collection)).toEqual(
-      Array.from({ length: 11 }, (_, i) => `project-cap-${String(i + 1).padStart(2, '0')}`),
-    );
+    const started = performance.now();
+    const a = await snap('ds-a');
+    const elapsed = performance.now() - started;
+    const b = await snap('ds-b');
+    expect(a.lists).toEqual(b.lists);
+    const lists = a.lists!;
+    expect(lists.needsHuman.taskCount + lists.others.taskCount).toBe(COUNT + 1);
+    expect(lists.needsHuman.entries.every(e => e.task.status === 'blocked' || e.task.tags?.includes('needs-human'))).toBe(true);
+    expect(lists.others.entries[0]).toMatchObject({ task: { id: 'p-1' } });
+    expect(lists.others.entries[0].children!.map(c => c.id)).toEqual(['t-3', 't-5']);
+    expect(lists.others.pages).toBe(Math.ceil(lists.others.total / 20));
+    const last = await snap('ds-a', lists.others.pages);
+    expect(last.lists!.others.entries.length).toBe(lists.others.total - 20 * (lists.others.pages - 1));
+    // Measurement (vuldin-912): the paged lists add less to the response than the
+    // capped per-state groups they replaced. Those groups are gone now; for this
+    // same 301-task fixture they measured 9,425 B, so that is the fixed baseline.
+    const listsBytes = JSON.stringify(a.lists).length;
+    expect(elapsed).toBeLessThan(5000);
+    expect(listsBytes).toBeLessThan(9425);
   });
 
-  it('stamps each portfolio row and the portfolio with the actual read time', async () => {
-    const snapshotNow = 1_000_000_000;
-    const readAt = snapshotNow + 12_345;
-    writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
-    mkdirSync(join(dir, 'projects', 'alpha'), { recursive: true });
-    await getStore().addDocument('project-beta', 'beta-blocked', 'Beta blocked', {
-      type: 'task', status: 'blocked', priority: 'medium', blocked_at: Math.floor(snapshotNow / 1000),
-    });
-    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(readAt);
-    try {
-      const snapshot = await buildStatusSnapshot(
-        { sessions: { get: () => undefined } },
-        () => resolveConfig({}),
-        { sessionId: 'ds-flow', cwd: join(dir, 'projects', 'alpha'), localUser: 'tester', now: snapshotNow },
-      );
-      expect(snapshot.refreshedAt).toBe(snapshotNow);
-      expect(snapshot.portfolio?.generatedAt).toBe(readAt);
-      expect(snapshot.portfolio?.collections[0].generatedAt).toBe(readAt);
-    } finally {
-      nowSpy.mockRestore();
-    }
-  });
-
-  it('surfaces a failed collection while keeping the other portfolio rows', async () => {
-    const now = 1_000_000_000;
-    const at = Math.floor(now / 1000);
-    writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
-    mkdirSync(join(dir, 'projects', 'alpha'), { recursive: true });
-    await getStore().addDocument('project-good', 'good-blocked', 'Good blocked', {
-      type: 'task', status: 'blocked', priority: 'medium', blocked_at: at,
-    });
-    await getStore().addDocument('project-broken', 'broken-blocked', 'Broken blocked', {
-      type: 'task', status: 'blocked', priority: 'medium', blocked_at: at,
-    });
-    const store = getStore();
-    const original = store.getDocumentsByFilter.bind(store);
-    const readSpy = vi.spyOn(store, 'getDocumentsByFilter').mockImplementation(async (collection, filter, limit) => {
-      if (collection === 'project-broken') throw new Error('collection read failed');
-      return original(collection, filter, limit);
-    });
-    try {
-      const snapshot = await buildStatusSnapshot(
-        { sessions: { get: () => undefined } },
-        () => resolveConfig({}),
-        { sessionId: 'ds-flow', cwd: join(dir, 'projects', 'alpha'), localUser: 'tester', now },
-      );
-      expect(snapshot.portfolio?.collections.map(row => row.collection)).toEqual(['project-good']);
-      expect(snapshot.portfolio?.failedCollections).toEqual(['project-broken']);
-      expect(snapshot.portfolio?.total).toBe(1);
-    } finally {
-      readSpy.mockRestore();
-    }
-  });
-
-  it('marks the portfolio unavailable when the collection list cannot be read', async () => {
-    const now = 1_000_000_000;
-    writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
-    mkdirSync(join(dir, 'projects', 'alpha'), { recursive: true });
-    await getStore().addDocument('project-good', 'good-blocked', 'Good blocked', {
-      type: 'task', status: 'blocked', priority: 'medium', blocked_at: Math.floor(now / 1000),
-    });
-    const store = getStore();
-    const listSpy = vi.spyOn(store, 'listCollections').mockRejectedValue(new Error('store unavailable'));
-    try {
-      const snapshot = await buildStatusSnapshot(
-        { sessions: { get: () => undefined } },
-        () => resolveConfig({}),
-        { sessionId: 'ds-flow', cwd: join(dir, 'projects', 'alpha'), localUser: 'tester', now },
-      );
-      expect(snapshot.portfolio).toMatchObject({ total: 0, collections: [], unavailable: true });
-    } finally {
-      listSpy.mockRestore();
-    }
-  });
-
-  it('skips task and flow reads when tasks are disabled, keeping the scope', async () => {
+  it('skips task reads when tasks are disabled, keeping the scope', async () => {
     const now = 1_000_000_000;
     writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
     mkdirSync(join(dir, 'projects', 'alpha'), { recursive: true });
@@ -631,8 +493,7 @@ describe('status snapshot', () => {
     expect(snapshot.claimed).toEqual({ total: 0, tasks: [] });
     expect(snapshot.open.total).toBe(0);
     expect(snapshot.open.tasks).toEqual([]);
-    expect(snapshot.flow).toBeUndefined();
-    expect(snapshot.portfolio).toBeUndefined();
+    expect(snapshot.lists).toBeUndefined();
   });
 
   it('resolves the workspace from the client cwd when the session is not live', async () => {
@@ -675,7 +536,7 @@ describe('status snapshot', () => {
       () => resolveConfig({}),
       { sessionId: 'ds-linked', cwd: join(dir, 'projects', 'linked'), localUser: 'tester', now },
     );
-    const task = snapshot.open.tasks.find(item => item.id === 'task-linked');
+    const task = listTasks(snapshot).find(item => item.id === 'task-linked');
     expect(task?.linkedMemories).toEqual([{
       id: 'mem-1', kind: 'finding', status: 'open', content: 'The backlog had duplicate and stale tasks.',
     }]);
@@ -703,7 +564,7 @@ describe('status snapshot', () => {
       () => resolveConfig({}),
       { sessionId: 'ds-cap', cwd: join(dir, 'projects', 'capped'), localUser: 'tester', now },
     );
-    const task = snapshot.open.tasks.find(item => item.id === 'task-capped');
+    const task = listTasks(snapshot).find(item => item.id === 'task-capped');
     for (const field of ['notes', 'value', 'acceptance', 'nonGoals', 'hypothesis', 'discardCriteria']) {
       const value = (task as any)?.[field] as string | undefined;
       expect(value?.startsWith('line1\nline2')).toBe(true);
@@ -735,7 +596,7 @@ describe('status snapshot', () => {
       () => resolveConfig({}),
       { sessionId: 'ds-links', cwd: join(dir, 'projects', 'linked-cap'), localUser: 'tester', now },
     );
-    const task = snapshot.open.tasks.find(item => item.id === 'task-many-links');
+    const task = listTasks(snapshot).find(item => item.id === 'task-many-links');
     expect(task?.linkedMemories).toHaveLength(60);
     expect(task?.linkedMemories?.map(m => m.id)).toEqual(ids.slice(0, 60));
     expect(task?.linkedMemories?.map(m => m.id)).not.toContain(ids[60]);
@@ -757,10 +618,10 @@ describe('status snapshot', () => {
       () => resolveConfig({}),
       { sessionId: 'ds-parented', cwd: join(dir, 'projects', 'parented'), localUser: 'tester', now },
     );
-    expect(snapshot.open.tasks.find(item => item.id === 'child-task')?.parentId).toBe('parent-task');
+    expect(listTasks(snapshot).find(item => item.id === 'child-task')?.parentId).toBe('parent-task');
   });
 
-  it('reports open tasks by lifecycle state with opener counts', async () => {
+  it('lists open tasks in every lifecycle state, blocked ones under Needs Human', async () => {
     const now = 1_000_000_000;
     writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
     mkdirSync(join(dir, 'projects', 'states'), { recursive: true });
@@ -781,60 +642,10 @@ describe('status snapshot', () => {
       { sessionId: 'ds-states', cwd: join(dir, 'projects', 'states'), localUser: 'tester', now },
     );
     expect(snapshot.open.total).toBe(6);
-    expect(snapshot.open.byState?.map(group => group.state)).toEqual([
-      'proposed', 'pending', 'in_progress', 'blocked', 'verifying',
+    expect(snapshot.lists?.needsHuman.entries.map(entry => entry.task.id)).toEqual(['state-blocked']);
+    expect(snapshot.lists?.others.entries.map(entry => entry.task.status).sort()).toEqual([
+      'in_progress', 'pending', 'pending', 'proposed', 'verifying',
     ]);
-    expect(snapshot.open.byState).toMatchObject([
-      { state: 'proposed', total: 1, openedBySession: { total: 1 }, other: { total: 0 } },
-      { state: 'pending', total: 2, openedBySession: { total: 1 }, other: { total: 1 } },
-      { state: 'in_progress', total: 1, openedBySession: { total: 0 }, other: { total: 1 } },
-      { state: 'blocked', total: 1, openedBySession: { total: 0 }, other: { total: 1 } },
-      { state: 'verifying', total: 1, openedBySession: { total: 0 }, other: { total: 1 } },
-    ]);
-  });
-
-  it('attributes open and closed tasks through parent/subagent session lineage', async () => {
-    const now = 1_000_000_000;
-    writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
-    const cwd = join(dir, 'projects', 'lineage');
-    mkdirSync(cwd, { recursive: true });
-    const sessions = [
-      { id: 'ds-lineage', header: { cwd } },
-      { id: 'child-review', header: { cwd, origin: 'subagent', parentSession: 'ds-lineage' } },
-      { id: 'grandchild-review', header: { cwd, origin: 'subagent', parentSession: 'child-review' } },
-      { id: 'unrelated', header: { cwd } },
-    ];
-    const add = (id: string, title: string, extra: Record<string, unknown>) =>
-      getStore().addDocument('project-lineage', id, title, { type: 'task', ...extra });
-    await add('open-child', 'Open child task', { status: 'pending', created_by_session: 'child-review' });
-    await add('closed-child', 'Closed child task', {
-      status: 'complete', created_by_session: 'child-review', closed_by_session: 'grandchild-review',
-      closed_at: Math.floor(now / 1000) - 100, resolution: 'done',
-    });
-    await add('closed-by-child', 'Closed by child', {
-      status: 'complete', created_by_session: 'unrelated', closed_by_session: 'child-review',
-      closed_at: Math.floor(now / 1000) - 50, resolution: 'done',
-    });
-    await add('other-task', 'Other task', { status: 'pending', created_by_session: 'unrelated' });
-
-    const snapshot = await buildStatusSnapshot({
-      sessions: {
-        get: (id: string) => sessions.find(session => session.id === id),
-        list: () => sessions,
-      },
-    }, () => resolveConfig({}), {
-      sessionId: 'ds-lineage', cwd, localUser: 'tester', now,
-    });
-
-    expect(snapshot.open.openedBySession.tasks.map(t => t.id)).toContain('open-child');
-    expect(snapshot.open.other.tasks.map(t => t.id)).toContain('other-task');
-    expect(snapshot.lineage?.sessions).toEqual(expect.arrayContaining(['ds-lineage', 'child-review', 'grandchild-review']));
-    expect(snapshot.lineage?.sessions).not.toContain('unrelated');
-    expect(snapshot.lineage?.total).toBe(3);
-    expect(snapshot.lineage?.tasks.map(t => t.id)).toEqual(expect.arrayContaining(['open-child', 'closed-child', 'closed-by-child']));
-    expect(snapshot.lineage?.tasks.find(t => t.id === 'closed-child')).toMatchObject({
-      status: 'complete', closedBySession: 'grandchild-review', resolution: 'done',
-    });
   });
 
   it('surfaces a signed-out state with the sign-in hint', async () => {
@@ -883,29 +694,7 @@ describe('status snapshot', () => {
     expect(snapshot.sync.unpushed).toBeUndefined();
   });
 
-  it('caps task rows per group while reporting the complete counts', async () => {
-    const now = 1_000_000_000;
-    writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
-    mkdirSync(join(dir, 'projects', 'demo'), { recursive: true });
-    for (let i = 0; i < 13; i++) {
-      await getStore().addDocument('project-demo', `task-${i}`, `Open work ${i}`, {
-        type: 'task', status: 'pending', priority: 'medium',
-      });
-    }
-    const snapshot = await buildStatusSnapshot({
-      sessions: { get: () => ({ header: { cwd: join(dir, 'projects', 'demo') } }) },
-    }, () => resolveConfig({}), { sessionId: 'ds-sess', now });
-    expect(snapshot.open.total).toBe(13);
-    expect(snapshot.open.tasks).toHaveLength(12);
-    expect(snapshot.open.tasks.map(t => t.id)).toEqual(
-      Array.from({ length: 12 }, (_, i) => `task-${i}`),
-    );
-    expect(snapshot.open.openedBySession).toEqual({ total: 0, tasks: [] });
-    expect(snapshot.open.other.total).toBe(13);
-    expect(snapshot.open.other.tasks).toHaveLength(12);
-  });
-
-  it('caps the opened-by-this-session and other open groups separately', async () => {
+  it('sends every open task through the lists instead of a capped open group', async () => {
     const now = 1_000_000_000;
     writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
     mkdirSync(join(dir, 'projects', 'demo'), { recursive: true });
@@ -924,21 +713,15 @@ describe('status snapshot', () => {
     });
     const snapshot = await buildStatusSnapshot({
       sessions: { get: () => ({ header: { cwd: join(dir, 'projects', 'demo') } }) },
-    }, () => resolveConfig({}), { sessionId: 'ds-sess', localUser: 'tester', now });
+    }, () => resolveConfig({}), { sessionId: 'ds-sess', localUser: 'tester', now, pageSize: 100 });
 
-    expect(snapshot.open.total).toBe(28);
-    expect(snapshot.open.tasks).toHaveLength(12);
-    expect(snapshot.open.openedBySession.total).toBe(13);
-    expect(snapshot.open.openedBySession.tasks).toHaveLength(12);
-    expect(snapshot.open.openedBySession.tasks.every(t => t.id.startsWith('mine-'))).toBe(true);
-    expect(snapshot.open.other.total).toBe(15);
-    expect(snapshot.open.other.tasks).toHaveLength(12);
-    expect(snapshot.open.other.tasks.every(t => t.id.startsWith('other-'))).toBe(true);
-    expect([...snapshot.open.tasks, ...snapshot.open.openedBySession.tasks, ...snapshot.open.other.tasks]
-      .map(t => t.id)).not.toContain('elsewhere');
+    expect(snapshot.open).toEqual({ total: 28, tasks: [] });
+    expect(snapshot.lists?.others.total).toBe(28);
+    expect(snapshot.lists?.others.entries).toHaveLength(28);
+    expect(listTasks(snapshot).map(t => t.id)).not.toContain('elsewhere');
   });
 
-  it('keeps a visible parent with children that fall past the row cap', async () => {
+  it('keeps a parent with a child that sorts last in the list', async () => {
     const now = 1_000_000_000;
     writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
     mkdirSync(join(dir, 'projects', 'demo'), { recursive: true });
@@ -958,21 +741,8 @@ describe('status snapshot', () => {
       sessions: { get: () => ({ header: { cwd: join(dir, 'projects', 'demo') } }) },
     }, () => resolveConfig({}), { sessionId: 'ds-sess', now });
     expect(snapshot.open.total).toBe(14);
-    expect(snapshot.open.tasks.some(task => task.id === 'child-late')).toBe(true);
-    expect(snapshot.open.byState
-      ?.find(group => group.state === 'pending')
-      ?.other.tasks.some(task => task.id === 'child-late')).toBe(true);
-  });
-
-  it('keeps parent rows with visible children and leaves unparented rows capped', () => {
-    const tasks = [
-      { id: 'child' }, { id: 'filler' }, { id: 'parent' },
-    ];
-    const parents = new Map([['child', 'parent']]);
-    expect(capTasksKeepingParents(tasks, 2, parents).map(task => task.id))
-      .toEqual(['child', 'filler', 'parent']);
-    expect(capTasksKeepingParents([{ id: 'a' }, { id: 'b' }, { id: 'c' }], 2, new Map())
-      .map(task => task.id)).toEqual(['a', 'b']);
+    const parent = snapshot.lists?.others.entries.find(entry => entry.task.id === 'parent');
+    expect(parent?.children?.map(child => child.id)).toEqual(['child-late']);
   });
 
   it('reports all claimed tasks instead of capping them', async () => {

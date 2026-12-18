@@ -24,7 +24,7 @@ import {
   setStore,
 } from '@yapa/core';
 import { resolveConfig } from './config.js';
-import { buildStatusSnapshot, OPEN_TASK_LIMIT } from './status.js';
+import { buildStatusSnapshot } from './status.js';
 
 const ENV_KEYS = [
   'YAPA_SYNC_HEALTH_FILE',
@@ -150,11 +150,11 @@ describe('local-first claim display', () => {
     }, () => resolveConfig({}), { sessionId: 'ds-sess', localUser: 'tester', now: NOW });
 
     expect(snapshot.claimed.tasks.map(task => task.id)).not.toContain('task-expired');
-    expect(snapshot.open.tasks.map(task => task.id)).toContain('task-expired');
+    expect(snapshot.lists?.others.entries.map(entry => entry.task.id)).toContain('task-expired');
     expect(mocks.claimsFor).not.toHaveBeenCalled();
   });
 
-  it('returns every claimed task and caps only the open list', async () => {
+  it('returns every claimed task and sends the open backlog only through the lists', async () => {
     writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
     mkdirSync(join(dir, 'projects', 'demo'), { recursive: true });
     for (let i = 0; i < 14; i++) {
@@ -175,10 +175,9 @@ describe('local-first claim display', () => {
     expect(snapshot.claimed.total).toBe(14);
     expect(snapshot.claimed.tasks).toHaveLength(14);
     expect(snapshot.open.total).toBe(15);
-    expect(snapshot.open.tasks).toHaveLength(OPEN_TASK_LIMIT);
-    expect(snapshot.open.openedBySession).toEqual({ total: 0, tasks: [] });
-    expect(snapshot.open.other.total).toBe(15);
-    expect(snapshot.open.other.tasks).toHaveLength(OPEN_TASK_LIMIT);
+    expect(snapshot.open.tasks).toEqual([]);
+    expect(snapshot.lists?.others.total).toBe(15);
+    expect(snapshot.lists?.others.entries).toHaveLength(15);
     expect(mocks.claimsFor).not.toHaveBeenCalled();
   });
 });

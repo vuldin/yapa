@@ -74,19 +74,13 @@ need no database: memories and tasks live in `~/.local/share/yapa/store`.
   (**Plugins → YAPA**), covering all row options with a per-option
   explanation and value descriptions; secret values are write-only.
 - A **YAPA** section in the DSH Session panel: version, sync (when sync is
-  configured), the session's collection, this session's
-  claimed tasks, a **Parent tasks** hierarchy (each visible parent with its
-  visible open descendants across claim and lifecycle sections), open tasks
-  behind a toggle split into lifecycle sections
-  (Proposed — needs acceptance, Ready, In progress — unclaimed, Blocked,
-  Verifying), each split into those opened by this session and all others (up to
-  12 rows per leaf group, plus any parent/child rows needed to keep a visible
-  parent tree whole), last-seven-day flow metrics, and a read-only
-  cross-project flow list. Every lifecycle heading is
-  collapsible; Proposed starts collapsed.
-  Claims held by other sessions are not
-  listed. The open-tasks preference
-  lives in the browser. Claimed tasks
+  configured), the session's collection, then **Claimed by this session**,
+  **Needs a person** (expanded: blocked, tagged `needs-human` or
+  `needs:<user>`, waiting on an open decision or question, or behind a spec
+  gate that waits on a person) and **Other open tasks** (collapsed). The two
+  lists hold every unclaimed open task, the same in every session, paged 15
+  entries at a time on the Host. Claims held by other sessions are not
+  listed. Claimed tasks
   come from the local task store (each task carries its claim metadata), not
   from a remote/MCP reader. Every task row has one **Expand** control.
   Expanding opens a full-width task card above the composer in the current
@@ -115,15 +109,15 @@ need no database: memories and tasks live in `~/.local/share/yapa/store`.
   is opened in the same workspace only when one of the new-session actions is
   chosen. Verifying and already-claimed tasks show details without a start or
   review action; **Close/Dismiss** closes the card. With
-  `tasksEnabled: false`, the panel hides the flow and task rows and the task
+  `tasksEnabled: false`, the panel hides the task rows and the task
   card dock while keeping the version, sync and collection rows. A failed
   action shows the actual intake/claim/session error, not only a generic retry
   line.
-  Children in a visible parent tree are indented under their parent in the
-  Parent tasks section; a visible child whose parent is not shown stays in its
-  lifecycle section and carries an **Under …** reference. Tree rows show their
-  state and claim, and parent and child rows keep their own **Expand** action
-  and card.
+  A parent (program) task is one entry in Other open tasks, ranked by its own
+  priority, while one of its children can be claimed, with its children that
+  don't need a person indented under it; a child shown without its parent
+  carries an **Under …** reference. Parent and child rows keep their own
+  **Expand** action and card.
   Task rows are two lines: the title, then a fixed priority glyph column
   (`⇑` critical, `↑` high,
   `–` medium, `↓` low), an ID column sized to the longest visible ID, and a

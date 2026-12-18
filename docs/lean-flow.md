@@ -29,7 +29,7 @@ Last updated: 2026-12-16.
 | 1 Measure | Done | `vuldin-264`: task start/block/unblock events, `started_at`/`blocked_at` metadata, cycle time and `yapa flow`; see [Flow measurement](flow.md). |
 | 2 Pull | Done | `vuldin-270` intake/refusal, `proposed` status and definition-of-ready fields; `vuldin-265` opt-in, warn-first per-collection/per-stage WIP caps. |
 | 3 Verify | Done | `vuldin-271` verification lane, claim/WIP accounting, evidence metadata and the warn-first/strict definition-of-done gate; `vuldin-338` verification pull queue; `vuldin-266` `yapa-ready-done` skill and weekly flow-review checklist in `yapa-standup`. |
-| 4 Learn | In progress | Done: `vuldin-272` experiment/spike type; `vuldin-273` DSH flow panel and cross-project visibility. Next: run the weekly review (2026-12-22) and pick one countermeasure. |
+| 4 Learn | In progress | Done: `vuldin-272` experiment/spike type; `vuldin-273` DSH flow panel and cross-project visibility (its panel rows were later removed in `vuldin-915`; `yapa flow` is the view). Next: run the weekly review (2026-12-22) and pick one countermeasure. |
 
 Program tracker: `vuldin-269` (pending; blocked by the Phase 2–4 tasks).
 
@@ -298,10 +298,9 @@ score. A shareable aggregate should stay content-free like `yapa impact`.
 and backfill) should reuse this report rather than build a parallel one.
 Backfill is limited: durations only exist from when transitions are recorded.
 
-Settled implementation: the DSH Session panel shows the current collection's
-last-seven-day flow (WIP and aging, blocked, throughput, lead/cycle time,
-rework) and a read-only cross-project list with the same metrics. The
-cross-project view is visibility only; it does not impose a cross-project cap.
+Settled implementation: `yapa flow` reports these metrics per collection and
+across collections. The DSH Session panel's flow and cross-project rows
+(`vuldin-273`) were removed in `vuldin-915`; the panel lists tasks only.
 
 ### 6. Experiments and learning
 
