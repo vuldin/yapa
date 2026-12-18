@@ -226,7 +226,11 @@ project's revision 1 (origin `baseline`), and changing one needs a baseline
 change (or a local `{overrides=<BASELINE-ID>}` clause). In a project revision, a new clause id
 must carry a project prefix (for example `YAPA-...`); a new unprefixed,
 baseline-style id is refused. The spec format accepts a project clause marked
-`{overrides=<BASELINE-ID>}` (the override rules are separate). Waiting
+`{overrides=<BASELINE-ID>}` (the override rules are separate). The request
+task's title starts with the target: `Revise <collection>'s spec: <clauses>`
+or `Change the baseline spec: <clauses>`. A waiting task's gate text names
+the target in plain words (`target: project-yapa's own spec (YAPA product
+contract)` or `target: the default spec every new project copies`). Waiting
 tasks depend on the request, and a request can collect several waiting tasks.
 The request itself is exempt from spec admission and can be claimed and worked
 like other work, but it can complete as done only after a revision that names
@@ -256,6 +260,11 @@ approval. In DSH a person approves a revision in one of two ways:
   before/after diff (line numbers, added and removed lines, changed words
   highlighted, unchanged stretches folded) and **Approve** and **Reject**
   buttons. The `yapa_spec_propose` call in the transcript keeps the same diff.
+  The approval prompt and proposal text start with the target in plain words
+  (`YAPA spec approval — target: ...` or `YAPA baseline change — target: ...`),
+  list changes, additions and removals (never cited clauses), and state
+  `Baseline-derived clauses: unchanged.` or list the baseline-derived clauses
+  the revision touches.
   Approve publishes the revision through an authenticated Web route that
   records the local YAPA user and the `dsh-web` channel; Reject discards the
   proposal. Either way the card then sends your decision to the session as

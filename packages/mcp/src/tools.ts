@@ -70,6 +70,8 @@ import {
   getActiveProjectSpec,
   getProjectSpecHead,
   projectSpecReadView,
+  recordedSpecChangeTarget,
+  specChangeTargetPlainText,
   taskSpecSurfaceView,
   taskSpecOutcomeLabel,
   type TaskSpecSurfaceView,
@@ -293,11 +295,12 @@ function taskSpecDetailLines(view: TaskSpecSurfaceView | undefined): string[] {
   return lines;
 }
 
-function taskSpecChangeRequestLines(metadata: Record<string, any>): string[] {
+function taskSpecChangeRequestLines(metadata: Record<string, any>, collection: string): string[] {
   const request = metadata.spec_change_request;
   if (!request || typeof request !== 'object' || Array.isArray(request)) return [];
   const clauses = Array.isArray(request.clauses) ? request.clauses.filter((id: unknown) => typeof id === 'string') : [];
-  const lines = [`Spec change request: clauses ${clauses.join(', ') || '(none)'} against revision ${typeof request.revisionId === 'string' ? request.revisionId : '(unknown)'}`];
+  const target = specChangeTargetPlainText(collection, recordedSpecChangeTarget(request, collection));
+  const lines = [`Spec change request — target: ${target}; clauses ${clauses.join(', ') || '(none)'} against revision ${typeof request.revisionId === 'string' ? request.revisionId : '(unknown)'}`];
   if (typeof request.publishedRevisionId === 'string') lines.push(`Published as revision: ${request.publishedRevisionId}`);
   return lines;
 }
@@ -791,7 +794,7 @@ export function registerTools(server: McpServer): void {
           `Status: ${taskStatusText(task.metadata.status, task.metadata.resolution)} | Priority: ${task.metadata.priority}`,
           `Collection: ${task.collection}`,
           ...taskSpecDetailLines(specView),
-          ...taskSpecChangeRequestLines(task.metadata),
+          ...taskSpecChangeRequestLines(task.metadata, task.collection),
         ];
         if (task.metadata.due_date) lines.push(`Due: ${formatTaskDate(task.metadata.due_date)}`);
         if (task.metadata.value) lines.push(`Value: ${task.metadata.value}`);

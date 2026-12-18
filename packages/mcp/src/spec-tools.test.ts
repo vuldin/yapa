@@ -170,10 +170,11 @@ describe('MCP project spec tools', () => {
     expect(detail).toContain('Spec check: needs-spec-change @ ' + revision);
     expect(detail).toContain('; revise: SCOPE-2');
     expect(detail).toContain('Spec gate: spec-change → agent');
+    expect(detail).toContain('target: the default spec every new project copies');
     const fixDetail = textOf(await call('task_list', { id: fix.id }));
     expect(fixDetail).toContain('Spec check: fix (defect-fix) @ ' + revision);
     const requestDetail = textOf(await call('task_list', { id: gated.metadata.spec_gate.target }));
-    expect(requestDetail).toContain('Spec change request: clauses SCOPE-2');
+    expect(requestDetail).toContain(`Spec change request — target: the default spec every new project copies; clauses SCOPE-2 against revision ${revision}`);
 
     const list = textOf(await call('task_list', { collection: project }));
     expect(list).toContain(`[spec check needs-spec-change @ ${revision} (SCOPE-2); gate spec-change→agent ${gated.metadata.spec_gate.target}:`);

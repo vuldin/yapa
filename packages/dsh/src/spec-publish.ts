@@ -46,6 +46,10 @@ import {
   parseSpecClauses,
   projectRevisionIssueMessage,
   publishHumanSpecChange,
+  recordedSpecChangeTarget,
+  specChangeApprovalHeading,
+  specChangeTargetPlainText,
+  type SpecChangeTarget,
 } from '@yapa/core';
 import { effectivePolicy } from './approval-gate.js';
 import { SPEC_APPROVAL_CHANNEL } from './spec-route.js';
@@ -66,6 +70,7 @@ export interface SpecProposal {
   id: string;
   requestId: string;
   collection: string;
+  target: SpecChangeTarget;
   parentRevisionId: string;
   parentSequence: number;
   before: string;
@@ -154,20 +159,28 @@ export async function buildSpecProposal(raw: unknown): Promise<{ ok: true; propo
   const baselineIds = await baselineDerivedClauseIds(task.collection);
   const issues = checkProjectRevisionContent(active.content, content, baselineIds);
   if (issues.length) return { ok: false, reason: projectRevisionIssueMessage(issues[0]) };
+  const target = recordedSpecChangeTarget(task.metadata.spec_change_request, task.collection);
   const titles = new Map([...parseSpecClauses(active.content), ...parseSpecClauses(content)].map(c => [c.id, c.title]));
   const list = (ids: string[]) => ids.map(id => (titles.get(id) ? `${id} (${titles.get(id)})` : id)).join(', ') || 'none';
+  const baselineSet = new Set(baselineIds);
+  const baselineTouched = [...new Set([
+    ...change.addedClauseIds,
+    ...change.changedClauseIds,
+    ...change.removedClauseIds,
+  ])].filter(id => baselineSet.has(id));
   const changeLine = [
-    `Adds: ${list(change.addedClauseIds)}.`,
     `Changes: ${list(change.changedClauseIds)}.`,
+    `Adds: ${list(change.addedClauseIds)}.`,
     `Removes: ${list(change.removedClauseIds)}.`,
     ...(change.authorityChangedClauseIds.length ? [`Authority markers change on: ${change.authorityChangedClauseIds.join(', ')}.`] : []),
     ...(change.nonClauseChanged ? ['Text outside clauses changes too.'] : []),
+    `Baseline-derived clauses: ${baselineTouched.length ? baselineTouched.join(', ') : 'unchanged'}.`,
   ].join(' ');
   const id = `spec-proposal-${createHash('sha256').update([requestId, active.id, content, evidence].join('\u0000')).digest('hex').slice(0, 12)}`;
   return {
     ok: true,
     proposal: {
-      id, requestId, collection: task.collection, parentRevisionId: active.id, parentSequence: active.sequence,
+      id, requestId, collection: task.collection, target, parentRevisionId: active.id, parentSequence: active.sequence,
       before: active.content, content, evidence, changeLine,
     },
   };
@@ -194,8 +207,8 @@ export async function describeSpecPublish(
   if (!fresh.ok) return { ok: false, reason: `${fresh.reason} (proposal ${proposalId} no longer matches; propose again)` };
   if (!getConfig().USERNAME.trim()) return { ok: false, reason: 'a YAPA user identity is required to approve a spec change' };
   const summary = [
-    `Approve publishing ${proposal.collection}'s spec change ${proposal.id} as ${getConfig().USERNAME}?`,
-    `Target: ${proposal.collection}'s own spec, replacing revision ${proposal.parentRevisionId} (sequence ${proposal.parentSequence}). ${proposal.changeLine}`,
+    specChangeApprovalHeading(proposal.target, proposal.collection),
+    `Approve publishing ${proposal.id} for ${proposal.collection} as ${getConfig().USERNAME}? Replacing revision ${proposal.parentRevisionId} (sequence ${proposal.parentSequence}). ${proposal.changeLine}`,
     'The before/after diff is shown above the message box in this session. Approve only if you have reviewed it there.',
   ].join('\n');
   return { ok: true, summary, proposal };
@@ -290,7 +303,7 @@ export function registerSpecPublish(
         proposal_id: p.id,
         collection: p.collection,
         parent_revision: p.parentRevisionId,
-        summary: `Proposed ${p.id} for request ${p.requestId}: target ${p.collection}'s own spec, against revision ${p.parentRevisionId}. ${p.changeLine} `
+        summary: `Proposed ${p.id} for request ${p.requestId} — target: ${specChangeTargetPlainText(p.collection, p.target)}; against revision ${p.parentRevisionId}. ${p.changeLine} `
           + 'The person reviews the before/after diff on the card above the message box and approves or rejects it there; '
           + `stop and let them decide. Only if they ask for the approval prompt instead, call ${SPEC_PUBLISH_TOOL} with proposal_id "${p.id}".`,
         before: p.before,

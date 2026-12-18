@@ -108,13 +108,20 @@ export function taskDetailLines(
       `${task.specGate.kind} · ${next}${task.specGate.target ? ` · ${task.specGate.target}` : ''} · ${task.specGate.reason}`);
   }
   if (task.specChangeRequest) {
+    const request = task.specChangeRequest;
+    const requestTarget = request.targetText ?? (request.target === 'baseline'
+      ? 'the default spec every new project copies'
+      : request.target?.startsWith('project:')
+        ? `${request.target.slice('project:'.length)}'s own spec`
+        : 'an unrecorded target');
     add('specChangeRequest', 'tasks.detail.specChangeRequest',
       t('tasks.detail.specRequest', {
-        clauses: task.specChangeRequest.clauses.join(', '),
-        revision: task.specChangeRequest.revisionId,
+        target: requestTarget,
+        clauses: request.clauses.join(', '),
+        revision: request.revisionId,
       })
-      + (task.specChangeRequest.publishedRevisionId
-        ? ` · ${t('tasks.detail.specPublished', { revision: task.specChangeRequest.publishedRevisionId })}`
+      + (request.publishedRevisionId
+        ? ` · ${t('tasks.detail.specPublished', { revision: request.publishedRevisionId })}`
         : ''));
   }
   add('tags', 'tasks.detail.tags', task.tags?.join(', '));

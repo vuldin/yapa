@@ -150,9 +150,11 @@ describe('task creation spec admission', () => {
     const made = await getTask(id);
     expect(made?.metadata.status).toBe('proposed');
     expect(made?.metadata.spec_gate).toMatchObject({ kind: 'spec-change', next_actor: 'agent' });
+    expect(String(made?.metadata.spec_gate.reason)).toContain('target: the default spec every new project copies');
     const gateId = made?.metadata.spec_gate?.target as string;
     expect(gateId).toBeTruthy();
     const gate = await getTask(gateId);
+    expect(gate?.title).toBe('Change the baseline spec: SCOPE-2');
     expect(gate?.metadata.spec_change_request).toMatchObject({
       clauses: ['SCOPE-2'],
       target: 'baseline',

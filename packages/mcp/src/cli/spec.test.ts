@@ -47,6 +47,7 @@ describe('yapa spec', () => {
     revision,
     outcome,
     clauses: ['SCOPE-2'],
+    ...(outcome === 'needs-spec-change' || outcome === 'auto-amendable' ? { revise: ['SCOPE-2'] } : {}),
     rationale: 'The task was assessed against the active project spec.',
     assessor: 'agent:test',
     assessed_at: 1_800_000_000,
@@ -88,6 +89,12 @@ describe('yapa spec', () => {
     expect(shown.text).toContain('Spec revision: ' + revision);
     expect(shown.text).toContain('Spec check: needs-spec-change @ ' + revision);
     expect(shown.text).toContain('Spec gate: spec-change → agent');
+    expect(shown.text).toContain('target: the default spec every new project copies');
+    const requestId = task.metadata.spec_gate?.target as string;
+    const requestShown = await runTask('show', [requestId]);
+    expect(requestShown.text).toContain(
+      `Spec change request — target: the default spec every new project copies; clauses SCOPE-2 against revision ${revision}`,
+    );
     const listed = await runTask('list', ['--collection', project]);
     const found = (listed.json.tasks as any[]).find(item => item.id === task.id);
     expect(found).toMatchObject({

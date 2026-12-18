@@ -30,6 +30,37 @@ export function targetProject(target: SpecChangeTarget): string | undefined {
   return target === 'baseline' ? undefined : target.slice('project:'.length);
 }
 
+/** Plain words for a target, used first in approval prompts, request titles and gate text. */
+export function specChangeTargetPlainText(collection: string, target: SpecChangeTarget | string | undefined): string {
+  if (target === 'baseline') return 'the default spec every new project copies';
+  const named = typeof target === 'string' && target.startsWith('project:')
+    ? target.slice('project:'.length)
+    : collection;
+  return named === 'project-yapa'
+    ? "project-yapa's own spec (YAPA product contract)"
+    : `${named}'s own spec`;
+}
+
+/** The target recorded on a request; legacy requests without one are treated as project targets. */
+export function recordedSpecChangeTarget(request: unknown, collection: string): SpecChangeTarget {
+  const target = request && typeof request === 'object' ? (request as { target?: unknown }).target : undefined;
+  return isSpecChangeTarget(target) ? target : projectSpecChangeTarget(collection);
+}
+
+/** The first line of an approval prompt or change summary: the target in plain words. */
+export function specChangeApprovalHeading(target: SpecChangeTarget, collection: string): string {
+  const kind = target === 'baseline' ? 'YAPA baseline change' : 'YAPA spec approval';
+  return `${kind} — target: ${specChangeTargetPlainText(collection, target)}`;
+}
+
+/** The request task title, target first. */
+export function specChangeRequestTitle(collection: string, clauses: readonly string[], target: SpecChangeTarget): string {
+  const list = clauses.join(', ');
+  return target === 'baseline'
+    ? `Change the baseline spec: ${list}`
+    : `Revise ${collection}'s spec: ${list}`;
+}
+
 /**
  * Whether a new clause id carries a project prefix. Baseline clause ids are
  * one word plus a number (`SCOPE-2`); a project clause has an extra segment
