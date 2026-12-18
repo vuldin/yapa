@@ -306,6 +306,24 @@ describe('spec-change requests and publication', () => {
     expect(queue.ready.map(t => t.id)).not.toContain(failingTask.id);
   });
 
+  it('re-admits a waiting task whose post-publication check is defect-fix', async () => {
+    const project = 'private-spec-change-recheck-defect-fix';
+    const active = await installLanes(project);
+    const fix = await waitingTask(project, 'Restore release wording behavior', active, 'auto-amendable', ['AGENT-RELEASE-1']);
+    const requestId = fix.metadata.spec_gate.target as string;
+    const content = setClauseBody(active.content, 'AGENT-RELEASE-1',
+      'Agents may restore release-note wording to the recorded facts.');
+    const result = await publishAgentSpecChange(requestId, {
+      content, lane: 'agent-delegated', evidence: 'Restores AGENT-RELEASE-1 wording.',
+    }, { assessmentCall: assessment('defect-fix', ['AGENT-RELEASE-1']) });
+    expect(result.rechecked).toEqual([{ taskId: fix.id, admitted: true, outcome: 'defect-fix' }]);
+    expect((await getTask(fix.id))?.metadata).toMatchObject({
+      status: 'pending',
+      spec_check: { revision: result.revision.id, outcome: 'defect-fix' },
+    });
+    expect((await nextTasks({ collection: project })).ready.map(t => t.id)).toContain(fix.id);
+  });
+
   it('publishes generated and editorial agent lanes with evidence and re-admits their waiting tasks', async () => {
     const cases = [
       { lane: 'generated' as const, clause: 'GENERATED-1', title: 'Refresh generated inventory', outcome: 'needs-spec-change' as const },

@@ -18,19 +18,32 @@ export const SPEC_ASSESSMENT_TIMEOUT_MS = 45_000;
 export const SPEC_ASSESSMENT_SYSTEM_PROMPT = `You perform YAPA's spec check for one proposed task. You do not approve the work or edit the spec; you report whether it fits the project's active specification revision. Return valid JSON only, no commentary or markdown fences.
 
 Return exactly these keys:
-- outcome: one of "conforms", "auto-amendable", "needs-spec-change", "conflict", "unclear"
-- clauses: array of one or more clause IDs copied exactly from the spec that support the decision
-- rationale: one or two sentences explaining the decision and naming what the task would add, change, or preserve
+- outcome: one of "conforms", "defect-fix", "auto-amendable", "needs-spec-change", "conflict", "unclear"
+- clauses: array of one or more clause IDs copied exactly from the spec that support the decision; for "defect-fix", the clause(s) the fix restores
+- revise: array of clause IDs copied exactly from the spec that the task would add, change or remove; use [] when none, and never list a clause only because it is cited as the basis of the decision
+- rationale: one or two sentences explaining the decision and naming what the task would add, change, or preserve; for "defect-fix", name the current behavior that contradicts the restored clause(s)
 
 Outcome meanings:
 - conforms: the active spec permits or clearly delegates this work, and its externally visible behavior is already covered.
+- defect-fix: the task only restores or enforces behavior that existing clauses already require and adds no new externally visible behavior; it needs no spec change.
 - auto-amendable: the work needs a spec change, but an explicit spec clause pre-delegates that exact class of change to agents within stated limits; the task still waits for the revision.
 - needs-spec-change: the work would add or change behavior, scope, interfaces, data categories or commitments not covered by the spec and not delegated; a human-approved revision is needed first.
 - conflict: the work contradicts a protected clause or a stated non-goal; a person must decide whether to reject, reshape or revise the spec.
 - unclear: the spec does not let you decide, or the task is too ambiguous to classify; do not guess.
 
+Routing rule — ask these in order:
+1. Does the task only restore what an existing clause already intends, or fix behavior that contradicts it? Then it is a defect fix: outcome "defect-fix", no spec change.
+2. Is it a rule every managed project should follow about its own governance (how work is admitted, approved, evidenced or delegated)? Then it is a baseline change: outcome "needs-spec-change" (or "auto-amendable" only inside an explicit delegation), and "revise" names the baseline clause(s) that would change.
+3. Is it new or changed behavior of YAPA the product (what YAPA does to, for or with projects)? Then it changes the project's own YAPA clauses: outcome "needs-spec-change" (or "auto-amendable"), and "revise" names those clause(s).
+4. Is it about one project's own purpose, scope or commitments? Then it changes that project's spec the same way.
+When the task could be read either as a defect fix or as new or changed product behavior and you cannot tell 1 from 3, choose "unclear" and state the question in the rationale; never guess "needs-spec-change".
+
 Rules:
 - Only cite clause IDs that literally appear in the spec. Never invent IDs.
+- Keep clauses (the basis of the decision) and revise (the clauses the task would change) separate: citing a clause as the reason does not ask to revise it.
+- A task that changes a documented interface, default or data-sharing scope beyond restoring an existing clause is "needs-spec-change" or "unclear", not "defect-fix".
+- A "defect-fix" check must cite the clause or clauses whose intent the fix restores.
+- A "defect-fix" check has an empty revise list; it asks for no spec change.
 - Silence is not permission for new externally visible behavior.
 - Internal implementation choices that preserve specified behavior conform (see IMPLEMENTATION-1 where present).
 - Do not classify something as conforms merely because it is small, useful or uncontroversial.
@@ -124,7 +137,7 @@ function taskPrompt(input: SpecAssessmentInput, spec: ProjectSpecRevision): stri
     `Spec content:\n${spec.content}`,
     `Proposed task title: ${clip(clean(input.title), 400)}`,
     fields ? `Task details:\n${fields}` : '',
-    `Assess this task against the active spec. Return JSON with outcome, clauses and rationale only.`,
+    `Assess this task against the active spec. Return JSON with outcome, clauses, revise and rationale only.`,
   ].filter(Boolean).join('\n\n');
 }
 
@@ -174,6 +187,12 @@ export async function assessTaskSpec(
     const outcome = clean(obj.outcome);
     const rationale = clean(obj.rationale);
     const clauses = Array.isArray(obj.clauses) ? obj.clauses.map(clean).filter(Boolean) : [];
+    const reviseRaw = obj.revise;
+    if (reviseRaw !== undefined
+      && (!Array.isArray(reviseRaw) || !reviseRaw.every(value => typeof value === 'string' && clean(value)))) {
+      return unavailable(spec, 'automatic spec assessment was missing a valid revise list');
+    }
+    const revise = Array.isArray(reviseRaw) ? [...new Set(reviseRaw.map(clean))] : [];
     if (!(TASK_SPEC_CHECK_OUTCOMES as readonly string[]).includes(outcome)
       || clauses.length === 0 || !rationale) {
       return unavailable(spec, 'automatic spec assessment was missing a valid outcome, clause IDs or rationale');
@@ -182,6 +201,7 @@ export async function assessTaskSpec(
       revision: spec.id,
       outcome: outcome as TaskSpecCheckOutcome,
       clauses,
+      ...(revise.length ? { revise } : {}),
       rationale,
       assessor: options.assessor?.trim() || 'aux-llm',
       assessed_at: options.now ?? Math.floor(Date.now() / 1000),

@@ -88,8 +88,12 @@ export function taskDetailLines(
   add('specRevision', 'tasks.detail.specRevision', task.specAdmission?.revision);
   if (task.specCheck) {
     const clauses = task.specCheck.clauses.join(', ');
+    const revise = task.specCheck.revise?.length ? ` · revise ${task.specCheck.revise.join(', ')}` : '';
+    const outcome = task.specCheck.outcome === 'defect-fix'
+      ? translated(t, 'tasks.detail.specFix', 'fix (defect-fix)')
+      : task.specCheck.outcome;
     add('specCheck', 'tasks.detail.specCheck',
-      `${task.specCheck.outcome} · ${task.specCheck.revision} · ${clauses}`
+      `${outcome} · ${task.specCheck.revision} · ${clauses}${revise}`
       + (task.specCheck.rationale ? ` — ${task.specCheck.rationale}` : ''));
   } else if (task.specAdmission?.applicable) {
     add('specCheck', 'tasks.detail.specCheck', task.specAdmission.reason ?? translated(t, 'tasks.detail.specCheckMissing', 'none'));

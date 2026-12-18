@@ -78,8 +78,11 @@ describe('DSH project spec tools', () => {
     const ready = await createTaskWithMetadata('Ready task', {
       status: 'pending', ...DOR, spec_check: check('conforms'),
     }, project);
+    const fix = await createTaskWithMetadata('Restore the existing behavior', {
+      status: 'pending', ...DOR, spec_check: check('defect-fix'),
+    }, project);
     const gated = await createTaskWithMetadata('Needs a spec change', {
-      status: 'pending', ...DOR, spec_check: check('needs-spec-change'),
+      status: 'pending', ...DOR, spec_check: { ...check('needs-spec-change'), revise: ['SCOPE-2'] },
     }, project);
     const conflict = await createTaskWithMetadata('Conflicts with the spec', {
       status: 'pending', ...DOR, spec_check: check('conflict'),
@@ -93,7 +96,15 @@ describe('DSH project spec tools', () => {
       spec_admission: { applicable: true, ready: false, revision },
     });
     expect(detail.text).toContain('Spec check: needs-spec-change');
+    expect(detail.text).toContain('; revise: SCOPE-2');
     expect(detail.text).toContain('Spec gate: spec-change → agent');
+
+    const fixDetail = await run('yapa_task_list', { id: fix.id });
+    expect(fixDetail.value.tasks[0]).toMatchObject({
+      spec_check: { revision, outcome: 'defect-fix' },
+      spec_admission: { applicable: true, ready: true, revision },
+    });
+    expect(fixDetail.text).toContain(`Spec check: fix (defect-fix) @ ${revision}`);
 
     const list = await run('yapa_task_list', { collection: project });
     const listed = new Map(list.value.tasks.map((task: any) => [task.id, task]));
@@ -105,11 +116,14 @@ describe('DSH project spec tools', () => {
       spec_gate: { kind: 'human-decision', next_actor: 'human' },
     });
     expect(list.text).toContain('[spec check needs-spec-change');
+    expect(list.text).toContain('[spec check fix (defect-fix)');
     expect(list.text).toContain('[gate human-decision→human');
 
     const next = await run('yapa_task_next', { collection: project });
     expect(next.value.summary).toContain(`**${ready.id}**`);
     expect(next.value.summary).toContain(`spec check conforms @ ${revision}`);
+    expect(next.value.summary).toContain(`**${fix.id}**`);
+    expect(next.value.summary).toContain(`spec check fix (defect-fix) @ ${revision}`);
     expect(next.value.summary).toContain(`${gated.id}:`);
     expect(next.value.summary).toContain('gate spec-change→agent');
     expect(next.value.summary).toContain(`${conflict.id}:`);

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { createConfig, resetConfig, setConfig } from '../config.js';
 import { createLocalStore, resetStore, setStore } from '../store/index.js';
 import { installBaselineProjectSpec } from './store.js';
-import { projectSpecReadView, taskSpecSurfaceView } from './surface.js';
+import { projectSpecReadView, taskSpecOutcomeLabel, taskSpecSurfaceView } from './surface.js';
 import type { TaskSpecCheck } from './admission.js';
 
 let root: string;
@@ -67,6 +67,22 @@ describe('task spec surface view', () => {
       check: { revision: spec.id, outcome: 'conforms', clauses: ['SCOPE-2'] },
     });
     expect(view.gate).toBeUndefined();
+  });
+
+  it('admits a defect-fix check like conforms and keeps a revise list on other checks', () => {
+    const fix = taskSpecSurfaceView({ spec_check: check('defect-fix') }, spec);
+    expect(fix).toMatchObject({
+      applicable: true,
+      ready: true,
+      revision: spec.id,
+      check: { outcome: 'defect-fix', clauses: ['SCOPE-2'] },
+    });
+    expect(fix.gate).toBeUndefined();
+    const revise = taskSpecSurfaceView({ spec_check: check('needs-spec-change', { revise: ['ADMISSION-1'] }) }, spec);
+    expect(revise.check).toMatchObject({ outcome: 'needs-spec-change', revise: ['ADMISSION-1'] });
+    expect(taskSpecOutcomeLabel('defect-fix')).toBe('fix (defect-fix)');
+    expect(taskSpecOutcomeLabel('conforms')).toBe('conforms');
+    expect(taskSpecOutcomeLabel(undefined)).toBe('unknown');
   });
 
   it('retains a stale check and exposes the synthesized spec-check gate', () => {

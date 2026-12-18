@@ -33,7 +33,7 @@ Creating a task explicitly as ready (status `pending` in the task API or
 gets suggestions filled in automatically as described above. Omitting the
 status in the core task API also creates `proposed` intake, never a ready task.
 When the collection has an active project spec, the task also needs a current
-conforming spec check; its admission gate and next actor appear in the task
+admitting spec check (`conforms` or `defect-fix`); its admission gate and next actor appear in the task
 card and task output. See
 [Project specifications and task admission](#project-specifications-and-task-admission).
 To refuse a proposed task, close it as
@@ -127,18 +127,26 @@ check is bound to the exact revision it assessed.
 
 When a task is created in a collection with an active spec, YAPA records a
 task spec check when a trustworthy assessment is available. The check has the
-project-spec revision, an outcome, the cited clause ids, a rationale, an
-assessor and the assessment time. The outcomes are:
+project-spec revision, an outcome, the cited clause ids (`clauses`), an
+optional `revise` list of the clause ids the task would add, change or remove,
+a rationale, an assessor and the assessment time. Both clause lists are
+validated against the active revision. The outcomes are:
 
 - **conforms** — the active spec permits the work;
+- **defect-fix** — the task only restores behavior an existing clause already
+  requires, and cites the clause or clauses it restores; it adds no new
+  externally visible behavior and needs no spec change. A `defect-fix`
+  admission is shown as a fix in the ready queue and task card, so a wrong
+  classification is visible and a person can re-open it;
 - **auto-amendable** — the work needs a change inside an explicit delegation;
 - **needs-spec-change** — the work needs a spec revision not yet recorded;
 - **conflict** — the work contradicts a protected clause or non-goal;
 - **unclear** — the spec does not let YAPA decide without guessing.
 
-Only a current `conforms` check admits a task to ready. Admission also needs a
-complete definition of ready and no unresolved gate. Different outcomes name
-different gates and next actors:
+Only a current `conforms` or `defect-fix` check admits a task to ready.
+Admission also needs a complete definition of ready and no unresolved gate.
+`defect-fix` is admitted like `conforms`, with no gate. Different other
+outcomes name different gates and next actors:
 
 - a missing, malformed or stale check gets a `spec-check` gate;
 - `auto-amendable` and `needs-spec-change` get a `spec-change` gate and point
@@ -147,7 +155,7 @@ different gates and next actors:
   the decision is open, accepting or claiming the task is refused without
   re-running the check. Once a person settles it (accepted, rejected or
   answered), typically after reshaping the task, the next accept or claim
-  judges the task again against the active spec: a conforming result admits
+  judges the task again against the active spec: an admitting result admits
   it, another conflict records a new decision. A decision record that can't be
   found does not count as settled;
 - `unclear` gets a `spec-clarity` gate for refining the task or spec;
@@ -165,22 +173,22 @@ again.
 
 Program parents and spec-change request tasks are internal gates, so they are
 exempt from spec admission. Creation as a ready task goes through the same
-check: if the check does not conform, the task is stored as proposed with its
-gate. Moving a proposed task to ready requires a current conforming check.
+check: if the check does not admit, the task is stored as proposed with its
+gate. Moving a proposed task to ready requires a current admitting check.
 
 Claiming a pending task is the second admission checkpoint. When a task is
 about to be claimed (through `task_next`, a direct task update/claim, the DSH
 start card, or a supervisor claim), YAPA first checks whether it has a current
-conforming check. If the check is missing, stale or non-conforming, YAPA runs
+admitting check. If the check is missing, stale or non-admitting, YAPA runs
 a fresh assessment against the active revision and the current task text,
 records the resulting check and gate, and proceeds with the claim only if the
-result conforms and the definition of ready is complete. A non-conforming or
+result admits and the definition of ready is complete. A non-admitting or
 unavailable result refuses the claim and leaves the task proposed with its
-typed gate. A current conforming check is not assessed again.
+typed gate. A current admitting check is not assessed again.
 
 Publishing a revision makes earlier checks stale. Waiting tasks attached to
 the resolving request are rechecked immediately: a task whose check now
-conforms and whose definition of ready is complete is admitted; otherwise it
+admits and whose definition of ready is complete is admitted; otherwise it
 stays or returns to proposed with a fresh check and gate. Other tasks holding
 checks against an older revision remain blocked by a spec-check gate until
 they are checked against the current revision. A pending task with a stale
@@ -198,7 +206,7 @@ changes its title, notes, value, acceptance, non-goals, priority, type or tags.
 A `spec-check` gate left by an unavailable assessment is therefore retried by
 accepting the task again; a `spec-clarity` gate clears when the task's content
 is refined in the accepting call. A current, valid check stands as recorded:
-a non-conforming one refuses with its own gate without calling the model. A
+a non-admitting one refuses with its own gate without calling the model. A
 check supplied by the caller is validated, not re-run.
 
 ### Spec-change requests
@@ -615,7 +623,7 @@ A task title names the work; its notes must tell a future reader why the work ex
 
 The Session panel's task card shows those notes, the definition-of-ready fields (value, acceptance, size_hint, non_goals), experiment fields (hypothesis, discard criteria), any fields still missing for a proposed task (normally none for newly created proposals), the origin session's title, readable titles and statuses for linked tasks/blockers, and the readable content of memories the task links to or waits on, not just ids, so a task can be understood and decided without the conversation that created it.
 
-The panel has one **Expand** control per task row, and the task card carries the actions. It shows the active spec revision, the task's spec check, its gate and next actor, and any spec-change request. A proposed task can be moved directly from the card: **Move to ready** accepts it into `pending` in one decision when its current spec check conforms and its definition of ready is complete (missing fields are listed; when a spec gate blocks admission, the gate and reason are shown and this action is not offered), **Reject** closes it as cancelled with the reason "Rejected at task review", and **Close** dismisses the card without changing it. **Edit in session** and **Edit in new session** send a refinement prompt: the agent helps edit the task's details and fills missing or unclear definition-of-ready answers in one pass with a recommended answer for each, writes confirmed changes while keeping the task proposed, shows the updated details, and stops. It does not ask for acceptance or rejection, move the task to pending, or start work; the user makes that single decision from the card once the details are ready. A pending task whose check is missing, stale or non-conforming can still be started: the start attempt runs a fresh check and refuses it if the task cannot be admitted. A pending task behind a human-next spec gate is shown with that gate and is not offered a start action. A spec-change request task instead offers a human-only approval form that loads the active spec and requires the expected revision and evidence; the card does not offer an ordinary start action, and no agent tool can submit that approval.
+The panel has one **Expand** control per task row, and the task card carries the actions. It shows the active spec revision, the task's spec check, its gate and next actor, and any spec-change request. A proposed task can be moved directly from the card: **Move to ready** accepts it into `pending` in one decision when its current spec check admits and its definition of ready is complete (missing fields are listed; when a spec gate blocks admission, the gate and reason are shown and this action is not offered), **Reject** closes it as cancelled with the reason "Rejected at task review", and **Close** dismisses the card without changing it. **Edit in session** and **Edit in new session** send a refinement prompt: the agent helps edit the task's details and fills missing or unclear definition-of-ready answers in one pass with a recommended answer for each, writes confirmed changes while keeping the task proposed, shows the updated details, and stops. It does not ask for acceptance or rejection, move the task to pending, or start work; the user makes that single decision from the card once the details are ready. A pending task whose check is missing, stale or non-admitting can still be started: the start attempt runs a fresh check and refuses it if the task cannot be admitted. A pending task behind a human-next spec gate is shown with that gate and is not offered a start action. A spec-change request task instead offers a human-only approval form that loads the active spec and requires the expected revision and evidence; the card does not offer an ordinary start action, and no agent tool can submit that approval.
 
 The Session panel's task area shows, in order:
 

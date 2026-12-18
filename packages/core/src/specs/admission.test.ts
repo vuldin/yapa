@@ -52,11 +52,13 @@ describe('task spec admission', () => {
     expect(evaluateTaskSpecAdmission(check('conflict'), null)).toEqual({ applicable: false, ready: true });
   });
 
-  it('admits only a current, valid, conforming check', () => {
-    expect(evaluateTaskSpecAdmission(check('conforms'), spec)).toEqual({
-      applicable: true, ready: true, outcome: 'conforms', revision: spec.id,
-    });
-    for (const outcome of TASK_SPEC_CHECK_OUTCOMES.filter(o => o !== 'conforms')) {
+  it('admits only a current, valid, conforming or defect-fix check', () => {
+    for (const outcome of ['conforms', 'defect-fix'] as const) {
+      expect(evaluateTaskSpecAdmission(check(outcome), spec)).toEqual({
+        applicable: true, ready: true, outcome, revision: spec.id,
+      });
+    }
+    for (const outcome of TASK_SPEC_CHECK_OUTCOMES.filter(o => o !== 'conforms' && o !== 'defect-fix')) {
       const admission = evaluateTaskSpecAdmission(check(outcome), spec);
       expect(admission.ready).toBe(false);
       expect(admission.reason).toBeTruthy();
@@ -68,6 +70,33 @@ describe('task spec admission', () => {
     expect(evaluateTaskSpecAdmission(check('needs-spec-change'), spec)).toMatchObject({ gate: 'spec-change' });
     expect(evaluateTaskSpecAdmission(check('conflict'), spec)).toMatchObject({ gate: 'human-decision' });
     expect(evaluateTaskSpecAdmission(check('unclear'), spec)).toMatchObject({ gate: 'spec-clarity' });
+  });
+
+  it('requires a defect-fix check to cite the clauses it restores', () => {
+    expect(evaluateTaskSpecAdmission(check('defect-fix', { clauses: ['SCOPE-2'] }), spec)).toMatchObject({
+      ready: true, outcome: 'defect-fix',
+    });
+    expect(isTaskSpecCheck(check('defect-fix', { clauses: [] }))).toBe(false);
+    expect(evaluateTaskSpecAdmission(check('defect-fix', { clauses: [] }), spec)).toMatchObject({
+      ready: false, gate: 'spec-check',
+    });
+  });
+
+  it('validates the revise list shape and its clause ids against the active revision', () => {
+    expect(evaluateTaskSpecAdmission(check('needs-spec-change', { revise: ['SCOPE-2'] }), spec)).toMatchObject({
+      ready: false, gate: 'spec-change',
+    });
+    const unknown = evaluateTaskSpecAdmission(check('needs-spec-change', { revise: ['NO-SUCH-CLAUSE'] }), spec);
+    expect(unknown).toMatchObject({ ready: false, gate: 'spec-check' });
+    expect(unknown.reason).toContain('NO-SUCH-CLAUSE');
+    expect(isTaskSpecCheck(check('conforms', { revise: [] }))).toBe(true);
+    expect(isTaskSpecCheck(check('conforms', { revise: ['SCOPE-2'] }))).toBe(true);
+    expect(isTaskSpecCheck({ ...check('conforms'), revise: 'SCOPE-2' })).toBe(false);
+    expect(isTaskSpecCheck({ ...check('conforms'), revise: [''] })).toBe(false);
+    expect(isTaskSpecCheck({ ...check('conforms'), revise: [1] })).toBe(false);
+    const contradictory = evaluateTaskSpecAdmission(check('defect-fix', { revise: ['SCOPE-2'] }), spec);
+    expect(contradictory).toMatchObject({ ready: false, gate: 'spec-check' });
+    expect(contradictory.reason).toContain('defect-fix');
   });
 
   it('refuses a missing, malformed, stale or unknown-clause check', () => {

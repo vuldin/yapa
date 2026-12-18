@@ -17,7 +17,7 @@ import { findDuplicateTask } from './duplicates.js';
 import { completeProposedReadyFields } from './ready-fields.js';
 import { recordImpact } from '../impact/ledger.js';
 import type { FlowBrief } from '../flows/brief.js';
-import { isSpecExemptTask, taskSpecAdmission, type SpecChangeRequest, type TaskAdmissionGate, type TaskSpecCheck } from '../specs/admission.js';
+import { isAdmittingTaskSpecOutcome, isSpecExemptTask, taskSpecAdmission, type SpecChangeRequest, type TaskAdmissionGate, type TaskSpecCheck } from '../specs/admission.js';
 import type { TaskIntegrationState } from './integration-state.js';
 import { assessTaskSpec, type SpecAssessmentOptions } from '../specs/assess.js';
 import { storeMemory } from '../memory/store.js';
@@ -391,7 +391,7 @@ async function admitNewTask(
 
   if (!assessment.applicable) return options;
 
-  if (assessment.check?.outcome === 'conforms') {
+  if (assessment.check && isAdmittingTaskSpecOutcome(assessment.check.outcome)) {
     const missing = missingDefinitionOfReady(options as Record<string, any>);
     if (!missing.length) {
       const { spec_gate: _oldGate, ...rest } = options;
@@ -417,7 +417,7 @@ async function admitNewTask(
   const clauses = check?.clauses ?? [];
   let gate = assessment.gate;
   let gateReason = assessment.reason;
-  if (check && check.outcome !== 'conforms') {
+  if (check && !isAdmittingTaskSpecOutcome(check.outcome)) {
     try {
       const admission = await taskSpecAdmission(collection, { spec_check: check });
       gate = admission.gate;

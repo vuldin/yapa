@@ -42,6 +42,14 @@ const check = (outcome: TaskSpecCheckOutcome = 'conforms', overrides: Partial<Ta
 const input = { collection: 'private-spec-assess', title: 'Add an optional flag to an existing command' };
 
 describe('automatic spec assessment', () => {
+  it('instructs the assessor on the routing rule and the defect-fix/revise distinctions', () => {
+    expect(SPEC_ASSESSMENT_SYSTEM_PROMPT).toContain('Routing rule');
+    expect(SPEC_ASSESSMENT_SYSTEM_PROMPT).toContain('defect-fix');
+    expect(SPEC_ASSESSMENT_SYSTEM_PROMPT).toContain('revise');
+    expect(SPEC_ASSESSMENT_SYSTEM_PROMPT).toContain('never guess "needs-spec-change"');
+    expect(SPEC_ASSESSMENT_SYSTEM_PROMPT).toContain('changes a documented interface, default or data-sharing scope');
+  });
+
   it('returns no check when the project has no spec and does not call the model', async () => {
     let called = 0;
     const result = await assessTaskSpec({ ...input, collection: 'private-spec-assess-none' }, {
@@ -136,6 +144,49 @@ describe('automatic spec assessment', () => {
       expect(result).toMatchObject({ applicable: true, gate: 'spec-check' });
       expect(result.check).toBeUndefined();
     }
+  });
+
+  it('parses a revise list and rejects unknown, malformed or non-string revise ids', async () => {
+    const withRevise = await assessTaskSpec(input, {
+      assessor: 'agent:tester',
+      now: 1_800_000_000,
+      call: async () => JSON.stringify({
+        outcome: 'needs-spec-change',
+        clauses: ['SCOPE-2'],
+        revise: ['SCOPE-1', 'SCOPE-2'],
+        rationale: 'The task needs a scope revision.',
+      }),
+    });
+    expect(withRevise.check).toMatchObject({
+      outcome: 'needs-spec-change',
+      clauses: ['SCOPE-2'],
+      revise: ['SCOPE-1', 'SCOPE-2'],
+    });
+    for (const revise of [['NO-SUCH-CLAUSE'], 'SCOPE-1', ['SCOPE-1', ''], ['SCOPE-1', 2]]) {
+      const result = await assessTaskSpec(input, {
+        call: async () => JSON.stringify({
+          outcome: 'needs-spec-change',
+          clauses: ['SCOPE-2'],
+          revise,
+          rationale: 'The task needs a scope revision.',
+        }),
+      });
+      expect(result).toMatchObject({ applicable: true, gate: 'spec-check' });
+      expect(result.check).toBeUndefined();
+    }
+  });
+
+  it('keeps a defect-fix check free of a revise list when the model returns none', async () => {
+    const result = await assessTaskSpec(input, {
+      call: async () => JSON.stringify({
+        outcome: 'defect-fix',
+        clauses: ['SCOPE-2'],
+        revise: [],
+        rationale: 'The fix restores what SCOPE-2 already requires.',
+      }),
+    });
+    expect(result.check).toMatchObject({ outcome: 'defect-fix', clauses: ['SCOPE-2'] });
+    expect(result.check?.revise).toBeUndefined();
   });
 
   it('reports a spec-check gate when the model throws or times out', async () => {

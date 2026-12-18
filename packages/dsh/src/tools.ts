@@ -51,6 +51,7 @@ import {
   getProjectSpecHead,
   projectSpecReadView,
   taskSpecSurfaceView,
+  taskSpecOutcomeLabel,
   type TaskSpecSurfaceView,
   journalAppend,
   journalConsolidate,
@@ -175,7 +176,7 @@ const sessionCollection = async (exec: ExecLike): Promise<string> => {
 function taskSpecBriefText(view: TaskSpecSurfaceView | undefined): string {
   if (!view) return '';
   const parts: string[] = [];
-  if (view.check) parts.push(`spec check ${view.check.outcome} @ ${view.check.revision} (${view.check.clauses.join(', ')})`);
+  if (view.check) parts.push(`spec check ${taskSpecOutcomeLabel(view.check.outcome)} @ ${view.check.revision} (${view.check.clauses.join(', ')})`);
   else if (view.applicable && !view.ready) parts.push('spec check missing');
   else if (view.applicable) parts.push('spec check none');
   if (view.gate) {
@@ -191,7 +192,8 @@ function taskSpecDetailTextLines(view: TaskSpecSurfaceView | undefined): string[
   const lines: string[] = [];
   if (view.revision) lines.push(`Spec revision: ${view.revision}`);
   if (view.check) {
-    lines.push(`Spec check: ${view.check.outcome} @ ${view.check.revision}; clauses: ${view.check.clauses.join(', ')}`
+    lines.push(`Spec check: ${taskSpecOutcomeLabel(view.check.outcome)} @ ${view.check.revision}; clauses: ${view.check.clauses.join(', ')}`
+      + (view.check.revise?.length ? `; revise: ${view.check.revise.join(', ')}` : '')
       + (view.check.rationale ? ` — ${view.check.rationale}` : ''));
   } else if (view.applicable) {
     lines.push(`Spec check: none${view.reason ? ` — ${view.reason}` : ''}`);
@@ -261,6 +263,7 @@ const specCheckSchema = {
     revision: { type: 'string' },
     outcome: { type: 'string' },
     clauses: { type: 'array', items: { type: 'string' } },
+    revise: { type: 'array', items: { type: 'string' } },
     rationale: { type: 'string' },
     assessor: { type: 'string' },
     assessed_at: { type: 'number' },
@@ -1211,7 +1214,8 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
             `Collection: ${t.collection}`,
             ...(t.spec_admission?.revision ? [`Spec revision: ${t.spec_admission.revision}`] : []),
             ...(t.spec_check
-              ? [`Spec check: ${t.spec_check.outcome} @ ${t.spec_check.revision}; clauses: ${(t.spec_check.clauses ?? []).join(', ')}`
+              ? [`Spec check: ${taskSpecOutcomeLabel(t.spec_check.outcome)} @ ${t.spec_check.revision}; clauses: ${(t.spec_check.clauses ?? []).join(', ')}`
+                + (Array.isArray(t.spec_check.revise) && t.spec_check.revise.length ? `; revise: ${t.spec_check.revise.join(', ')}` : '')
                 + (t.spec_check.rationale ? ` — ${t.spec_check.rationale}` : '')]
               : t.spec_admission?.applicable
                 ? [`Spec check: none${t.spec_admission.reason ? ` — ${t.spec_admission.reason}` : ''}`]
@@ -1254,7 +1258,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
           if (t.task_type === 'experiment') line += ' (experiment)';
           if (t.upcoming) line += ` (${t.upcoming})`;
           else if (t.due_date) line += ` (due: ${formatTaskDate(t.due_date)})`;
-          if (t.spec_check) line += ` [spec check ${t.spec_check.outcome} @ ${t.spec_check.revision} (${(t.spec_check.clauses ?? []).join(', ')})]`;
+          if (t.spec_check) line += ` [spec check ${taskSpecOutcomeLabel(t.spec_check.outcome)} @ ${t.spec_check.revision} (${(t.spec_check.clauses ?? []).join(', ')})]`;
           else if (t.spec_admission?.applicable && t.spec_admission.ready === false) line += ' [spec check missing]';
           else if (t.spec_admission?.applicable) line += ' [spec check none]';
           if (t.spec_gate) line += ` [gate ${t.spec_gate.kind}→${t.spec_gate.next_actor}${t.spec_gate.target ? ` ${t.spec_gate.target}` : ''}]`;
