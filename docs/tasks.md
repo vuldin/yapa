@@ -76,6 +76,23 @@ commitments to project-specific clauses. The generic baseline is
 `packages/core/specs/default-project-spec.md`; project specs are copies of it,
 not edits to it. A proposed design for keeping baseline changes and a
 project's own spec changes apart is in [Spec targets](spec-targets.md).
+The baseline's `WORKTREE-1` clause requires concurrent sessions on a
+git-backed project to work in separate git worktrees and branches;
+`YAPA-WORKTREE-1` records YAPA's session-worktree behavior (see
+[Concurrent sessions and git worktrees](../README.md#concurrent-sessions-and-git-worktrees)).
+
+The baseline's `LIFECYCLE-1` defines the integration lifecycle: per-session
+worktree, commit, push, pull request, gates (spec check, tests/CI, independent
+review, protected-path check), merge, verify merged and cleanup. By default a
+person performs the merge. A project's own spec can add a machine-readable
+`yapa-lifecycle` block selecting which steps require a person; specs, releases
+and protected paths always require a person. Project-yapa's
+`YAPA-LIFECYCLE-1` delegates the merge of gate-passing code to agents.
+`yapa_task_integrate` (DSH) and `task_integrate` (MCP/Claude Code) run this
+lifecycle for the session worktree; a merged PR records its commit and merge
+commit on the task, while a human-required, conflicted or failed merge blocks
+the task with `needs-human` and a reason. A task with unmerged integration
+state cannot complete.
 
 ### Revisions and authority
 

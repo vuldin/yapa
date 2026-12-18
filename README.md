@@ -5,6 +5,8 @@ YAPA gives your AI agent memory and tasks that last across sessions. It remember
 - **Memory** — findings, decisions, preferences and fixes, stored with semantic search and surfaced when they're relevant.
 - **Tasks** — priorities, due dates, dependencies, recurring tasks, and claims so two sessions (or two people) don't start the same work.
 - **Project specs** — each project gets its own copy of a generic baseline spec; task admission is checked against the project's active spec, and changes are immutable, authorized revisions.
+- **Session worktrees** — in a git project each session works in its own git worktree and branch, so concurrent sessions don't change each other's files or branches; a clean worktree is removed when its session ends.
+- **Integration lifecycle** — a session's branch can be pushed, turned into a pull request and merged through a declared lifecycle: by default a person merges; a project's spec can let agents merge code that passes every gate, while specs, releases and protected paths stay human.
 - **Collections by folder** — a session's folder decides where its notes go (`project-api`, `customer-acme`, `private-notes`, `global`), from rules you set once.
 - **Capture as you work** — after each turn YAPA stores what was learned, and records answers to open decisions and questions.
 - **Team sync** (optional) — shared collections sync with a remote; private ones never leave your machine.
@@ -106,6 +108,18 @@ In Claude Code the hooks do this; in DSH the plugin does it at the turn seam, wi
 - **Context compaction** stores Claude Code's or DSH's compaction summary as a memory on this machine, so it outlives the context window, and harvests its durable facts into ordinary memories. The raw summary never syncs (it holds your own messages, local paths and tool errors); the harvested facts do. See [Session summaries](docs/memory.md#session-summaries).
 
 Every hook fails open: on error the session continues without YAPA's context.
+
+### Concurrent sessions and git worktrees
+
+In a git-backed project each YAPA session gets its own git worktree and branch under the repository's `.agents/worktrees/` pool, so sessions working on the same project at the same time do not change each other's files or branches. A session already inside a worktree reuses it instead of creating a nested one, and sessions outside a git repository are unchanged.
+
+In DSH the plugin creates and enters the session's worktree before its first step and shows the path and branch in the injected context; in Claude Code the `SessionStart` hook creates or reuses it and names it in the context, and the `SessionEnd` hook cleans it up. At session end a worktree is removed only when it has no uncommitted or untracked changes and is not locked or detached; a dirty worktree is retained and its path and reason are reported. Branches are merged only through the project's integration lifecycle and are never deleted automatically. Other MCP hosts have no session hooks: YAPA's standing rules tell their agent to work in its own worktree and branch, but YAPA does not create or remove it automatically.
+
+### Integration lifecycle and merge gate
+
+The baseline spec's `LIFECYCLE-1` defines the integration lifecycle: per-session worktree, commit, push, pull request, gates (spec check, tests/CI, independent review, protected-path check), merge, verify merged, cleanup. By default a person performs the merge. A project's own spec can add a machine-readable `yapa-lifecycle` block selecting which steps require a person; specs, releases and protected paths always require a person, and a project cannot delegate those.
+
+Project-yapa opts in to agent merge for code that passes every gate (`YAPA-LIFECYCLE-1` lists its protected paths). Use `yapa_task_integrate` in DSH or `task_integrate` in MCP/Claude Code: it commits and pushes the session worktree branch, opens a pull request, evaluates the gates, merges when the project policy allows, and verifies the merge commit on the remote base branch. A merged result records the PR and merge commit on the task; a human-required, conflicted or failed merge leaves the task blocked, tags it `needs-human`, and records the reason. A task with integration state cannot complete until it is merged.
 
 ### Memory
 

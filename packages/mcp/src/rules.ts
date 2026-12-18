@@ -10,7 +10,7 @@ export const SERVER_INSTRUCTIONS_MAX = 3_800;
 
 export const SERVER_INSTRUCTIONS = `YAPA gives you persistent memory (memory_*), durable tasks (task_*) and collections that scope both, so what you learn outlives this session.
 
-Context: when a "# YAPA Context" or "# YAPA Recall" block is injected (Claude Code hooks), use it and don't repeat that recall unless you need a more specific query. Without one, call scope (action show) for this folder's collection, then memory_recall and task_list for it when work starts.
+Context: when a "# YAPA Context" or "# YAPA Recall" block is injected, use it and don't repeat that recall unless you need a more specific query. Without one, call scope (action show) for this folder's collection, then memory_recall and task_list for it when work starts. Worktrees: use only the session worktree named in context.
 
 Scope: the "**Scope:**" line names the active collection. If it says AMBIGUOUS, ask the user which collection to use before storing anything. Always pass the collection explicitly. Before creating a new collection, confirm its name with the user (collection_list shows what exists). Hits marked "from <collection>" come from another project or customer: check them when troubleshooting, and say where an answer came from. private-*, local-* and global never sync (global is personal; team knowledge goes in a shared collection). A new shared collection can only be created from a session under a project root; if a write is refused, use a private- name or ask the user. Change the folder rules (scope tool) only when the user asks. Combine or rename collections with collection_merge, never collection_delete.
 

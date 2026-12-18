@@ -13,6 +13,7 @@ describe('project spec format', () => {
     expect(DEFAULT_PROJECT_SPEC.hash).toBe(hashProjectSpecContent(source));
     expect(DEFAULT_PROJECT_SPEC.id).toBe(DEFAULT_PROJECT_SPEC_ID);
     expect(DEFAULT_PROJECT_SPEC.version).toBe(DEFAULT_PROJECT_SPEC_VERSION);
+    expect(DEFAULT_PROJECT_SPEC_VERSION).toBe(3);
   });
 
   it('parses every clause in the generic baseline with a unique stable id and authority', () => {
@@ -26,6 +27,16 @@ describe('project spec format', () => {
     });
     expect(clauses.find(c => c.id === 'IMPLEMENTATION-1')?.authority).toBe('human-only');
     expect(clauses.find(c => c.id === 'ADMISSION-1')).toBeTruthy();
+    expect(clauses.find(c => c.id === 'WORKTREE-1')).toEqual({
+      id: 'WORKTREE-1',
+      title: 'Concurrent sessions use isolated worktrees',
+      authority: 'human-only',
+    });
+    expect(clauses.find(c => c.id === 'LIFECYCLE-1')).toEqual({
+      id: 'LIFECYCLE-1',
+      title: 'Changes follow an explicit integration lifecycle',
+      authority: 'human-only',
+    });
   });
 
   it('ignores ordinary headings and fenced examples, but rejects malformed clause headings', () => {

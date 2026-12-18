@@ -131,6 +131,7 @@ flowchart LR
 | 29 | `yapa_janitor_status` | ⑦ | agent/user | Last janitor run, next due, and the enabled/interval/max-pairs settings (Claude Code: `yapa janitor status`) |
 | 30 | `yapa_memory_sweep_findings` | ⑦ | agent/user | The `cleanup:findings` step: judge open findings for progress-note/superseded verdicts; `save` → review → `from` (Claude Code: `yapa memory sweep-findings`) |
 | 31 | `yapa_task_audit` | ③ | agent | Read-only task-accuracy report for the weekly flow review and scheduled reconciliation; lists drift counts and task ids |
+| 32 | `yapa_task_integrate` | ③ | agent | Run the session worktree through the project integration lifecycle (commit, push, PR, gates, merge, verify); records merged evidence or blocks with `needs-human` |
 
 ## Automatic hooks that never appear as tool calls
 
@@ -138,6 +139,7 @@ flowchart LR
 |---|---|---|
 | `agent/pre-step` (flow-router) | Runs before the injector/model step: clears a completed active flow, classifies the direct human prompt as answer/change/workstream, creates or reuses the durable task/flow (`change` one task, `workstream` parent + required children), restores the session's active flow, claims the flow parent, arms/keeps the pointer goal; while a workstream is in `clarify` it extracts brief answers from the user's message, consumes timed-mode `user-question-reply` answers, and once per clarify flow recovers an already-given question-card answer from session history (ignoring cards that predate the flow). Classification failure fails open. | `## Active flow` in the `# YAPA Context` injection; tasks appear in the task tools/panel |
 | `tools/result` (flow-router) | On a successful `ask_user_question` result for the active session, maps selected labels and custom text to the missing brief fields of the active `clarify` workstream (immediate, without a second direct message) and activates the flow once the brief is complete. Only questions matching a missing brief field (field-name id or canonical question text) are applied; malformed/failed/unrelated results and results without a matching active clarify flow are ignored. | `## Active flow` advances/arms its goal; no extra flow is created |
+| `agent/pre-step` (session-worktree) | Creates or reuses this session's git worktree and enters it before the first step (no-op outside git, for subagents, or when already in a worktree); failures are logged and shown in the injected context | `## Session worktree` in `# YAPA Context`; workspace root moved by the host worktree or working-directory service |
 | `agent/pre-step` (injector) | Scope detection, auto-recall per human prompt (a hit already shown in the session is named with a short preview instead of repeated), open tasks once per scope per session, capture notices, compaction candidates | `# YAPA Context` plugin message spliced after the prompt |
 | `tools/pre-execute` (flow-enforcement) | While a workstream flow is in `plan`, denies file-mutating tools and shell/command tools; read-only and YAPA task tools stay available | Tool call refused with the plan/attach next action |
 | `tools/pre-execute` (flow-goal-gate) | Denies `update_goal` action `complete` while the goal objective names a flow parent/child that is still open | Tool call refused; goal stays active |
@@ -148,6 +150,7 @@ flowchart LR
 | `tools/result` on task create/update (schedule-bridge) | Future due date → `schedule_create` reminder | `schedule_list` shows the bridged wake-up |
 | `tools/pre-execute` (approval-gate) | `ask` verdict for gated tools under ask-policy | GUI approval prompt / fail-closed headless |
 | `session/disposed` (lifecycle) | Consolidates the session's journal drafts into one `journal` memory | Recalled by future sessions |
+| `session/disposed` (session-worktree) | Removes the session's worktree and its record when the worktree is clean; retains a dirty, locked or detached checkout and reports why | stderr log; retained checkout remains for the user |
 | `ctx.interval` hourly (lifecycle) | Salience decay sweep when due | — |
 | `ctx.interval` daily (lifecycle) | Contradiction janitor (bounded, conservative); `yapa_janitor_status` reports it | — |
 | `ctx.interval` daily (lifecycle) | Findings sweep (progress notes/superseded only) and automatic compaction; `yapa_capture_status` reports both | — |

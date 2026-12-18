@@ -18,6 +18,7 @@ import { completeProposedReadyFields } from './ready-fields.js';
 import { recordImpact } from '../impact/ledger.js';
 import type { FlowBrief } from '../flows/brief.js';
 import { isAdmittingTaskSpecOutcome, isSpecExemptTask, taskSpecAdmission, type SpecChangeRequest, type TaskAdmissionGate, type TaskSpecCheck } from '../specs/admission.js';
+import type { TaskIntegrationState } from './integration-state.js';
 import { assessTaskSpec, type SpecAssessmentOptions } from '../specs/assess.js';
 import { storeMemory } from '../memory/store.js';
 
@@ -117,6 +118,8 @@ export interface TaskOptions {
   spec_gate?: TaskAdmissionGate;
   /** Internal marker: this task asks for a project-spec revision rather than delivery work. */
   spec_change_request?: SpecChangeRequest;
+  /** Integration lifecycle state: whether the task's change is merged, blocked, or waiting on a person. */
+  integration?: TaskIntegrationState;
   /** Who created it, for the audit trail (the DSH agent session, supervisor, capture, ...). */
   created_by_session?: string;
   created_by_actor?: string;
@@ -797,6 +800,7 @@ async function writeTask(collection: string, id: string, title: string, options:
     ...(options.spec_check ? { spec_check: options.spec_check } : {}),
     ...(options.spec_gate ? { spec_gate: options.spec_gate } : {}),
     ...(options.spec_change_request ? { spec_change_request: options.spec_change_request } : {}),
+    ...(options.integration ? { integration: options.integration } : {}),
     ...(options.claim_scope?.length ? { claim_scope: options.claim_scope } : {}),
     is_recurring: recurring,
     created_at: now,

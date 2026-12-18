@@ -15,6 +15,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools';
 import { detectCollection, ensureSessionScope } from './scope.js';
 import { sessionParent } from './parent-scope.js';
 import { withSyncOnWrite } from './sync-on-write.js';
+import { runTaskIntegration } from '@yapa/core';
 import {
   addDependency,
   attachImplementationChild,
@@ -1486,6 +1487,55 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
       return withParentLines({ id: args.id, ...completion(args.id, result) }, result.parentCompletions, exec.agent?.id);
     },
     presentCall: args => ({ card: 'generic', title: `Complete task ${args.id}`, kind: 'edit' }),
+  }));
+
+  registerTool(defineTool({
+    name: 'yapa_task_integrate',
+    description: 'Run the task worktree through the project integration lifecycle: commit the session worktree, push the branch, open a pull request, evaluate gates, merge when the project lifecycle policy allows, and verify the merged commit on the remote base branch. The spec-check gate is read from the task; pass tests_passed and review_passed. A merged result records merge evidence; a human-required, conflicted, or failed merge blocks the task and tags it needs-human. A task cannot be completed before a verified merge.',
+    parameters: {
+      id: { type: 'string', required: true, description: 'Task ID to integrate' },
+      tests_passed: { type: 'boolean', required: true, description: 'Whether the required tests for this change passed' },
+      review_passed: { type: 'boolean', required: true, description: 'Whether the independent review passed' },
+      has_conflicts: { type: 'boolean', description: 'Whether the branch conflicts with the base branch' },
+      base_branch: { type: 'string', description: 'Base branch for the pull request (default: the remote HEAD or main)' },
+      remote: { type: 'string', description: 'Git remote (default: origin)' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          id: { type: 'string', required: true },
+          status: { type: 'string', required: true },
+          summary: { type: 'string' },
+        },
+      },
+      render: (_args, v) => text(v.summary ?? `Task ${v.id}: ${v.status}`),
+    },
+    async execute(args, exec) {
+      const result = await runTaskIntegration({
+        taskId: args.id,
+        sessionId: exec.agent?.id ?? '',
+        gates: {
+          testsPassed: args.tests_passed,
+          reviewPassed: args.review_passed,
+          ...(args.has_conflicts !== undefined ? { hasConflicts: args.has_conflicts } : {}),
+        },
+        ...(args.base_branch ? { baseBranch: args.base_branch } : {}),
+        ...(args.remote ? { remote: args.remote } : {}),
+      });
+      const o = result.outcome;
+      const status = o.status;
+      const summary = o.status === 'merged'
+        ? `Merged task ${args.id}: ${o.commit} -> ${o.mergeCommit} (${o.pullRequest.url})`
+        : o.status === 'needs-human'
+          ? `Task ${args.id} needs a human: ${o.reason}`
+          : o.status === 'blocked'
+            ? `Task ${args.id} integration blocked at ${o.stage}: ${o.reason}`
+            : `Task ${args.id}: no code changes to integrate`;
+      return { id: args.id, status, summary };
+    },
+    presentCall: args => ({ card: 'generic', title: `Integrate task ${args.id}`, kind: 'edit' }),
   }));
 
   registerTool(defineTool({

@@ -273,7 +273,7 @@ describe('tool registration', () => {
       'yapa_compaction_apply', 'yapa_compaction_suggest', 'yapa_decay_sweep',
       'yapa_journal_append', 'yapa_journal_consolidate',
       'yapa_memory_forget', 'yapa_memory_list', 'yapa_memory_recall', 'yapa_memory_store', 'yapa_memory_update',
-      'yapa_project_spec', 'yapa_scope', 'yapa_status', 'yapa_waiting', 'yapa_task_add_dependency', 'yapa_task_audit', 'yapa_task_close', 'yapa_task_complete', 'yapa_task_create',
+      'yapa_project_spec', 'yapa_scope', 'yapa_status', 'yapa_waiting', 'yapa_task_add_dependency', 'yapa_task_audit', 'yapa_task_close', 'yapa_task_complete', 'yapa_task_create', 'yapa_task_integrate',
       'yapa_task_delete', 'yapa_task_list', 'yapa_task_next', 'yapa_task_remove_dependency', 'yapa_task_search', 'yapa_task_update', 'yapa_trash',
       // maintenance + diagnosis: CLI parity for capture, expiry, harvest and janitor
       'yapa_capture_status', 'yapa_memory_expire', 'yapa_memory_harvest_summaries', 'yapa_janitor_status', 'yapa_memory_sweep_findings',
@@ -282,7 +282,7 @@ describe('tool registration', () => {
       'yapa_janitor_now', 'yapa_sync',
     ].sort());
     expect(names.every(n => n.startsWith('yapa_'))).toBe(true);
-    expect(names.length).toBe(38);
+    expect(names.length).toBe(39);
   });
 
   it('does not advertise task tools when tasksEnabled is false', async () => {

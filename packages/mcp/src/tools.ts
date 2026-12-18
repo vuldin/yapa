@@ -42,6 +42,7 @@ import {
   getSyncBackend,
   listRejectedDocs,
   completeTask,
+  runTaskIntegration,
   closeTask,
   closedTaskText,
   createNewCollection,
@@ -1048,6 +1049,49 @@ export function registerTools(server: McpServer): void {
       }
       const parentLines = await describeChildClosure(result.parentCompletions, currentSession()).catch(() => [] as string[]);
       return { content: [{ type: 'text' as const, text: [completedText(id, result, { durationMinutes }), ...parentLines].join('\n') }] };
+    },
+  );
+
+  server.tool(
+    'task_integrate',
+    'Run the task worktree through the project integration lifecycle: commit the session worktree, push the branch, open a pull request, evaluate gates, merge when the project lifecycle policy allows, and verify the merged commit on the remote base branch. The spec-check gate is read from the task; pass tests_passed and review_passed. A merged result records merge evidence; a human-required, conflicted, or failed merge blocks the task and tags it needs-human. A task cannot be completed before a verified merge.',
+    {
+      id: z.string().describe('Task ID to integrate'),
+      tests_passed: z.boolean().describe('Whether the required tests for this change passed'),
+      review_passed: z.boolean().describe('Whether the independent review passed'),
+      has_conflicts: z.boolean().optional().describe('Whether the branch conflicts with the base branch'),
+      base_branch: z.string().optional().describe('Base branch for the pull request (default: the remote HEAD or main)'),
+      remote: z.string().optional().describe('Git remote (default: origin)'),
+    },
+    async ({ id, tests_passed, review_passed, has_conflicts, base_branch, remote }) => {
+      try {
+        const session = currentSession();
+        if (!session) {
+          return { content: [{ type: 'text' as const, text: 'Cancelled: no session id is available to locate the session worktree.' }] };
+        }
+        const result = await runTaskIntegration({
+          taskId: id,
+          sessionId: session,
+          gates: {
+            testsPassed: tests_passed,
+            reviewPassed: review_passed,
+            ...(has_conflicts !== undefined ? { hasConflicts: has_conflicts } : {}),
+          },
+          ...(base_branch ? { baseBranch: base_branch } : {}),
+          ...(remote ? { remote } : {}),
+        });
+        const o = result.outcome;
+        const text = o.status === 'merged'
+          ? `Merged task ${id}: ${o.commit} -> ${o.mergeCommit} (${o.pullRequest.url})`
+          : o.status === 'needs-human'
+            ? `Task ${id} needs a human: ${o.reason}`
+            : o.status === 'blocked'
+              ? `Task ${id} integration blocked at ${o.stage}: ${o.reason}`
+              : `Task ${id}: no code changes to integrate`;
+        return { content: [{ type: 'text' as const, text }] };
+      } catch (e) {
+        return typedError(e);
+      }
     },
   );
 
