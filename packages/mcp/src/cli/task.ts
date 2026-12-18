@@ -15,7 +15,7 @@ import {
   recordLastWrite, releaseTaskClaim, requestDecision, withDocLock, TaskClaimedError, TypedMemoryError, updateTask, validateLearned, checkFollowUpCollections, sessionFolder, SharedCollectionNotAllowedError, RecordsElsewhereError,
   TaskWipCapError,
   closeText, nextOccurrenceText, releaseText, listTasksCounted, metadataList, seriesInfo, taskStatusText,
-  auditTaskBacklog, formatTaskAudit, getActiveProjectSpec, getProjectSpecHead, taskSpecOutcomeLabel, taskSpecSurfaceView,
+  auditTaskBacklog, formatTaskAudit, getActiveProjectSpec, getProjectSpecHead, recordedSpecChangeTarget, specChangeTargetPlainText, taskSpecOutcomeLabel, taskSpecSurfaceView,
   type ClaimResult, type DecisionNeeded, type FollowUp, type LearnedItem, type Lease, type TaskStatus,
 } from '@yapa/core';
 import { EXIT } from '../coord.js';
@@ -211,7 +211,7 @@ async function dispatch(sub: string | undefined, args: string[]): Promise<TaskCl
         ...(!spec.check && spec.applicable ? [`Spec check: none${spec.reason ? ` — ${spec.reason}` : ''}`] : []),
         ...(spec.gate ? [`Spec gate: ${spec.gate.kind} → ${spec.gate.next_actor}${spec.gate.target ? ` (${spec.gate.target})` : ''}: ${spec.gate.reason}`] : []),
         ...(specRequest
-          ? [`Spec change request: clauses ${requestClauses.join(', ') || '(none)'} against revision ${typeof specRequest.revisionId === 'string' ? specRequest.revisionId : '(unknown)'}`,
+          ? [`Spec change request — target: ${specChangeTargetPlainText(t.collection, recordedSpecChangeTarget(specRequest, t.collection))}; clauses ${requestClauses.join(', ') || '(none)'} against revision ${typeof specRequest.revisionId === 'string' ? specRequest.revisionId : '(unknown)'}`,
             ...(typeof specRequest.publishedRevisionId === 'string' ? [`Published as revision: ${specRequest.publishedRevisionId}`] : [])]
           : []),
       ];

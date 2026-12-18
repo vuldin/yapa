@@ -98,6 +98,11 @@ describe('DSH project spec tools', () => {
     expect(detail.text).toContain('Spec check: needs-spec-change');
     expect(detail.text).toContain('; revise: SCOPE-2');
     expect(detail.text).toContain('Spec gate: spec-change → agent');
+    expect(detail.text).toContain('target: the default spec every new project copies');
+    const requestDetail = await run('yapa_task_list', { id: gated.metadata.spec_gate.target });
+    expect(requestDetail.text).toContain(
+      `Spec change request — target: the default spec every new project copies; clauses SCOPE-2 against revision ${revision}`,
+    );
 
     const fixDetail = await run('yapa_task_list', { id: fix.id });
     expect(fixDetail.value.tasks[0]).toMatchObject({

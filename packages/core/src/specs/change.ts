@@ -28,6 +28,8 @@ import {
   isSpecChangeTarget,
   projectSpecChangeTarget,
   projectTargetClauseViolation,
+  recordedSpecChangeTarget,
+  specChangeTargetPlainText,
   type SpecChangeTarget,
 } from './target.js';
 import {
@@ -339,7 +341,12 @@ async function recheckWaitingTasks(
         out.push({ taskId: doc.id, admitted: false, outcome: check?.outcome, reason: 'incomplete definition of ready' });
         continue;
       }
-      const gate = gateFromAssessment(check, revision, { gate: assessed.gate, reason: assessed.reason });
+      let gate = gateFromAssessment(check, revision, { gate: assessed.gate, reason: assessed.reason });
+      if (gate.kind === 'spec-change' && check) {
+        const baselineIds = await baselineDerivedClauseIds(project);
+        const target = inferSpecChangeTarget(project, check.revise ?? [], baselineIds);
+        gate = { ...gate, reason: `${gate.reason} — target: ${specChangeTargetPlainText(project, target)}` };
+      }
       await updateTask(doc.id, {
         status: 'proposed',
         spec_check: check,
@@ -603,11 +610,15 @@ async function regateClosedRequestTasks(
       && !isTaskClosed(doc.metadata)
       && doc.metadata.status === 'proposed'
       && (doc.metadata.spec_gate?.target === requestId || metadataList(doc.metadata.depends_on).includes(requestId)));
+  const request = await getTask(requestId).catch(() => null);
+  const targetText = request
+    ? specChangeTargetPlainText(project, recordedSpecChangeTarget(request.metadata.spec_change_request, project))
+    : undefined;
   for (const doc of docs) {
     await updateTask(doc.id, {
       spec_gate: {
         kind: 'spec-change',
-        reason: `spec-change request ${requestId} was ${mode}: ${reason}. A new request or a person's decision is needed.`,
+        reason: `spec-change request ${requestId} was ${mode}${targetText ? ` — target: ${targetText}` : ''}: ${reason}. A new request or a person's decision is needed.`,
         next_actor: mode === 'rejected' ? 'human' : 'agent',
       },
     }, ctx).catch(() => undefined);

@@ -149,7 +149,7 @@ describe('task classification', () => {
       task('conflict', { status: 'proposed', spec_check: { ...baseCheck, outcome: 'conflict' } }),
       task('request', {
         status: 'pending',
-        spec_change_request: { revisionId: 'spec-rev-2', clauses: ['SCOPE-2'] },
+        spec_change_request: { revisionId: 'spec-rev-2', clauses: ['SCOPE-2'], target: 'project:project-demo' },
       }),
     ];
     const { open } = classifyTasks(tasks, new Map(), { activeSpec });
@@ -175,7 +175,8 @@ describe('task classification', () => {
     });
     expect(byId.get('conflict')?.specAdmission).toMatchObject({ applicable: true, ready: false });
     expect(byId.get('request')?.specChangeRequest).toEqual({
-      revisionId: 'spec-rev-2', clauses: ['SCOPE-2'],
+      revisionId: 'spec-rev-2', clauses: ['SCOPE-2'], target: 'project:project-demo',
+      targetText: "project-demo's own spec",
     });
   });
 

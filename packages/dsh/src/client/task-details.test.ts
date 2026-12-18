@@ -187,14 +187,27 @@ describe('task start details', () => {
       specGate: {
         kind: 'spec-change', reason: 'Revise SCOPE-2 first', nextActor: 'agent', target: 'request-1',
       },
-      specChangeRequest: { revisionId: 'spec-rev-2', clauses: ['SCOPE-2'] },
+      specChangeRequest: {
+        revisionId: 'spec-rev-2', clauses: ['SCOPE-2'],
+        target: 'project:project-yapa', targetText: "project-yapa's own spec (YAPA product contract)",
+      },
     }, 'project-yapa', now, 'en', t);
     const byKey = Object.fromEntries(lines.map(line => [line.key, line.value]));
     expect(byKey.specRevision).toBe('spec-rev-2');
     expect(byKey.specCheck).toBe('needs-spec-change · spec-rev-2 · SCOPE-2 — A new rule is needed.');
     expect(byKey.specGate).toBe('spec-change · next: agent · request-1 · Revise SCOPE-2 first');
-    expect(byKey.specChangeRequest).toBe('Revise SCOPE-2 against revision spec-rev-2');
+    expect(byKey.specChangeRequest).toBe("target: project-yapa's own spec (YAPA product contract) · revise SCOPE-2 against revision spec-rev-2");
     expect(byKey.specChangeRequest).not.toContain('published as');
+    const baselineLines = taskDetailLines({
+      ...task,
+      status: 'proposed',
+      specChangeRequest: {
+        revisionId: 'spec-rev-2', clauses: ['SCOPE-2'],
+        target: 'baseline', targetText: 'the default spec every new project copies',
+      },
+    }, 'project-yapa', now, 'en', t);
+    expect(Object.fromEntries(baselineLines.map(line => [line.key, line.value])).specChangeRequest)
+      .toBe('target: the default spec every new project copies · revise SCOPE-2 against revision spec-rev-2');
   });
 
   it('labels a defect-fix admission as a fix', () => {

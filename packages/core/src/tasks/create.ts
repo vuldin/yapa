@@ -25,6 +25,8 @@ import {
   inferSpecChangeTarget,
   isSpecChangeTarget,
   projectSpecChangeTarget,
+  specChangeRequestTitle,
+  specChangeTargetPlainText,
   projectTargetClauseViolation,
   type SpecChangeTarget,
 } from '../specs/target.js';
@@ -328,7 +330,7 @@ export async function ensureSpecChangeTask(
     const existing = open.find(d => sameSpecChangeRequest(d.metadata, revisionId, key, resolvedTarget, collection));
     if (existing) return existing.id;
     const made = await createTaskWithMetadata(
-      `Revise project spec: ${normalized.join(', ')}`,
+      specChangeRequestTitle(collection, normalized, resolvedTarget),
       {
         status: 'pending',
         priority: 'high',
@@ -468,13 +470,16 @@ async function admitNewTask(
 
   if (gate === 'spec-change' && check) {
     try {
-      const gateId = await ensureSpecChangeTask(collection, title, check.revision, reviseClauses, check.rationale);
+      const baselineIds = await baselineDerivedClauseIds(collection);
+      const requestTarget = inferSpecChangeTarget(collection, reviseClauses, baselineIds);
+      const gateId = await ensureSpecChangeTask(collection, title, check.revision, reviseClauses, check.rationale, requestTarget);
+      const reason = `${gateReason ?? check.rationale} — target: ${specChangeTargetPlainText(collection, requestTarget)}`;
       return {
         ...base,
         depends_on: [...new Set([...(options.depends_on ?? []), gateId])],
         spec_gate: {
           kind: 'spec-change',
-          reason: gateReason ?? check.rationale,
+          reason,
           next_actor: 'agent',
           target: gateId,
         },

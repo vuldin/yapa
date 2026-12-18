@@ -121,7 +121,8 @@ describe('spec publication through the harness approval prompt', () => {
     const h = harness();
     const { proposal } = await proposed(h, args);
     expect(proposal.summary).toContain('Changes: DEMO-RELEASE-1 (Release wording)');
-    expect(proposal.summary).toContain(`target ${project}'s own spec`);
+    expect(proposal.summary).toContain(`target: ${project}'s own spec`);
+    expect(proposal.summary).toContain('Baseline-derived clauses: unchanged.');
     const def = h.tools.get(SPEC_PROPOSE_TOOL);
     const meta = def.output.presentationMeta(args, proposal);
     const view = def.presentResult(args, { content: [], isError: false, meta });
@@ -139,9 +140,10 @@ describe('spec publication through the harness approval prompt', () => {
     const decision = await h.preExecute(publish);
     expect(decision.kind).toBe('ask');
     const prompt = decision.displayReason.en as string;
-    expect(prompt).toContain(`Approve publishing ${project}'s spec change ${proposal.proposal_id} as tester?`);
-    expect(prompt).toContain(`Target: ${project}'s own spec`);
+    expect(prompt.split('\n')[0]).toBe(`YAPA spec approval — target: ${project}'s own spec`);
+    expect(prompt).toContain(`Approve publishing ${proposal.proposal_id} for ${project} as tester?`);
     expect(prompt).toContain('Changes: DEMO-RELEASE-1 (Release wording)');
+    expect(prompt).toContain('Baseline-derived clauses: unchanged.');
     expect(prompt).toContain('diff is shown above the message box in this session');
     expect(prompt).not.toContain("Release notes use the project's own terms");
     expect(prompt.split('\n')).toHaveLength(3);

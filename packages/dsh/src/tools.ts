@@ -50,6 +50,8 @@ import {
   getActiveProjectSpec,
   getProjectSpecHead,
   projectSpecReadView,
+  recordedSpecChangeTarget,
+  specChangeTargetPlainText,
   taskSpecSurfaceView,
   taskSpecOutcomeLabel,
   type TaskSpecSurfaceView,
@@ -204,11 +206,12 @@ function taskSpecDetailTextLines(view: TaskSpecSurfaceView | undefined): string[
   return lines;
 }
 
-function taskSpecRequestTextLines(metadata: Record<string, any>): string[] {
+function taskSpecRequestTextLines(metadata: Record<string, any>, collection: string): string[] {
   const request = metadata.spec_change_request;
   if (!request || typeof request !== 'object' || Array.isArray(request)) return [];
   const clauses = Array.isArray(request.clauses) ? request.clauses.filter((id: unknown) => typeof id === 'string') : [];
-  const lines = [`Spec change request: clauses ${clauses.join(', ') || '(none)'} against revision ${typeof request.revisionId === 'string' ? request.revisionId : '(unknown)'}`];
+  const target = specChangeTargetPlainText(collection, recordedSpecChangeTarget(request, collection));
+  const lines = [`Spec change request — target: ${target}; clauses ${clauses.join(', ') || '(none)'} against revision ${typeof request.revisionId === 'string' ? request.revisionId : '(unknown)'}`];
   if (typeof request.publishedRevisionId === 'string') lines.push(`Published as revision: ${request.publishedRevisionId}`);
   return lines;
 }
@@ -1225,7 +1228,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
               ? [`Spec gate: ${t.spec_gate.kind} → ${t.spec_gate.next_actor}${t.spec_gate.target ? ` (${t.spec_gate.target})` : ''}: ${t.spec_gate.reason}`]
               : []),
             ...(t.spec_change_request
-              ? [`Spec change request: clauses ${(t.spec_change_request.clauses ?? []).join(', ') || '(none)'} against revision ${t.spec_change_request.revisionId ?? '(unknown)'}`,
+              ? [`Spec change request — target: ${specChangeTargetPlainText(t.collection, recordedSpecChangeTarget(t.spec_change_request, t.collection))}; clauses ${(t.spec_change_request.clauses ?? []).join(', ') || '(none)'} against revision ${t.spec_change_request.revisionId ?? '(unknown)'}`,
                 ...(t.spec_change_request.publishedRevisionId ? [`Published as revision: ${t.spec_change_request.publishedRevisionId}`] : [])]
               : []),
           ];

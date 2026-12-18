@@ -722,6 +722,8 @@ describe('spec-change requests and publication', () => {
     }, project);
     const requestId = waiting.metadata.spec_gate.target as string;
     const request = await getTask(requestId);
+    expect(request?.title).toBe(`Revise ${project}'s spec: DEMO-PROJECT-1`);
+    expect(String(waiting.metadata.spec_gate.reason)).toContain(`target: ${project}'s own spec`);
     expect(request?.metadata.spec_change_request).toMatchObject({
       revisionId: seeded.id,
       clauses: ['DEMO-PROJECT-1'],
@@ -740,6 +742,7 @@ describe('spec-change requests and publication', () => {
     const created = await createSpecChangeRequest({ project, clauses: ['SCOPE-2'] });
     expect(created.target).toBe('baseline');
     const request = await getTask(created.requestId);
+    expect(request?.title).toBe('Change the baseline spec: SCOPE-2');
     expect(request?.metadata.spec_change_request).toMatchObject({
       clauses: ['SCOPE-2'], target: 'baseline',
     });

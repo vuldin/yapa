@@ -60,6 +60,8 @@ export interface YapaTaskSpecChangeRequest {
   clauses: string[];
   /** project:<collection> or baseline. */
   target?: string;
+  /** The target in plain words, as shown on the task card. */
+  targetText?: string;
   publishedRevisionId?: string;
   publishedAt?: number;
 }

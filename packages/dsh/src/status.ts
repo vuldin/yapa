@@ -30,8 +30,10 @@ import {
   metadataList,
   missingDefinitionOfReady,
   missingExperimentDefinition,
+  recordedSpecChangeTarget,
   readSyncHealth,
   readUpdateState,
+  specChangeTargetPlainText,
   updateStatePath,
   type Lease,
   type SyncHealth,
@@ -242,6 +244,7 @@ export function classifyTasks(
         revisionId: specRequestRaw.revisionId,
         clauses: specRequestRaw.clauses.filter((id: unknown): id is string => typeof id === 'string'),
         ...(typeof specRequestRaw.target === 'string' ? { target: specRequestRaw.target } : {}),
+        targetText: specChangeTargetPlainText(task.collection, recordedSpecChangeTarget(specRequestRaw, task.collection)),
         ...(typeof specRequestRaw.publishedRevisionId === 'string' ? { publishedRevisionId: specRequestRaw.publishedRevisionId } : {}),
         ...(typeof specRequestRaw.publishedAt === 'number' ? { publishedAt: specRequestRaw.publishedAt } : {}),
       }
