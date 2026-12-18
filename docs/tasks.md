@@ -74,7 +74,8 @@ human-only actions, change policy and verification expectations, while leaving
 the project's purpose, users, outcomes, scope, non-goals and specific
 commitments to project-specific clauses. The generic baseline is
 `packages/core/specs/default-project-spec.md`; project specs are copies of it,
-not edits to it.
+not edits to it. A proposed design for keeping baseline changes and a
+project's own spec changes apart is in [Spec targets](spec-targets.md).
 
 ### Revisions and authority
 
@@ -135,6 +136,15 @@ different gates and next actors:
 - `unclear` gets a `spec-clarity` gate for refining the task or spec;
 - a proposed task with incomplete definition-of-ready gets a
   `definition-of-ready` gate.
+
+A check describes the task as it was worded when it was recorded: its title,
+value, acceptance, non-goals, notes, priority, type and tags. When any of
+them changes afterwards, in that call or a later one, the next accept or
+claim judges the task again. The same happens when the spec-change request a
+task waits on is closed without a revision (cancelled, duplicate or
+superseded), for example because the owner reshaped the task. A task that
+changed in neither way keeps its recorded check, and the model is not asked
+again.
 
 Program parents and spec-change request tasks are internal gates, so they are
 exempt from spec admission. Creation as a ready task goes through the same
@@ -199,15 +209,28 @@ parent revision, content hash, request id and evidence, and record the
 approver and channel. A task status or memory cannot stand in for an
 approval. In DSH a person approves a revision in one of two ways:
 
-- **In the approval prompt.** An agent proposes the complete revised spec with
-  `yapa_spec_publish` (request id, content, evidence). DSH then shows its
-  standard approval prompt, the one that gates file access and deletes, listing
-  the clauses the revision adds, changes and removes. Only an `allowed-once`
-  answer for that exact call publishes it, with the local YAPA user as approver
-  and the `dsh-approval-prompt` channel. The tool fails closed: it publishes
-  nothing unless YAPA saw the prompt for that call approved, and in a session
-  that never asks for approvals it refuses instead of running. An agent can
-  propose a revision but cannot answer the prompt.
+- **On the proposal card in the session.** An agent proposes the complete
+  revised spec with `yapa_spec_propose` (request id, content, evidence). That
+  publishes nothing: YAPA diffs it against the active revision it reads
+  itself, and the session shows a card above the message box with the
+  before/after diff (line numbers, added and removed lines, changed words
+  highlighted, unchanged stretches folded) and **Approve** and **Reject**
+  buttons. The `yapa_spec_propose` call in the transcript keeps the same diff.
+  Approve publishes the revision through an authenticated Web route that
+  records the local YAPA user and the `dsh-web` channel; Reject discards the
+  proposal. Either way the card then sends your decision to the session as
+  your message (`[YAPA spec card] I approved …` or `… I rejected …`), so the
+  agent learns it and continues without being told. Like the task card's form, no agent tool reaches that route. A
+  proposal is bound to the revision it was diffed against, its content and its
+  evidence: if the active spec moved since, or DSH restarted (proposals live in
+  the DSH process), Approve is refused and the agent proposes again. If the
+  person prefers DSH's approval prompt, the agent can instead call
+  `yapa_spec_publish` with the proposal id; that prompt only asks for approval
+  (target, proposal, clauses added, changed and removed) and points to the
+  card, and only an `allowed-once` answer for that exact call publishes it, on
+  the `dsh-approval-prompt` channel. It fails closed, and in a session that
+  never asks for approvals it refuses instead of running. An agent can propose
+  a revision but cannot approve it.
 - **In the task card.** A spec-change request task opens an approval form: it
   loads the active spec, requires the revision the form was loaded against and
   evidence, and submits through an authenticated Web route that records the
@@ -237,6 +260,30 @@ and the authorization basis are recorded on every revision.
 clause ids, authorities, bodies and full content. `task_list` detail and rows,
 the `task_next` skip reasons, and the DSH task card show the spec revision,
 the task's check, the gate, its next actor and any spec-change request.
+
+In DSH, the YAPA section of the Session panel has a **Spec** row under
+**Collection** with an **Open** action. It opens the session collection's
+active spec above the composer, with its revision and clause count, and
+**Close** (or **Hide** on the row) to dismiss it. When the collection has no
+active spec, the row says so instead; when the spec can't be read, it names
+the failure. The row is not shown while the collection is ambiguous or
+unknown.
+
+The card has a **View / Edit** toggle (YAPA-SPECS-2). **View** renders the
+Markdown (headings, lists, emphasis, code; authority markers as badges).
+**Edit** shows the Markdown source; switching back to **View** previews the
+unsaved edit. **Save as new revision** is the person's approval of exactly
+that content: the Host's human-only route (`POST /api/yapa.spec-edit`, not an
+agent tool) opens or reuses the spec-change request for the clauses the edit
+touches and publishes a new human-approved revision whose parent is the
+revision the edit started from, recorded as approved by the local YAPA user
+via `dsh-web`. The earlier revision is kept, and waiting tasks are re-checked
+as with any revision. If the spec changed after editing began, the save is
+refused and the edit stays in the editor. **Discard changes**, **Close** and
+**Hide** ask before dropping an unsaved edit, and the page warns before it
+unloads with one. Claude Code, other MCP hosts and the CLI have no editor:
+they read the spec through `project_spec` / `yapa spec show` and change it
+through spec-change requests (a deliberate difference).
 
 ## Verification and definition of done
 
