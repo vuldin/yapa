@@ -61,6 +61,18 @@ describe('workstream flows', () => {
     ]));
   });
 
+  it('treats a program parent made by hand as plain: no brief, no final children, execute phase (vuldin-884)', async () => {
+    const C = 'private-flow-plain';
+    const parent = await createTask('Hand-made program', { ...DOR, program: true }, C);
+    const child = await createTask('A child', DOR, C);
+    await addDependency(parent, child);
+    const view = await getWorkstreamFlow(parent);
+    expect(view).toMatchObject({ plain: true, phase: 'execute', missing_brief: [], final: {}, children: [child] });
+    // A real workstream flow is never plain.
+    const flow = await ensureWorkstreamFlow({ brief: BRIEF, collection: C, title: 'Real flow', key: 'plain-vs-flow' });
+    expect((await getWorkstreamFlow(flow.parentId)).plain).toBe(false);
+  });
+
   it('is idempotent by flow key', async () => {
     const C = 'private-flow-idempotent';
     const first = await ensureWorkstreamFlow({ brief: BRIEF, collection: C, title: 'Idempotent workstream', key: 'sess-2' });

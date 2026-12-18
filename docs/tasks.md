@@ -453,6 +453,13 @@ Claude Code has no host goal API, so there the parent is the session's
 supervised task and scope (it is not claimed), and continuation is driven by
 the tool replies above rather than by a goal.
 
+A parent made by hand (`program: true`, not created as a workstream flow, and
+without documentation/tests/verification children) is a plain parent: it has
+no brief to clarify and no required final children, since its own children
+carry their docs and tests. The injected Active flow context shows it as the
+session's scope with its children; a workstream flow keeps its brief, phases
+and final children as described below.
+
 ## Workstream flows
 
 Core can create and maintain a workstream flow so the parent/child structure

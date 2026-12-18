@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
-import { addDocument, createConfig, createLocalStore, createTask as createTaskRaw, editScopeSettings, ensureWorkstreamFlow, getActiveProjectSpec, projectSpecHeadDocumentId, resetConfig, resetStore, setConfig, setStore, storeMemory, updateTask } from '@yapa/core';
+import { addDependency, addDocument, createConfig, createLocalStore, createTask as createTaskRaw, editScopeSettings, ensureWorkstreamFlow, getActiveProjectSpec, projectSpecHeadDocumentId, resetConfig, resetStore, setConfig, setStore, storeMemory, updateTask } from '@yapa/core';
 import { registerInjector } from './injector.js';
 import { isDshDefaultWorkspace } from './scope.js';
 import { resolveConfig } from './config.js';
@@ -182,6 +182,31 @@ describe('the DSH injector', () => {
       expect(body).toContain(`Workstream **${flow.parentId}**`);
       expect(body).toContain('phase: plan');
       expect(body).toContain('Mutations and shell commands are blocked');
+    } finally {
+      activeFlow = undefined;
+      injectTasks = false;
+    }
+  });
+
+  it('describes a plain parent as the session scope, without missing workstream children (vuldin-884)', async () => {
+    injectTasks = true;
+    const cwd = join(dir, 'projects', 'flow-plain');
+    const parent = await createTask('Plain parent', { status: 'pending', value: 'v', acceptance: 'a', size_hint: '<= 1 day', program: true }, 'project-flow-plain');
+    const child = await createTask('Plain child', { status: 'pending', value: 'v', acceptance: 'a', size_hint: '<= 1 day' }, 'project-flow-plain');
+    await addDependency(parent, child);
+    activeFlow = { kind: 'workstream', id: parent, title: 'Plain parent' };
+    try {
+      const prompt = createUserMessage({ content: [{ type: 'text', text: 'what next?' }], source: { kind: 'user' } as any });
+      const decision = await preStep(
+        { agent: { id: 'agent-flow-plain', session: { id: 's-flow-plain', header: { cwd } } }, messages: [prompt], signal: new AbortController().signal },
+        async () => ({ kind: 'enter', messages: [prompt] }),
+      );
+      const body = decision.messages.find((m: any) => m.source?.kind === 'yapa')?.content.map((c: any) => c.text).join('') ?? '';
+      expect(body).toContain(`Parent **${parent}**: Plain parent (this session's scope)`);
+      expect(body).toContain(`Children: ${child}`);
+      expect(body).not.toContain('Required final children');
+      expect(body).not.toContain('(missing)');
+      expect(body).not.toContain('Clarification needed');
     } finally {
       activeFlow = undefined;
       injectTasks = false;
