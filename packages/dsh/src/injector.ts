@@ -361,6 +361,17 @@ export function registerInjector(
       if (flow) {
         if (flow.kind === 'workstream') {
           const view = await getWorkstreamFlow(flow.id).catch(() => null);
+          if (view?.plain) {
+            // A parent made by hand is a scope, not a workstream: no brief and
+            // no required documentation/tests/verification children (vuldin-884).
+            lines.push(
+              '',
+              '## Active flow',
+              `- Parent **${flow.id}**: ${flow.title} (this session's scope)`,
+              `- Children: ${view.children.length ? view.children.join(', ') : '(none: add child tasks that cover all of its acceptance)'}`,
+              '- Next: work its open children one at a time with yapa_task_next; the parent completes when every child is closed.',
+            );
+          } else {
           lines.push(
             '',
             '## Active flow',
@@ -379,6 +390,7 @@ export function registerInjector(
               lines.push(`- Implementation children: ${view.implementation.length ? view.implementation.join(', ') : '(none)'}`);
               lines.push('- Next: work ready flow children with yapa_task_next; complete the parent only when all required children are complete.');
             }
+          }
           }
         } else {
           lines.push('', '## Active flow', `- Change **${flow.id}**: ${flow.title}`);

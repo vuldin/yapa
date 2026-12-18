@@ -58,6 +58,14 @@ export interface WorkstreamFlowView {
   implementation: string[];
   /** All children in the parent's dependency graph. */
   children: string[];
+  /**
+   * A plain parent: a program parent made by hand (no flow_kind) that has no
+   * documentation/tests/verification children. It is not a workstream flow,
+   * so it needs no brief and no final children: its own children carry
+   * their docs and tests, and it completes when they all close
+   * (vuldin-884).
+   */
+  plain: boolean;
 }
 
 export interface EnsuredWorkstreamFlow extends WorkstreamFlowView {
@@ -163,14 +171,18 @@ export async function getWorkstreamFlow(parentId: string): Promise<WorkstreamFlo
     .filter(t => !isFinalFlowRole(flowRoleOf(t)))
     .map(t => t.id);
   const brief = normalizeFlowBrief(parent.metadata.flow_brief);
-  const missing_brief = missingBriefFields(brief);
+  const plain = parent.metadata.flow_kind !== 'workstream' && Object.keys(final).length === 0;
+  const missing_brief = plain ? [] : missingBriefFields(brief);
   return {
     parentId: parent.id,
     collection: parent.collection,
     title: parent.title,
-    phase: (parent.metadata.flow_phase as TaskFlowPhase | undefined) ?? (missing_brief.length ? 'clarify' : 'plan'),
+    phase: plain
+      ? 'execute'
+      : (parent.metadata.flow_phase as TaskFlowPhase | undefined) ?? (missing_brief.length ? 'clarify' : 'plan'),
     brief,
     missing_brief,
+    plain,
     final,
     implementation,
     children: children.map(t => t.id),
