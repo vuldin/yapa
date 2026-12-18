@@ -16,7 +16,8 @@ import {
   setStore,
   type TaskSpecCheck,
 } from '@yapa/core';
-import { SPEC_PUBLISH_CHANNEL, SPEC_PUBLISH_TOOL, registerSpecPublish } from './spec-publish.js';
+import { SPEC_PROPOSE_TOOL, SPEC_PUBLISH_CHANNEL, SPEC_PUBLISH_TOOL, decideSpecProposal, proposalsForSession, registerSpecPublish, type SpecProposalDecisions, type SpecProposals } from './spec-publish.js';
+import { SPEC_APPROVAL_CHANNEL } from './spec-route.js';
 
 let dir: string;
 
@@ -60,11 +61,17 @@ function harness(policy: 'ask' | 'never' = 'ask') {
     tools: { register: (def: any) => { tools.set(def.name, def); return () => tools.delete(def.name); } },
     approval: { overrideOf: () => policy },
   };
-  registerSpecPublish(ctx as any);
+  const proposals: SpecProposals = new Map();
+  const decisions: SpecProposalDecisions = new Map();
+  registerSpecPublish(ctx as any, undefined, new Set(), proposals, decisions);
   const agent = { id: 'session-1', session: {} };
   return {
-    preExecute: (args: unknown) => listeners.get('tools/pre-execute')!(
-      { name: SPEC_PUBLISH_TOOL, arguments: args, agent }, async () => ({ kind: 'allow' }),
+    tools,
+    proposals,
+    decisions,
+    propose: (args: unknown) => tools.get(SPEC_PROPOSE_TOOL).execute(args, { callId: 'propose', agent }),
+    preExecute: (args: unknown, callId?: string) => listeners.get('tools/pre-execute')!(
+      { name: SPEC_PUBLISH_TOOL, arguments: args, agent, ...(callId ? { callId } : {}) }, async () => ({ kind: 'allow' }),
     ),
     /** Simulate the person answering DSH's approval prompt. */
     answer: (callId: string, outcome: string, toolName = SPEC_PUBLISH_TOOL) => listeners.get('approval/request')!(
@@ -84,28 +91,117 @@ async function openRequest(project = 'project-demo') {
   return { project, installed, requestId, content, args: { request_id: requestId, content, evidence: 'Owner decided the release wording rule.' } };
 }
 
+/** Propose, and return the publish args for that proposal. */
+async function proposed(h: ReturnType<typeof harness>, args: unknown) {
+  const p = await h.propose(args);
+  return { proposal: p, publish: { proposal_id: p.proposal_id } };
+}
+
 describe('spec publication through the harness approval prompt', () => {
-  it('always asks, and the prompt says what the revision adds and who approves it', async () => {
-    const { args, requestId } = await openRequest();
-    const decision = await harness().preExecute(args);
-    expect(decision.kind).toBe('ask');
-    expect(decision.displayReason.en).toContain(`Request: ${requestId}`);
-    expect(decision.displayReason.en).toContain('Adds: PROJECT-1 (Release wording)');
-    expect(decision.displayReason.en).toContain('approved by tester');
+  it('shows the before/after diff in the session when proposing, and changes nothing', async () => {
+    const { args, project, installed, content } = await openRequest();
+    const h = harness();
+    const { proposal } = await proposed(h, args);
+    expect(proposal.summary).toContain('Adds: PROJECT-1 (Release wording)');
+    expect(proposal.summary).toContain(`target ${project}'s own spec`);
+    const def = h.tools.get(SPEC_PROPOSE_TOOL);
+    const meta = def.output.presentationMeta(args, proposal);
+    const view = def.presentResult(args, { content: [], isError: false, meta });
+    expect(view).toMatchObject({ card: 'diff', diffs: [{ oldText: installed.revision.content, newText: content }] });
+    expect(view.title).toContain(project);
+    // The model-facing text is the summary, not the whole spec twice.
+    expect(def.output.render(args, proposal)[0].text).toBe(proposal.summary);
+    expect((await getActiveProjectSpec(project))?.id).toBe(installed.revision.id);
   });
 
-  it('refuses before asking when the request is invalid or the spec moved', async () => {
+  it('always asks, and the prompt only asks for approval of the proposal shown in the session', async () => {
+    const { args, project } = await openRequest();
+    const h = harness();
+    const { proposal, publish } = await proposed(h, args);
+    const decision = await h.preExecute(publish);
+    expect(decision.kind).toBe('ask');
+    const prompt = decision.displayReason.en as string;
+    expect(prompt).toContain(`Approve publishing ${project}'s spec change ${proposal.proposal_id} as tester?`);
+    expect(prompt).toContain(`Target: ${project}'s own spec`);
+    expect(prompt).toContain('Adds: PROJECT-1 (Release wording)');
+    expect(prompt).toContain('diff is shown above the message box in this session');
+    expect(prompt).not.toContain("Release notes use the project's own terms");
+    expect(prompt.split('\n')).toHaveLength(3);
+  });
+
+  it('refuses before proposing or asking when the request is invalid, unknown or the spec moved', async () => {
     const { args, installed } = await openRequest();
     const h = harness();
-    expect((await h.preExecute({ ...args, request_id: 'missing-1' })).kind).toBe('deny');
-    expect((await h.preExecute({ ...args, evidence: '' })).kind).toBe('deny');
-    const stale = await h.preExecute({ ...args, expected_revision: `${installed.revision.id}-old` });
-    expect(stale).toMatchObject({ kind: 'deny', reason: expect.stringContaining('re-read the spec') });
+    await expect(h.propose({ ...args, request_id: 'missing-1' })).rejects.toThrow(/not found/);
+    await expect(h.propose({ ...args, evidence: '' })).rejects.toThrow(/required/);
+    await expect(h.propose({ ...args, expected_revision: `${installed.revision.id}-old` })).rejects.toThrow(/re-read the spec/);
+    await expect(h.propose({ ...args, content: installed.revision.content })).rejects.toThrow(/same as the active revision/);
+    expect(await h.preExecute({})).toMatchObject({ kind: 'deny', reason: expect.stringContaining(SPEC_PROPOSE_TOOL) });
+    expect(await h.preExecute({ proposal_id: 'spec-proposal-nope' })).toMatchObject({ kind: 'deny', reason: expect.stringContaining('propose it again') });
+  });
+
+  it('refuses a proposal once the active revision moved after it was shown', async () => {
+    const { args, project, installed } = await openRequest();
+    setHostLLMCaller(async () => JSON.stringify({ outcome: 'conforms', clauses: ['SCOPE-2'], rationale: 'Fits now.' }));
+    const h = harness();
+    const first = await proposed(h, args);
+    const other = await proposed(h, { ...args, content: `${args.content}\n### PROJECT-2 — Another rule {authority=human-only}\nMore.\n` });
+    await h.answer('call-1', 'allowed-once');
+    await h.execute(other.publish, 'call-1');
+    expect((await getActiveProjectSpec(project))?.id).not.toBe(installed.revision.id);
+    expect(await h.preExecute(first.publish)).toMatchObject({ kind: 'deny', reason: expect.stringContaining('no longer matches') });
+  });
+
+  it('lists a pending proposal for its own session only, and drops it when the person rejects it', async () => {
+    const { args } = await openRequest();
+    const h = harness();
+    const { proposal, publish } = await proposed(h, args);
+    const listed = proposalsForSession(h.proposals, 'session-1');
+    expect(listed).toEqual([expect.objectContaining({ id: proposal.proposal_id, collection: 'project-demo', after: args.content })]);
+    expect(listed[0].before).not.toBe(listed[0].after);
+    expect(proposalsForSession(h.proposals, 'session-2')).toEqual([]);
+    expect((await h.preExecute(publish, 'call-r')).kind).toBe('ask');
+    await h.answer('call-r', 'rejected');
+    expect(proposalsForSession(h.proposals, 'session-1')).toEqual([]);
+  });
+
+  it('the card approves a proposal as the local user on the web channel, and a later publish call explains instead of asking', async () => {
+    const { args, project, installed, requestId, content } = await openRequest();
+    setHostLLMCaller(async () => JSON.stringify({ outcome: 'conforms', clauses: ['SCOPE-2'], rationale: 'Fits now.' }));
+    const h = harness();
+    const { proposal, publish } = await proposed(h, args);
+    expect((await decideSpecProposal(h.proposals, h.decisions, { session: 'session-2', id: proposal.proposal_id, action: 'approve' })).status).toBe(404);
+    const decided = await decideSpecProposal(h.proposals, h.decisions, { session: 'session-1', id: proposal.proposal_id, action: 'approve' });
+    expect(decided).toMatchObject({ status: 200, body: { action: 'approve', collection: project } });
+    const active = await getActiveProjectSpec(project);
+    expect(active).toMatchObject({ content, origin: 'human-approved', parentRevisionId: installed.revision.id });
+    expect(await getProjectSpecApproval(project, active!.approvalId!)).toMatchObject({ approvedBy: 'tester', channel: SPEC_APPROVAL_CHANNEL, requestId });
+    expect(proposalsForSession(h.proposals, 'session-1')).toEqual([]);
+    expect(await h.preExecute(publish)).toMatchObject({ kind: 'deny', reason: expect.stringContaining('already approved') });
+  });
+
+  it('the card rejects a proposal without publishing, and refuses an approval once the spec moved', async () => {
+    const { args, project, installed } = await openRequest();
+    setHostLLMCaller(async () => JSON.stringify({ outcome: 'conforms', clauses: ['SCOPE-2'], rationale: 'Fits now.' }));
+    const h = harness();
+    const a = await proposed(h, args);
+    expect(await decideSpecProposal(h.proposals, h.decisions, { session: 'session-1', id: a.proposal.proposal_id, action: 'reject' }))
+      .toMatchObject({ status: 200, body: { action: 'reject' } });
+    expect((await getActiveProjectSpec(project))?.id).toBe(installed.revision.id);
+    expect(await h.preExecute(a.publish)).toMatchObject({ kind: 'deny', reason: expect.stringContaining('rejected') });
+
+    const b = await proposed(h, args);
+    const c = await proposed(h, { ...args, content: `${args.content}\n### PROJECT-2 — Another rule {authority=human-only}\nMore.\n` });
+    await decideSpecProposal(h.proposals, h.decisions, { session: 'session-1', id: c.proposal.proposal_id, action: 'approve' });
+    const stale = await decideSpecProposal(h.proposals, h.decisions, { session: 'session-1', id: b.proposal.proposal_id, action: 'approve' });
+    expect(stale).toMatchObject({ status: 409, body: { error: expect.stringContaining('propose it again') } });
   });
 
   it('denies instead of allowing when the session never asks for approval', async () => {
     const { args } = await openRequest();
-    const decision = await harness('never').preExecute(args);
+    const h = harness('never');
+    const { publish } = await proposed(h, args);
+    const decision = await h.preExecute(publish);
     expect(decision).toMatchObject({ kind: 'deny', reason: expect.stringContaining('approval prompt') });
   });
 
@@ -113,9 +209,11 @@ describe('spec publication through the harness approval prompt', () => {
     const { args, project, installed, requestId, content } = await openRequest();
     setHostLLMCaller(async () => JSON.stringify({ outcome: 'conforms', clauses: ['SCOPE-2'], rationale: 'Fits now.' }));
     const h = harness();
+    const { publish } = await proposed(h, args);
     await h.answer('call-1', 'allowed-once');
-    const result = await h.execute(args, 'call-1');
+    const result = await h.execute(publish, 'call-1');
     expect(result.summary).toContain('approved by tester in the approval prompt');
+    expect(proposalsForSession(h.proposals, 'session-1')).toEqual([]);
 
     const active = await getActiveProjectSpec(project);
     expect(active).toMatchObject({ content, origin: 'human-approved' });
@@ -127,16 +225,17 @@ describe('spec publication through the harness approval prompt', () => {
   it('fails closed without an approved answer: nothing is published', async () => {
     const { args, project, installed } = await openRequest();
     const h = harness();
+    const { publish } = await proposed(h, args);
     // Reached execution without any prompt (e.g. another listener allowed it).
-    await expect(h.execute(args, 'call-none')).rejects.toThrow(/not approved in the approval prompt/);
+    await expect(h.execute(publish, 'call-none')).rejects.toThrow(/not approved in the approval prompt/);
     // The person rejected it.
     await h.answer('call-rejected', 'rejected');
-    await expect(h.execute(args, 'call-rejected')).rejects.toThrow(/not approved/);
+    await expect(h.execute(publish, 'call-rejected')).rejects.toThrow(/not approved/);
     // An approval for another tool, or another call, does not carry over.
     await h.answer('call-other-tool', 'allowed-once', 'yapa_task_delete');
-    await expect(h.execute(args, 'call-other-tool')).rejects.toThrow(/not approved/);
+    await expect(h.execute(publish, 'call-other-tool')).rejects.toThrow(/not approved/);
     await h.answer('call-a', 'allowed-once');
-    await expect(h.execute(args, 'call-b')).rejects.toThrow(/not approved/);
+    await expect(h.execute(publish, 'call-b')).rejects.toThrow(/not approved/);
     expect((await getActiveProjectSpec(project))?.id).toBe(installed.revision.id);
   });
 
@@ -144,8 +243,9 @@ describe('spec publication through the harness approval prompt', () => {
     const { args } = await openRequest();
     setHostLLMCaller(async () => JSON.stringify({ outcome: 'conforms', clauses: ['SCOPE-2'], rationale: 'Fits now.' }));
     const h = harness();
+    const { publish } = await proposed(h, args);
     await h.answer('call-1', 'allowed-once');
-    await h.execute(args, 'call-1');
-    await expect(h.execute(args, 'call-1')).rejects.toThrow(/not approved/);
+    await h.execute(publish, 'call-1');
+    await expect(h.execute(publish, 'call-1')).rejects.toThrow(/not approved/);
   });
 });

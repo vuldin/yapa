@@ -4,6 +4,9 @@
  * GET  /api/yapa.spec          reads the active spec revision for a collection.
  * POST /api/yapa.spec-approve  publishes a human-approved revision for an open
  *                               spec-change request task.
+ * POST /api/yapa.spec-edit     publishes a person's direct edit of the active
+ *                               spec as a new human-approved revision
+ *                               (YAPA-SPECS-2); refused when it is stale.
  *
  * The approval route is deliberately only a Web connection route: YAPA's agent
  * tools and MCP server do not register it. The runner (person) comes from the
@@ -18,10 +21,12 @@ import {
   isTaskClosed,
   projectSpecReadView,
   publishHumanSpecChange,
+  publishHumanSpecEdit,
 } from '@yapa/core';
 
 export const SPEC_PATH = '/api/yapa.spec';
 export const SPEC_APPROVAL_PATH = '/api/yapa.spec-approve';
+export const SPEC_EDIT_PATH = '/api/yapa.spec-edit';
 export const SPEC_APPROVAL_CHANNEL = 'dsh-web';
 
 const MAX_CONTENT_CHARS = 200_000;
@@ -71,6 +76,72 @@ export function registerSpecRoute(ctx: Context): void {
             spec: active ? projectSpecReadView(collection, active) : null,
           }, { headers: headers() });
         } catch (error) {
+          return errorResponse(error, 409);
+        }
+      },
+    });
+
+    connection.fetch.register({
+      path: SPEC_EDIT_PATH,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request: Request) => {
+        let body: unknown;
+        try {
+          body = await request.json();
+        } catch {
+          return Response.json({ error: 'Invalid JSON' }, { status: 400, headers: headers() });
+        }
+        if (!isRecord(body)) {
+          return Response.json({ error: 'Invalid request' }, { status: 400, headers: headers() });
+        }
+        const collection = boundedText(body.collection, 64);
+        const expectedRevision = typeof body.expectedRevision === 'string' ? body.expectedRevision.trim() : '';
+        const content = typeof body.content === 'string' ? body.content : '';
+        const note = typeof body.note === 'string' ? body.note.trim() : '';
+        if (!collection || !expectedRevision || !content.trim()) {
+          return Response.json({
+            error: 'collection, expectedRevision and content are required',
+          }, { status: 400, headers: headers() });
+        }
+        if (content.length > MAX_CONTENT_CHARS) {
+          return Response.json({ error: 'The spec content is too large' }, { status: 400, headers: headers() });
+        }
+        if (note.length > MAX_EVIDENCE_CHARS) {
+          return Response.json({
+            error: `note must be at most ${MAX_EVIDENCE_CHARS} characters`,
+          }, { status: 400, headers: headers() });
+        }
+        const approvedBy = getConfig().USERNAME;
+        if (!approvedBy.trim()) {
+          return Response.json({ error: 'A YAPA user identity is required to save a spec edit' }, { status: 409, headers: headers() });
+        }
+        try {
+          const result = await publishHumanSpecEdit({
+            project: collection,
+            expectedRevision,
+            content,
+            approvedBy,
+            channel: SPEC_APPROVAL_CHANNEL,
+            ...(note ? { note } : {}),
+          });
+          return Response.json({
+            revision: result.revision.id,
+            sequence: result.revision.sequence,
+            requestId: result.requestId,
+            rechecked: result.rechecked.length,
+            changes: result.changes,
+            spec: projectSpecReadView(collection, result.revision),
+          }, { headers: headers() });
+        } catch (error) {
+          if ((error as { code?: unknown })?.code === 'spec_revision_stale') {
+            return Response.json({
+              code: 'spec_revision_stale',
+              error: 'The active spec revision changed',
+              message: 'The spec changed after you started editing. Your edit is kept; copy it, reopen the spec and apply it to the current revision.',
+              activeRevision: (error as { activeRevisionId?: string }).activeRevisionId,
+            }, { status: 409, headers: headers() });
+          }
           return errorResponse(error, 409);
         }
       },

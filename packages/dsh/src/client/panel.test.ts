@@ -90,6 +90,9 @@ const fakeReact = {
   },
 };
 
+const registrations: any[] = [];
+let bundleWindow: any;
+
 function loadPanelComponent(): (props: any) => any {
   const code = readFileSync(fileURLToPath(new URL('../../dist/client.js', import.meta.url)), 'utf8');
   let registration: any;
@@ -101,6 +104,7 @@ function loadPanelComponent(): (props: any) => any {
     removeEventListener: () => {},
     __ModuleLoader__: { load: (value: any) => { registration = value; } },
   };
+  bundleWindow = loaderWindow;
   new Function('window', code)(loaderWindow);
   const exports = registration.factory((id: string) => {
     if (id === 'react') return fakeReact;
@@ -124,10 +128,13 @@ function loadPanelComponent(): (props: any) => any {
   });
   const call = calls.find(item => item.options.name === 'conversation.session.panel.section');
   if (!call) throw new Error('panel section was not registered');
+  registrations.push(...calls);
   return call.component;
 }
 
 const YapaSection = loadPanelComponent();
+const YapaSpecViewDock = registrations
+  .find(item => item.options.name === 'conversation.input.dock' && item.options.id === 'yapa-spec-view')!.component;
 
 const t = (key: string, params?: Record<string, string | number>): string => {
   let value = (en as Record<string, string>)[key] ?? key;
@@ -439,5 +446,159 @@ describe('client Session panel rendering', () => {
     await until(() => textOf(panel.tree).includes(t('status.version')));
     expect(calls).toBe(2);
     expect(textOf(panel.tree)).not.toContain(t('unavailable'));
+  });
+
+  describe('project spec action', () => {
+    function routeFetch(spec: () => Promise<any>): string[] {
+      const urls: string[] = [];
+      globalThis.fetch = vi.fn(async (url: string) => {
+        urls.push(url);
+        if (url.startsWith('api/yapa.spec?')) return spec();
+        return { ok: true, json: async () => ({ ...baseSnapshot }) };
+      }) as any;
+      return urls;
+    }
+    const specButton = (tree: Node): VNode | undefined => findAll(tree, node =>
+      node.type === 'button' && node.props.title === t('spec.openTitle', { collection: 'project-test' }))[0];
+
+    it('opens the active spec for the session collection above the composer and hides it again', async () => {
+      const urls = routeFetch(async () => ({
+        ok: true,
+        json: async () => ({
+          spec: {
+            revision: 'spec-rev-abc',
+            sequence: 3,
+            content: '# Test spec\n\nYAPA-SCOPE-1: stay small.',
+            clauses: [{ id: 'YAPA-SCOPE-1', title: 'Scope', authority: 'owner', body: 'stay small.' }],
+          },
+        }),
+      }));
+      const panel = new MiniRenderer(YapaSection, { sessionId: 'session-spec-open', t });
+      const dock = new MiniRenderer(YapaSpecViewDock, { sessionId: 'session-spec-open', t });
+      await until(() => !!specButton(panel.tree));
+      expect(textOf(panel.tree)).toContain(t('status.spec'));
+      expect(dock.tree).toBeNull();
+
+      specButton(panel.tree)!.props.onClick();
+      await until(() => textOf(specButton(panel.tree)!) === t('spec.hide'));
+      expect(urls).toContain('api/yapa.spec?collection=project-test');
+      const text = textOf(dock.tree);
+      expect(text).toContain(t('spec.title', { collection: 'project-test' }));
+      expect(text).toContain('Revision #3 (spec-rev-abc)');
+      expect(text).toContain('1 clauses');
+      expect(text).toContain('YAPA-SCOPE-1: stay small.');
+
+      specButton(panel.tree)!.props.onClick();
+      expect(dock.tree).toBeNull();
+      expect(textOf(specButton(panel.tree)!)).toBe(t('spec.open'));
+    });
+
+    it('edits the spec, saves it as a new revision, and keeps an unsaved edit until the person confirms', async () => {
+      const spec = {
+        revision: 'spec-rev-one', sequence: 1,
+        content: '# Test spec\n\n### SCOPE-2 — Silence {authority=human-only}\nOriginal **rule**.',
+      };
+      const saved = { ...spec, revision: 'spec-rev-two', sequence: 2, content: `${spec.content}\nEdited.` };
+      const posts: any[] = [];
+      let saveResponse: () => any = () => ({
+        ok: true, json: async () => ({ revision: 'spec-rev-two', sequence: 2, rechecked: 0, spec: saved }),
+      });
+      globalThis.fetch = vi.fn(async (url: string, init?: any) => {
+        if (url === 'api/yapa.spec-edit') {
+          posts.push(JSON.parse(init.body));
+          return saveResponse();
+        }
+        if (url.startsWith('api/yapa.spec?')) return { ok: true, json: async () => ({ spec }) };
+        return { ok: true, json: async () => ({ ...baseSnapshot }) };
+      }) as any;
+      const confirm = vi.fn(() => false);
+      bundleWindow.confirm = confirm;
+      const panel = new MiniRenderer(YapaSection, { sessionId: 'session-spec-edit', t });
+      const dock = new MiniRenderer(YapaSpecViewDock, { sessionId: 'session-spec-edit', t });
+      await until(() => !!specButton(panel.tree));
+      specButton(panel.tree)!.props.onClick();
+      await until(() => dock.tree !== null);
+
+      // Rendered view: the authority marker is a badge, emphasis is an element.
+      expect(findAll(dock.tree, node => node.type === 'strong').map(textOf)).toEqual(['rule']);
+      expect(findAll(dock.tree, node => node.props.className === 'yapa-md-authority').map(textOf)).toEqual(['human-only']);
+
+      const button = (label: string) => findAll(dock.tree, node => node.type === 'button' && textOf(node) === label)[0];
+      button(t('spec.editMode')).props.onClick();
+      const editor = () => findAll(dock.tree, node => node.type === 'textarea')[0];
+      expect(editor().props.value).toBe(spec.content);
+      editor().props.onChange({ target: { value: `${spec.content}\nEdited.` } });
+      expect(textOf(dock.tree)).toContain(t('spec.unsaved'));
+
+      // Toggling back to View previews the unsaved draft.
+      button(t('spec.viewMode')).props.onClick();
+      expect(textOf(dock.tree)).toContain('Edited.');
+      expect(textOf(dock.tree)).toContain(t('spec.unsaved'));
+
+      // Close and Hide ask first; declining keeps the edit.
+      button(t('spec.close')).props.onClick();
+      specButton(panel.tree)!.props.onClick();
+      expect(confirm).toHaveBeenCalledTimes(2);
+      expect(dock.tree).not.toBeNull();
+      expect(textOf(dock.tree)).toContain('Edited.');
+
+      // A stale save is refused and the edit stays.
+      saveResponse = () => ({
+        ok: false,
+        json: async () => ({ code: 'spec_revision_stale', message: 'The spec changed after you started editing.' }),
+      });
+      button(t('spec.save')).props.onClick();
+      await until(() => textOf(dock.tree).includes('The spec changed after you started editing.'));
+      expect(textOf(dock.tree)).toContain(t('spec.unsaved'));
+
+      saveResponse = () => ({
+        ok: true, json: async () => ({ revision: 'spec-rev-two', sequence: 2, rechecked: 0, spec: saved }),
+      });
+      button(t('spec.save')).props.onClick();
+      await until(() => textOf(dock.tree).includes('Revision #2 (spec-rev-two)'));
+      expect(posts.at(-1)).toEqual({
+        collection: 'project-test', expectedRevision: 'spec-rev-one', content: `${spec.content}\nEdited.`,
+      });
+      expect(textOf(dock.tree)).not.toContain(t('spec.unsaved'));
+      expect(textOf(dock.tree)).toContain(t('spec.savedSequence', { sequence: 2, revision: 'spec-rev-two', rechecked: 0 }));
+
+      // With nothing unsaved, Close needs no confirmation.
+      button(t('spec.close')).props.onClick();
+      expect(dock.tree).toBeNull();
+      expect(confirm).toHaveBeenCalledTimes(2);
+      delete bundleWindow.confirm;
+    });
+
+    it('shows a clear message when the collection has no active spec', async () => {
+      routeFetch(async () => ({ ok: true, json: async () => ({ spec: null }) }));
+      const panel = new MiniRenderer(YapaSection, { sessionId: 'session-spec-none', t });
+      const dock = new MiniRenderer(YapaSpecViewDock, { sessionId: 'session-spec-none', t });
+      await until(() => !!specButton(panel.tree));
+      specButton(panel.tree)!.props.onClick();
+      await until(() => textOf(panel.tree).includes(t('spec.none', { collection: 'project-test' })));
+      expect(dock.tree).toBeNull();
+      expect(textOf(specButton(panel.tree)!)).toBe(t('spec.open'));
+    });
+
+    it('names the failure when the spec cannot be read', async () => {
+      routeFetch(async () => ({ ok: false, json: async () => ({ code: 'spec_error', message: 'store locked' }) }));
+      const panel = new MiniRenderer(YapaSection, { sessionId: 'session-spec-fail', t });
+      await until(() => !!specButton(panel.tree));
+      specButton(panel.tree)!.props.onClick();
+      await until(() => textOf(panel.tree).includes('store locked'));
+      expect(textOf(panel.tree)).toContain(t('spec.failed', { collection: 'project-test', error: 'store locked' }));
+    });
+
+    it('offers no spec action when the scope is ambiguous or unknown', async () => {
+      snapshotBody = { ...baseSnapshot, scope: { collection: 'project-test', localOnly: false, ambiguous: true } };
+      const ambiguous = renderPanel();
+      await until(() => textOf(ambiguous.tree).includes(t('status.collection')));
+      expect(specButton(ambiguous.tree)).toBeUndefined();
+
+      snapshotBody = { ...baseSnapshot, scopeKnown: false };
+      const unknown = renderPanel();
+      await until(() => textOf(unknown.tree).includes(t('status.collection')));
+      expect(textOf(unknown.tree)).not.toContain(t('status.spec'));
+    });
   });
 });

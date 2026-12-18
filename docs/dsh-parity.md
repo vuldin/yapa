@@ -11,8 +11,8 @@ a documentation preference.
 | Capability | Claude Code | DSH bundle | Status |
 |---|---|---|---|
 | Tools | MCP server (`mcp__yapa__*`) | `ctx.tools.register`, `yapa_*` names | Parity (names differ by prefix only) |
-| Project specs and task admission | Auto-provisioned baseline; `project_spec` tool, spec check/gate fields in task tools, `yapa spec show` CLI | Auto-provisioned baseline; `yapa_project_spec` tool, spec check/gate fields in task tools, status and task cards; human approval card | Read/admission parity; DSH adds the human-only approval surface |
-| Human spec approval | No approval path yet (tracked: vuldin-765) | `yapa_spec_publish`, approved in the DSH approval prompt; or the authenticated Web route from a spec-change request task card | Gap: approving is DSH-only today; Claude Code's permission prompt can serve the same role |
+| Project specs and task admission | Auto-provisioned baseline; `project_spec` tool, spec check/gate fields in task tools, `yapa spec show` CLI | Auto-provisioned baseline; `yapa_project_spec` tool, spec check/gate fields in task tools, status and task cards; a Session panel **Spec → Open** action that opens the active spec with a rendered view and a Markdown editor whose save publishes a human-approved revision (editing is DSH-only by design; other frontends use spec-change requests); human approval card | Read/admission parity; DSH adds the human-only approval surface |
+| Human spec approval | No approval path yet (tracked: vuldin-765) | `yapa_spec_propose`, then Approve/Reject on its diff card above the message box (or `yapa_spec_publish` through the DSH approval prompt); or the authenticated Web route from a spec-change request task card | Gap: approving is DSH-only today; Claude Code's permission prompt can serve the same role |
 | Always-on rules | MCP server instructions + `CLAUDE.md` block | `systemPrompt.section` order 190 | Parity |
 | Prompt recall | `UserPromptSubmit` hook | `agent/pre-step` injector, `source: {kind:'yapa', form:'recall'}` | Parity |
 | Session start | `SessionStart` hook | first `agent/pre-step` per scope | Parity |
@@ -155,9 +155,11 @@ a documentation preference.
   task behind a human-next spec gate is not offered a start action. A spec-change request task
   shows a human-only approval form that loads the active spec and requires the
   expected revision and evidence; the card does not offer an ordinary start
-  action. An agent can instead propose the revision with `yapa_spec_publish`,
-  which publishes only after the person approves that call in DSH's approval
-  prompt. A new Session is opened in the same
+  action. An agent can instead propose the revision with `yapa_spec_propose`: the
+  session shows its before/after diff in a card above the message box, with
+  Approve and Reject buttons (or the agent calls `yapa_spec_publish`, which
+  publishes only after the person approves that call in DSH's approval
+  prompt). A new Session is opened in the same
   workspace only when a new-session action is chosen. Verifying and claimed
   tasks show details only; **Close/Dismiss** closes the card.
   Workstream children sharing a claimed or
@@ -225,8 +227,8 @@ a documentation preference.
   `claude -p --model haiku`; DSH routes through `ctx.llm` (or the configured
   default model). This is the intended platform difference.
 - **Human spec approval is DSH-only for now.** In DSH a person approves through
-  the approval prompt (`yapa_spec_publish`, which an agent proposes but cannot
-  answer) or the authenticated task-card route. MCP tools can read specs and
+  the proposal card (`yapa_spec_propose` shows the diff with Approve/Reject) or
+  the approval prompt (`yapa_spec_publish`); an agent proposes but cannot approve or the authenticated task-card route. MCP tools can read specs and
   task checks but have no approval path; spec revision 3 (YAPA-SCOPE-1) makes
   this a gap to close (vuldin-765).
 

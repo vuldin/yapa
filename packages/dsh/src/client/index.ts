@@ -33,6 +33,7 @@ import {
 } from './task-details.js';
 import {
   createTaskStartActions,
+  loadActiveSpec,
   taskCardAction,
   taskDecisionErrorMessage,
   taskStartErrorMessage,
@@ -52,6 +53,20 @@ import {
   type TaskCardState,
 } from './task-card-store.js';
 import { getTasksEnabled, setTasksEnabled, subscribeTasksEnabled } from './task-ui-state.js';
+import {
+  anySpecViewDirty,
+  clearSpecView,
+  getSpecView,
+  saveSpecEdit,
+  setSpecView,
+  specViewDirty,
+  specRevisionLine,
+  subscribeSpecView,
+  updateSpecView,
+  type SpecViewState,
+} from './spec-view-store.js';
+import { parseMarkdown, type MdInline } from './markdown.js';
+import { diffLines, diffStats, foldDiff, readProposalMeta, specDecisionMessage, wordSpansFor, type DiffSpan, type PendingSpecProposal } from './spec-diff.js';
 
 // The module loader provides the baseline React through this factory require.
 // Keeping it as a runtime require avoids a Harness Client package import.
@@ -129,6 +144,34 @@ const CSS = `
 .yapa-notice { display: flex; align-items: center; gap: 8px; min-height: 28px; font-size: 12px; line-height: 17px; color: var(--dsw-alias-state-warn-primary); }
 .yapa-link { display: inline-flex; align-items: center; min-height: 28px; padding: 0; border: 0; background: transparent; color: var(--dsw-alias-brand-primary); font: inherit; cursor: pointer; text-decoration: underline; }
 .yapa-link:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; border-radius: 2px; }
+.yapa-link:disabled { opacity: .6; cursor: default; }
+.yapa-spec-row-value { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.yapa-spec-view { display: flex; flex-direction: column; gap: 6px; margin: 2px 0 8px; padding: 10px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; background: var(--dsw-alias-bg-layer-2); }
+.yapa-spec-view-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.yapa-spec-view-title { font: var(--dsw-font-xs-13); font-weight: 600; color: var(--dsw-alias-label-primary); }
+.yapa-spec-view-meta { font-size: 12px; line-height: 17px; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
+.yapa-spec-view-body { margin: 0; max-height: min(420px, 45vh); overflow: auto; padding: 8px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 18px; white-space: pre-wrap; word-break: break-word; }
+.yapa-spec-view-body.yapa-md { padding: 4px 14px; font: var(--dsw-font-xs-13); line-height: 20px; white-space: normal; }
+.yapa-md h1, .yapa-md h2, .yapa-md h3, .yapa-md h4, .yapa-md h5, .yapa-md h6 { margin: 14px 0 6px; line-height: 1.3; color: var(--dsw-alias-label-primary); }
+.yapa-md h1 { font-size: 18px; } .yapa-md h2 { font-size: 16px; } .yapa-md h3 { font-size: 14px; } .yapa-md h4, .yapa-md h5, .yapa-md h6 { font-size: 13px; }
+.yapa-md p, .yapa-md ul, .yapa-md ol, .yapa-md blockquote { margin: 0 0 8px; }
+.yapa-md ul, .yapa-md ol { padding-left: 20px; }
+.yapa-md blockquote { padding-left: 10px; border-left: 3px solid var(--dsw-alias-border-l2); color: var(--dsw-alias-label-secondary); }
+.yapa-md code { padding: 0 3px; border-radius: 3px; background: var(--dsw-alias-bg-layer-2); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+.yapa-md pre { margin: 0 0 8px; padding: 8px; overflow: auto; border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-bg-layer-2); }
+.yapa-md pre code { padding: 0; background: transparent; }
+.yapa-md hr { border: 0; border-top: 1px solid var(--dsw-alias-border-l2); margin: 12px 0; }
+.yapa-md a { color: var(--dsw-alias-brand-primary); }
+.yapa-md-authority { margin-left: 8px; padding: 0 6px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 999px; font-size: 11px; font-weight: 400; color: var(--dsw-alias-label-secondary); vertical-align: middle; }
+.yapa-spec-view-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.yapa-spec-tabs { display: inline-flex; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm); overflow: hidden; }
+.yapa-spec-tab { min-height: 26px; padding: 2px 10px; border: 0; background: transparent; color: var(--dsw-alias-label-secondary); font: inherit; font-size: 12px; cursor: pointer; }
+.yapa-spec-tab + .yapa-spec-tab { border-left: 1px solid var(--dsw-alias-border-l2); }
+.yapa-spec-tab-active { background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font-weight: 600; }
+.yapa-spec-tab:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: -2px; }
+.yapa-spec-dirty { font-size: 12px; color: var(--dsw-alias-state-warn-primary); }
+.yapa-spec-view-editor { width: 100%; box-sizing: border-box; min-height: min(420px, 45vh); padding: 8px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 18px; resize: vertical; }
+.yapa-spec-view-foot { display: flex; justify-content: flex-end; gap: 8px; }
 `;
 
 interface YapaSectionProps {
@@ -178,6 +221,19 @@ function useTasksEnabled(): boolean {
   const [enabled, setEnabled] = React.useState(getTasksEnabled);
   React.useEffect(() => subscribeTasksEnabled(() => setEnabled(getTasksEnabled())), []);
   return enabled;
+}
+
+function useSpecView(sessionId: string | undefined): SpecViewState | undefined {
+  const [view, setView] = React.useState(() => getSpecView(sessionId));
+  React.useEffect(() => {
+    if (!sessionId) {
+      setView(undefined);
+      return undefined;
+    }
+    setView(getSpecView(sessionId));
+    return subscribeSpecView(sessionId, () => setView(getSpecView(sessionId)));
+  }, [sessionId]);
+  return view;
 }
 
 function readOpenPreference(): boolean {
@@ -234,6 +290,11 @@ export function YapaSection(props: YapaSectionProps): any {
   const [showLineage, setShowLineage] = React.useState(false);
   const [opening, setOpening] = React.useState(false);
   const [taskError, setTaskError] = React.useState(null as string | null);
+  const [specLoading, setSpecLoading] = React.useState(false);
+  const [specNotice, setSpecNotice] = React.useState(null as string | null);
+  const shownSpec = useSpecView(sessionId);
+  const currentSession = React.useRef(sessionId);
+  currentSession.current = sessionId;
   const loadRef = React.useRef(null);
   const statusRevision = useTaskStatusRevision();
   const seenStatusRevision = React.useRef(statusRevision);
@@ -249,6 +310,8 @@ export function YapaSection(props: YapaSectionProps): any {
   React.useEffect(() => {
     setOpening(false);
     setTaskError(null);
+    setSpecLoading(false);
+    setSpecNotice(null);
   }, [sessionId]);
   React.useEffect(() => {
     if (statusRevision === seenStatusRevision.current) return;
@@ -496,6 +559,59 @@ export function YapaSection(props: YapaSectionProps): any {
         : collectionView(snapshot.scope, translate),
     )),
   );
+
+  // Open the collection's active project spec, read-only, above the composer.
+  const specCollection = snapshot.scopeKnown !== false && snapshot.scope?.collection && !snapshot.scope.ambiguous
+    ? snapshot.scope.collection
+    : undefined;
+  if (specCollection) {
+    const specShown = shownSpec?.collection === specCollection;
+    const toggleSpec = (): void => {
+      if (specLoading) return;
+      const requestedSession = sessionId!;
+      if (specShown) {
+        if (specViewDirty(shownSpec)
+          && !confirmDiscardSpecEdit(translate('spec.discardConfirm', { collection: specCollection }))) return;
+        clearSpecView(requestedSession);
+        setSpecNotice(null);
+        return;
+      }
+      if (specViewDirty(shownSpec)
+        && !confirmDiscardSpecEdit(translate('spec.discardConfirm', { collection: shownSpec!.collection }))) return;
+      setSpecNotice(null);
+      setSpecLoading(true);
+      const read = props.taskActions?.loadSpec ?? loadActiveSpec;
+      read(specCollection).then(spec => {
+        if (currentSession.current !== requestedSession) return;
+        if (!spec) {
+          clearSpecView(requestedSession);
+          setSpecNotice(translate('spec.none', { collection: specCollection }));
+          return;
+        }
+        setSpecView(requestedSession, { collection: specCollection, spec });
+      }).catch((error: unknown) => {
+        if (currentSession.current !== requestedSession) return;
+        setSpecNotice(translate('spec.failed', {
+          collection: specCollection,
+          error: error instanceof Error && error.message ? error.message : String(error),
+        }));
+      }).finally(() => {
+        if (currentSession.current === requestedSession) setSpecLoading(false);
+      });
+    };
+    const specLabel = translate(specLoading ? 'spec.opening' : specShown ? 'spec.hide' : 'spec.open');
+    nodes.push(row('spec', translate('status.spec'), h('span', { className: 'yapa-spec-row-value' },
+      h('button', {
+        type: 'button',
+        className: 'yapa-link',
+        key: 'spec-open',
+        disabled: specLoading,
+        'aria-pressed': String(specShown),
+        title: translate('spec.openTitle', { collection: specCollection }),
+        onClick: toggleSpec,
+      }, specLabel),
+    ), specNotice ?? undefined));
+  }
 
   if (tasksEnabled && snapshot.flow) {
     nodes.push(h('button', {
@@ -1154,6 +1270,400 @@ export function YapaTaskDock(props: any): any {
   return h(React.Fragment, null, style, cardNode);
 }
 
+const SPEC_DIFF_CSS = `
+.yapa-spec-diff { margin: 4px 0 8px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm); overflow: hidden; font: var(--dsw-font-xs-13); }
+.yapa-spec-diff-head { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; padding: 6px 10px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }
+.yapa-spec-diff-title { font-weight: 600; }
+.yapa-spec-diff-stat-add { color: var(--dsw-alias-state-success-primary); }
+.yapa-spec-diff-stat-del { color: var(--dsw-alias-state-error-primary); }
+.yapa-spec-diff-summary { padding: 4px 10px 6px; color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-bg-layer-2); border-bottom: 1px solid var(--dsw-alias-border-l2); }
+.yapa-spec-diff-body { max-height: 520px; overflow: auto; background: var(--dsw-alias-bg-layer-1); }
+.yapa-spec-diff-row { display: grid; grid-template-columns: 3.2em 3.2em 1.4em 1fr; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 18px; }
+.yapa-spec-diff-no { color: var(--dsw-alias-label-secondary); text-align: right; padding-right: 6px; user-select: none; opacity: .7; }
+.yapa-spec-diff-sign { text-align: center; user-select: none; color: var(--dsw-alias-label-secondary); }
+.yapa-spec-diff-text { white-space: pre-wrap; word-break: break-word; padding-right: 10px; color: var(--dsw-alias-label-primary); }
+.yapa-spec-diff-row.add { background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 12%, transparent); }
+.yapa-spec-diff-row.del { background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 12%, transparent); }
+.yapa-spec-diff-row.add .yapa-spec-diff-sign { color: var(--dsw-alias-state-success-primary); }
+.yapa-spec-diff-row.del .yapa-spec-diff-sign { color: var(--dsw-alias-state-error-primary); }
+.yapa-spec-diff-row.add mark { background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 35%, transparent); color: inherit; border-radius: 2px; }
+.yapa-spec-diff-row.del mark { background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 35%, transparent); color: inherit; border-radius: 2px; text-decoration: line-through; }
+.yapa-spec-diff-fold { display: block; width: 100%; text-align: left; padding: 2px 10px 2px 7.8em; border: 0; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary); font: inherit; font-size: 12px; cursor: pointer; }
+.yapa-spec-diff-fold:hover { color: var(--dsw-alias-label-primary); }
+.yapa-spec-diff-meta { color: var(--dsw-alias-label-secondary); font-size: 12px; }
+.yapa-spec-diff-foot { display: flex; justify-content: flex-end; padding: 6px 10px; background: var(--dsw-alias-bg-layer-2); border-top: 1px solid var(--dsw-alias-border-l2); }
+.yapa-spec-diff-foot { gap: 8px; align-items: center; }
+.yapa-spec-btn { border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm); background: transparent; color: var(--dsw-alias-label-primary); padding: 3px 14px; font: inherit; cursor: pointer; }
+.yapa-spec-btn:hover:not(:disabled) { background: var(--dsw-alias-bg-layer-1); }
+.yapa-spec-btn:disabled { opacity: .6; cursor: default; }
+.yapa-spec-btn-primary { background: var(--dsw-alias-button-primary-fill); color: var(--dsw-alias-label-primary-foreground); border-color: transparent; }
+.yapa-spec-btn-primary:hover:not(:disabled) { background: var(--dsw-alias-button-primary-fill); filter: brightness(1.08); }
+.yapa-spec-btn:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color); outline-offset: 1px; }
+.yapa-spec-foot-error { margin-right: auto; }
+.yapa-spec-done { display: flex; gap: 10px; align-items: center; justify-content: space-between; padding: 8px 10px; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-2); }
+.yapa-spec-dock { margin: 0 0 8px; }
+.yapa-spec-dock .yapa-spec-diff-body { max-height: min(420px, 45vh); }
+.yapa-spec-diff-pending, .yapa-spec-diff-error { padding: 4px 0; color: var(--dsw-alias-label-secondary); font: var(--dsw-font-xs-13); }
+.yapa-spec-diff-error { color: var(--dsw-alias-state-error-primary); }
+`;
+
+/** The before/after diff of one proposed spec revision, with folds for unchanged lines. */
+function SpecDiffCard(props: { title: string; collection: string; parent: string; before: string; after: string; summary?: string; footer?: any }): any {
+  const [expanded, setExpanded] = React.useState(() => new Set<number>());
+  const model = React.useMemo(() => {
+    const lines = diffLines(props.before, props.after);
+    return { lines, rows: foldDiff(lines, 2), spans: wordSpansFor(lines), stats: diffStats(lines) };
+  }, [props.before, props.after]);
+  const renderText = (index: number, text: string) => {
+    const spans: DiffSpan[] | undefined = model.spans.get(index);
+    if (!spans) return text || ' ';
+    return spans.map((sp, k) => (sp.changed ? h('mark', { key: k }, sp.text) : sp.text));
+  };
+  const lineRow = (i: number, line: any) => h('div', { key: `l${i}`, className: `yapa-spec-diff-row ${line.kind}` },
+    h('span', { className: 'yapa-spec-diff-no' }, line.oldNo ?? ''),
+    h('span', { className: 'yapa-spec-diff-no' }, line.newNo ?? ''),
+    h('span', { className: 'yapa-spec-diff-sign' }, line.kind === 'add' ? '+' : line.kind === 'del' ? '−' : ''),
+    h('span', { className: 'yapa-spec-diff-text' }, renderText(i, line.text)));
+  const body: any[] = [];
+  let next = 0; // index of the next diff line to render
+  let foldNo = 0;
+  for (const row of model.rows as any[]) {
+    if (row.type === 'line') {
+      body.push(lineRow(next, row.line));
+      next++;
+      continue;
+    }
+    const id = foldNo++;
+    if (expanded.has(id)) {
+      for (let i = next; i < next + row.count; i++) body.push(lineRow(i, model.lines[i]));
+    } else {
+      body.push(h('button', {
+        key: `f${id}`, type: 'button', className: 'yapa-spec-diff-fold',
+        onClick: () => setExpanded((prev: Set<number>) => new Set(prev).add(id)),
+      }, `⋯ ${row.count} unchanged line${row.count === 1 ? '' : 's'} (show)`));
+    }
+    next += row.count;
+  }
+  return h('div', { className: 'yapa-spec-diff' },
+    h('style', { key: 'style' }, SPEC_DIFF_CSS),
+    h('div', { className: 'yapa-spec-diff-head' },
+      h('span', { className: 'yapa-spec-diff-title' }, props.title),
+      h('span', { className: 'yapa-spec-diff-stat-add' }, `+${model.stats.added}`),
+      h('span', { className: 'yapa-spec-diff-stat-del' }, `−${model.stats.removed}`),
+      props.parent ? h('span', { className: 'yapa-spec-diff-meta' }, `before: ${props.parent} · after: proposed`) : null),
+    props.summary ? h('div', { className: 'yapa-spec-diff-summary' }, props.summary) : null,
+    h('div', { className: 'yapa-spec-diff-body' }, ...body),
+    props.footer ? h('div', { className: 'yapa-spec-diff-foot' }, props.footer) : null);
+}
+
+/** Keyed tool view for `yapa_spec_propose`: the proposed revision's diff, kept in the transcript. */
+function YapaSpecProposalView(props: any): any {
+  const block = props.block;
+  const meta = props.phase === 'result' && !block?.isError ? readProposalMeta(block?.meta) : undefined;
+  if (props.phase !== 'result') {
+    return h('div', { className: 'yapa-spec-diff-pending' }, h('style', null, SPEC_DIFF_CSS), 'Proposing a spec revision…');
+  }
+  if (!meta) {
+    const text = (block?.content ?? []).map((c: any) => (c?.type === 'text' ? c.text : '')).join('\n').trim();
+    return h('div', { className: block?.isError ? 'yapa-spec-diff-error' : 'yapa-spec-diff-pending' },
+      h('style', null, SPEC_DIFF_CSS), text || 'Spec proposal (no diff recorded).');
+  }
+  return h(SpecDiffCard, {
+    title: `Proposed change to ${meta.collection || 'the project'}'s spec`,
+    collection: meta.collection, parent: meta.parent, before: meta.before, after: meta.after, summary: meta.summary,
+  });
+}
+
+
+/** Poll this session's pending spec proposals (cheap: an in-memory lookup on the Host). */
+function usePendingSpecProposals(sessionId: string | undefined): [PendingSpecProposal[], (id: string) => void] {
+  const [items, setItems] = React.useState([] as PendingSpecProposal[]);
+  const sig = React.useRef('');
+  React.useEffect(() => {
+    if (!sessionId) { setItems([]); return undefined; }
+    let stopped = false;
+    const load = () => {
+      fetch(`api/yapa.spec-proposals?session=${encodeURIComponent(sessionId)}`, { headers: { accept: 'application/json' } })
+        .then(r => (r.ok ? r.json() : { proposals: [] }))
+        .then((body: any) => {
+          if (stopped) return;
+          const list: PendingSpecProposal[] = Array.isArray(body?.proposals) ? body.proposals : [];
+          const next = list.map(p => p.id).join(',');
+          if (next !== sig.current) { sig.current = next; setItems(list); }
+        })
+        .catch(() => undefined);
+    };
+    load();
+    const timer = setInterval(load, 2500);
+    return () => { stopped = true; clearInterval(timer); };
+  }, [sessionId]);
+  const drop = (id: string) => {
+    sig.current = '';
+    setItems((prev: PendingSpecProposal[]) => prev.filter(p => p.id !== id));
+  };
+  return [items, drop];
+}
+
+/** Ask the Host to approve, reject or dismiss one proposal; resolves to the route's JSON body or throws its error. */
+async function decideProposal(sessionId: string, id: string, action: 'approve' | 'reject' | 'dismiss'): Promise<any> {
+  const response = await fetch('api/yapa.spec-proposals', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ session: sessionId, id, action }),
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(typeof body?.error === 'string' ? body.error : `Request failed (${response.status})`);
+  return body;
+}
+
+/** One pending proposal: its diff and the person's Approve / Reject decision. */
+interface PublishedNotice { id: string; collection: string; revision: string; sequence?: number; rechecked?: number }
+
+function SpecProposalDockCard(props: {
+  sessionId: string; proposal: PendingSpecProposal; onDone: (id: string) => void; onPublished: (notice: PublishedNotice) => void;
+  notify?: (sessionId: string, text: string) => Promise<void>;
+}): any {
+  const p = props.proposal;
+  const [busy, setBusy] = React.useState(null as null | 'approve' | 'reject');
+  const [error, setError] = React.useState(null as string | null);
+  const act = (action: 'approve' | 'reject') => {
+    setBusy(action);
+    setError(null);
+    decideProposal(props.sessionId, p.id, action)
+      .then((body) => {
+        if (action === 'approve') {
+          props.onPublished({ id: p.id, collection: p.collection, revision: String(body.revision ?? ''), sequence: body.sequence, rechecked: body.rechecked });
+        }
+        props.onDone(p.id);
+        // The decision is recorded either way; telling the agent is best effort.
+        props.notify?.(props.sessionId, specDecisionMessage(p, action, body)).catch(() => undefined);
+      })
+      .catch((e: unknown) => { setError(e instanceof Error ? e.message : String(e)); setBusy(null); });
+  };
+  const footer = h(React.Fragment, null,
+    error ? h('span', { className: 'yapa-spec-diff-error yapa-spec-foot-error', role: 'alert' }, error) : null,
+    h('button', {
+      type: 'button', className: 'yapa-spec-btn', disabled: !!busy, onClick: () => act('reject'),
+    }, busy === 'reject' ? 'Rejecting…' : 'Reject'),
+    h('button', {
+      type: 'button', className: 'yapa-spec-btn yapa-spec-btn-primary', disabled: !!busy, onClick: () => act('approve'),
+    }, busy === 'approve' ? 'Publishing…' : 'Approve'));
+  return h(SpecDiffCard, {
+    title: `Spec change waiting for your approval: ${p.collection}'s own spec`,
+    collection: p.collection, parent: p.parentRevisionId, before: p.before, after: p.after,
+    summary: `${p.id} for request ${p.requestId}. ${p.changeLine} Approve publishes it as a new revision, approved by you; Reject discards it.`,
+    footer,
+  });
+}
+
+/** Composer card: proposed spec changes waiting for the person's decision, each with its full diff. */
+export function YapaSpecProposalDock(props: any): any {
+  const sessionId = typeof props.sessionId === 'string' ? props.sessionId : undefined;
+  const [items, drop] = usePendingSpecProposals(sessionId);
+  const [notices, setNotices] = React.useState([] as PublishedNotice[]);
+  React.useEffect(() => { setNotices([]); }, [sessionId]);
+  if ((!items.length && !notices.length) || !sessionId) return null;
+  const noticeRows = (notices as PublishedNotice[]).map((n: PublishedNotice) => h('div', { key: `n-${n.id}`, className: 'yapa-spec-diff yapa-spec-done', role: 'status' },
+    h('style', null, SPEC_DIFF_CSS),
+    h('span', null, `Approved: published revision ${n.revision}${n.sequence ? ` (sequence ${n.sequence})` : ''} of ${n.collection}'s spec`
+      + `${typeof n.rechecked === 'number' ? `; ${n.rechecked} waiting task${n.rechecked === 1 ? '' : 's'} re-checked` : ''}.`),
+    h('button', {
+      type: 'button', className: 'yapa-spec-btn',
+      onClick: () => setNotices((prev: PublishedNotice[]) => prev.filter(x => x.id !== n.id)),
+    }, 'Close')));
+  const notify = typeof props.taskActions?.notify === 'function'
+    ? (id: string, text: string) => props.taskActions.notify(id, text) as Promise<void>
+    : undefined;
+  return h('div', { className: 'yapa-spec-dock' }, ...noticeRows, ...items.map(p => h(SpecProposalDockCard, {
+    key: p.id, sessionId, proposal: p, onDone: drop, notify,
+    onPublished: (notice: PublishedNotice) => setNotices((prev: PublishedNotice[]) => [...prev.filter(x => x.id !== notice.id), notice]),
+  })));
+}
+
+function renderMdInline(nodes: MdInline[], keyPrefix: string): any[] {
+  return nodes.map((node, index) => {
+    const key = `${keyPrefix}-${index}`;
+    switch (node.kind) {
+      case 'text': return node.text;
+      case 'code': return h('code', { key }, node.text);
+      case 'strong': return h('strong', { key }, ...renderMdInline(node.children, key));
+      case 'em': return h('em', { key }, ...renderMdInline(node.children, key));
+      case 'link': return h('a', { key, href: node.href, target: '_blank', rel: 'noopener noreferrer' }, ...renderMdInline(node.children, key));
+      default: return null;
+    }
+  });
+}
+
+function renderMarkdown(source: string): any[] {
+  return parseMarkdown(source).map((block, index) => {
+    const key = `b${index}`;
+    switch (block.kind) {
+      case 'heading':
+        return h(`h${Math.min(6, Math.max(1, block.level))}`, { key },
+          ...renderMdInline(block.children, key),
+          block.authority ? h('span', { className: 'yapa-md-authority', key: 'authority' }, block.authority) : null);
+      case 'paragraph': return h('p', { key }, ...renderMdInline(block.children, key));
+      case 'quote': return h('blockquote', { key }, ...renderMdInline(block.children, key));
+      case 'code': return h('pre', { key }, h('code', null, block.text));
+      case 'rule': return h('hr', { key });
+      case 'list':
+        return h(block.ordered ? 'ol' : 'ul', { key },
+          ...block.items.map((item, itemIndex) => h('li', { key: `${key}-${itemIndex}` }, ...renderMdInline(item, `${key}-${itemIndex}`))));
+      default: return null;
+    }
+  });
+}
+
+/** Ask before throwing away an unsaved spec edit; without a confirm dialog, keep the edit. */
+function confirmDiscardSpecEdit(message: string): boolean {
+  try {
+    return typeof window !== 'undefined' && typeof window.confirm === 'function' ? window.confirm(message) : false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The project spec opened from the Session panel, above the composer: a
+ * rendered view and a Markdown editor. Saving publishes a new human-approved
+ * revision through the Host's human-only edit route (YAPA-SPECS-2); the
+ * revision the edit started from is kept, and a stale save is refused with
+ * the edit intact.
+ */
+export function YapaSpecViewDock(props: any): any {
+  const { translate } = useYapaTranslation(props);
+  const sessionId = typeof props.sessionId === 'string' ? props.sessionId : undefined;
+  const view = useSpecView(sessionId);
+  const [saving, setSaving] = React.useState(false);
+  const [error, setError] = React.useState(null as string | null);
+  const [notice, setNotice] = React.useState(null as string | null);
+  const dirty = specViewDirty(view);
+  React.useEffect(() => {
+    setSaving(false);
+    setError(null);
+    setNotice(null);
+  }, [sessionId, view?.collection]);
+  React.useEffect(() => {
+    if (!dirty || typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined;
+    const warn = (event: any): void => {
+      if (!anySpecViewDirty()) return;
+      event.preventDefault?.();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [dirty]);
+  if (!sessionId || !view) return null;
+  const spec = view.spec;
+  const mode = view.mode ?? 'view';
+  const text = typeof view.draft === 'string' ? view.draft : spec.content || '';
+  const collection = view.collection;
+  const discardMessage = translate('spec.discardConfirm', { collection });
+
+  const setMode = (next: 'view' | 'edit'): void => {
+    setNotice(null);
+    updateSpecView(sessionId, next === 'edit' && view.draft === undefined
+      ? { mode: next, draft: spec.content || '' }
+      : { mode: next });
+  };
+  const close = (): void => {
+    if (saving) return;
+    if (dirty && !confirmDiscardSpecEdit(discardMessage)) return;
+    clearSpecView(sessionId);
+  };
+  const discard = (): void => {
+    if (saving) return;
+    if (dirty && !confirmDiscardSpecEdit(discardMessage)) return;
+    setError(null);
+    updateSpecView(sessionId, { draft: undefined, mode: 'view' });
+  };
+  const save = (): void => {
+    if (saving || !dirty) return;
+    const content = text;
+    setSaving(true);
+    setError(null);
+    setNotice(null);
+    saveSpecEdit({ collection, expectedRevision: spec.revision, content })
+      .then(async (result) => {
+        const next = result.spec ?? await loadActiveSpec(collection).catch(() => null);
+        if (getSpecView(sessionId)?.collection !== collection) return;
+        if (next) setSpecView(sessionId, { collection, spec: next, mode: 'view' });
+        else updateSpecView(sessionId, { draft: undefined, mode: 'view' });
+        setNotice(translate(typeof result.sequence === 'number' ? 'spec.savedSequence' : 'spec.saved', {
+          sequence: result.sequence ?? '',
+          revision: result.revision,
+          rechecked: result.rechecked ?? 0,
+        }));
+      })
+      .catch((cause: unknown) => {
+        const message = cause instanceof Error && cause.message ? cause.message : String(cause);
+        setError(translate('spec.saveFailed', { error: message }));
+      })
+      .finally(() => setSaving(false));
+  };
+
+  const tab = (key: 'view' | 'edit') => h('button', {
+    type: 'button',
+    key: `tab-${key}`,
+    className: mode === key ? 'yapa-spec-tab yapa-spec-tab-active' : 'yapa-spec-tab',
+    'aria-pressed': String(mode === key),
+    disabled: saving,
+    onClick: () => setMode(key),
+  }, translate(key === 'view' ? 'spec.viewMode' : 'spec.editMode'));
+  const meta = [
+    specRevisionLine(spec, translate),
+    translate(mode === 'edit' || dirty ? 'spec.editNote' : 'spec.readOnly', { collection }),
+  ].join(' · ');
+
+  return h('div', { className: 'yapa-spec-view', role: 'region', 'aria-label': translate('spec.title', { collection }) },
+    h('style', { key: 'style' }, CSS),
+    h('div', { className: 'yapa-spec-view-head', key: 'head' },
+      h('span', { className: 'yapa-spec-view-title', key: 'title' }, translate('spec.title', { collection })),
+      h('span', { className: 'yapa-spec-view-tools', key: 'tools' },
+        dirty ? h('span', { className: 'yapa-spec-dirty', key: 'dirty' }, translate('spec.unsaved')) : null,
+        h('span', { className: 'yapa-spec-tabs', role: 'group', key: 'tabs' }, tab('view'), tab('edit')),
+        h('button', {
+          type: 'button',
+          key: 'close',
+          className: 'yapa-task-approval-cancel',
+          disabled: saving,
+          onClick: close,
+        }, translate('spec.close')),
+      ),
+    ),
+    h('div', { className: 'yapa-spec-view-meta', key: 'meta', title: spec.revision }, meta),
+    mode === 'edit'
+      ? h('textarea', {
+        key: 'editor',
+        className: 'yapa-spec-view-editor',
+        'aria-label': translate('spec.editorLabel', { collection }),
+        spellCheck: false,
+        value: text,
+        disabled: saving,
+        onChange: (event: any) => updateSpecView(sessionId, { draft: String(event?.target?.value ?? '') }),
+      })
+      : h('div', { className: 'yapa-spec-view-body yapa-md', key: 'body', tabIndex: 0 }, ...renderMarkdown(text)),
+    error ? h('div', { className: 'yapa-notice', key: 'error', role: 'alert' }, error) : null,
+    notice ? h('div', { className: 'yapa-spec-view-meta', key: 'notice', role: 'status' }, notice) : null,
+    dirty
+      ? h('div', { className: 'yapa-spec-view-foot', key: 'foot' },
+        h('button', {
+          type: 'button',
+          key: 'discard',
+          className: 'yapa-task-approval-cancel',
+          disabled: saving,
+          onClick: discard,
+        }, translate('spec.discard')),
+        h('button', {
+          type: 'button',
+          key: 'save',
+          className: 'yapa-task-approval-begin',
+          disabled: saving,
+          onClick: save,
+        }, translate(saving ? 'spec.saving' : 'spec.save')),
+      )
+      : null,
+  );
+}
+
 /** Register the section and its dictionaries. */
 export function apply(ctx: any): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'yapa: dictionaries');
@@ -1180,6 +1690,22 @@ export function apply(ctx: any): void {
     locale: NS,
     inject: () => ({ taskActions }),
   }, YapaTaskDock));
+  ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
+    name: 'conversation.input.dock',
+    id: 'yapa-spec-view',
+    order: 40,
+    locale: NS,
+  }, YapaSpecViewDock));
+  ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
+    name: 'conversation.input.dock',
+    id: 'yapa-spec-proposal',
+    order: 20,
+    inject: () => ({ taskActions }),
+  }, YapaSpecProposalDock));
+  ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({
+    name: 'tool.call.toolview',
+    key: 'yapa_spec_propose',
+  }, YapaSpecProposalView));
   ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
     name: 'plugins.bundle.config',
     key: '@vuldin/yapa',

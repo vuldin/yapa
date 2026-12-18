@@ -125,6 +125,17 @@ describe('session task-card orchestration', () => {
     expect(calls).toEqual([]);
   });
 
+  it('tells the session what the person decided, queued as their message, without claiming', async () => {
+    const { calls, claim, sessions, uiWorkspace } = harness();
+    const actions = createTaskStartActions({ sessions, uiWorkspace, claim });
+    await actions.notify!('session-current', '[YAPA spec card] I approved spec proposal p-1.');
+    await actions.notify!('session-current', '   ');
+    expect(calls).toEqual([
+      ['using', 'session-current', 'yapaTaskAction'],
+      ['prompt', 'queue', [{ type: 'text', text: '[YAPA spec card] I approved spec proposal p-1.' }]],
+    ]);
+  });
+
   it('reviews in the current session without claiming', async () => {
     const { calls, claim, sessions, uiWorkspace } = harness();
     const actions = createTaskStartActions({ sessions, uiWorkspace, claim });

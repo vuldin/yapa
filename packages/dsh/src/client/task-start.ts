@@ -75,6 +75,8 @@ export interface TaskStartActions {
   loadSpec?(collection: string): Promise<ActiveSpecView | null>;
   /** Publish a human-approved spec revision for a spec-change request task. */
   approveSpec?(request: TaskSpecApprovalRequest): Promise<void>;
+  /** Tell the session's agent what the person just decided (queued as their message, so an idle agent continues). */
+  notify?(sessionId: string, text: string): Promise<void>;
 }
 
 export interface TaskStartServices {
@@ -173,7 +175,7 @@ async function decideTask(input: TaskReviewDecisionRequest): Promise<void> {
   throw new TaskStartError(message, typeof body?.code === 'string' ? body.code : undefined);
 }
 
-async function loadActiveSpec(collection: string): Promise<ActiveSpecView | null> {
+export async function loadActiveSpec(collection: string): Promise<ActiveSpecView | null> {
   const response = await fetch(`api/yapa.spec?collection=${encodeURIComponent(collection)}`, {
     headers: { accept: 'application/json' },
   });
@@ -226,7 +228,7 @@ async function sendPrompt(
   services: TaskStartServices,
   sessionId: string,
   prompt: string,
-  kind: 'task' | 'review',
+  kind: 'task' | 'review' | 'decision',
 ): Promise<void> {
   const sessions = services.sessions;
   if (!sessions || typeof sessions.using !== 'function') {
@@ -281,6 +283,11 @@ export function createTaskStartActions(services: TaskStartServices): TaskStartAc
       await claim({ taskId: request.taskId, collection, sessionId: target.sessionId });
       await sendPrompt(services, target.sessionId, request.prompt, 'task');
       if (target.created) openSession(services, target.sessionId);
+    },
+
+    async notify(sessionId: string, text: string): Promise<void> {
+      if (!sessionId || !text.trim()) return;
+      await sendPrompt(services, sessionId, text, 'decision');
     },
 
     async review(request: TaskReviewRequest): Promise<void> {

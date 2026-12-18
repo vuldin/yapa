@@ -13,7 +13,7 @@
 import { getDocumentsByFilter } from '../store/index.js';
 import { metadataList } from '../metadata-adapter.js';
 import { getActiveProjectSpec, publishProjectSpecRevision, recordHumanSpecApproval, type ProjectSpecRevision } from './store.js';
-import { AGENT_SPEC_REVISION_ORIGINS, assertAgentSpecRevisionAllowed, SpecChangeAuthorizationError } from './change-policy.js';
+import { AGENT_SPEC_REVISION_ORIGINS, analyzeSpecRevision, assertAgentSpecRevisionAllowed, SpecChangeAuthorizationError, type SpecRevisionAnalysis } from './change-policy.js';
 import { assessTaskSpec, type SpecAssessmentOptions } from './assess.js';
 import {
   evaluateTaskSpecAdmission, isSpecChangeRequestTask,
@@ -25,7 +25,7 @@ import { closeTask, completeTask, getTask, updateTask, type TaskUpdateContext } 
 import { isTaskClosed, missingDefinitionOfReady } from '../tasks/status.js';
 
 export class SpecChangeError extends Error {
-  readonly code = 'spec_change';
+  readonly code: string = 'spec_change';
   constructor(message: string) {
     super(message);
     this.name = 'SpecChangeError';
@@ -471,6 +471,86 @@ export async function publishHumanSpecChange(
   const rechecked = await recheckWaitingTasks(task.collection, requestId, revision, options);
   await completeRequestAfterPublish(requestId, revision, ctx);
   return { requestId, revision, approvalId: approval.id, requestCompleted: true, rechecked };
+}
+
+export interface HumanSpecEditInput {
+  project: string;
+  /** The revision the person's edit started from; the save is refused if it is no longer active. */
+  expectedRevision: string;
+  content: string;
+  approvedBy: string;
+  channel: string;
+  /** Optional note from the person; the change summary is always recorded. */
+  note?: string;
+}
+
+export class SpecEditStaleError extends SpecChangeError {
+  override readonly code: string = 'spec_revision_stale';
+  constructor(readonly activeRevisionId: string, expected: string) {
+    super(`the active spec revision is now ${activeRevisionId}, not ${expected}: the spec changed after editing began`);
+    this.name = 'SpecEditStaleError';
+  }
+}
+
+/**
+ * A person's direct edit of a project spec, saved from a human-only surface
+ * (YAPA-SPECS-2). The save is the person's approval of that exact content: it
+ * opens (or reuses) the spec-change request for the clauses the edit touches
+ * against the revision the edit started from, then publishes it through the
+ * human-approved lane, never overwriting the active revision.
+ */
+export async function publishHumanSpecEdit(
+  input: HumanSpecEditInput,
+  options: SpecChangePublishOptions = {},
+): Promise<SpecChangePublication & { changes: SpecRevisionAnalysis }> {
+  const project = input.project.trim();
+  if (!project) throw new SpecChangeError('a spec edit needs a project/collection');
+  if (!input.approvedBy?.trim() || !input.channel?.trim()) {
+    throw new SpecChangeError('a spec edit needs a person and a human channel');
+  }
+  if (!input.content.trim()) throw new SpecChangeError('the edited spec is empty');
+  const active = await getActiveProjectSpec(project);
+  if (!active) throw new SpecChangeError(`project ${project} has no active project spec`);
+  const expected = input.expectedRevision.trim();
+  if (active.id !== expected) throw new SpecEditStaleError(active.id, expected);
+  const changes = analyzeSpecRevision(active.content, input.content);
+  const clauses = [...new Set([
+    ...changes.changedClauseIds,
+    ...changes.addedClauseIds,
+    ...changes.removedClauseIds,
+  ])].sort();
+  if (!clauses.length && !changes.nonClauseChanged) {
+    throw new SpecChangeError('the edited spec is the same as the active revision');
+  }
+  const list = (ids: string[]) => ids.join(', ') || 'none';
+  const summary = [
+    `Adds: ${list(changes.addedClauseIds)}.`,
+    `Changes: ${list(changes.changedClauseIds)}.`,
+    `Removes: ${list(changes.removedClauseIds)}.`,
+    ...(changes.authorityChangedClauseIds.length ? [`Authority markers change on: ${list(changes.authorityChangedClauseIds)}.`] : []),
+    ...(changes.nonClauseChanged ? ['Text outside clauses changes too.'] : []),
+  ].join(' ');
+  const requestClauses = clauses.length ? clauses : ['(text outside clauses)'];
+  const requestId = await ensureSpecChangeTask(
+    project,
+    `Spec edited by ${input.approvedBy} in ${input.channel}`,
+    active.id,
+    requestClauses,
+    `${input.approvedBy} edited ${project}'s spec directly and saved it. ${summary}`,
+  );
+  const note = input.note?.trim();
+  const evidence = [
+    `Target: ${project}'s own spec. Edited and saved by ${input.approvedBy} via ${input.channel}, starting from revision ${active.id}; the save is the person's approval of this exact content (YAPA-SPECS-2).`,
+    summary,
+    ...(note ? [`Note: ${note}`] : []),
+  ].join(' ');
+  const result = await publishHumanSpecChange(requestId, {
+    content: input.content,
+    evidence,
+    approvedBy: input.approvedBy,
+    channel: input.channel,
+  }, options);
+  return { ...result, changes };
 }
 
 /**

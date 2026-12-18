@@ -17,7 +17,7 @@ import {
   type ProjectSpecRevision,
 } from './store.js';
 import {
-  createSpecChangeRequest, publishAgentSpecChange, publishHumanSpecChange,
+  createSpecChangeRequest, publishAgentSpecChange, publishHumanSpecChange, publishHumanSpecEdit,
   rejectSpecChangeRequest, SpecChangeError, withdrawSpecChangeRequest,
 } from './change.js';
 import type { TaskSpecCheck, TaskSpecCheckOutcome } from './admission.js';
@@ -649,6 +649,39 @@ describe('spec-change requests and publication', () => {
         lane: 'editorial', evidence: 'after rejection',
       })).rejects.toMatchObject({ code: 'spec_change' });
     }
+  });
+
+  it('publishes a person\'s direct edit as a new human-approved revision and refuses stale or empty saves', async () => {
+    const project = 'private-spec-edit-human';
+    const base = await install(project);
+    const edited = `${base.content}\n\n### EDIT-1 — Added in the editor {authority=human-only}\nA person added this clause by editing the spec.\n`;
+
+    await expect(publishHumanSpecEdit({
+      project, expectedRevision: base.id, content: base.content, approvedBy: 'owner', channel: 'dsh-web',
+    })).rejects.toThrow(/same as the active revision/);
+
+    const result = await publishHumanSpecEdit({
+      project, expectedRevision: base.id, content: edited, approvedBy: 'owner', channel: 'dsh-web', note: 'tidy up',
+    });
+    expect(result.changes.addedClauseIds).toEqual(['EDIT-1']);
+    expect(result.revision.origin).toBe('human-approved');
+    expect(result.revision.parentRevisionId).toBe(base.id);
+    expect(result.revision.content).toBe(edited);
+    expect(result.revision.evidence).toContain('Adds: EDIT-1.');
+    expect(result.revision.evidence).toContain('Note: tidy up');
+    expect(result.requestCompleted).toBe(true);
+    const approval = await getProjectSpecApproval(project, result.approvalId!);
+    expect(approval).toMatchObject({ approvedBy: 'owner', channel: 'dsh-web' });
+    const request = await getTask(result.requestId);
+    expect(request?.metadata.status).toBe('complete');
+    expect(request?.metadata.spec_change_request).toMatchObject({ revisionId: base.id, publishedRevisionId: result.revision.id });
+    // The original revision is untouched: the edit is a new revision, not an overwrite.
+    expect((await getProjectSpecRevision(project, base.id))?.content).toBe(base.content);
+
+    await expect(publishHumanSpecEdit({
+      project, expectedRevision: base.id, content: `${edited}\nMore.\n`, approvedBy: 'owner', channel: 'dsh-web',
+    })).rejects.toMatchObject({ code: 'spec_revision_stale', activeRevisionId: result.revision.id });
+    expect(await getProjectSpecRevisionsCount(project)).toBe(2);
   });
 });
 

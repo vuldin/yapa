@@ -1,0 +1,54 @@
+import { describe, expect, it } from 'vitest';
+import { diffLines, diffStats, diffWords, foldDiff, readProposalMeta, wordSpansFor } from './spec-diff.js';
+
+describe('spec proposal diff', () => {
+  const before = ['# Spec', '', '### A-1 — One', 'Alpha text.', '', '### A-2 — Two', 'Beta text.', '', '### A-3 — Three', 'Gamma.'].join('\n');
+
+  it('marks an added clause as additions with new line numbers', () => {
+    const after = `${before}\n\n### A-4 — Four\nDelta.`;
+    const lines = diffLines(before, after);
+    expect(diffStats(lines)).toEqual({ added: 3, removed: 0 });
+    expect(lines.filter(l => l.kind === 'add').map(l => l.text)).toEqual(['', '### A-4 — Four', 'Delta.']);
+    expect(lines.at(-1)).toMatchObject({ kind: 'add', newNo: 13 });
+  });
+
+  it('shows a changed line as a removal then an addition, with word-level changes', () => {
+    const after = before.replace('Beta text.', 'Beta text, revised.');
+    const lines = diffLines(before, after);
+    expect(diffStats(lines)).toEqual({ added: 1, removed: 1 });
+    const del = lines.findIndex(l => l.kind === 'del');
+    expect(lines[del + 1].kind).toBe('add');
+    const spans = wordSpansFor(lines);
+    expect(spans.get(del)!.filter(s => s.changed).map(s => s.text).join('')).toBe('text.');
+    expect(spans.get(del + 1)!.filter(s => s.changed).map(s => s.text).join('')).toBe('text, revised.');
+  });
+
+  it('folds long unchanged runs and keeps context around changes', () => {
+    const after = before.replace('Gamma.', 'Gamma!');
+    const rows = foldDiff(diffLines(before, after), 2);
+    expect(rows[0]).toEqual({ type: 'fold', count: 7 });
+    expect(rows.filter(r => r.type === 'line')).toHaveLength(4);
+  });
+
+  it('diffs words without losing whitespace', () => {
+    const w = diffWords('a b c', 'a x c');
+    expect(w.before.map(s => s.text).join('')).toBe('a b c');
+    expect(w.after.map(s => s.text).join('')).toBe('a x c');
+  });
+
+  it('reads only well-formed proposal metadata', () => {
+    expect(readProposalMeta(undefined)).toBeUndefined();
+    expect(readProposalMeta({ before: 'x' })).toBeUndefined();
+    expect(readProposalMeta({ before: 'x', after: 'y', collection: 'project-a' })).toMatchObject({ collection: 'project-a', parent: '' });
+  });
+});
+
+describe('spec card decision message', () => {
+  const p = { id: 'spec-proposal-1', requestId: 'vuldin-819', collection: 'project-yapa', parentRevisionId: 'r1', changeLine: '', before: '', after: '' };
+  it('names the published revision on approve and says nothing was published on reject', async () => {
+    const { specDecisionMessage } = await import('./spec-diff.js');
+    expect(specDecisionMessage(p, 'approve', { revision: 'r2', sequence: 4, rechecked: 3, requestCompleted: true }))
+      .toBe('[YAPA spec card] I approved spec proposal spec-proposal-1: published revision r2 (sequence 4) of project-yapa\'s own spec; request vuldin-819 completed; 3 waiting tasks re-checked.');
+    expect(specDecisionMessage(p, 'reject', {})).toContain('Nothing was published');
+  });
+});

@@ -20,6 +20,7 @@ import {
 import {
   SPEC_APPROVAL_CHANNEL,
   SPEC_APPROVAL_PATH,
+  SPEC_EDIT_PATH,
   SPEC_PATH,
   registerSpecRoute,
 } from './spec-route.js';
@@ -104,6 +105,41 @@ function check(revision: string, outcome: TaskSpecCheck['outcome']): TaskSpecChe
 }
 
 describe('authenticated project spec routes', () => {
+  it('saves a person\'s direct edit as a new human-approved revision and refuses a stale save', async () => {
+    const project = 'project-demo';
+    const installed = await installBaselineProjectSpec(project);
+    const content = `${installed.revision.content}\n### PROJECT-1 — Edited in DSH {authority=human-only}\nAdded in the spec editor.\n`;
+    const post = (payload: unknown) => route(SPEC_EDIT_PATH).fetch(new Request(`http://localhost${SPEC_EDIT_PATH}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    }));
+
+    const response = await post({
+      collection: project, expectedRevision: installed.revision.id, content, approvedBy: 'agent', channel: 'spoofed',
+    });
+    expect(response.status).toBe(200);
+    const body = await response.json() as any;
+    expect(body).toMatchObject({
+      revision: expect.stringMatching(/^spec-rev-/),
+      changes: { addedClauseIds: ['PROJECT-1'] },
+      spec: { revision: body.revision, content },
+    });
+    const active = await getActiveProjectSpec(project);
+    expect(active).toMatchObject({ id: body.revision, content, origin: 'human-approved', parentRevisionId: installed.revision.id });
+    expect(await getProjectSpecApproval(project, active!.approvalId!)).toMatchObject({
+      approvedBy: 'tester', channel: SPEC_APPROVAL_CHANNEL,
+    });
+
+    const stale = await post({ collection: project, expectedRevision: installed.revision.id, content: `${content}\nMore.\n` });
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toMatchObject({ code: 'spec_revision_stale', activeRevision: body.revision });
+    expect((await getActiveProjectSpec(project))?.id).toBe(body.revision);
+
+    const missing = await post({ collection: project, content });
+    expect(missing.status).toBe(400);
+  });
+
   it('reads the active revision with clause metadata', async () => {
     const project = 'project-demo';
     const installed = await installBaselineProjectSpec(project);
