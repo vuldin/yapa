@@ -51,7 +51,15 @@ describe('MCP project spec tools', () => {
   let revision: string;
 
   beforeAll(async () => {
-    revision = (await installBaselineProjectSpec(project)).revision.id;
+    const installed = await installBaselineProjectSpec(project);
+    const seeded = await publishHumanSpecEdit({
+      project,
+      expectedRevision: installed.revision.id,
+      content: `${installed.revision.content}\n### DEMO-CATEGORY-1 — Category {authority=human-only}\nA project category.\n`,
+      approvedBy: 'owner',
+      channel: 'test-human',
+    });
+    revision = seeded.revision.id;
   });
 
   const check = (outcome: string, clauses = ['SCOPE-2']) => ({
@@ -159,7 +167,7 @@ describe('MCP project spec tools', () => {
       status: 'pending', ...DOR, spec_check: check('defect-fix'),
     }, project);
     const gated = await createTaskWithMetadata('Needs a spec change', {
-      status: 'pending', ...DOR, spec_check: { ...check('needs-spec-change'), revise: ['SCOPE-2'] },
+      status: 'pending', ...DOR, spec_check: { ...check('needs-spec-change'), revise: ['DEMO-CATEGORY-1'] },
     }, project);
     const conflict = await createTaskWithMetadata('Conflicts with the spec', {
       status: 'pending', ...DOR, spec_check: check('conflict'),
@@ -168,13 +176,13 @@ describe('MCP project spec tools', () => {
     const detail = textOf(await call('task_list', { id: gated.id }));
     expect(detail).toContain(`Spec revision: ${revision}`);
     expect(detail).toContain('Spec check: needs-spec-change @ ' + revision);
-    expect(detail).toContain('; revise: SCOPE-2');
+    expect(detail).toContain('; revise: DEMO-CATEGORY-1');
     expect(detail).toContain('Spec gate: spec-change → agent');
-    expect(detail).toContain('target: the default spec every new project copies');
+    expect(detail).toContain(`target: ${project}'s own spec`);
     const fixDetail = textOf(await call('task_list', { id: fix.id }));
     expect(fixDetail).toContain('Spec check: fix (defect-fix) @ ' + revision);
     const requestDetail = textOf(await call('task_list', { id: gated.metadata.spec_gate.target }));
-    expect(requestDetail).toContain(`Spec change request — target: the default spec every new project copies; clauses SCOPE-2 against revision ${revision}`);
+    expect(requestDetail).toContain(`Spec change request — target: ${project}'s own spec; clauses DEMO-CATEGORY-1 against revision ${revision}`);
 
     const list = textOf(await call('task_list', { collection: project }));
     expect(list).toContain(`[spec check needs-spec-change @ ${revision} (SCOPE-2); gate spec-change→agent ${gated.metadata.spec_gate.target}:`);

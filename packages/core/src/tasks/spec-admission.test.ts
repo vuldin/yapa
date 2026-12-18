@@ -213,11 +213,11 @@ describe('task spec admission enforcement', () => {
 
     setHostLLMCaller(model('needs-spec-change'));
     await expect(updateTask(task.id, { status: 'pending' })).rejects.toMatchObject({
-      code: 'task_spec_admission', gate: 'spec-change',
+      code: 'task_spec_admission', gate: 'human-decision',
     });
     expect((await getTask(task.id))?.metadata).toMatchObject({
       status: 'proposed',
-      spec_gate: { kind: 'spec-change' },
+      spec_gate: { kind: 'human-decision', next_actor: 'human' },
     });
   });
 
@@ -337,7 +337,7 @@ describe('task spec admission enforcement', () => {
       const revision = await install(project);
       setHostLLMCaller(model('needs-spec-change'));
       const task = await propose(project, 'Add an override flag for personal reads');
-      expect(gateOf((await getTask(task.id))!.metadata)).toMatchObject({ kind: 'spec-change' });
+      expect(gateOf((await getTask(task.id))!.metadata)).toMatchObject({ kind: 'human-decision' });
 
       // The owner drops the override: the text changes in one call, acceptance comes later.
       await updateTask(task.id, { acceptance: 'Personal reads are refused; there is no override.' });

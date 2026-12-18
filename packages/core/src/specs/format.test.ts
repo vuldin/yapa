@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_PROJECT_SPEC, DEFAULT_PROJECT_SPEC_ID, DEFAULT_PROJECT_SPEC_VERSION } from './baseline.js';
+import { BASELINE_CHANGE_RECORDS, DEFAULT_PROJECT_SPEC, DEFAULT_PROJECT_SPEC_ID, DEFAULT_PROJECT_SPEC_VERSION } from './baseline.js';
 import { DEFAULT_PROJECT_SPEC_CONTENT } from './default-project-spec.generated.js';
 import { hashProjectSpecContent, parseSpecClauses, ProjectSpecFormatError } from './format.js';
 
@@ -13,7 +13,13 @@ describe('project spec format', () => {
     expect(DEFAULT_PROJECT_SPEC.hash).toBe(hashProjectSpecContent(source));
     expect(DEFAULT_PROJECT_SPEC.id).toBe(DEFAULT_PROJECT_SPEC_ID);
     expect(DEFAULT_PROJECT_SPEC.version).toBe(DEFAULT_PROJECT_SPEC_VERSION);
-    expect(DEFAULT_PROJECT_SPEC_VERSION).toBe(3);
+  });
+
+  it('pins the baseline content hash to its version and records its rollout choice', () => {
+    const record = BASELINE_CHANGE_RECORDS[DEFAULT_PROJECT_SPEC_VERSION];
+    expect(record).toBeDefined();
+    expect(record?.hash).toBe(DEFAULT_PROJECT_SPEC.hash);
+    expect(['not-offered', 'offered']).toContain(record?.rollout);
   });
 
   it('parses every clause in the generic baseline with a unique stable id and authority', () => {
