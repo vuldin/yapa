@@ -32,6 +32,8 @@ export interface YapaTaskSpecCheck {
   clauses: string[];
   /** Clause ids the task would add, change or remove, separate from the cited `clauses`. */
   revise?: string[];
+  /** Active-spec overrides that touch cited clauses: `clause` is overridden by `by`. */
+  overrides?: Array<{ clause: string; by: string[] }>;
   rationale?: string;
   assessor?: string;
   /** Epoch ms. */

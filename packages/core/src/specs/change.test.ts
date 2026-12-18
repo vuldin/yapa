@@ -4,9 +4,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createConfig, resetConfig, setConfig } from '../config.js';
 import { addDocument, createLocalStore, getDocumentsByFilter, getDocumentsByIds, resetStore, setStore } from '../store/index.js';
-import { DEFAULT_PROJECT_SPEC } from './baseline.js';
+import { DEFAULT_PROJECT_SPEC, DEFAULT_PROJECT_SPEC_VERSION } from './baseline.js';
 import {
   getProjectSpecApproval,
+  baselineUpgradeOfferFor,
   installBaselineProjectSpec,
   listProjectSpecRevisions,
   PROJECT_SPEC_APPROVAL_TYPE,
@@ -20,7 +21,7 @@ import {
   createSpecChangeRequest, publishAgentSpecChange, publishHumanSpecChange, publishHumanSpecEdit,
   rejectSpecChangeRequest, SpecChangeError, withdrawSpecChangeRequest,
 } from './change.js';
-import { checkProjectRevisionContent } from './change-policy.js';
+import { checkProjectRevisionContent, checkSpecOverrides } from './change-policy.js';
 import type { TaskSpecCheck, TaskSpecCheckOutcome } from './admission.js';
 import { createTaskWithMetadata } from '../tasks/create.js';
 import { completeTask, getTask, updateTask } from '../tasks/update.js';
@@ -799,6 +800,71 @@ describe('spec-change requests and publication', () => {
     expect(published.clauses.find(clause => clause.id === 'DEMO-SCOPE-1')).toEqual({
       id: 'DEMO-SCOPE-1', title: 'Local scope override', authority: 'human-only', overrides: 'SCOPE-2',
     });
+  });
+
+  it('refuses an override marker that names no baseline clause or is not human-only', async () => {
+    const project = 'private-spec-change-override-invalid';
+    const base = await install(project);
+    const unknown = `${base.content}\n### DEMO-SCOPE-1 — Local scope {authority=human-only} {overrides=NOPE-1}\nBody.\n`;
+    await expect(publishHumanRevision(project, base, unknown)).rejects.toMatchObject({
+      code: 'project_spec_authorization', reason: 'override-unknown-baseline', clauseIds: ['DEMO-SCOPE-1'],
+    });
+    const delegated = `${base.content}\n### DEMO-SCOPE-1 — Local scope {authority=agent-delegated} {overrides=SCOPE-2}\nBody.\n`;
+    await expect(publishHumanRevision(project, base, delegated)).rejects.toMatchObject({
+      code: 'project_spec_authorization', reason: 'override-not-human-only', clauseIds: ['DEMO-SCOPE-1'],
+    });
+    const twoBad = `${base.content}\n### DEMO-SCOPE-1 — Local scope {authority=human-only} {overrides=NOPE-1}\nBody.\n### DEMO-SCOPE-2 — Local scope two {authority=agent-delegated} {overrides=SCOPE-2}\nBody.\n`;
+    expect(checkSpecOverrides(base.content, twoBad, ['SCOPE-2'], 'human-approved')).toEqual([
+      { reason: 'override-unknown-baseline', clauseIds: ['DEMO-SCOPE-1'], overrideIds: ['NOPE-1'] },
+      { reason: 'override-not-human-only', clauseIds: ['DEMO-SCOPE-2'], overrideIds: [] },
+    ]);
+  });
+
+  it('allows only a human-approved revision to add or change an override clause', async () => {
+    const project = 'private-spec-change-override-human-only';
+    const base = await install(project);
+    const content = `${base.content}\n### DEMO-SCOPE-1 — Local scope {authority=human-only} {overrides=SCOPE-2}\nLocal scope.\n`;
+    const published = await publishHumanRevision(project, base, content);
+    const changed = content.replace('Local scope.', 'Local scope, changed by an agent.');
+    await expect(publishProjectSpecRevision({
+      project,
+      parentRevisionId: published.id,
+      content: changed,
+      origin: 'editorial',
+      authorityBasis: 'agent edit',
+      evidence: 'agent tries to change an override clause',
+    })).rejects.toMatchObject({ code: 'project_spec_authorization' });
+    const next = `${base.content}\n### DEMO-SCOPE-1 — Local scope {authority=human-only} {overrides=SCOPE-2}\nBody.\n`;
+    expect(checkSpecOverrides(base.content, next, ['SCOPE-2'], 'editorial')).toContainEqual({
+      reason: 'override-not-human-approved', clauseIds: ['DEMO-SCOPE-1'], overrideIds: [],
+    });
+    expect(checkSpecOverrides(base.content, next, ['SCOPE-2'], 'human-approved')).toEqual([]);
+  });
+
+  it('builds a baseline-upgrade offer with only differing clauses and override conflicts', async () => {
+    const project = 'private-spec-upgrade-offer';
+    const base = await install(project);
+    const content = `${base.content}\n### DEMO-SCOPE-1 — Local scope override {authority=human-only} {overrides=SCOPE-2}\nLocal.\n### DEMO-SAFETY-1 — Local safety override {authority=human-only} {overrides=SAFETY-1}\nLocal safety.\n`;
+    await publishHumanRevision(project, base, content);
+    const newBaseline = DEFAULT_PROJECT_SPEC.content.replace(
+      'The absence of a prohibition is not permission.',
+      'Silence is never permission.',
+    );
+    const offer = await baselineUpgradeOfferFor(project, {
+      version: DEFAULT_PROJECT_SPEC_VERSION + 1,
+      content: newBaseline,
+    });
+    expect(offer).toMatchObject({
+      project,
+      fromVersion: DEFAULT_PROJECT_SPEC_VERSION,
+      toVersion: DEFAULT_PROJECT_SPEC_VERSION + 1,
+      clauses: ['SCOPE-2'],
+    });
+    expect(offer?.clauses).not.toContain('SAFETY-1');
+    expect(offer?.conflicts).toEqual([{ clause: 'SCOPE-2', overrides: ['DEMO-SCOPE-1'] }]);
+    expect(await baselineUpgradeOfferFor(project, { version: DEFAULT_PROJECT_SPEC_VERSION })).toBeNull();
+    expect(await baselineUpgradeOfferFor(project, { version: DEFAULT_PROJECT_SPEC_VERSION - 1 })).toBeNull();
+    expect(await baselineUpgradeOfferFor(project)).toBeNull();
   });
 
   it('flags added, changed and removed baseline clauses and unprefixed additions in content analysis', () => {

@@ -143,4 +143,34 @@ describe('DSH project spec tools', () => {
     expect(next.value.summary).toContain(`${conflict.id}:`);
     expect(next.value.summary).toContain('gate human-decision→human');
   });
+
+  it('shows an override next to the overridden clause in task detail and list', async () => {
+    const overrideProject = 'private-spec-tools-override';
+    const installed = await installBaselineProjectSpec(overrideProject);
+    const published = await publishHumanSpecEdit({
+      project: overrideProject,
+      expectedRevision: installed.revision.id,
+      content: `${installed.revision.content}\n### DEMO-SCOPE-1 — Local scope {authority=human-only} {overrides=SCOPE-2}\nLocal scope.\n`,
+      approvedBy: 'owner',
+      channel: 'test-human',
+    });
+    const task = await createTaskWithMetadata('Task citing an overridden clause', {
+      status: 'pending', ...DOR,
+      spec_check: {
+        revision: published.revision.id,
+        outcome: 'conforms',
+        clauses: ['SCOPE-2'],
+        rationale: 'The local override still permits this.',
+        assessor: 'agent:test',
+        assessed_at: 1_800_000_000,
+      },
+    }, overrideProject);
+    const detail = await run('yapa_task_list', { id: task.id });
+    expect(detail.text).toContain('Spec check: conforms');
+    expect(detail.text).toContain('SCOPE-2 (overridden by DEMO-SCOPE-1)');
+    const list = await run('yapa_task_list', { collection: overrideProject });
+    expect(list.text).toContain(`spec check conforms @ ${published.revision.id} (SCOPE-2 (overridden by DEMO-SCOPE-1))`);
+    const specRead = await run('yapa_project_spec', { collection: overrideProject });
+    expect(specRead.text).toContain('**DEMO-SCOPE-1** Local scope [human-only] overrides SCOPE-2');
+  });
 });

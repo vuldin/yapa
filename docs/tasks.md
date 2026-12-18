@@ -253,10 +253,10 @@ never from the clauses those checks cite as their basis; when a check has no
 A `project:<collection>` request whose clauses include a baseline-derived
 clause is refused: baseline-derived clauses are the clause ids in the
 project's revision 1 (origin `baseline`), and changing one needs a baseline
-change (or a local `{overrides=<BASELINE-ID>}` clause). In a project revision, a new clause id
+change (or a local `{overrides=<BASELINE-ID>}` clause; see Local overrides
+below). In a project revision, a new clause id
 must carry a project prefix (for example `YAPA-...`); a new unprefixed,
-baseline-style id is refused. The spec format accepts a project clause marked
-`{overrides=<BASELINE-ID>}` (the override rules are separate). The request
+baseline-style id is refused. The request
 task's title starts with the target: `Revise <collection>'s spec: <clauses>`
 or `Change the baseline spec: <clauses>`. A waiting task's gate text names
 the target in plain words (`target: project-yapa's own spec (YAPA product
@@ -275,6 +275,34 @@ changed clauses for agent publications, so a direct store call cannot skip
 the request workflow. Every published project revision is also checked
 against the project's baseline-derived clauses and the project-prefix rule,
 including human-approved revisions and direct edits.
+
+### Local overrides of baseline clauses
+
+A project that truly needs to differ from a baseline clause may override it
+for itself with a project clause whose heading carries `{overrides=<BASELINE-ID>}`
+and `{authority=human-only}`:
+
+```
+### DEMO-SCOPE-1 — Local scope {authority=human-only} {overrides=SCOPE-2}
+This project keeps its data on this machine.
+```
+
+- The marker must name an existing baseline-derived clause (a clause id in the
+  project's revision 1, origin `baseline`), and the overriding clause must be
+  human-only. Publication refuses an unknown target
+  (`override-unknown-baseline`) or another authority
+  (`override-not-human-only`).
+- Only a human-approved project revision may add or change an override clause;
+  implicit overrides, agent lanes and agent-delegated revisions cannot
+  (`override-not-human-approved`, and the ordinary agent lane rules already
+  refuse adding clauses and changing human-only clauses).
+- A spec check that cites the overridden clause shows the override wherever the
+  check is shown (DSH tools and task card, MCP/Claude Code and CLI), for
+  example `SCOPE-2 (overridden by DEMO-SCOPE-1)`.
+- A baseline-upgrade offer that touches an overridden clause lists that clause
+  among the differing baseline clauses and shows the conflict with the
+  overriding clause (`baselineUpgradeOfferFor` returns the differing clauses
+  and the conflicts). Upgrading is never applied automatically.
 
 ### Human approval and agent lanes
 
