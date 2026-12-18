@@ -1,4 +1,5 @@
 import { getActiveProjectSpec, type ProjectSpecRevision } from './store.js';
+import { isSpecChangeTarget, type SpecChangeTarget } from './target.js';
 
 /** What a spec check may conclude about a task. */
 export const TASK_SPEC_CHECK_OUTCOMES = [
@@ -40,6 +41,8 @@ export interface TaskAdmissionGate {
 export interface SpecChangeRequest {
   revisionId: string;
   clauses: string[];
+  /** Where the change applies: project:<collection> or the baseline. */
+  target?: SpecChangeTarget;
   /** The active spec revision that resolved this request; set only by publication. */
   publishedRevisionId?: string;
   /** When that revision was published. */
@@ -106,7 +109,8 @@ export function isSpecChangeRequestTask(metadata: Record<string, any> | undefine
     && request.revisionId.trim().length > 0
     && Array.isArray(request.clauses)
     && request.clauses.length > 0
-    && request.clauses.every((clause: unknown) => typeof clause === 'string' && clause.trim().length > 0);
+    && request.clauses.every((clause: unknown) => typeof clause === 'string' && clause.trim().length > 0)
+    && (request.target === undefined || isSpecChangeTarget(request.target));
 }
 
 /**

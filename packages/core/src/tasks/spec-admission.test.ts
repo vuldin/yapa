@@ -58,6 +58,7 @@ const check = (
   revision: revision.id,
   outcome,
   clauses: ['SCOPE-2'],
+  ...(outcome === 'needs-spec-change' || outcome === 'auto-amendable' ? { revise: ['SCOPE-2'] } : {}),
   rationale: 'The task stays inside the specified behavior.',
   assessor: 'agent:test',
   assessed_at: 1_800_000_000,
@@ -69,7 +70,11 @@ async function install(project: string): Promise<ProjectSpecRevision> {
 }
 
 function model(outcome: TaskSpecCheckOutcome, clauses = ['SCOPE-2']) {
-  return async () => JSON.stringify({ outcome, clauses, rationale: `Assessment for ${outcome}.` });
+  return async () => JSON.stringify({
+    outcome, clauses,
+    ...(outcome === 'needs-spec-change' || outcome === 'auto-amendable' ? { revise: clauses } : {}),
+    rationale: `Assessment for ${outcome}.`,
+  });
 }
 async function installHumanRevision(project: string, parentRevisionId: string, content: string): Promise<ProjectSpecRevision> {
   const approval = await recordHumanSpecApproval({
@@ -238,7 +243,7 @@ describe('task spec admission enforcement', () => {
     const task = await propose(project, 'Add a project-specific behavior');
     const v2 = await installHumanRevision(
       project, v1.id,
-      `${DEFAULT_PROJECT_SPEC.content}\n### EXTRA-1 — Extra rule {authority=human-only}\nKeep the new rule.\n`,
+      `${DEFAULT_PROJECT_SPEC.content}\n### TEST-EXTRA-1 — Extra rule {authority=human-only}\nKeep the new rule.\n`,
     );
 
     await expect(updateTask(task.id, { status: 'pending', spec_check: check(v1) }))
@@ -261,7 +266,7 @@ describe('task spec admission enforcement', () => {
     await updateTask(task.id, { status: 'pending', spec_check: check(v1) });
     const v2 = await installHumanRevision(
       project, v1.id,
-      `${DEFAULT_PROJECT_SPEC.content}\n### EXTRA-2 — Extra rule {authority=human-only}\nKeep the other new rule.\n`,
+      `${DEFAULT_PROJECT_SPEC.content}\n### TEST-EXTRA-2 — Extra rule {authority=human-only}\nKeep the other new rule.\n`,
     );
 
     const queue = await nextTasks({ collection: project });
@@ -388,7 +393,7 @@ describe('task spec admission enforcement', () => {
       const task = await propose(project, 'Task checked under v1', { spec_check: check(v1, 'needs-spec-change') });
       const v2 = await installHumanRevision(
         project, v1.id,
-        `${DEFAULT_PROJECT_SPEC.content}\n### EXTRA-2 — Extra rule {authority=human-only}\nKeep the newer rule.\n`,
+        `${DEFAULT_PROJECT_SPEC.content}\n### TEST-EXTRA-2 — Extra rule {authority=human-only}\nKeep the newer rule.\n`,
       );
       setHostLLMCaller(model('conforms'));
       await updateTask(task.id, { status: 'pending' });
@@ -517,7 +522,7 @@ describe('task spec admission enforcement', () => {
     }, project);
     await installHumanRevision(
       project, v1.id,
-      `${DEFAULT_PROJECT_SPEC.content}\n### EXTRA-3 — Another new rule {authority=human-only}\nKeep this rule.\n`,
+      `${DEFAULT_PROJECT_SPEC.content}\n### TEST-EXTRA-3 — Another new rule {authority=human-only}\nKeep this rule.\n`,
     );
     setHostLLMCaller(async () => { throw new Error('assessment offline'); });
     await expect(updateTask(task.id, { status: 'in_progress' }))

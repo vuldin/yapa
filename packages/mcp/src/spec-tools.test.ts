@@ -10,6 +10,7 @@ import {
   installBaselineProjectSpec,
   listTasks,
   publishHumanSpecChange,
+  publishHumanSpecEdit,
   resetConfig,
   resetStore,
   setConfig,
@@ -75,12 +76,21 @@ describe('MCP project spec tools', () => {
   it('carries a task created through MCP from a spec gate to admission after an approved revision', async () => {
     const project = 'private-spec-mcp-lifecycle';
     const installed = await installBaselineProjectSpec(project);
+    const seeded = await publishHumanSpecEdit({
+      project,
+      expectedRevision: installed.revision.id,
+      content: `${installed.revision.content}\n### DEMO-REPORT-1 — Project report format {authority=human-only}\nProject reports use the team format.\n`,
+      approvedBy: 'owner',
+      channel: 'test-human',
+    });
+    const base = seeded.revision;
     setHostLLMCaller(async (request) => {
       if (request.purpose === 'task_spec_check') {
         return JSON.stringify({
           outcome: 'needs-spec-change',
           clauses: ['SCOPE-2'],
-          rationale: 'This report needs a project-specific format clause first.',
+          revise: ['DEMO-REPORT-1'],
+          rationale: 'This report needs the project format clause updated.',
         });
       }
       return '';
@@ -100,18 +110,18 @@ describe('MCP project spec tools', () => {
       const gated = await getTask(taskId!);
       expect(gated?.metadata.status).toBe('proposed');
       expect(gated?.metadata).toMatchObject({
-        spec_check: { revision: installed.revision.id, outcome: 'needs-spec-change' },
+        spec_check: { revision: base.id, outcome: 'needs-spec-change' },
       });
       const requestId = gated?.metadata.spec_gate?.target as string;
       expect(requestId).toBeTruthy();
       expect(gated?.metadata.spec_gate).toMatchObject({ kind: 'spec-change', next_actor: 'agent' });
 
-      expect(installed.revision.content).toContain('## Project-specific clauses');
-      const content = installed.revision.content.replace(
-        '## Project-specific clauses',
-        '### REPORT-1 — Project report format {authority=human-only}\nProject reports use the team format.\n\n## Project-specific clauses',
+      expect(base.content).toContain('## Project-specific clauses');
+      const content = base.content.replace(
+        'Project reports use the team format.',
+        'Project reports use the approved team format.',
       );
-      expect(content).toContain('### REPORT-1');
+      expect(content).toContain('### DEMO-REPORT-1');
       setHostLLMCaller(undefined);
       const published = await publishHumanSpecChange(requestId, {
         content,

@@ -48,6 +48,7 @@ function check(
     revision: revision.id,
     outcome,
     clauses,
+    ...(outcome === 'needs-spec-change' || outcome === 'auto-amendable' ? { revise: clauses } : {}),
     rationale: `Assessment for ${outcome}.`,
     assessor: 'agent:test',
     assessed_at: 1_800_000_000,
@@ -55,7 +56,11 @@ function check(
 }
 
 function model(outcome: string, clauses: string[] = ['SCOPE-2'], rationale = `Assessment for ${outcome}.`) {
-  return async () => JSON.stringify({ outcome, clauses, rationale });
+  return async () => JSON.stringify({
+    outcome, clauses,
+    ...(outcome === 'needs-spec-change' || outcome === 'auto-amendable' ? { revise: clauses } : {}),
+    rationale,
+  });
 }
 
 async function install(project: string): Promise<ProjectSpecRevision> {
@@ -134,6 +139,24 @@ describe('task creation spec admission', () => {
     const queue = await nextTasks({ collection: project });
     expect(queue.ready.map(task => task.id)).toContain(fix.id);
     expect(queue.ready.map(task => task.id)).not.toContain(needs.id);
+  });
+
+  it('builds an automatic spec-change request from the assessor\'s revise list', async () => {
+    const project = 'private-spec-create-revise';
+    await install(project);
+    const id = await createTask('Change an existing rule', { ...dor }, project, {
+      specAssessmentCall: model('needs-spec-change', ['SCOPE-2'], 'Needs a scope revision.'),
+    });
+    const made = await getTask(id);
+    expect(made?.metadata.status).toBe('proposed');
+    expect(made?.metadata.spec_gate).toMatchObject({ kind: 'spec-change', next_actor: 'agent' });
+    const gateId = made?.metadata.spec_gate?.target as string;
+    expect(gateId).toBeTruthy();
+    const gate = await getTask(gateId);
+    expect(gate?.metadata.spec_change_request).toMatchObject({
+      clauses: ['SCOPE-2'],
+      target: 'baseline',
+    });
   });
 
   it('admits a defect-fix produced by the assessor without a gate', async () => {

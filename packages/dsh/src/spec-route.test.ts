@@ -98,6 +98,7 @@ function check(revision: string, outcome: TaskSpecCheck['outcome']): TaskSpecChe
     revision,
     outcome,
     clauses: ['SCOPE-2'],
+    ...(outcome === 'needs-spec-change' || outcome === 'auto-amendable' ? { revise: ['SCOPE-2'] } : {}),
     rationale: 'The check requires a project-specific rule first.',
     assessor: 'agent:test',
     assessed_at: 1_800_000_000,
@@ -108,7 +109,7 @@ describe('authenticated project spec routes', () => {
   it('saves a person\'s direct edit as a new human-approved revision and refuses a stale save', async () => {
     const project = 'project-demo';
     const installed = await installBaselineProjectSpec(project);
-    const content = `${installed.revision.content}\n### PROJECT-1 — Edited in DSH {authority=human-only}\nAdded in the spec editor.\n`;
+    const content = `${installed.revision.content}\n### DEMO-EDIT-1 — Edited in DSH {authority=human-only}\nAdded in the spec editor.\n`;
     const post = (payload: unknown) => route(SPEC_EDIT_PATH).fetch(new Request(`http://localhost${SPEC_EDIT_PATH}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -122,7 +123,7 @@ describe('authenticated project spec routes', () => {
     const body = await response.json() as any;
     expect(body).toMatchObject({
       revision: expect.stringMatching(/^spec-rev-/),
-      changes: { addedClauseIds: ['PROJECT-1'] },
+      changes: { addedClauseIds: ['DEMO-EDIT-1'] },
       spec: { revision: body.revision, content },
     });
     const active = await getActiveProjectSpec(project);
@@ -170,7 +171,7 @@ describe('authenticated project spec routes', () => {
     setHostLLMCaller(async () => JSON.stringify({
       outcome: 'conforms', clauses: ['SCOPE-2'], rationale: 'The waiting task now fits the project spec.',
     }));
-    const content = `${installed.revision.content}\n### PROJECT-1 — Release wording {authority=human-only}\nRelease notes use the project's own terms.\n`;
+    const content = `${installed.revision.content}\n### DEMO-PROJECT-1 — Release wording {authority=human-only}\nRelease notes use the project's own terms.\n`;
     const response = await route(SPEC_APPROVAL_PATH).fetch(new Request(
       `http://localhost${SPEC_APPROVAL_PATH}`, {
         method: 'POST',
@@ -227,7 +228,7 @@ describe('authenticated project spec routes', () => {
         body: JSON.stringify({
           taskId: requestId, collection: project,
           expectedRevision: 'spec-rev-old',
-          content: `${installed.revision.content}\n### PROJECT-1 — Extra {authority=human-only}\nExtra rule.\n`,
+          content: `${installed.revision.content}\n### DEMO-EXTRA-1 — Extra {authority=human-only}\nExtra rule.\n`,
           evidence: 'Owner reviewed it.',
         }),
       },
@@ -252,7 +253,7 @@ describe('authenticated project spec routes', () => {
         body: JSON.stringify({
           taskId: requestId, collection: project,
           expectedRevision: installed.revision.id,
-          content: `${installed.revision.content}\n### PROJECT-1 — Extra {authority=human-only}\nExtra rule.\n`,
+          content: `${installed.revision.content}\n### DEMO-EXTRA-1 — Extra {authority=human-only}\nExtra rule.\n`,
           evidence: 'x'.repeat(2001),
         }),
       },

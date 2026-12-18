@@ -12,9 +12,24 @@
  */
 import { getDocumentsByFilter } from '../store/index.js';
 import { metadataList } from '../metadata-adapter.js';
-import { getActiveProjectSpec, publishProjectSpecRevision, recordHumanSpecApproval, type ProjectSpecRevision } from './store.js';
-import { AGENT_SPEC_REVISION_ORIGINS, analyzeSpecRevision, assertAgentSpecRevisionAllowed, SpecChangeAuthorizationError, type SpecRevisionAnalysis } from './change-policy.js';
+import { baselineDerivedClauseIds, getActiveProjectSpec, publishProjectSpecRevision, recordHumanSpecApproval, type ProjectSpecRevision } from './store.js';
+import {
+  AGENT_SPEC_REVISION_ORIGINS,
+  analyzeSpecRevision,
+  assertAgentSpecRevisionAllowed,
+  checkProjectRevisionContent,
+  projectRevisionIssueMessage,
+  SpecChangeAuthorizationError,
+  type SpecRevisionAnalysis,
+} from './change-policy.js';
 import { assessTaskSpec, type SpecAssessmentOptions } from './assess.js';
+import {
+  inferSpecChangeTarget,
+  isSpecChangeTarget,
+  projectSpecChangeTarget,
+  projectTargetClauseViolation,
+  type SpecChangeTarget,
+} from './target.js';
 import {
   evaluateTaskSpecAdmission, isAdmittingTaskSpecOutcome, isSpecChangeRequestTask,
   type SpecChangeRequest, type TaskAdmissionGate, type TaskSpecCheck,
@@ -38,8 +53,10 @@ export interface CreateSpecChangeRequestInput {
   project: string;
   /** Defaults to the current active revision; must equal it when given. */
   revisionId?: string;
-  /** Clause ids this request looks at. Derived from waiting task checks when omitted. */
+  /** Clause ids this request would revise. Derived from waiting task checks' `revise` lists when omitted. */
   clauses?: string[];
+  /** project:<collection> or baseline; derived from the clauses when omitted. */
+  target?: SpecChangeTarget;
   /** Existing tasks that wait on this request. */
   waitingTaskIds?: string[];
   /** Human-readable trigger for the request's notes. */
@@ -52,6 +69,7 @@ export interface SpecChangeRequestCreated {
   project: string;
   revisionId: string;
   clauses: string[];
+  target: SpecChangeTarget;
   waitingTaskIds: string[];
 }
 
@@ -99,11 +117,11 @@ function normalizeClauses(clauses: string[]): string[] {
   return [...new Set(clauses.map(clause => clause.trim()).filter(Boolean))];
 }
 
-function clauseCheck(task: Record<string, any>): string[] {
+function reviseCheck(task: Record<string, any>): string[] {
   const check = task.spec_check;
   if (!check || typeof check !== 'object') return [];
   if (check.outcome !== 'needs-spec-change' && check.outcome !== 'auto-amendable') return [];
-  return Array.isArray(check.clauses) ? check.clauses.filter((value: unknown): value is string => typeof value === 'string') : [];
+  return Array.isArray(check.revise) ? check.revise.filter((value: unknown): value is string => typeof value === 'string') : [];
 }
 
 /** Find and validate the open spec-change request task and its active parent revision. */
@@ -168,21 +186,31 @@ export async function createSpecChangeRequest(input: CreateSpecChangeRequestInpu
   }));
   let clauses = normalizeClauses(input.clauses ?? []);
   if (!clauses.length) {
-    clauses = [...new Set(waitingDocs.flatMap(task => clauseCheck(task.metadata)))];
+    clauses = [...new Set(waitingDocs.flatMap(task => reviseCheck(task.metadata)))];
   }
   if (!clauses.length) {
-    throw new SpecChangeError('a spec-change request needs at least one clause id (or a waiting task check naming clauses)');
+    throw new SpecChangeError('a spec-change request needs at least one clause id (or a waiting task check with a revise list)');
   }
   const known = new Set(active.clauses.map(clause => clause.id));
   const unknown = clauses.filter(id => !known.has(id));
   if (unknown.length) {
     throw new SpecChangeError(`spec-change request cites unknown clause(s) ${unknown.join(', ')} for revision ${revisionId}`);
   }
+  if (input.target !== undefined && !isSpecChangeTarget(input.target)) {
+    throw new SpecChangeError(`unknown spec-change target: ${String(input.target)}`);
+  }
+  const baselineIds = await baselineDerivedClauseIds(project);
+  const target = input.target ?? inferSpecChangeTarget(project, clauses, baselineIds);
+  if (target !== 'baseline' && target !== projectSpecChangeTarget(project)) {
+    throw new SpecChangeError(`a spec-change request for ${project} cannot target ${target}`);
+  }
+  const violation = projectTargetClauseViolation(target, clauses, baselineIds);
+  if (violation) throw new SpecChangeError(violation);
   const trigger = input.title?.trim() || waitingDocs[0]?.metadata.title || 'Spec change request';
   const reason = input.reason?.trim() || 'Requested spec change';
-  const requestId = await ensureSpecChangeTask(project, String(trigger), revisionId, clauses, reason);
+  const requestId = await ensureSpecChangeTask(project, String(trigger), revisionId, clauses, reason, target);
   if (waitingTaskIds.length) await linkSpecChangeRequest(requestId, waitingTaskIds);
-  return { requestId, project, revisionId, clauses, waitingTaskIds };
+  return { requestId, project, revisionId, clauses, target, waitingTaskIds };
 }
 
 /** Link existing waiting tasks to an open spec-change request (idempotent both ways). */
@@ -515,6 +543,9 @@ export async function publishHumanSpecEdit(
   const expected = input.expectedRevision.trim();
   if (active.id !== expected) throw new SpecEditStaleError(active.id, expected);
   const changes = analyzeSpecRevision(active.content, input.content);
+  const baselineIds = await baselineDerivedClauseIds(project);
+  const issues = checkProjectRevisionContent(active.content, input.content, baselineIds);
+  if (issues.length) throw new SpecChangeError(projectRevisionIssueMessage(issues[0]));
   const clauses = [...new Set([
     ...changes.changedClauseIds,
     ...changes.addedClauseIds,

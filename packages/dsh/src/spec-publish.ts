@@ -37,11 +37,14 @@ import { withSyncOnWrite } from './sync-on-write.js';
 import type {} from '@deepseek-ai/dsh-user-approval';
 import {
   analyzeSpecRevision,
+  baselineDerivedClauseIds,
+  checkProjectRevisionContent,
   getActiveProjectSpec,
   getConfig,
   getTask,
   isTaskClosed,
   parseSpecClauses,
+  projectRevisionIssueMessage,
   publishHumanSpecChange,
 } from '@yapa/core';
 import { effectivePolicy } from './approval-gate.js';
@@ -148,6 +151,9 @@ export async function buildSpecProposal(raw: unknown): Promise<{ ok: true; propo
   const change = analyzeSpecRevision(active.content, content);
   const changed = change.addedClauseIds.length + change.changedClauseIds.length + change.removedClauseIds.length;
   if (!changed && !change.nonClauseChanged) return { ok: false, reason: 'the proposed content is the same as the active revision' };
+  const baselineIds = await baselineDerivedClauseIds(task.collection);
+  const issues = checkProjectRevisionContent(active.content, content, baselineIds);
+  if (issues.length) return { ok: false, reason: projectRevisionIssueMessage(issues[0]) };
   const titles = new Map([...parseSpecClauses(active.content), ...parseSpecClauses(content)].map(c => [c.id, c.title]));
   const list = (ids: string[]) => ids.map(id => (titles.get(id) ? `${id} (${titles.get(id)})` : id)).join(', ') || 'none';
   const changeLine = [

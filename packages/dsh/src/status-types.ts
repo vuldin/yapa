@@ -58,6 +58,8 @@ export interface YapaTaskSpecAdmission {
 export interface YapaTaskSpecChangeRequest {
   revisionId: string;
   clauses: string[];
+  /** project:<collection> or baseline. */
+  target?: string;
   publishedRevisionId?: string;
   publishedAt?: number;
 }

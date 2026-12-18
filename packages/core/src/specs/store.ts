@@ -14,7 +14,13 @@ import {
   parseSpecClauses,
   type SpecClause,
 } from './format.js';
-import { AGENT_SPEC_REVISION_ORIGINS, assertAgentSpecRevisionAllowed, SpecChangeAuthorizationError } from './change-policy.js';
+import {
+  AGENT_SPEC_REVISION_ORIGINS,
+  assertAgentSpecRevisionAllowed,
+  checkProjectRevisionContent,
+  projectRevisionIssueMessage,
+  SpecChangeAuthorizationError,
+} from './change-policy.js';
 
 export const PROJECT_SPEC_HEAD_TYPE = 'project_spec';
 export const PROJECT_SPEC_REVISION_TYPE = 'project_spec_revision';
@@ -414,6 +420,17 @@ export async function listProjectSpecRevisions(project: string): Promise<Project
     .sort((a, b) => a.sequence - b.sequence || a.createdAt - b.createdAt);
 }
 
+/**
+ * The clause ids of a project's revision 1 (origin baseline). A project
+ * revision may not add, change or remove these; the ids come from the
+ * project's recorded baseline copy, so this works for any baseline version.
+ */
+export async function baselineDerivedClauseIds(project: string): Promise<string[]> {
+  const revisions = await listProjectSpecRevisions(project);
+  const base = revisions.find(revision => revision.sequence === 1 && revision.origin === 'baseline');
+  return base ? base.clauses.map(clause => clause.id) : [];
+}
+
 function clausesFor(content: string): SpecClause[] {
   const clauses = parseSpecClauses(content);
   if (!clauses.length) {
@@ -678,6 +695,13 @@ export async function publishProjectSpecRevision(input: NewProjectSpecRevision):
       }
       await assertAgentRequestCoversChange(input.project, requestId, input.parentRevisionId, changed);
       if (input.origin === 'agent-delegated') delegationClauses = changed;
+    }
+
+    const baselineIds = await baselineDerivedClauseIds(input.project);
+    const issues = checkProjectRevisionContent(parent.content, input.content, baselineIds);
+    if (issues.length) {
+      const issue = issues[0];
+      throw new ProjectSpecAuthorizationError(projectRevisionIssueMessage(issue), issue.reason, issue.clauseIds);
     }
 
     const now = Math.floor(Date.now() / 1000);

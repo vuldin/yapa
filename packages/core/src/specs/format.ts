@@ -9,6 +9,8 @@ export interface SpecClause {
   id: string;
   title: string;
   authority: SpecAuthority;
+  /** Baseline clause id this project clause overrides, from an `{overrides=ID}` marker. */
+  overrides?: string;
 }
 
 /** A spec revision is malformed: bad clause heading, duplicate id or authority. */
@@ -20,7 +22,7 @@ export class ProjectSpecFormatError extends Error {
   }
 }
 
-const CLAUSE_HEADING = /^#{2,6}\s+([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+)\s+[—–-]\s+(.+?)\s*\{authority=([a-z][a-z-]*)\}\s*$/;
+const CLAUSE_HEADING = /^#{2,6}\s+([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+)\s+[—–-]\s+(.+?)\s*\{authority=([a-z][a-z-]*)\}(?:\s+\{overrides=([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+)\})?\s*$/;
 const CLAUSE_LIKE_HEADING = /^#{2,6}\s+[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+\s+[—–-]/;
 
 export interface SpecClauseBlock extends SpecClause {
@@ -74,7 +76,7 @@ export function parseSpecDocument(content: string): SpecDocument {
         nonClause.push(line);
         continue;
       }
-      const [, id, rawTitle, rawAuthority] = match;
+      const [, id, rawTitle, rawAuthority, rawOverrides] = match;
       if (!(SPEC_AUTHORITIES as readonly string[]).includes(rawAuthority)) {
         throw new ProjectSpecFormatError(
           `line ${index + 1}: unknown authority "${rawAuthority}" on clause ${id}; use ${SPEC_AUTHORITIES.join(', ')}`,
@@ -82,7 +84,15 @@ export function parseSpecDocument(content: string): SpecDocument {
       }
       if (seen.has(id)) throw new ProjectSpecFormatError(`line ${index + 1}: duplicate clause id ${id}`);
       seen.add(id);
-      current = { clause: { id, title: rawTitle.trim(), authority: rawAuthority as SpecAuthority }, lines: [] };
+      current = {
+        clause: {
+          id,
+          title: rawTitle.trim(),
+          authority: rawAuthority as SpecAuthority,
+          ...(rawOverrides ? { overrides: rawOverrides } : {}),
+        },
+        lines: [],
+      };
       continue;
     }
     if (current) {
@@ -102,7 +112,9 @@ export function parseSpecDocument(content: string): SpecDocument {
   }
   flush();
   return {
-    clauses: blocks.map(({ id, title, authority }) => ({ id, title, authority })),
+    clauses: blocks.map(({ id, title, authority, overrides }) => ({
+      id, title, authority, ...(overrides ? { overrides } : {}),
+    })),
     blocks,
     nonClauseContent: nonClause.join('\n').trim(),
   };

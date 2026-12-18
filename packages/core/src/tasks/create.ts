@@ -20,6 +20,14 @@ import type { FlowBrief } from '../flows/brief.js';
 import { isAdmittingTaskSpecOutcome, isSpecExemptTask, taskSpecAdmission, type SpecChangeRequest, type TaskAdmissionGate, type TaskSpecCheck } from '../specs/admission.js';
 import type { TaskIntegrationState } from './integration-state.js';
 import { assessTaskSpec, type SpecAssessmentOptions } from '../specs/assess.js';
+import { baselineDerivedClauseIds } from '../specs/store.js';
+import {
+  inferSpecChangeTarget,
+  isSpecChangeTarget,
+  projectSpecChangeTarget,
+  projectTargetClauseViolation,
+  type SpecChangeTarget,
+} from '../specs/target.js';
 import { storeMemory } from '../memory/store.js';
 
 /** Who is creating the task, for the impact ledger (never used for behavior). */
@@ -272,10 +280,18 @@ function specClauseKey(clauses: string[]): string {
   return [...new Set(clauses.map(value => value.trim()).filter(Boolean))].sort().join(', ');
 }
 
-function sameSpecChangeRequest(metadata: Record<string, any>, revisionId: string, key: string): boolean {
+function sameSpecChangeRequest(
+  metadata: Record<string, any>,
+  revisionId: string,
+  key: string,
+  target: SpecChangeTarget,
+  collection: string,
+): boolean {
   const request = metadata.spec_change_request;
   if (!request || typeof request !== 'object') return false;
-  return request.revisionId === revisionId && specClauseKey(Array.isArray(request.clauses) ? request.clauses : []) === key;
+  return request.revisionId === revisionId
+    && specClauseKey(Array.isArray(request.clauses) ? request.clauses : []) === key
+    && (request.target ?? projectSpecChangeTarget(collection)) === target;
 }
 
 /**
@@ -289,13 +305,27 @@ export async function ensureSpecChangeTask(
   revisionId: string,
   clauses: string[],
   rationale: string,
+  target?: SpecChangeTarget,
 ): Promise<string> {
   const normalized = [...new Set(clauses.map(value => value.trim()).filter(Boolean))].sort();
+  if (!normalized.length) {
+    throw new Error('a spec-change request needs at least one clause id from the check\'s revise list');
+  }
+  const baselineIds = await baselineDerivedClauseIds(collection);
+  const resolvedTarget = target ?? inferSpecChangeTarget(collection, normalized, baselineIds);
+  if (!isSpecChangeTarget(resolvedTarget)) {
+    throw new Error(`unknown spec-change target: ${String(resolvedTarget)}`);
+  }
+  if (resolvedTarget !== 'baseline' && resolvedTarget !== projectSpecChangeTarget(collection)) {
+    throw new Error(`a spec-change request for ${collection} cannot target ${resolvedTarget}`);
+  }
+  const violation = projectTargetClauseViolation(resolvedTarget, normalized, baselineIds);
+  if (violation) throw new Error(violation);
   const key = specClauseKey(normalized);
   return withDocLock(collection, TASK_CREATE_LOCK, async () => {
     const open = (await getDocumentsByFilter(collection, { type: 'task' }, 5000))
       .filter(d => d.metadata.archived !== true && !isTaskClosed(d.metadata));
-    const existing = open.find(d => sameSpecChangeRequest(d.metadata, revisionId, key));
+    const existing = open.find(d => sameSpecChangeRequest(d.metadata, revisionId, key, resolvedTarget, collection));
     if (existing) return existing.id;
     const made = await createTaskWithMetadata(
       `Revise project spec: ${normalized.join(', ')}`,
@@ -308,7 +338,7 @@ export async function ensureSpecChangeTask(
         non_goals: 'Do not implement the waiting delivery work as part of the spec change.',
         size_hint: '<= 1 day',
         notes: `Raised while checking: ${triggerTitle}\n\nSpec check: ${rationale}`,
-        spec_change_request: { revisionId, clauses: normalized },
+        spec_change_request: { revisionId, clauses: normalized, target: resolvedTarget },
         created_by_actor: 'spec-admission',
       },
       collection,
@@ -415,6 +445,9 @@ async function admitNewTask(
 
   const check = assessment.check;
   const clauses = check?.clauses ?? [];
+  const reviseClauses = Array.isArray(check?.revise)
+    ? check.revise.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+    : [];
   let gate = assessment.gate;
   let gateReason = assessment.reason;
   if (check && !isAdmittingTaskSpecOutcome(check.outcome)) {
@@ -435,7 +468,7 @@ async function admitNewTask(
 
   if (gate === 'spec-change' && check) {
     try {
-      const gateId = await ensureSpecChangeTask(collection, title, check.revision, clauses, check.rationale);
+      const gateId = await ensureSpecChangeTask(collection, title, check.revision, reviseClauses, check.rationale);
       return {
         ...base,
         depends_on: [...new Set([...(options.depends_on ?? []), gateId])],
