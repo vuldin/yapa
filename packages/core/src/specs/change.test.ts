@@ -512,8 +512,8 @@ describe('spec-change requests and publication', () => {
 
   it('cannot complete a spec-change request before its revision is published', async () => {
     const project = 'private-spec-change-guard';
-    const base = await install(project);
-    const waiting = await waitingTask(project, 'Work that needs a spec change', base, 'needs-spec-change', ['SCOPE-2']);
+    const active = await installLanes(project);
+    const waiting = await waitingTask(project, 'Work that needs a spec change', active, 'auto-amendable', ['AGENT-RELEASE-1']);
     const requestId = waiting.metadata.spec_gate.target as string;
     await expect(completeTask(requestId, undefined, { actor: 'agent' }, {}, { evidence: 'pretend this is done' }))
       .rejects.toMatchObject({ code: 'task_spec_change' });
@@ -652,8 +652,8 @@ describe('spec-change requests and publication', () => {
   it('withdraws and rejects requests without publishing or unblocking their waiting tasks', async () => {
     for (const mode of ['withdraw', 'reject'] as const) {
       const project = `private-spec-change-${mode}`;
-      const base = await install(project);
-      const waiting = await waitingTask(project, `${mode} waiting task`, base, 'needs-spec-change', ['SCOPE-2']);
+      const active = await installLanes(project);
+      const waiting = await waitingTask(project, `${mode} waiting task`, active, 'auto-amendable', ['AGENT-RELEASE-1']);
       const requestId = waiting.metadata.spec_gate.target as string;
       const before = (await getProjectSpecRevisionsCount(project));
       if (mode === 'withdraw') await withdrawSpecChangeRequest(requestId, 'no longer needed', { actor: 'agent' });
@@ -672,7 +672,7 @@ describe('spec-change requests and publication', () => {
       expect(String(afterClose?.metadata.spec_gate.reason)).toContain(mode === 'withdraw' ? 'withdrawn' : 'rejected');
       expect((await nextTasks({ collection: project })).ready.map(t => t.id)).not.toContain(waiting.id);
       await expect(publishAgentSpecChange(requestId, {
-        content: setClauseBody(base.content, 'SCOPE-1', 'This would be published.'),
+        content: setClauseBody(active.content, 'AGENT-RELEASE-1', 'Agents may rewrite release notes.'),
         lane: 'editorial', evidence: 'after rejection',
       })).rejects.toMatchObject({ code: 'spec_change' });
     }
@@ -820,7 +820,7 @@ describe('spec-change requests and publication', () => {
     ]);
   });
 
-  it('keeps the baseline-path refusal visible when a mixed revise list cannot become a project request', async () => {
+  it('routes a mixed baseline revise to a human decision and creates no project request', async () => {
     const project = 'private-spec-change-mixed';
     const base = await install(project);
     const seeded = await publishHumanRevision(project, base,
@@ -832,10 +832,15 @@ describe('spec-change requests and publication', () => {
       spec_check: check(seeded, 'needs-spec-change', ['SCOPE-2'], ['SCOPE-2', 'DEMO-PROJECT-1']),
     }, project);
     expect(task.metadata.status).toBe('proposed');
-    expect(task.metadata.spec_gate).toMatchObject({ kind: 'spec-change', next_actor: 'agent' });
-    expect(task.metadata.spec_gate.target).toBeUndefined();
-    expect(String(task.metadata.spec_gate.reason)).toContain('baseline-derived clause(s) SCOPE-2');
-    expect(String(task.metadata.spec_gate.reason)).toContain('baseline-change path');
+    expect(task.metadata.spec_gate).toMatchObject({
+      kind: 'human-decision', next_actor: 'human', target: expect.any(String),
+    });
+    expect(task.metadata.waits_on).toContain(task.metadata.spec_gate.target);
+    expect(String(task.metadata.spec_gate.reason)).toContain('baseline change to clause(s) SCOPE-2');
+    expect(String(task.metadata.spec_gate.reason)).toContain('target: the default spec every new project copies');
+    const [decision] = await getDocumentsByIds(project, [task.metadata.spec_gate.target as string]);
+    expect(decision?.content).toContain('DEMO-PROJECT-1');
+    expect(decision?.content).toContain('separate project spec-change request');
     const requestsAfter = (await getDocumentsByFilter(project, { type: 'task' }, 1000))
       .filter(doc => doc.metadata.spec_change_request).length;
     expect(requestsAfter).toBe(requestsBefore);

@@ -94,6 +94,36 @@ commit on the task, while a human-required, conflicted or failed merge blocks
 the task with `needs-human` and a reason. A task with unmerged integration
 state cannot complete.
 
+### Changing the baseline
+
+The baseline is YAPA product code; changing it is not a project spec revision.
+A task whose spec check revises a baseline-derived clause (a clause id in the
+project's revision 1, origin `baseline`) gets a `human-decision` gate owned by
+the configured YAPA user (vuldin for this project) instead of a project
+spec-change request. The decision states the clause change and why it belongs
+in the baseline rather than in the project's own spec. On the owner's
+decision, the change is made in YAPA:
+
+1. Edit `packages/core/specs/default-project-spec.md`.
+2. Run `node scripts/build-default-spec.mjs` (the build does this too) to
+   regenerate `packages/core/src/specs/default-project-spec.generated.ts`.
+3. Bump `DEFAULT_PROJECT_SPEC_VERSION` in
+   `packages/core/src/specs/baseline.ts` and add that version's `{ hash, rollout }`
+   record to `BASELINE_CHANGE_RECORDS`; the record's `hash` pins the baseline
+   content hash to the version, so changing the Markdown without the bump and
+   record fails the test.
+4. Record the rollout choice in that record: `not-offered` (the default;
+   existing copies keep their baseline version) or `offered` (each project
+   gets a per-project `baseline-upgrade` request listing only the baseline
+   clauses that differ from its recorded version, approved by a person in the
+   approval prompt; never applied automatically, and a project with a local
+   override on a changed clause is shown the conflict). Offering upgrades to
+   existing copies can be a follow-up when first needed; `ensureProjectSpec`
+   never refreshes an existing copy.
+5. In the release notes, the CHANGELOG entry for a release that changes the
+   baseline says that the baseline version changed and whether existing
+   projects are offered the upgrade.
+
 ### Revisions and authority
 
 When YAPA first meets such a collection, it copies the generic baseline into

@@ -10,6 +10,7 @@ import {
   getProjectSpecApproval,
   getTask,
   installBaselineProjectSpec,
+  publishHumanSpecEdit,
   resetConfig,
   resetStore,
   setConfig,
@@ -93,16 +94,33 @@ const DOR = {
   size_hint: '<= 1 day',
 };
 
-function check(revision: string, outcome: TaskSpecCheck['outcome']): TaskSpecCheck {
+function check(revision: string, outcome: TaskSpecCheck['outcome'], revise: string[] = ['SCOPE-2']): TaskSpecCheck {
   return {
     revision,
     outcome,
     clauses: ['SCOPE-2'],
-    ...(outcome === 'needs-spec-change' || outcome === 'auto-amendable' ? { revise: ['SCOPE-2'] } : {}),
+    ...(outcome === 'needs-spec-change' || outcome === 'auto-amendable' ? { revise } : {}),
     rationale: 'The check requires a project-specific rule first.',
     assessor: 'agent:test',
     assessed_at: 1_800_000_000,
   };
+}
+
+async function openProjectRequest(project: string, waitingTitle: string) {
+  const installed = await installBaselineProjectSpec(project);
+  const seeded = await publishHumanSpecEdit({
+    project,
+    expectedRevision: installed.revision.id,
+    content: `${installed.revision.content}\n### DEMO-RELEASE-1 — Release wording {authority=human-only}\nRelease notes use the project's own terms.\n`,
+    approvedBy: 'owner',
+    channel: 'test-human',
+  });
+  const base = seeded.revision;
+  const waiting = await createTaskWithMetadata(waitingTitle, {
+    status: 'pending', ...DOR,
+    spec_check: { ...check(base.id, 'needs-spec-change'), revise: ['DEMO-RELEASE-1'] },
+  }, project);
+  return { base, waiting, requestId: waiting.metadata.spec_gate?.target as string };
 }
 
 describe('authenticated project spec routes', () => {
@@ -161,17 +179,13 @@ describe('authenticated project spec routes', () => {
 
   it('publishes a human-approved revision with the runner and channel set by the route', async () => {
     const project = 'project-demo';
-    const installed = await installBaselineProjectSpec(project);
-    const waiting = await createTaskWithMetadata('Add a project-specific behavior', {
-      status: 'pending', ...DOR, spec_check: check(installed.revision.id, 'needs-spec-change'),
-    }, project);
-    const requestId = waiting.metadata.spec_gate?.target as string;
+    const { base, waiting, requestId } = await openProjectRequest(project, 'Add a project-specific behavior');
     expect(requestId).toBeTruthy();
 
     setHostLLMCaller(async () => JSON.stringify({
       outcome: 'conforms', clauses: ['SCOPE-2'], rationale: 'The waiting task now fits the project spec.',
     }));
-    const content = `${installed.revision.content}\n### DEMO-PROJECT-1 — Release wording {authority=human-only}\nRelease notes use the project's own terms.\n`;
+    const content = `${base.content}\n### DEMO-PROJECT-1 — Release wording {authority=human-only}\nRelease notes use the project's own terms.\n`;
     const response = await route(SPEC_APPROVAL_PATH).fetch(new Request(
       `http://localhost${SPEC_APPROVAL_PATH}`, {
         method: 'POST',
@@ -179,7 +193,7 @@ describe('authenticated project spec routes', () => {
         body: JSON.stringify({
           taskId: requestId,
           collection: project,
-          expectedRevision: installed.revision.id,
+          expectedRevision: base.id,
           content,
           evidence: 'Owner reviewed the new clause in DSH.',
           approvedBy: 'agent',
@@ -199,7 +213,7 @@ describe('authenticated project spec routes', () => {
     expect(approval).toMatchObject({
       approvedBy: 'tester',
       channel: SPEC_APPROVAL_CHANNEL,
-      parentRevisionId: installed.revision.id,
+      parentRevisionId: base.id,
       requestId,
     });
     const request = await getTask(requestId);
@@ -216,11 +230,7 @@ describe('authenticated project spec routes', () => {
 
   it('refuses an approval based on a stale active spec revision', async () => {
     const project = 'project-demo';
-    const installed = await installBaselineProjectSpec(project);
-    const waiting = await createTaskWithMetadata('Stale approval task', {
-      status: 'pending', ...DOR, spec_check: check(installed.revision.id, 'needs-spec-change'),
-    }, project);
-    const requestId = waiting.metadata.spec_gate?.target as string;
+    const { base, requestId } = await openProjectRequest(project, 'Stale approval task');
     const response = await route(SPEC_APPROVAL_PATH).fetch(new Request(
       `http://localhost${SPEC_APPROVAL_PATH}`, {
         method: 'POST',
@@ -228,32 +238,28 @@ describe('authenticated project spec routes', () => {
         body: JSON.stringify({
           taskId: requestId, collection: project,
           expectedRevision: 'spec-rev-old',
-          content: `${installed.revision.content}\n### DEMO-EXTRA-1 — Extra {authority=human-only}\nExtra rule.\n`,
+          content: `${base.content}\n### DEMO-EXTRA-1 — Extra {authority=human-only}\nExtra rule.\n`,
           evidence: 'Owner reviewed it.',
         }),
       },
     ));
     expect(response.status).toBe(409);
     expect(await response.json()).toMatchObject({ code: 'spec_revision_stale' });
-    expect((await getActiveProjectSpec(project))?.id).toBe(installed.revision.id);
+    expect((await getActiveProjectSpec(project))?.id).toBe(base.id);
     expect((await getTask(requestId))?.metadata.status).toBe('pending');
   });
 
   it('refuses over-length approval evidence instead of truncating it', async () => {
     const project = 'project-demo';
-    const installed = await installBaselineProjectSpec(project);
-    const waiting = await createTaskWithMetadata('Evidence length task', {
-      status: 'pending', ...DOR, spec_check: check(installed.revision.id, 'needs-spec-change'),
-    }, project);
-    const requestId = waiting.metadata.spec_gate?.target as string;
+    const { base, requestId } = await openProjectRequest(project, 'Evidence length task');
     const response = await route(SPEC_APPROVAL_PATH).fetch(new Request(
       `http://localhost${SPEC_APPROVAL_PATH}`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           taskId: requestId, collection: project,
-          expectedRevision: installed.revision.id,
-          content: `${installed.revision.content}\n### DEMO-EXTRA-1 — Extra {authority=human-only}\nExtra rule.\n`,
+          expectedRevision: base.id,
+          content: `${base.content}\n### DEMO-EXTRA-1 — Extra {authority=human-only}\nExtra rule.\n`,
           evidence: 'x'.repeat(2001),
         }),
       },

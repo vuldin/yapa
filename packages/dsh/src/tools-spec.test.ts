@@ -7,6 +7,7 @@ import {
   createLocalStore,
   createTaskWithMetadata,
   installBaselineProjectSpec,
+  publishHumanSpecEdit,
   resetConfig,
   resetStore,
   setConfig,
@@ -47,7 +48,15 @@ describe('DSH project spec tools', () => {
   let revision: string;
 
   beforeAll(async () => {
-    revision = (await installBaselineProjectSpec(project)).revision.id;
+    const installed = await installBaselineProjectSpec(project);
+    const seeded = await publishHumanSpecEdit({
+      project,
+      expectedRevision: installed.revision.id,
+      content: `${installed.revision.content}\n### DEMO-CATEGORY-1 — Category {authority=human-only}\nA project category.\n`,
+      approvedBy: 'owner',
+      channel: 'test-human',
+    });
+    revision = seeded.revision.id;
   });
 
   const check = (outcome: string, clauses = ['SCOPE-2']) => ({
@@ -82,7 +91,7 @@ describe('DSH project spec tools', () => {
       status: 'pending', ...DOR, spec_check: check('defect-fix'),
     }, project);
     const gated = await createTaskWithMetadata('Needs a spec change', {
-      status: 'pending', ...DOR, spec_check: { ...check('needs-spec-change'), revise: ['SCOPE-2'] },
+      status: 'pending', ...DOR, spec_check: { ...check('needs-spec-change'), revise: ['DEMO-CATEGORY-1'] },
     }, project);
     const conflict = await createTaskWithMetadata('Conflicts with the spec', {
       status: 'pending', ...DOR, spec_check: check('conflict'),
@@ -96,12 +105,12 @@ describe('DSH project spec tools', () => {
       spec_admission: { applicable: true, ready: false, revision },
     });
     expect(detail.text).toContain('Spec check: needs-spec-change');
-    expect(detail.text).toContain('; revise: SCOPE-2');
+    expect(detail.text).toContain('; revise: DEMO-CATEGORY-1');
     expect(detail.text).toContain('Spec gate: spec-change → agent');
-    expect(detail.text).toContain('target: the default spec every new project copies');
+    expect(detail.text).toContain(`target: ${project}'s own spec`);
     const requestDetail = await run('yapa_task_list', { id: gated.metadata.spec_gate.target });
     expect(requestDetail.text).toContain(
-      `Spec change request — target: the default spec every new project copies; clauses SCOPE-2 against revision ${revision}`,
+      `Spec change request — target: ${project}'s own spec; clauses DEMO-CATEGORY-1 against revision ${revision}`,
     );
 
     const fixDetail = await run('yapa_task_list', { id: fix.id });

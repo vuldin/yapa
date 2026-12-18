@@ -7,6 +7,7 @@ import {
   createLocalStore,
   createTaskWithMetadata,
   installBaselineProjectSpec,
+  publishHumanSpecEdit,
   resetConfig,
   resetStore,
   setConfig,
@@ -40,14 +41,22 @@ describe('yapa spec', () => {
   let revision: string;
 
   beforeAll(async () => {
-    revision = (await installBaselineProjectSpec(project)).revision.id;
+    const installed = await installBaselineProjectSpec(project);
+    const seeded = await publishHumanSpecEdit({
+      project,
+      expectedRevision: installed.revision.id,
+      content: `${installed.revision.content}\n### DEMO-CATEGORY-1 — Category {authority=human-only}\nA project category.\n`,
+      approvedBy: 'owner',
+      channel: 'test-human',
+    });
+    revision = seeded.revision.id;
   });
 
   const check = (outcome: string) => ({
     revision,
     outcome,
     clauses: ['SCOPE-2'],
-    ...(outcome === 'needs-spec-change' || outcome === 'auto-amendable' ? { revise: ['SCOPE-2'] } : {}),
+    ...(outcome === 'needs-spec-change' || outcome === 'auto-amendable' ? { revise: ['DEMO-CATEGORY-1'] } : {}),
     rationale: 'The task was assessed against the active project spec.',
     assessor: 'agent:test',
     assessed_at: 1_800_000_000,
@@ -89,11 +98,11 @@ describe('yapa spec', () => {
     expect(shown.text).toContain('Spec revision: ' + revision);
     expect(shown.text).toContain('Spec check: needs-spec-change @ ' + revision);
     expect(shown.text).toContain('Spec gate: spec-change → agent');
-    expect(shown.text).toContain('target: the default spec every new project copies');
+    expect(shown.text).toContain(`target: ${project}'s own spec`);
     const requestId = task.metadata.spec_gate?.target as string;
     const requestShown = await runTask('show', [requestId]);
     expect(requestShown.text).toContain(
-      `Spec change request — target: the default spec every new project copies; clauses SCOPE-2 against revision ${revision}`,
+      `Spec change request — target: ${project}'s own spec; clauses DEMO-CATEGORY-1 against revision ${revision}`,
     );
     const listed = await runTask('list', ['--collection', project]);
     const found = (listed.json.tasks as any[]).find(item => item.id === task.id);
