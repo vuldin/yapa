@@ -43,7 +43,7 @@ need no database: memories and tasks live in `~/.local/share/yapa/store`.
 
 ## What it adds
 
-- 38 `yapa_*` tools (memory, tasks, collections, journal, project specs, scope,
+- 39 `yapa_*` tools (memory, tasks, collections, journal, project specs, scope,
   waiting, status, decay, maintenance, impact and sync), including the DSH-only
   `yapa_capture_status`, `yapa_memory_expire`,
   `yapa_memory_harvest_summaries`, `yapa_memory_sweep_findings`,
@@ -53,6 +53,14 @@ need no database: memories and tasks live in `~/.local/share/yapa/store`.
   task card shows spec checks and gates plus a human-only approval form for
   spec-change requests. Read it with `yapa_project_spec`; agent tools never
   approve a human-approved revision.
+- Per-session git worktrees: a session in a git repository works in its own
+  worktree and branch, named in the injected context, and its clean worktree
+  is removed at session end (a dirty, locked or detached one is retained and
+  reported).
+- Integration lifecycle and merge gate: `yapa_task_integrate` commits and
+  pushes the session worktree branch, opens a PR, evaluates gates, merges when
+  the project spec's lifecycle policy allows, and verifies the merged commit;
+  a human-required or failed merge blocks the task and tags it `needs-human`.
 - Recall and open tasks injected at the turn seam, capture after each turn,
   compaction-summary harvest, and a daily contradiction janitor.
   Capture in a subagent session does not create follow-up tasks itself; its

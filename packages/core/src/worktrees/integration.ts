@@ -1,0 +1,444 @@
+/**
+ * Git integration lifecycle for session worktrees.
+ *
+ * Commits the session's worktree changes, pushes the session branch, opens a
+ * pull request, evaluates the merge gates against the project's lifecycle
+ * policy and merge only when the policy allows an agent merge and every gate
+ * passes. Verification checks that the PR is merged and its merge commit is
+ * on the remote base branch. Failures never force-push or discard work; they
+ * return a blocked result so the task layer can leave the task incomplete and
+ * route it to a person.
+ */
+import { execFile } from 'node:child_process';
+import {
+  getProjectLifecyclePolicy,
+  lifecycleStepRequiresHuman,
+  type LifecycleCategory,
+  type LifecyclePolicy,
+} from '../specs/lifecycle.js';
+
+const COMMAND_TIMEOUT_MS = 120_000;
+const COMMAND_MAX_BUFFER = 1024 * 1024;
+
+export interface IntegrationCommandResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+}
+
+export type IntegrationCommandRunner = (
+  command: string,
+  args: string[],
+  cwd: string,
+) => Promise<IntegrationCommandResult>;
+
+export const defaultIntegrationCommandRunner: IntegrationCommandRunner = (command, args, cwd) =>
+  new Promise(resolvePromise => {
+    execFile(command, args, { cwd, timeout: COMMAND_TIMEOUT_MS, maxBuffer: COMMAND_MAX_BUFFER }, (error, stdout, stderr) => {
+      const code = error
+        ? typeof (error as NodeJS.ErrnoException).code === 'number' ? (error as NodeJS.ErrnoException).code as unknown as number : 1
+        : 0;
+      resolvePromise({
+        code,
+        stdout: String(stdout ?? ''),
+        stderr: String(stderr ?? '') || (error ? error.message : ''),
+      });
+    });
+  });
+
+export interface OpenPullRequestInput {
+  cwd: string;
+  branch: string;
+  baseBranch: string;
+  title: string;
+  body: string;
+  headCommit?: string;
+}
+
+export interface OpenedPullRequest {
+  url: string;
+  number?: number;
+}
+
+export interface PullRequestState {
+  merged: boolean;
+  mergeCommit?: string;
+  state?: string;
+  url?: string;
+  headRefOid?: string;
+}
+
+export interface PullRequestService {
+  open(input: OpenPullRequestInput): Promise<OpenedPullRequest>;
+  merge(input: { cwd: string; number?: number; url?: string; headCommit?: string }): Promise<void>;
+  view(input: { cwd: string; number?: number; url?: string }): Promise<PullRequestState>;
+}
+
+/** GitHub CLI implementation of the PR service. */
+export function ghPullRequestService(run: IntegrationCommandRunner = defaultIntegrationCommandRunner): PullRequestService {
+  const command = async (args: string[], cwd: string): Promise<string> => {
+    const result = await run('gh', args, cwd);
+    if (result.code !== 0) {
+      throw new Error((result.stderr || result.stdout || `gh ${args[0]} failed`).trim());
+    }
+    return result.stdout.trim();
+  };
+  const refOf = (input: { number?: number; url?: string }): string => {
+    if (input.number !== undefined) return String(input.number);
+    if (input.url) return input.url;
+    throw new Error('a pull request number or url is required');
+  };
+  return {
+    async open(input) {
+      const args = [
+        'pr', 'create',
+        '--head', input.branch,
+        '--base', input.baseBranch,
+        '--title', input.title,
+        '--body', input.body,
+      ];
+      const stdout = await command(args, input.cwd);
+      const url = (stdout.match(/https?:\/\/\S+/)?.[0] ?? stdout.split(/\s+/).find(part => part.startsWith('http'))) ?? '';
+      if (!url) throw new Error('gh pr create returned no pull request URL');
+      const number = Number(url.match(/\/pull\/(\d+)/)?.[1]);
+      return { url, ...(Number.isInteger(number) ? { number } : {}) };
+    },
+    async merge(input) {
+      const args = ['pr', 'merge', refOf(input), '--merge'];
+      if (input.headCommit) args.push('--match-head-commit', input.headCommit);
+      await command(args, input.cwd);
+    },
+    async view(input) {
+      const stdout = await command(['pr', 'view', refOf(input), '--json', 'state,mergeCommit,url,headRefOid'], input.cwd);
+      let parsed: Record<string, any>;
+      try {
+        parsed = JSON.parse(stdout) as Record<string, any>;
+      } catch {
+        throw new Error('gh pr view returned invalid JSON');
+      }
+      return {
+        merged: parsed.state === 'MERGED',
+        ...(typeof parsed?.mergeCommit?.oid === 'string' ? { mergeCommit: parsed.mergeCommit.oid } : {}),
+        ...(typeof parsed.state === 'string' ? { state: parsed.state } : {}),
+        ...(typeof parsed.url === 'string' ? { url: parsed.url } : {}),
+        ...(typeof parsed.headRefOid === 'string' ? { headRefOid: parsed.headRefOid } : {}),
+      };
+    },
+  };
+}
+
+async function git(run: IntegrationCommandRunner, args: string[], cwd: string): Promise<IntegrationCommandResult> {
+  return run('git', args, cwd);
+}
+
+async function gitOk(run: IntegrationCommandRunner, args: string[], cwd: string): Promise<string> {
+  const result = await git(run, args, cwd);
+  if (result.code !== 0) {
+    throw new Error((result.stderr || result.stdout || `git ${args[0]} failed`).trim());
+  }
+  return result.stdout.trim();
+}
+
+/** Stage and commit everything in the session worktree, or report no changes. */
+export async function commitWorktreeChanges(input: {
+  worktreePath: string;
+  message: string;
+  run?: IntegrationCommandRunner;
+}): Promise<{ committed: boolean; commit?: string }> {
+  const run = input.run ?? defaultIntegrationCommandRunner;
+  const status = await gitOk(run, ['status', '--porcelain', '--untracked-files=normal'], input.worktreePath);
+  if (!status) return { committed: false };
+  await gitOk(run, ['add', '-A'], input.worktreePath);
+  await gitOk(run, ['commit', '-m', input.message], input.worktreePath);
+  return { committed: true, commit: await gitOk(run, ['rev-parse', 'HEAD'], input.worktreePath) };
+}
+
+/** Push the session branch without force. */
+export async function pushWorktreeBranch(input: {
+  worktreePath: string;
+  branch: string;
+  remote?: string;
+  run?: IntegrationCommandRunner;
+}): Promise<void> {
+  const run = input.run ?? defaultIntegrationCommandRunner;
+  await gitOk(run, ['push', '--set-upstream', input.remote ?? 'origin', input.branch], input.worktreePath);
+}
+
+/** Repository-relative changed paths on the branch since the base branch. */
+export async function changedFilesSince(input: {
+  worktreePath: string;
+  baseRef: string;
+  run?: IntegrationCommandRunner;
+}): Promise<string[]> {
+  const run = input.run ?? defaultIntegrationCommandRunner;
+  const output = await gitOk(run, ['diff', '--name-only', `${input.baseRef}...HEAD`], input.worktreePath);
+  return output ? output.split(/\r?\n/).map(line => line.trim()).filter(Boolean) : [];
+}
+
+function globToRegExp(pattern: string): RegExp {
+  const normalized = pattern.replace(/\\/g, '/').replace(/^\.\//, '');
+  let out = '^';
+  for (let i = 0; i < normalized.length; i += 1) {
+    const ch = normalized[i];
+    if (ch === '*') {
+      if (normalized[i + 1] === '*') {
+        out += '.*';
+        i += 1;
+      } else {
+        out += '[^/]*';
+      }
+    } else if (ch === '?') {
+      out += '[^/]';
+    } else {
+      out += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+    }
+  }
+  return new RegExp(`${out}$`);
+}
+
+/** Whether a repository-relative path matches a lifecycle protected-path glob. */
+export function matchesProtectedPath(pattern: string, path: string): boolean {
+  const normalized = path.replace(/\\/g, '/').replace(/^\.\//, '');
+  return globToRegExp(pattern).test(normalized);
+}
+
+export interface IntegrationGateEvidence {
+  /** The task's current spec check conforms. */
+  specCheckConforms: boolean;
+  /** Required tests/CI passed for the change. */
+  testsPassed: boolean;
+  /** Independent review passed. */
+  reviewPassed: boolean;
+  /** The branch conflicts with the base branch. */
+  hasConflicts?: boolean;
+  /** Additional categories from the caller (for example a spec change). */
+  categories?: LifecycleCategory[];
+}
+
+export type IntegrationBlockedStage = 'commit' | 'fetch-base' | 'push' | 'pull-request' | 'gates' | 'merge' | 'verify-merged';
+
+export type IntegrationOutcome =
+  | { status: 'no-changes' }
+  | {
+      status: 'merged';
+      commit: string;
+      mergeCommit: string;
+      branch: string;
+      pullRequest: OpenedPullRequest;
+      categories: LifecycleCategory[];
+    }
+  | {
+      status: 'needs-human';
+      reason: string;
+      commit: string;
+      branch: string;
+      pullRequest: OpenedPullRequest;
+      categories: LifecycleCategory[];
+    }
+  | {
+      status: 'blocked';
+      stage: IntegrationBlockedStage;
+      reason: string;
+      commit?: string;
+      branch: string;
+      pullRequest?: OpenedPullRequest;
+      categories?: LifecycleCategory[];
+    };
+
+export interface IntegrateWorktreeInput {
+  collection: string;
+  taskId: string;
+  taskTitle: string;
+  worktreePath: string;
+  branch: string;
+  repositoryRoot: string;
+  baseBranch?: string;
+  remote?: string;
+  /** Resolved project policy; when omitted it is read from the active project spec. */
+  policy?: LifecyclePolicy;
+  pullRequests?: PullRequestService;
+  run?: IntegrationCommandRunner;
+  gates: IntegrationGateEvidence;
+  commitMessage?: string;
+  body?: string;
+}
+
+async function detectBaseBranch(run: IntegrationCommandRunner, repositoryRoot: string, remote: string): Promise<string> {
+  const head = await run('git', ['symbolic-ref', '--short', `refs/remotes/${remote}/HEAD`], repositoryRoot);
+  if (head.code === 0) {
+    const name = head.stdout.trim();
+    const prefix = `${remote}/`;
+    if (name.startsWith(prefix)) return name.slice(prefix.length);
+  }
+  const config = await run('git', ['config', '--get', 'init.defaultBranch'], repositoryRoot);
+  return config.code === 0 && config.stdout.trim() ? config.stdout.trim() : 'main';
+}
+
+function categorySet(changedPaths: readonly string[], policy: LifecyclePolicy, extra: readonly LifecycleCategory[] = []): LifecycleCategory[] {
+  const categories = new Set<LifecycleCategory>(['code', ...extra]);
+  if (changedPaths.some(path => policy.protectedPaths.some(pattern => matchesProtectedPath(pattern, path)))) {
+    categories.add('protected_paths');
+  }
+  return [...categories];
+}
+
+/**
+ * Run the integration lifecycle for one session worktree. Gate failures and
+ * merge failures return `blocked`; a policy-required human merge returns
+ * `needs-human` after opening the PR; only a policy-allowed, gate-passing,
+ * verified merge returns `merged`.
+ */
+export async function integrateWorktree(input: IntegrateWorktreeInput): Promise<IntegrationOutcome> {
+  const run = input.run ?? defaultIntegrationCommandRunner;
+  const pullRequests = input.pullRequests ?? ghPullRequestService(run);
+  const remote = input.remote ?? 'origin';
+  const branch = input.branch;
+  let commit: string | undefined;
+
+  try {
+    const made = await commitWorktreeChanges({
+      worktreePath: input.worktreePath,
+      message: input.commitMessage ?? `Task ${input.taskId}: ${input.taskTitle}`,
+      run,
+    });
+    commit = made.commit;
+  } catch (e) {
+    return {
+      status: 'blocked', stage: 'commit', branch,
+      reason: `could not commit the session worktree: ${e instanceof Error ? e.message : String(e)}`,
+    };
+  }
+
+  const baseBranch = input.baseBranch ?? await detectBaseBranch(run, input.repositoryRoot, remote);
+  try {
+    await gitOk(run, ['fetch', remote, baseBranch], input.worktreePath);
+  } catch (e) {
+    return {
+      status: 'blocked', stage: 'fetch-base', branch, ...(commit ? { commit } : {}),
+      reason: `could not fetch ${remote}/${baseBranch}: ${e instanceof Error ? e.message : String(e)}`,
+    };
+  }
+  const baseRef = `${remote}/${baseBranch}`;
+  let changedPaths: string[];
+  let ahead: number;
+  try {
+    changedPaths = await changedFilesSince({ worktreePath: input.worktreePath, baseRef, run });
+    const count = await gitOk(run, ['rev-list', '--count', `${baseRef}..HEAD`], input.worktreePath);
+    ahead = Number(count);
+  } catch (e) {
+    return {
+      status: 'blocked', stage: 'gates', branch, ...(commit ? { commit } : {}),
+      reason: `could not inspect the session branch: ${e instanceof Error ? e.message : String(e)}`,
+    };
+  }
+  if (!commit && ahead === 0) return { status: 'no-changes' };
+
+  const policy = input.policy ?? await getProjectLifecyclePolicy(input.collection);
+  const categories = categorySet(changedPaths, policy, input.gates.categories);
+  let headCommit = commit;
+  if (!headCommit) {
+    try {
+      headCommit = await gitOk(run, ['rev-parse', 'HEAD'], input.worktreePath);
+    } catch (e) {
+      return {
+        status: 'blocked', stage: 'gates', branch, categories,
+        reason: `could not resolve the session head commit: ${e instanceof Error ? e.message : String(e)}`,
+      };
+    }
+  }
+
+  try {
+    await pushWorktreeBranch({ worktreePath: input.worktreePath, branch, remote, run });
+  } catch (e) {
+    return {
+      status: 'blocked', stage: 'push', branch, commit: headCommit, categories,
+      reason: `could not push ${branch}: ${e instanceof Error ? e.message : String(e)}`,
+    };
+  }
+
+  let pullRequest: OpenedPullRequest;
+  try {
+    pullRequest = await pullRequests.open({
+      cwd: input.worktreePath,
+      branch,
+      baseBranch,
+      title: `Task ${input.taskId}: ${input.taskTitle}`,
+      body: input.body ?? `Task ${input.taskId}: ${input.taskTitle}`,
+      headCommit,
+    });
+  } catch (e) {
+    return {
+      status: 'blocked', stage: 'pull-request', branch, commit: headCommit, categories,
+      reason: `could not open a pull request: ${e instanceof Error ? e.message : String(e)}`,
+    };
+  }
+
+  const failures: string[] = [];
+  if (!input.gates.specCheckConforms) failures.push('spec check does not conform');
+  if (!input.gates.testsPassed) failures.push('required tests did not pass');
+  if (!input.gates.reviewPassed) failures.push('independent review did not pass');
+  if (input.gates.hasConflicts) failures.push('branch conflicts with the base branch');
+  if (failures.length) {
+    return {
+      status: 'blocked', stage: 'gates', branch, commit: headCommit, pullRequest, categories,
+      reason: `merge gates failed: ${failures.join('; ')}`,
+    };
+  }
+
+  if (lifecycleStepRequiresHuman(policy, 'merge', categories)) {
+    const why = categories.filter(category => category !== 'code').join(', ') || 'a person must approve the merge';
+    return {
+      status: 'needs-human', commit: headCommit, branch, pullRequest, categories,
+      reason: `the project lifecycle requires a human merge (${why})`,
+    };
+  }
+
+  try {
+    await pullRequests.merge({
+      cwd: input.worktreePath,
+      ...(pullRequest.number !== undefined ? { number: pullRequest.number } : {}),
+      url: pullRequest.url,
+      headCommit,
+    });
+  } catch (e) {
+    return {
+      status: 'blocked', stage: 'merge', branch, commit: headCommit, pullRequest, categories,
+      reason: `merge failed: ${e instanceof Error ? e.message : String(e)}`,
+    };
+  }
+
+  try {
+    const state = await pullRequests.view({
+      cwd: input.worktreePath,
+      ...(pullRequest.number !== undefined ? { number: pullRequest.number } : {}),
+      url: pullRequest.url,
+    });
+    if (!state.merged || !state.mergeCommit) {
+      return {
+        status: 'blocked', stage: 'verify-merged', branch, commit: headCommit, pullRequest, categories,
+        reason: 'the pull request is not verified as merged',
+      };
+    }
+    await gitOk(run, ['fetch', remote, baseBranch], input.worktreePath);
+    const ancestor = await git(run, ['merge-base', '--is-ancestor', state.mergeCommit, baseRef], input.worktreePath);
+    if (ancestor.code !== 0) {
+      return {
+        status: 'blocked', stage: 'verify-merged', branch, commit: headCommit, pullRequest, categories,
+        reason: `merge commit ${state.mergeCommit} is not on ${baseRef}`,
+      };
+    }
+    return {
+      status: 'merged',
+      commit: headCommit,
+      mergeCommit: state.mergeCommit,
+      branch,
+      pullRequest,
+      categories,
+    };
+  } catch (e) {
+    return {
+      status: 'blocked', stage: 'verify-merged', branch, commit: headCommit, pullRequest, categories,
+      reason: `could not verify the merged commit: ${e instanceof Error ? e.message : String(e)}`,
+    };
+  }
+}

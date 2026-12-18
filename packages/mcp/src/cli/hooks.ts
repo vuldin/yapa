@@ -1,6 +1,6 @@
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -79,6 +79,12 @@ import {
   shouldPull,
   recordPull,
   recordImpact,
+  ensureSessionWorktree,
+  cleanupSessionWorktree,
+  readSessionWorktreeRecord,
+  writeSessionWorktreeRecord,
+  removeSessionWorktreeRecord,
+  sessionWorktreeName,
   CHARS_PER_TOKEN,
   recallReuseMatch,
   makeRecallReuseHit,
@@ -113,6 +119,65 @@ function hookFolder(input: BaseHookInput): string | undefined {
   const project = process.env.CLAUDE_PROJECT_DIR;
   return project ? resolve(project) : input.cwd;
 }
+
+function worktreeSection(path: string, branch: string, repositoryRoot: string): string[] {
+  return [
+    '',
+    '## Session worktree',
+    `- ${path} (branch ${branch || '(detached)'})`,
+    `- Work only in this checkout; the shared checkout ${repositoryRoot} is used by other sessions.`,
+  ];
+}
+
+function worktreeFailure(message: string): string[] {
+  return [
+    '',
+    '## Session worktree',
+    `- YAPA could not create a separate worktree for this session: ${message}`,
+    '- This session shares the project checkout; avoid concurrent edits or create a worktree yourself.',
+  ];
+}
+
+/**
+ * Create or reuse the session's git worktree for a Claude Code session and
+ * return the lines that tell the agent where to work. Sessions outside git
+ * and sessions already using someone else's worktree are left alone; failures
+ * are shown in the context instead of blocking the session.
+ */
+async function sessionWorktreeContext(
+  sessionId: string | undefined,
+  folder: string | undefined,
+  source: string | undefined,
+): Promise<string[]> {
+  if (!sessionId) return [];
+  try {
+    const record = readSessionWorktreeRecord(sessionId);
+    // Compaction keeps the session; show the checkout it already has.
+    if (source === 'compact') {
+      return record && existsSync(record.path) ? worktreeSection(record.path, record.branch, record.repositoryRoot) : [];
+    }
+    if (!folder) return [];
+    const wt = await ensureSessionWorktree({ folder, sessionId });
+    if (!wt) return [];
+    const name = sessionWorktreeName(sessionId);
+    const owned = wt.created || basename(resolve(wt.path)) === name || (!!record && resolve(record.path) === resolve(wt.path));
+    if (!owned) return [];
+    if (wt.created || !record) {
+      writeSessionWorktreeRecord({
+        sessionId, path: wt.path, branch: wt.branch, repositoryRoot: wt.repositoryRoot,
+        baseCommit: wt.baseCommit, createdAt: Math.floor(Date.now() / 1000),
+      });
+    }
+    return worktreeSection(wt.path, wt.branch, wt.repositoryRoot);
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    process.stderr.write(`[yapa-hook] could not create session worktree: ${message}\n`);
+    return worktreeFailure(message);
+  }
+}
+
+/** Bound session-start worktree setup so a slow Git operation cannot consume the hook's whole timeout. */
+const SESSION_WORKTREE_TIMEOUT_MS = 20_000;
 
 interface SessionStartInput extends BaseHookInput {
   source?: 'startup' | 'resume' | 'clear' | 'compact' | 'fork';
@@ -900,9 +965,18 @@ export async function sessionStart(input: SessionStartInput): Promise<void> {
     });
   }
   recordSessionScope(input.session_id, collection);
+  const worktreeLines = await withTimeout(
+    sessionWorktreeContext(input.session_id, folder, input.source),
+    SESSION_WORKTREE_TIMEOUT_MS,
+  ).catch(e => {
+    const message = e instanceof Error ? e.message : String(e);
+    process.stderr.write(`[yapa-hook] session worktree failed (non-fatal): ${message}\n`);
+    return worktreeFailure(message);
+  }) ?? worktreeFailure('creating or checking the worktree timed out');
   const pulled = await freshenFromRemote(collection);
 
   const head: string[] = ['# YAPA Context', '', scopeLine(detection)];
+  head.push(...worktreeLines);
   if (pulled) head.push(`_Pulled ${pulled} new or updated item(s) from the team sync._`);
   const down = syncDownLine();
   if (down) head.push(down);
@@ -1289,6 +1363,22 @@ export async function sessionEnd(input: SessionEndInput): Promise<void> {
     for (const [collection, ids] of byCollection) await pushWritten(collection, ids);
   } catch (e) {
     process.stderr.write(`[yapa-hook] session-end supervisor cleanup failed (non-fatal): ${e}\n`);
+  }
+  try {
+    const worktree = readSessionWorktreeRecord(input.session_id);
+    if (worktree) {
+      const cleaned = await cleanupSessionWorktree({ path: worktree.path, repositoryRoot: worktree.repositoryRoot });
+      if (cleaned.removed || cleaned.reason === 'missing' || cleaned.reason === 'not-registered') {
+        removeSessionWorktreeRecord(input.session_id);
+      } else {
+        process.stderr.write(
+          `[yapa-hook] session worktree retained at ${worktree.path}: ${cleaned.reason}`
+          + `${cleaned.detail ? ` (${cleaned.detail})` : ''}; remove it when its changes are handled\n`,
+        );
+      }
+    }
+  } catch (e) {
+    process.stderr.write(`[yapa-hook] session-end worktree cleanup failed (non-fatal): ${e}\n`);
   }
   clearSupervisorState(input.session_id);
   for (const kind of ['turn', 'notice'] as const) {

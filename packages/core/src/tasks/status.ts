@@ -124,6 +124,18 @@ export class TaskParentClaimError extends Error {
   }
 }
 
+/** Completion is refused until the task's change is merged under the project lifecycle. */
+export class TaskMergeRequiredError extends Error {
+  readonly code = 'task_merge_required';
+  constructor(taskId: string, state?: { status?: string; reason?: string }) {
+    const why = state?.reason?.trim()
+      ? `: ${state.reason.trim()}`
+      : state?.status && state.status !== 'merged' ? `: integration is ${state.status}` : '';
+    super(`Task ${taskId} is not merged yet${why}. Integrate and merge it under the project lifecycle before completing it.`);
+    this.name = 'TaskMergeRequiredError';
+  }
+}
+
 /** Required definition-of-ready fields that are absent or blank. */
 export function missingDefinitionOfReady(metadata: Record<string, any> | undefined | null): TaskDoRField[] {
   return TASK_DOR_FIELDS.filter((key) => typeof metadata?.[key] !== 'string' || !metadata[key].trim());

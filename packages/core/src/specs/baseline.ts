@@ -4,7 +4,7 @@ import { hashProjectSpecContent } from './format.js';
 /** Identity of the built-in baseline shipped with this YAPA build. */
 export const DEFAULT_PROJECT_SPEC_ID = 'generic-project';
 /** Bump this when the baseline content changes; copies already made keep their version. */
-export const DEFAULT_PROJECT_SPEC_VERSION = 1;
+export const DEFAULT_PROJECT_SPEC_VERSION = 3;
 
 export const DEFAULT_PROJECT_SPEC = Object.freeze({
   id: DEFAULT_PROJECT_SPEC_ID,

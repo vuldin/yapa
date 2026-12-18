@@ -10,6 +10,9 @@ You have access to YAPA memory and task tools via MCP. Follow these rules:
 ### Storage
 YAPA stores memories and tasks in an embedded local store on this machine; no database server is required. Do NOT silently swallow storage errors from YAPA tools — if a tool reports a storage error, tell the user and check the local store/disk before continuing.
 
+### Session worktree
+In a git repository each session works in its own git worktree and branch. If the YAPA context names a session worktree, do all edits and git commands there; without one, create a worktree and branch for this session before changing files. Never delete uncommitted changes or remove a worktree that has them without the user's approval, and clean up clean worktrees when the session ends.
+
 ### Per-Prompt Routine (run on EVERY user message)
 Run these steps in order, in parallel where possible, before drafting your response:
 

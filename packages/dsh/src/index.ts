@@ -42,6 +42,7 @@ import { registerResponseCapture } from './response-capture.js';
 import { TaskSupervisor } from './task-supervisor.js';
 import { FlowRouter } from './flow-router.js';
 import { FlowEnforcer } from './flow-enforcement.js';
+import { SessionWorktreeManager } from './session-worktree.js';
 import { registerFlowGoalGate } from './flow-goal-gate.js';
 import { registerApprovalGate } from './approval-gate.js';
 import { registerStatusRoute } from './status.js';
@@ -104,6 +105,8 @@ export function apply(ctx: Context, config: Config): void {
 
   // --- Harness integrations ---------------------------------------------------
   installLlmBridge(ctx);
+  const sessionWorktrees = new SessionWorktreeManager(ctx);
+  sessionWorktrees.register();
   const flowRouter = resolved.tasksEnabled ? new FlowRouter(ctx, getResolved) : undefined;
   flowRouter?.register();
   const flowEnforcer = resolved.tasksEnabled && flowRouter
@@ -149,7 +152,7 @@ export function apply(ctx: Context, config: Config): void {
   recordImpact({ kind: 'tools.available', tools: [...toolNames].sort(), source: 'dsh' });
 
   // --- Always-on context injection + session lifecycle + timers ---------------
-  registerInjector(ctx, getResolved, supervisor, flowRouter);
+  registerInjector(ctx, getResolved, supervisor, flowRouter, sessionWorktrees);
   const lifecycle = registerLifecycle(ctx, getResolved);
 
   const install = (next: typeof rawCore) => {
