@@ -119,10 +119,10 @@ already captured in git history or in an existing memory.
 
 ### Verification
 - Move finished work to \`verifying\` (it claims the task and counts as WIP),
-  record the acceptance check as \`evidence\`, then complete. Default mode warns
-  when either is missing; \`YAPA_TASK_VERIFICATION_STRICT=true\` refuses
-  completion unless the task came through \`verifying\` with evidence. The ready
-  queue never offers \`verifying\` tasks; \`task_next\` with
+  record the acceptance check as \`evidence\`, then complete. Verification is
+  strict by default: completion without the verifying lane or acceptance
+  evidence is refused; \`YAPA_TASK_VERIFICATION_STRICT=false\` warns instead.
+  The ready queue never offers \`verifying\` tasks; \`task_next\` with
   \`queue: "verification"\` pulls an unclaimed verifying task and claims it
   without leaving \`verifying\`. Keep
   \`reviewed_at\`/\`verified_commit\` for backlog reconciliation, not this gate.

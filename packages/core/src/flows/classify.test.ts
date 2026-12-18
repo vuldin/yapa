@@ -17,7 +17,7 @@ let root: string;
 
 beforeAll(() => {
   root = mkdtempSync(join(tmpdir(), 'yapa-flow-classify-'));
-  setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_LOCAL_STORE_PATH: join(root, 'store') }));
+  setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_LOCAL_STORE_PATH: join(root, 'store'), YAPA_TASK_VERIFICATION_STRICT: 'false' }));
   setStore(createLocalStore(join(root, 'store')));
 });
 

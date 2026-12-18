@@ -178,9 +178,10 @@ complete it:
 2. \`yapa_task_complete\` with the acceptance check in \`evidence\`.
 
 The task itself carries verification; create a separate review task only when
-a different owner must do the verification. Default mode warns when the
-verifying lane or evidence is missing; \`YAPA_TASK_VERIFICATION_STRICT=true\`
-refuses completion in that case. A warning is not evidence of done.
+a different owner must do the verification. Verification is strict by default:
+completion without the verifying lane or acceptance evidence is refused;
+\`YAPA_TASK_VERIFICATION_STRICT=false\` warns instead. A warning is not evidence
+of done.
 \`reviewed_at\` and \`verified_commit\` belong to backlog reconciliation, not this
 gate.
 

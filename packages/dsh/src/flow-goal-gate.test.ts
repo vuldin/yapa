@@ -22,7 +22,7 @@ beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), 'yapa-flow-goal-'));
   const scopeFile = join(dir, 'scope.json');
   writeFileSync(scopeFile, JSON.stringify({ project_roots: [join(dir, 'projects')] }));
-  setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SCOPE_FILE: scopeFile }));
+  setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SCOPE_FILE: scopeFile, YAPA_TASK_VERIFICATION_STRICT: 'false' }));
   setStore(createLocalStore(join(dir, 'store')));
   const ctx = {
     on: (name: string, fn: any) => { if (name === 'tools/pre-execute') preExecute = fn; },

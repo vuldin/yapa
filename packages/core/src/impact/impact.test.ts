@@ -42,6 +42,7 @@ const env = (extra: Record<string, string> = {}) => ({
   YAPA_IMPACT_ENABLED: 'true',
   YAPA_IMPACT_DIR: impactDir,
   YAPA_LOCAL_STORE_PATH: storeDir,
+  YAPA_TASK_VERIFICATION_STRICT: 'false',
   ...extra,
 });
 

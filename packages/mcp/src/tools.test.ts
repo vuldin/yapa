@@ -105,7 +105,7 @@ describe('registered tools over the local store', () => {
     await writeFile(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
     savedProjectDir = process.env.CLAUDE_PROJECT_DIR;
     process.env.CLAUDE_PROJECT_DIR = join(dir, 'projects', 'acme');
-    setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'true', YAPA_SCOPE_FILE: join(dir, 'scope.json') }));
+    setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'true', YAPA_SCOPE_FILE: join(dir, 'scope.json'), YAPA_TASK_VERIFICATION_STRICT: 'false' }));
     setStore(createLocalStore(dir));
     const server: any = {
       tool: (name: string, ...rest: any[]) => {
@@ -170,7 +170,7 @@ describe('registered tools over the local store', () => {
       expect(all).not.toContain('(global,');
       expect(all).not.toContain('(private-fencenotes,');
     } finally {
-      setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'true', YAPA_SCOPE_FILE: join(dir, 'scope.json') }));
+      setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'true', YAPA_SCOPE_FILE: join(dir, 'scope.json'), YAPA_TASK_VERIFICATION_STRICT: 'false' }));
       setStore(createLocalStore(dir));
     }
   });
@@ -299,7 +299,7 @@ describe('registered tools over the local store', () => {
       expect(refused.isError).toBe(true);
       expect(refused.content[0].text).toMatch(/definition of done is missing/);
       expect(refused.content[0].text).toMatch(/verifying with acceptance evidence/);
-      expect(refused.content[0].text).toMatch(/ask the user to change the YAPA_TASK_VERIFICATION_STRICT setting/);
+      expect(refused.content[0].text).toMatch(/YAPA_TASK_VERIFICATION_STRICT=false/);
       expect((await getTask(id))?.metadata.status).toBe('in_progress');
 
       await call('task_update', { id, status: 'verifying' });
@@ -539,7 +539,7 @@ describe('registered tools over the local store', () => {
   it('write tools note the collection this session last wrote to, for the status line', async () => {
     const saved = process.env.CLAUDE_CODE_SESSION_ID;
     process.env.CLAUDE_CODE_SESSION_ID = 'sess-lw';
-    setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'true', YAPA_SCOPE_FILE: join(dir, 'scope.json'), YAPA_SYNC_HEALTH_FILE: join(dir, 'state', 'sync-health.json') }));
+    setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'true', YAPA_SCOPE_FILE: join(dir, 'scope.json'), YAPA_SYNC_HEALTH_FILE: join(dir, 'state', 'sync-health.json'), YAPA_TASK_VERIFICATION_STRICT: 'false' }));
     const last = () => readLastWrite('sess-lw')?.collection;
     try {
       await call('memory_store', { content: 'the lw port is 9000', collection: 'project-lw-a' });
@@ -557,7 +557,7 @@ describe('registered tools over the local store', () => {
     } finally {
       if (saved === undefined) delete process.env.CLAUDE_CODE_SESSION_ID;
       else process.env.CLAUDE_CODE_SESSION_ID = saved;
-      setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'true', YAPA_SCOPE_FILE: join(dir, 'scope.json') }));
+      setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'true', YAPA_SCOPE_FILE: join(dir, 'scope.json'), YAPA_TASK_VERIFICATION_STRICT: 'false' }));
     }
   });
 

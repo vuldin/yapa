@@ -1,9 +1,10 @@
 # Lean flow in YAPA
 
-**Status:** living design and rollout note, updated 2026-12-16. Phase 0
-(trust the base), Phase 1 (measure), Phase 2 (pull) and Phase 3 (verify) are
-implemented; Phase 4 is in progress. Keep the [Status](#status) table and phase notes
-current when a lean-flow task completes.
+**Status:** living design and rollout note, updated 2026-12-18. Phase 0
+(trust the base), Phase 1 (measure), Phase 2 (pull), Phase 3 (verify) and
+Phase 4 (learn) are implemented; the rollout is complete. The weekly flow
+review continues as a recurring practice. Keep the [Status](#status) table and
+phase notes current when a lean-flow task completes.
 
 The [software factory](https://tomtunguz.com/dan-shiebler-office-hours-debrief/)
 approach (Dan Shiebler, via Tomasz Tunguz) is best read as lean flow at agent
@@ -21,17 +22,17 @@ are the waste to remove.
 
 ## Status
 
-Last updated: 2026-12-16.
+Last updated: 2026-12-18.
 
 | Phase | State | What is done / next |
 |---|---|---|
 | 0 Trust the base | Done | Impact-ledger review and fixes (`vuldin-204`, `vuldin-206`, `vuldin-211`), duplicate-backlog reconciliation, WIP policy (`vuldin-263`), claim cascade (`vuldin-275`), design note (`vuldin-267`) and decisions (`vuldin-281`). |
 | 1 Measure | Done | `vuldin-264`: task start/block/unblock events, `started_at`/`blocked_at` metadata, cycle time and `yapa flow`; see [Flow measurement](flow.md). |
 | 2 Pull | Done | `vuldin-270` intake/refusal, `proposed` status and definition-of-ready fields; `vuldin-265` opt-in, warn-first per-collection/per-stage WIP caps. |
-| 3 Verify | Done | `vuldin-271` verification lane, claim/WIP accounting, evidence metadata and the warn-first/strict definition-of-done gate; `vuldin-338` verification pull queue; `vuldin-266` `yapa-ready-done` skill and weekly flow-review checklist in `yapa-standup`. |
-| 4 Learn | In progress | Done: `vuldin-272` experiment/spike type; `vuldin-273` DSH flow panel and cross-project visibility (its panel rows were later removed in `vuldin-915`; `yapa flow` is the view). Next: run the weekly review (2026-12-22) and pick one countermeasure. |
+| 3 Verify | Done | `vuldin-271` verification lane, claim/WIP accounting, evidence metadata and the definition-of-done gate; `vuldin-763` strict verification by default (`YAPA_TASK_VERIFICATION_STRICT=false` warns instead); `vuldin-338` verification pull queue; `vuldin-266` `yapa-ready-done` skill and weekly flow-review checklist in `yapa-standup`. |
+| 4 Learn | Done | `vuldin-272` experiment/spike type; `vuldin-273` DSH flow panel and cross-project visibility (its panel rows were later removed in `vuldin-915`; `yapa flow` is the view). The weekly flow review continues as a recurring practice (see `yapa-standup`); it is not an implementation child. |
 
-Program tracker: `vuldin-269` (pending; blocked by the Phase 2–4 tasks).
+Program tracker: `vuldin-269` (complete; every implementation child is closed).
 
 ## Keeping this note current
 
@@ -61,12 +62,13 @@ claimed WIP stage and completion carries acceptance evidence through the
 definition-of-done gate. `reviewed_at`/`verified_commit` belong to backlog
 reconciliation, not to implementation verification.
 
-Missing, and covered here:
+Added by this design, now implemented:
 
-- WIP limits at the stages where work piles up;
+- WIP caps at the stages where work piles up (`vuldin-265`, opt-in);
 - a DoR/DoD skill and weekly flow review, and a way to run deliberate
-  experiments without counting them as commitments;
-- a DSH flow panel and cross-project visibility.
+  experiments without counting them as commitments (`vuldin-266`, `vuldin-272`);
+- a DSH flow view and cross-project visibility (`vuldin-273`; its panel rows
+  were later removed in `vuldin-915`, so `yapa flow` and the standup are the views).
 
 Flow metrics (WIP, lead/cycle time, queue wait, throughput, blocked/aging,
 rework) are implemented in Phase 1; accepted/refused counts are implemented in
@@ -186,8 +188,9 @@ duplicated per task.
 
 Settled implementation: `verifying` claims the task and is excluded from the
 ready queue; `verifying_at`, `evidence`, `verified_at`, `verified_by_actor` and
-`verified_by_session` live on the task. Default mode warns when completion
-lacks the lane or evidence; `YAPA_TASK_VERIFICATION_STRICT=true` requires both.
+`verified_by_session` live on the task. Completion is strict by default: it
+refuses a done completion that lacks the lane or evidence;
+`YAPA_TASK_VERIFICATION_STRICT=false` warns instead.
 The verification pull queue is `nextTasks({queue: "verification"})` / the
 `task_next` tool's `queue: "verification"` / `yapa task next --queue
 verification`; it offers unclaimed verifying tasks and claims them without
@@ -325,14 +328,14 @@ across collections. The DSH Session panel's flow and cross-project rows
 Small batches, each independently useful. Create later-phase tasks only when
 the phase is ready (avoid manufacturing backlog).
 
-Program tracker: `vuldin-269`, blocked by every implementation task below.
+Program tracker: `vuldin-269` (complete; every implementation task below is done).
 
 | Phase | Scope | Task | Exit criterion |
 |---|---|---|---|
 | 0 | Trust the base: finish the impact-ledger review/fixes, reconcile duplicate tasks, record the WIP policy, fix claim cascade, write this note | `vuldin-204`, `vuldin-206`, `vuldin-211`, `vuldin-263`, `vuldin-267`, `vuldin-275` | ledger reviewed; duplicate tasks folded; policy recorded (no cap yet); claims follow direct blockers |
 | 1 | Measure: claim/start, blocked/unblocked and verification events; `yapa flow` report | `vuldin-264` | report shows WIP, lead/cycle, throughput, blocked/aging and rework from real data; no behavior change |
 | 2 | Pull: intake/refusal + DoR spec fields; per-collection WIP caps opt-in in warn mode (no cross-project cap) | `vuldin-270`, `vuldin-265` | auto-generated work no longer enters ready; caps visible and warning |
-| 3 | Verify: verification lane, evidence and DoD; skills/checklist | `vuldin-271`, `vuldin-266` | strict mode requires evidence; verification WIP visible |
+| 3 | Verify: verification lane, evidence and DoD; skills/checklist | `vuldin-271`, `vuldin-266`, `vuldin-763` | strict completion requires evidence by default; verification WIP visible |
 | 4 | Learn: spike type, weekly flow review, DSH panel/portfolio view; Agent Teams bridge only if concurrency demands it | `vuldin-272`, `vuldin-273` | weekly review happens; one improvement per week measured |
 
 `vuldin-266` (DoR/DoD skill and flow-review checklist) can land with phases 2–3;
@@ -356,7 +359,9 @@ Recorded 2026-12-14:
 5. **Per-collection cap semantics:** count only the current user's live
    claims in that collection, across their sessions; other users' claims are
    not counted.
-6. **Enforcement defaults:** warn first; hard refusal is opt-in.
+6. **Enforcement defaults:** WIP caps are warn-first and opt-in; verification is
+   strict by default (updated 2026-12-18, `vuldin-763`;
+   `YAPA_TASK_VERIFICATION_STRICT=false` opts out).
 7. **Claim cascade** (`vuldin-275`): claiming a task claims its direct
    blocking tasks (`depends_on`), never its direct dependents. The cascade
    is direct only and non-recursive; a blocked prerequisite is left alone.

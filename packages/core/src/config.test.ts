@@ -41,6 +41,13 @@ describe('createConfig', () => {
     expect(c.RESPONSE_CAPTURE).toBe(true);
     expect(c.SYNC_PULL_OVERLAP_SECONDS).toBeGreaterThan(0);
     expect(c.SYNC_PUSH_DEBOUNCE_MS).toBeGreaterThan(0);
+    expect(c.TASK_VERIFICATION_STRICT).toBe(true);
+  });
+
+  it('requires verification evidence by default, with an explicit opt-out', () => {
+    expect(createConfig({}).TASK_VERIFICATION_STRICT).toBe(true);
+    expect(createConfig({ YAPA_TASK_VERIFICATION_STRICT: 'true' }).TASK_VERIFICATION_STRICT).toBe(true);
+    expect(createConfig({ YAPA_TASK_VERIFICATION_STRICT: 'false' }).TASK_VERIFICATION_STRICT).toBe(false);
   });
 
   it('ignores the removed training/ML-ops options', () => {

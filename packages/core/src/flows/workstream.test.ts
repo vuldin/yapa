@@ -20,7 +20,7 @@ let storeDir: string;
 beforeAll(() => {
   root = mkdtempSync(join(tmpdir(), 'yapa-workstream-'));
   storeDir = join(root, 'store');
-  setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_LOCAL_STORE_PATH: storeDir }));
+  setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_LOCAL_STORE_PATH: storeDir, YAPA_TASK_VERIFICATION_STRICT: 'false' }));
   setStore(createLocalStore(storeDir));
 });
 

@@ -151,7 +151,7 @@ beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), 'yapa-flow-router-'));
   scopeFile = join(dir, 'scope.json');
   writeFileSync(scopeFile, JSON.stringify({ project_roots: [join(dir, 'projects')] }));
-  setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SCOPE_FILE: scopeFile, YAPA_LOCAL_STORE_PATH: join(dir, 'store') }));
+  setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SCOPE_FILE: scopeFile, YAPA_LOCAL_STORE_PATH: join(dir, 'store'), YAPA_TASK_VERIFICATION_STRICT: 'false' }));
   setStore(createLocalStore(join(dir, 'store')));
   const ctx = {
     on: (name: string, fn: any) => {

@@ -77,6 +77,7 @@ export const SETTING_FIELDS: readonly SettingField[] = [
 
   // Durable tasks, one master switch for every task capability.
   { key: 'tasksEnabled', group: 'tasks', kind: 'boolean', defaultValue: true },
+  { key: 'taskVerificationStrict', group: 'tasks', kind: 'boolean', envDerived: true, defaultValue: true },
 
   // Recall, injection, and session surfaces.
   { key: 'recallResults', group: 'recall', kind: 'number', defaultValue: 3 },

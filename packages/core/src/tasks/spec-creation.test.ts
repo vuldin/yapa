@@ -23,6 +23,7 @@ beforeAll(() => {
     YAPA_SYNC_ENABLED: 'false',
     YAPA_LOCAL_STORE_PATH: join(root, 'store'),
     YAPA_LOCAL_COORD_DIR: join(root, 'coord'),
+    YAPA_TASK_VERIFICATION_STRICT: 'false',
   }));
   setStore(createLocalStore(join(root, 'store')));
 });

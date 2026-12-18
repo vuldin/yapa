@@ -110,6 +110,8 @@ export type TaskUpdateContext = ClaimOptions & {
   actor?: TaskActor;
   /** Claim the task's direct blocking tasks too (default true). Internal callers disable it while cascading. */
   claimDependencies?: boolean;
+  /** Internal: the session supervisor is completing this task with evidence; count it as verified through the lane. */
+  verifiedBySupervisor?: boolean;
 };
 
 const RELEASE_OUTCOME: Record<string, string> = { complete: 'done', blocked: 'blocked', pending: 'pending', proposed: 'pending' };
@@ -525,9 +527,9 @@ async function updateTaskHere(
     // merges keys).
     if (leftBlocked) updatedMetadata.blocked_at = 0;
 
-    // Definition of done: the verifying lane and acceptance evidence. Warn by
-    // default; YAPA_TASK_VERIFICATION_STRICT turns the missing pieces into a
-    // refusal. Non-done closures are not completions and skip this gate.
+    // Definition of done: the verifying lane and acceptance evidence. Strict by
+    // default; YAPA_TASK_VERIFICATION_STRICT=false turns the refusal into a
+    // warning. Non-done closures are not completions and skip this gate.
     const doneClose = transitionTo === 'complete' && transitionFrom !== 'complete'
       && String(updatedMetadata.resolution ?? 'done') === 'done';
     const nonDoneClose = transitionTo === 'complete' && String(updatedMetadata.resolution ?? 'done') !== 'done';
@@ -571,13 +573,18 @@ async function updateTaskHere(
       const evidence = typeof updatedMetadata.evidence === 'string' ? updatedMetadata.evidence.trim() : '';
       // A parent is never claimed, so it has no verification lane of its
       // own: its children's verified evidence is its verification.
-      const fromVerifying = transitionFrom === 'verifying' || isProgramTask(updatedMetadata);
+      const fromVerifying = transitionFrom === 'verifying'
+        || isProgramTask(updatedMetadata)
+        || ctx.verifiedBySupervisor === true;
+      if (ctx.verifiedBySupervisor === true && transitionFrom !== 'verifying' && !isProgramTask(updatedMetadata)) {
+        updatedMetadata.verifying_at = writeAt;
+      }
       if (getConfig().TASK_VERIFICATION_STRICT && (!fromVerifying || !evidence)) {
         const missing = [
           !fromVerifying ? 'the verification lane (status verifying)' : '',
           !evidence ? 'acceptance evidence' : '',
         ].filter(Boolean).join(' and ');
-        throw new TaskDefinitionOfDoneError(`The definition of done is missing ${missing}. Complete the work through verifying with acceptance evidence, or ask the user to change the YAPA_TASK_VERIFICATION_STRICT setting if they want warnings instead of refusal.`);
+        throw new TaskDefinitionOfDoneError(`The definition of done is missing ${missing}. Move the task through verifying with acceptance evidence, then complete; or set YAPA_TASK_VERIFICATION_STRICT=false to warn instead of refusing.`);
       }
       if (!fromVerifying || !evidence) {
         const missing = [

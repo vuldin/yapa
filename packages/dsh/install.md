@@ -148,7 +148,8 @@ switch for all durable-task features — task tools, task skills, open-task and
 task-waiting injection, capture task creation and work tracking, the task
 supervisor, due-date reminders, weekly reconciliation schedules, the
 task-start, task-review and spec-approval routes and task standing rules),
-`recallResults`, `maxContextBytes`,
+`taskVerificationStrict` (default on; require the verifying lane and
+acceptance evidence before a done completion), `recallResults`, `maxContextBytes`,
 `captureMinChars`, and `captureMaxMemories`.
 
 Capture (every completed turn through the aux-LLM extractor, plus harness
