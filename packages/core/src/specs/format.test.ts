@@ -63,4 +63,11 @@ describe('project spec format', () => {
     expect(hashProjectSpecContent('a')).not.toBe(hashProjectSpecContent('a '));
     expect(hashProjectSpecContent('a')).toMatch(/^[a-f0-9]{64}$/);
   });
+
+  it('accepts a project clause marked with {overrides=<baseline id>} and exposes the marker', () => {
+    const clauses = parseSpecClauses('### DEMO-SCOPE-1 — Local scope {authority=human-only} {overrides=SCOPE-2}\nLocal rule.\n');
+    expect(clauses).toEqual([{
+      id: 'DEMO-SCOPE-1', title: 'Local scope', authority: 'human-only', overrides: 'SCOPE-2',
+    }]);
+  });
 });

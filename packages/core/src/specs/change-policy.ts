@@ -13,6 +13,7 @@
  * revision store enforce the human lane.
  */
 import { parseSpecDocument, ProjectSpecFormatError } from './format.js';
+import { isPrefixedProjectClauseId } from './target.js';
 
 export const AGENT_SPEC_REVISION_ORIGINS = ['agent-delegated', 'generated', 'editorial'] as const;
 export type AgentSpecRevisionOrigin = (typeof AGENT_SPEC_REVISION_ORIGINS)[number];
@@ -57,6 +58,7 @@ export interface SpecRevisionAnalysis {
   removedClauseIds: string[];
   authorityChangedClauseIds: string[];
   titleChangedClauseIds: string[];
+  overridesChangedClauseIds: string[];
   nonClauseChanged: boolean;
 }
 
@@ -72,14 +74,17 @@ export function analyzeSpecRevision(parentContent: string, nextContent: string):
   const changedClauseIds: string[] = [];
   const authorityChangedClauseIds: string[] = [];
   const titleChangedClauseIds: string[] = [];
+  const overridesChangedClauseIds: string[] = [];
   for (const block of after.blocks) {
     const prior = old.get(block.id);
     if (!prior) continue;
     const authorityChanged = prior.authority !== block.authority;
     const titleChanged = prior.title !== block.title;
-    if (authorityChanged || titleChanged || prior.body !== block.body) changedClauseIds.push(block.id);
+    const overridesChanged = (prior.overrides ?? undefined) !== (block.overrides ?? undefined);
+    if (authorityChanged || titleChanged || overridesChanged || prior.body !== block.body) changedClauseIds.push(block.id);
     if (authorityChanged) authorityChangedClauseIds.push(block.id);
     if (titleChanged) titleChangedClauseIds.push(block.id);
+    if (overridesChanged) overridesChangedClauseIds.push(block.id);
   }
   return {
     changedClauseIds,
@@ -87,8 +92,49 @@ export function analyzeSpecRevision(parentContent: string, nextContent: string):
     removedClauseIds,
     authorityChangedClauseIds,
     titleChangedClauseIds,
+    overridesChangedClauseIds,
     nonClauseChanged: before.nonClauseContent !== after.nonClauseContent,
   };
+}
+
+export type ProjectRevisionIssueReason = 'baseline-clause' | 'unprefixed-clause';
+
+export interface ProjectRevisionIssue {
+  reason: ProjectRevisionIssueReason;
+  clauseIds: string[];
+}
+
+/** The message shown when a project revision touches a baseline clause or adds an unprefixed clause. */
+export function projectRevisionIssueMessage(issue: ProjectRevisionIssue): string {
+  const list = issue.clauseIds.join(', ');
+  if (issue.reason === 'baseline-clause') {
+    return `a project revision cannot add, change or remove baseline-derived clause(s) ${list}: the baseline is YAPA product code and changes through the baseline-change path (edit the baseline and bump its version on the owner's decision); a project may depart from a baseline clause only through an explicit {overrides=<BASELINE-ID>} clause`;
+  }
+  return `new clause id(s) ${list} in a project revision must carry a project prefix (for example YAPA-...); unprefixed clause ids belong to the baseline`;
+}
+
+/**
+ * Check a candidate project revision against the project's baseline-derived
+ * clauses and the project-prefix rule. Pure content analysis; the store calls
+ * this for every project revision before publishing it.
+ */
+export function checkProjectRevisionContent(
+  parentContent: string,
+  nextContent: string,
+  baselineDerivedClauseIds: readonly string[],
+): ProjectRevisionIssue[] {
+  const analysis = analyzeSpecRevision(parentContent, nextContent);
+  const baseline = new Set(baselineDerivedClauseIds);
+  const touched = [...new Set([
+    ...analysis.addedClauseIds,
+    ...analysis.changedClauseIds,
+    ...analysis.removedClauseIds,
+  ])].filter(id => baseline.has(id));
+  const unprefixed = analysis.addedClauseIds.filter(id => !baseline.has(id) && !isPrefixedProjectClauseId(id));
+  const issues: ProjectRevisionIssue[] = [];
+  if (touched.length) issues.push({ reason: 'baseline-clause', clauseIds: touched });
+  if (unprefixed.length) issues.push({ reason: 'unprefixed-clause', clauseIds: unprefixed });
+  return issues;
 }
 
 /**

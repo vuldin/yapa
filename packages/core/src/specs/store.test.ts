@@ -112,7 +112,7 @@ describe('project spec revision store', () => {
     const custom = await publishHuman({
       project,
       parentRevisionId: first.revision.id,
-      content: withExtraClause('PROJECT-1', 'This project is a podcast about local-first tools.'),
+      content: withExtraClause('TEST-PROJECT-1', 'This project is a podcast about local-first tools.'),
       authorityBasis: 'owner approved decision mem-1',
       createdBy: 'tester',
     });
@@ -126,7 +126,7 @@ describe('project spec revision store', () => {
   it('publishes immutable revisions, advances the pointer, and leaves older revisions untouched', async () => {
     const project = 'private-spec-publish';
     const first = await installBaselineProjectSpec(project);
-    const content = withExtraClause('PROJECT-1', 'This project records local weather.');
+    const content = withExtraClause('TEST-PROJECT-1', 'This project records local weather.');
     const second = await publishHuman({
       project,
       parentRevisionId: first.revision.id,
@@ -139,7 +139,7 @@ describe('project spec revision store', () => {
       contentHash: hashProjectSpecContent(content), origin: 'human-approved',
       authorityBasis: 'owner conversation', createdBy: 'tester',
     });
-    expect(second.clauses.some(c => c.id === 'PROJECT-1')).toBe(true);
+    expect(second.clauses.some(c => c.id === 'TEST-PROJECT-1')).toBe(true);
     expect((await getProjectSpecHead(project))).toMatchObject({
       activeRevisionId: second.id,
       activeRevisionSequence: 2,
@@ -154,8 +154,8 @@ describe('project spec revision store', () => {
   it('refuses to fork from a stale parent and never moves the active pointer on that error', async () => {
     const project = 'private-spec-stale';
     const first = await installBaselineProjectSpec(project);
-    const firstContent = withExtraClause('PROJECT-1', 'First revision.');
-    const secondContent = withExtraClause('PROJECT-2', 'Competing revision.');
+    const firstContent = withExtraClause('TEST-PROJECT-1', 'First revision.');
+    const secondContent = withExtraClause('TEST-PROJECT-2', 'Competing revision.');
     const firstApproval = await recordHumanSpecApproval({
       project, content: firstContent, parentRevisionId: first.revision.id,
       evidence: 'owner approval 1', approvedBy: 'tester', channel: 'store-test-human',
@@ -189,8 +189,8 @@ describe('project spec revision store', () => {
   it('serializes concurrent revisions from the same parent so only one can win', async () => {
     const project = 'private-spec-concurrent';
     const first = await installBaselineProjectSpec(project);
-    const raceA = withExtraClause('RACE-1', 'First candidate.');
-    const raceB = withExtraClause('RACE-2', 'Second candidate.');
+    const raceA = withExtraClause('TEST-RACE-1', 'First candidate.');
+    const raceB = withExtraClause('TEST-RACE-2', 'Second candidate.');
     const approvalA = await recordHumanSpecApproval({
       project, content: raceA, parentRevisionId: first.revision.id,
       evidence: 'owner approval A', approvedBy: 'tester', channel: 'store-test-human',
@@ -232,7 +232,7 @@ describe('project spec revision store', () => {
     await expect(publishProjectSpecRevision({
       project,
       parentRevisionId: 'missing',
-      content: withExtraClause('PROJECT-1', 'No baseline.'),
+      content: withExtraClause('TEST-PROJECT-1', 'No baseline.'),
       origin: 'human-approved',
       authorityBasis: 'owner approval',
       evidence: 'owner approval',

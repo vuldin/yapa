@@ -213,7 +213,20 @@ check supplied by the caller is validated, not re-run.
 
 A request is an ordinary durable task with the internal spec-change-request
 role. YAPA creates or reuses one for the clause set and base revision when a
-task needs a spec change; a caller can create or link one explicitly. Waiting
+task needs a spec change; a caller can create or link one explicitly. A
+request records its `target`: `project:<collection>` for a change to that
+project's own spec, or `baseline` for a change to the built-in template. The
+target is set when the request is created and never inferred later. A
+request's clause list comes from the waiting tasks' checks' `revise` lists,
+never from the clauses those checks cite as their basis; when a check has no
+`revise` list, no project request is created and the waiting task says why.
+A `project:<collection>` request whose clauses include a baseline-derived
+clause is refused: baseline-derived clauses are the clause ids in the
+project's revision 1 (origin `baseline`), and changing one needs a baseline
+change (or a local `{overrides=<BASELINE-ID>}` clause). In a project revision, a new clause id
+must carry a project prefix (for example `YAPA-...`); a new unprefixed,
+baseline-style id is refused. The spec format accepts a project clause marked
+`{overrides=<BASELINE-ID>}` (the override rules are separate). Waiting
 tasks depend on the request, and a request can collect several waiting tasks.
 The request itself is exempt from spec admission and can be claimed and worked
 like other work, but it can complete as done only after a revision that names
@@ -225,7 +238,9 @@ Publication records the request on the revision, completes the request with
 the publication evidence and rechecks the waiting tasks. The store also
 requires an open request whose base revision and clause scope cover the
 changed clauses for agent publications, so a direct store call cannot skip
-the request workflow.
+the request workflow. Every published project revision is also checked
+against the project's baseline-derived clauses and the project-prefix rule,
+including human-approved revisions and direct edits.
 
 ### Human approval and agent lanes
 

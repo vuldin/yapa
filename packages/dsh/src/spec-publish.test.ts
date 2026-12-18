@@ -9,6 +9,7 @@ import {
   getActiveProjectSpec,
   getProjectSpecApproval,
   installBaselineProjectSpec,
+  publishHumanSpecEdit,
   resetConfig,
   resetStore,
   setConfig,
@@ -45,9 +46,9 @@ afterEach(() => {
 
 const DOR = { value: 'Why this matters', acceptance: 'A check that proves it is done', size_hint: '<= 1 day' };
 
-function check(revision: string): TaskSpecCheck {
+function check(revision: string, revise: string[] = ['SCOPE-2']): TaskSpecCheck {
   return {
-    revision, outcome: 'needs-spec-change', clauses: ['SCOPE-2'],
+    revision, outcome: 'needs-spec-change', clauses: ['SCOPE-2'], revise,
     rationale: 'Needs a project-specific rule first.', assessor: 'agent:test', assessed_at: 1_800_000_000,
   };
 }
@@ -83,12 +84,29 @@ function harness(policy: 'ask' | 'never' = 'ask') {
 
 async function openRequest(project = 'project-demo') {
   const installed = await installBaselineProjectSpec(project);
+  const seeded = await publishHumanSpecEdit({
+    project,
+    expectedRevision: installed.revision.id,
+    content: `${installed.revision.content}\n### DEMO-RELEASE-1 — Release wording {authority=human-only}\nRelease notes use the project's own terms.\n`,
+    approvedBy: 'owner',
+    channel: 'test-human',
+  });
+  const base = seeded.revision;
   const waiting = await createTaskWithMetadata('Add a project-specific behavior', {
-    status: 'pending', ...DOR, spec_check: check(installed.revision.id),
+    status: 'pending', ...DOR, spec_check: check(base.id, ['DEMO-RELEASE-1']),
   }, project);
   const requestId = waiting.metadata.spec_gate?.target as string;
-  const content = `${installed.revision.content}\n### PROJECT-1 — Release wording {authority=human-only}\nRelease notes use the project's own terms.\n`;
-  return { project, installed, requestId, content, args: { request_id: requestId, content, evidence: 'Owner decided the release wording rule.' } };
+  const content = base.content.replace(
+    "Release notes use the project's own terms.",
+    "Release notes use the project's own approved terms.",
+  );
+  return {
+    project,
+    installed: { ...installed, revision: base },
+    requestId,
+    content,
+    args: { request_id: requestId, content, evidence: 'Owner decided the release wording rule.' },
+  };
 }
 
 /** Propose, and return the publish args for that proposal. */
@@ -102,7 +120,7 @@ describe('spec publication through the harness approval prompt', () => {
     const { args, project, installed, content } = await openRequest();
     const h = harness();
     const { proposal } = await proposed(h, args);
-    expect(proposal.summary).toContain('Adds: PROJECT-1 (Release wording)');
+    expect(proposal.summary).toContain('Changes: DEMO-RELEASE-1 (Release wording)');
     expect(proposal.summary).toContain(`target ${project}'s own spec`);
     const def = h.tools.get(SPEC_PROPOSE_TOOL);
     const meta = def.output.presentationMeta(args, proposal);
@@ -123,7 +141,7 @@ describe('spec publication through the harness approval prompt', () => {
     const prompt = decision.displayReason.en as string;
     expect(prompt).toContain(`Approve publishing ${project}'s spec change ${proposal.proposal_id} as tester?`);
     expect(prompt).toContain(`Target: ${project}'s own spec`);
-    expect(prompt).toContain('Adds: PROJECT-1 (Release wording)');
+    expect(prompt).toContain('Changes: DEMO-RELEASE-1 (Release wording)');
     expect(prompt).toContain('diff is shown above the message box in this session');
     expect(prompt).not.toContain("Release notes use the project's own terms");
     expect(prompt.split('\n')).toHaveLength(3);
@@ -145,11 +163,24 @@ describe('spec publication through the harness approval prompt', () => {
     setHostLLMCaller(async () => JSON.stringify({ outcome: 'conforms', clauses: ['SCOPE-2'], rationale: 'Fits now.' }));
     const h = harness();
     const first = await proposed(h, args);
-    const other = await proposed(h, { ...args, content: `${args.content}\n### PROJECT-2 — Another rule {authority=human-only}\nMore.\n` });
+    const other = await proposed(h, { ...args, content: `${args.content}\n### DEMO-RULE-2 — Another rule {authority=human-only}\nMore.\n` });
     await h.answer('call-1', 'allowed-once');
     await h.execute(other.publish, 'call-1');
     expect((await getActiveProjectSpec(project))?.id).not.toBe(installed.revision.id);
     expect(await h.preExecute(first.publish)).toMatchObject({ kind: 'deny', reason: expect.stringContaining('no longer matches') });
+  });
+
+  it('refuses proposals that change a baseline-derived clause or add an unprefixed clause', async () => {
+    const { args, project, installed } = await openRequest();
+    const h = harness();
+    const changedBaseline = installed.revision.content.replace(
+      'The absence of a prohibition is not permission.',
+      'Something else entirely.',
+    );
+    await expect(h.propose({ ...args, content: changedBaseline })).rejects.toThrow(/baseline-derived/);
+    const unprefixed = `${installed.revision.content}\n### NEW-1 — Unprefixed rule {authority=human-only}\nA new rule.\n`;
+    await expect(h.propose({ ...args, content: unprefixed })).rejects.toThrow(/project prefix/);
+    expect((await getActiveProjectSpec(project))?.id).toBe(installed.revision.id);
   });
 
   it('lists a pending proposal for its own session only, and drops it when the person rejects it', async () => {
@@ -191,7 +222,7 @@ describe('spec publication through the harness approval prompt', () => {
     expect(await h.preExecute(a.publish)).toMatchObject({ kind: 'deny', reason: expect.stringContaining('rejected') });
 
     const b = await proposed(h, args);
-    const c = await proposed(h, { ...args, content: `${args.content}\n### PROJECT-2 — Another rule {authority=human-only}\nMore.\n` });
+    const c = await proposed(h, { ...args, content: `${args.content}\n### DEMO-RULE-2 — Another rule {authority=human-only}\nMore.\n` });
     await decideSpecProposal(h.proposals, h.decisions, { session: 'session-1', id: c.proposal.proposal_id, action: 'approve' });
     const stale = await decideSpecProposal(h.proposals, h.decisions, { session: 'session-1', id: b.proposal.proposal_id, action: 'approve' });
     expect(stale).toMatchObject({ status: 409, body: { error: expect.stringContaining('propose it again') } });

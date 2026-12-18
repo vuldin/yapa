@@ -241,6 +241,7 @@ export function classifyTasks(
       ? {
         revisionId: specRequestRaw.revisionId,
         clauses: specRequestRaw.clauses.filter((id: unknown): id is string => typeof id === 'string'),
+        ...(typeof specRequestRaw.target === 'string' ? { target: specRequestRaw.target } : {}),
         ...(typeof specRequestRaw.publishedRevisionId === 'string' ? { publishedRevisionId: specRequestRaw.publishedRevisionId } : {}),
         ...(typeof specRequestRaw.publishedAt === 'number' ? { publishedAt: specRequestRaw.publishedAt } : {}),
       }
