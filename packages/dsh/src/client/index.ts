@@ -60,7 +60,7 @@ import {
   type SpecViewState,
 } from './spec-view-store.js';
 import { parseMarkdown, type MdInline } from './markdown.js';
-import { diffLines, diffStats, foldDiff, readProposalMeta, specDecisionMessage, wordSpansFor, type DiffSpan, type PendingSpecProposal } from './spec-diff.js';
+import { diffLines, diffStats, foldDiff, readProposalMeta, specDecisionMessage, wordSpansFor, type DiffLine, type DiffRow, type DiffSpan, type PendingSpecProposal } from './spec-diff.js';
 
 // The module loader provides the baseline React through this factory require.
 // Keeping it as a runtime require avoids a Harness Client package import.
@@ -685,6 +685,10 @@ export function YapaTaskDock(props: any): any {
   const sessionId = typeof props.sessionId === 'string' ? props.sessionId : undefined;
   const card = useTaskCard(sessionId);
   const tasksEnabled = useTasksEnabled();
+  const specTask = !!card && taskCardAction(card.task) === 'spec';
+  const [pendingProposals, dropPendingProposal] = usePendingSpecProposals(specTask ? sessionId : undefined);
+  const [specDiffExpanded, setSpecDiffExpanded] = React.useState(() => new Set<number>());
+  const specDecisionInFlight = React.useRef(false);
   const useSessions = typeof props.useSessions === 'function'
     ? props.useSessions
     : (_selector: (snapshot: any) => any) => undefined;
@@ -746,10 +750,13 @@ export function YapaTaskDock(props: any): any {
   if (!sessionId || !card || !tasksEnabled) return null;
 
   const now = Date.now();
+  const action = taskCardAction(card.task);
+  const specProposal = action === 'spec'
+    ? pendingProposals.find(p => p.requestId === card.task.id)
+    : undefined;
   const lines = taskDetailLines(card.task, card.collection, now, locale, translate, {
     originSessionTitle,
   });
-  const action = taskCardAction(card.task);
   const specBlocked = (action === 'review' || action === 'blocked') && card.task.specAdmission?.ready === false;
   const specCheckOnStart = action === 'start'
     && card.task.specAdmission?.ready === false
@@ -850,6 +857,45 @@ export function YapaTaskDock(props: any): any {
       setBusy(null);
     });
   };
+  const runSpecProposalDecision = (decision: 'approve' | 'reject'): void => {
+    if (busy || specDecisionInFlight.current || !sessionId || !specProposal) return;
+    specDecisionInFlight.current = true;
+    setBusy(decision);
+    setError(null);
+    decideProposal(sessionId, specProposal.id, decision).then((body: any) => {
+      dropPendingProposal(specProposal.id);
+      const notify = props.taskActions?.notify;
+      if (typeof notify === 'function') {
+        notify(sessionId, specDecisionMessage(specProposal, decision, body)).catch(() => undefined);
+      }
+      clearTaskCard(sessionId);
+      notifyTaskStatusChanged();
+    }).catch((decisionError: unknown) => {
+      setError(decisionError instanceof Error && decisionError.message ? decisionError.message : String(decisionError));
+    }).finally(() => {
+      specDecisionInFlight.current = false;
+      setBusy(null);
+    });
+  };
+  if (specProposal) {
+    const footer = h(React.Fragment, null,
+      error ? h('span', { className: 'yapa-spec-diff-error yapa-spec-foot-error', role: 'alert' }, error) : null,
+      h('button', {
+        type: 'button', className: 'yapa-spec-btn', disabled: !!busy, onClick: () => runSpecProposalDecision('reject'),
+      }, busy === 'reject' ? 'Rejecting…' : 'Reject'),
+      h('button', {
+        type: 'button', className: 'yapa-spec-btn yapa-spec-btn-primary', disabled: !!busy, onClick: () => runSpecProposalDecision('approve'),
+      }, busy === 'approve' ? 'Publishing…' : 'Approve'));
+    return specDiffCardNode({
+      title: `Spec change waiting for your approval: ${specProposal.collection}'s own spec`,
+      parent: specProposal.parentRevisionId,
+      summary: `${specProposal.id} for request ${specProposal.requestId}. ${specProposal.changeLine} Approve publishes it as a new revision, approved by you; Reject discards it.`,
+      model: buildSpecDiffModel(specProposal.before, specProposal.after),
+      expanded: specDiffExpanded,
+      onExpand: (id: number) => setSpecDiffExpanded((prev: Set<number>) => new Set(prev).add(id)),
+      footer,
+    });
+  }
   const dismiss = (): void => {
     if (busy) return;
     clearTaskCard(sessionId);
@@ -1067,13 +1113,29 @@ const SPEC_DIFF_CSS = `
 .yapa-spec-diff-error { color: var(--dsw-alias-state-error-primary); }
 `;
 
-/** The before/after diff of one proposed spec revision, with folds for unchanged lines. */
-function SpecDiffCard(props: { title: string; collection: string; parent: string; before: string; after: string; summary?: string; footer?: any }): any {
-  const [expanded, setExpanded] = React.useState(() => new Set<number>());
-  const model = React.useMemo(() => {
-    const lines = diffLines(props.before, props.after);
-    return { lines, rows: foldDiff(lines, 2), spans: wordSpansFor(lines), stats: diffStats(lines) };
-  }, [props.before, props.after]);
+interface SpecDiffModel {
+  lines: DiffLine[];
+  rows: DiffRow[];
+  spans: Map<number, DiffSpan[]>;
+  stats: { added: number; removed: number };
+}
+
+/** The diff lines, folded rows, word spans and counts of one before/after pair. */
+function buildSpecDiffModel(before: string, after: string): SpecDiffModel {
+  const lines = diffLines(before, after);
+  return { lines, rows: foldDiff(lines, 2), spans: wordSpansFor(lines), stats: diffStats(lines) };
+}
+
+/**
+ * The before/after diff view shared by the proposal card, the transcript tool
+ * view and the task card for a spec-change request: same layout, CSS and
+ * rendering for every surface that shows a spec revision.
+ */
+function specDiffCardNode(props: {
+  title: string; parent: string; summary?: string; footer?: any;
+  model: SpecDiffModel; expanded: ReadonlySet<number>; onExpand: (id: number) => void;
+}): any {
+  const model = props.model;
   const renderText = (index: number, text: string) => {
     const spans: DiffSpan[] | undefined = model.spans.get(index);
     if (!spans) return text || ' ';
@@ -1087,19 +1149,19 @@ function SpecDiffCard(props: { title: string; collection: string; parent: string
   const body: any[] = [];
   let next = 0; // index of the next diff line to render
   let foldNo = 0;
-  for (const row of model.rows as any[]) {
+  for (const row of model.rows) {
     if (row.type === 'line') {
       body.push(lineRow(next, row.line));
       next++;
       continue;
     }
     const id = foldNo++;
-    if (expanded.has(id)) {
+    if (props.expanded.has(id)) {
       for (let i = next; i < next + row.count; i++) body.push(lineRow(i, model.lines[i]));
     } else {
       body.push(h('button', {
         key: `f${id}`, type: 'button', className: 'yapa-spec-diff-fold',
-        onClick: () => setExpanded((prev: Set<number>) => new Set(prev).add(id)),
+        onClick: () => props.onExpand(id),
       }, `⋯ ${row.count} unchanged line${row.count === 1 ? '' : 's'} (show)`));
     }
     next += row.count;
@@ -1114,6 +1176,17 @@ function SpecDiffCard(props: { title: string; collection: string; parent: string
     props.summary ? h('div', { className: 'yapa-spec-diff-summary' }, props.summary) : null,
     h('div', { className: 'yapa-spec-diff-body' }, ...body),
     props.footer ? h('div', { className: 'yapa-spec-diff-foot' }, props.footer) : null);
+}
+
+/** The before/after diff of one proposed spec revision, with folds for unchanged lines. */
+function SpecDiffCard(props: { title: string; collection: string; parent: string; before: string; after: string; summary?: string; footer?: any }): any {
+  const [expanded, setExpanded] = React.useState(() => new Set<number>());
+  const model = React.useMemo(() => buildSpecDiffModel(props.before, props.after), [props.before, props.after]);
+  return specDiffCardNode({
+    title: props.title, parent: props.parent, summary: props.summary, footer: props.footer,
+    model, expanded,
+    onExpand: (id: number) => setExpanded((prev: Set<number>) => new Set(prev).add(id)),
+  });
 }
 
 /** Keyed tool view for `yapa_spec_propose`: the proposed revision's diff, kept in the transcript. */
