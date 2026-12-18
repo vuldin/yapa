@@ -1,6 +1,9 @@
 # Spec targets: the baseline vs a project's own spec
 
-**Status: design approved by vuldin on 2026-12-17 (vuldin-812, decision mem-vuldin-1797545374-bmf2yb), with the owner decisions below. Not yet implemented; see the follow-up tasks at the end.**
+**Status: implemented.** Design approved by vuldin on 2026-12-17 (vuldin-812,
+decision mem-vuldin-1797545374-bmf2yb), with the owner decisions below;
+implemented by vuldin-820, vuldin-822, vuldin-823, vuldin-825 and vuldin-827
+(see the implementation follow-ups at the end).
 
 YAPA deals with two kinds of spec. When it asks a person to change one, it has to
 say which. This page sets out the rule for choosing, and the changes to spec
@@ -188,11 +191,21 @@ The assessor prompt gains the routing rule (section 1) and the
 
 ## Implementation follow-ups
 
-- Spec check: `revise` list and `defect-fix` outcome (admission, assessor
-  prompt, validation, docs).
-- Spec-change requests: required `target`; build clause lists from `revise`;
-  refuse baseline-derived clauses on `project:` targets; prefix rule for new
-  project clauses.
-- Approval prompt and request/gate wording show the target first.
-- Baseline path: hash/version test, the baseline-change gate for tasks that
-  edit the baseline file, and (if chosen) `baseline-upgrade` requests.
+Implemented and merged:
+
+- **vuldin-820** (PR #153): spec check `revise` list and `defect-fix` outcome
+  (admission, assessor prompt, validation, docs).
+- **vuldin-822** (PR #154): spec-change requests — required `target`; clause
+  lists built from `revise`; baseline-derived clauses refused on `project:`
+  targets; prefix rule for new project clauses.
+- **vuldin-823** (PR #155): approval prompt, request titles and gate wording
+  show the target first.
+- **vuldin-825** (PR #158): baseline path — hash/version pin, the
+  baseline-change human-decision gate, recorded rollout choice and the
+  CHANGELOG convention.
+- **vuldin-827** (PR #159): local `{overrides=<BASELINE-ID>}` clauses —
+  validation, human-approved-only changes, spec-check annotations and
+  baseline-upgrade offer conflicts.
+
+Still open (deferred until first needed): **vuldin-1017** — per-project
+`baseline-upgrade` requests when a baseline change records rollout `offered`.
