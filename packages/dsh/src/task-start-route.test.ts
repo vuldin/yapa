@@ -99,6 +99,23 @@ describe('task start route', () => {
     expect(task?.metadata.claim).toMatchObject({ session: 'ds-new' });
   });
 
+  it('selects a parent task as the session scope for any number of sessions, claiming nothing (vuldin-872)', async () => {
+    const { sessionParent } = await import('./parent-scope.js');
+    await getStore().addDocument('project-demo', 'parent-1', 'Parent one', {
+      type: 'task', status: 'pending', priority: 'high', tags: ['program'], program: true, notes: '',
+    });
+    const handler = route();
+    for (const sessionId of ['ds-a', 'ds-b']) {
+      const response = await handler.fetch(post({ taskId: 'parent-1', collection: 'project-demo', sessionId }));
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ id: 'parent-1', collection: 'project-demo', scope: 'parent' });
+      expect(sessionParent(sessionId)).toBe('parent-1');
+    }
+    const task = await getTask('parent-1');
+    expect(task?.metadata.status).toBe('pending');
+    expect(task?.metadata.claim).toBeUndefined();
+  });
+
   it('refuses a task another session already claimed', async () => {
     await getStore().addDocument('project-demo', 'task-2', 'Task two', {
       type: 'task', status: 'pending', priority: 'medium', tags: [], notes: '',

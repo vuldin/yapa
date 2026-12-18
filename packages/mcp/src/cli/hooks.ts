@@ -1198,7 +1198,7 @@ export async function preToolUse(input: PostToolUseInput): Promise<void> {
   try {
     const folder = hookFolder(input);
     const { collection } = await detectCollection(folder);
-    const { deny } = await hookClaimGate(input.session_id, folder, collection, input.tool_name);
+    const { deny } = await hookClaimGate(input.session_id, folder, collection, input.tool_name, input.tool_input);
     if (deny) {
       emit({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: deny } });
       return;

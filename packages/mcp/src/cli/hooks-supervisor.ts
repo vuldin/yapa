@@ -18,7 +18,7 @@ import {
   detectCollection,
   getTask,
   getWorkstreamFlow,
-  isFileChangingTool,
+  isWorkToolCall,
   isTaskClosed,
   isWorkstreamFlowParent,
   isProgramTask,
@@ -479,7 +479,12 @@ export async function recordHookToolUse(
       // Creating a task is not starting it (vuldin-780): the first ready task
       // created this turn is only the session's candidate, claimed when work
       // starts (a todo list, or a file-changing tool through the claim gate).
-      if (!state.primaryTaskId && !state.pendingAgentTaskId && status !== 'proposed' && (!task || task.collection === state.collection)) {
+      // Several tasks filed in one turn are a plan or backlog, not the work at
+      // hand: none of them is a candidate (vuldin-872).
+      const filedThisTurn = state.turn !== undefined ? (state.createdByTurn[String(state.turn)] ?? []).length : 1;
+      if (filedThisTurn > 1) {
+        if (state.pendingAgentTaskId && (state.createdByTurn[String(state.turn)] ?? []).includes(state.pendingAgentTaskId)) state.pendingAgentTaskId = undefined;
+      } else if (!state.primaryTaskId && !state.pendingAgentTaskId && status !== 'proposed' && (!task || task.collection === state.collection)) {
         state.pendingAgentTaskId = made.id;
       }
     }
@@ -533,8 +538,9 @@ export async function hookClaimGate(
   cwd: string | undefined,
   collection: string,
   toolName: string,
+  toolInput?: unknown,
 ): Promise<{ deny?: string }> {
-  if (!isFileChangingTool(toolName)) return {};
+  if (!isWorkToolCall(toolName, toolInput)) return {};
   const state = readSupervisorState(sessionId);
   state.cwd = cwd ?? state.cwd;
   state.collection = collection;

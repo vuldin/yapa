@@ -70,8 +70,8 @@ function setup(tasksEnabled = true, flowRouter?: { flowForSession: (sessionId: s
     }, { isError: false, value });
   };
   /** Run the tools/pre-execute waterfall for one call, then its post-execute (returns both decisions). */
-  const runTool = async (sessionId: string, cwd: string, name: string) => {
-    const exec = { name, token: Symbol(name), agent: { id: sessionId, session: { header: { cwd } } } };
+  const runTool = async (sessionId: string, cwd: string, name: string, args?: unknown) => {
+    const exec = { name, token: Symbol(name), arguments: args, agent: { id: sessionId, session: { header: { cwd } } } };
     let pre: any = { kind: 'allow' };
     for (const fn of listeners.get('tools/pre-execute') ?? []) pre = await fn(exec, async () => ({ kind: 'allow' }));
     let post: any = { kind: 'accept' };
@@ -436,6 +436,42 @@ describe('DSH task supervisor', () => {
     await supervisor.whenIdle();
     expect((await getTask(a.id))?.metadata.status).toBe('pending');
     expect((await getTask(b.id))?.metadata.status).toBe('pending');
+  });
+
+  it('treats several tasks filed in one turn as a plan: a goal claims none of them, only a task the goal names (vuldin-872)', async () => {
+    const { supervisor, toolResult, send, session, cwdOf } = setup();
+    const cwd = cwdOf('plan-filed');
+    const sid = 'sess-plan-filed';
+    const s = session(sid, cwd);
+    send(s, 'turn/start', { turn: 1 });
+    const named = await createTaskWithMetadata('The work at hand', { status: 'pending', value: 'v', acceptance: 'a', size_hint: '<= 1 day' }, 'project-plan-filed');
+    const later: string[] = [];
+    for (const title of ['Child filed for later', 'Another child filed for later']) {
+      const made = await createTaskWithMetadata(title, { created_by_session: sid }, 'project-plan-filed');
+      toolResult(sid, cwd, 'yapa_task_create', { title }, { id: made.id, created: true });
+      later.push(made.id);
+    }
+    toolResult(sid, cwd, 'create_goal', { objective: `Finish ${named.id}, then the children ${later.join(' and ')}` }, {});
+    await supervisor.whenIdle();
+    expect(supervisor.activeTaskId(sid)).toBe(named.id);
+    expect((await getTask(named.id))?.metadata.status).toBe('in_progress');
+    for (const id of later) expect((await getTask(id))?.metadata.status).toBe('pending');
+  });
+
+  it('claims the session task before a state-changing shell command, but not before a read-only one (vuldin-872)', async () => {
+    const { supervisor, toolResult, send, session, cwdOf, runTool } = setup();
+    const cwd = cwdOf('shell-gate');
+    const sid = 'sess-shell-gate';
+    send(session(sid, cwd), 'turn/start', { turn: 1 });
+    const made = await createTaskWithMetadata('Land the branch', { created_by_session: sid }, 'project-shell-gate');
+    toolResult(sid, cwd, 'yapa_task_create', { title: 'Land the branch' }, { id: made.id, created: true });
+    await supervisor.whenIdle();
+    await runTool(sid, cwd, 'bash', { command: 'git status && git log --oneline -3' });
+    await supervisor.whenIdle();
+    expect((await getTask(made.id))?.metadata.status).toBe('pending');
+    expect((await runTool(sid, cwd, 'bash', { command: 'git add -A && git commit -m "land it"' })).pre.kind).toBe('allow');
+    await supervisor.whenIdle();
+    expect((await getTask(made.id))?.metadata.status).toBe('in_progress');
   });
 
   it('warns with the tool result when a spec-governed project has no claimable task, and denies only where opted in', async () => {

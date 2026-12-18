@@ -164,9 +164,12 @@ export function taskStartPrompt(
   lines: readonly TaskDetailLine[],
 ): string {
   const where = collection ? ` in ${collection}` : '';
+  const how = task.program
+    ? `It is a parent task, so it is not claimed: it is now this session's scope. Work its child tasks one at a time (yapa_task_next offers its children that no other session holds; YAPA claims each one as you work it). Make sure its children cover all of its acceptance. The parent completes when every child is closed.`
+    : 'The task is now claimed for this session. Work on it, run the relevant checks, then record the outcome and what you learned with YAPA.';
   return [
     `The user approved starting YAPA task "${task.title}" (${task.id})${where}.`,
-    'The task is now claimed for this session. Work on it, run the relevant checks, then record the outcome and what you learned with YAPA.',
+    how,
     '',
     'Current task details:',
     ...lines.map(line => `- ${line.label}: ${line.value}`),
