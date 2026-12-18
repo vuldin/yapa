@@ -23,7 +23,7 @@ import { harvestState, harvestsAutomatically, markHarvest, type HarvestState } f
 import { isMemoryKind } from '../memory/kinds.js';
 import { ExtractorParseError, extractSummaryMemories, SUMMARY_EXTRACTOR_PROMPT_VERSION, type ExtractedMemory } from './extractor.js';
 import { resolveConflict } from './resolver.js';
-import { candidateStoreOptions, decideCandidate, type CandidateDecision } from './candidates.js';
+import { candidateStoreOptions, decideCandidate, demoteForCandidate, type CandidateDecision } from './candidates.js';
 import { MAX_EXTRACT_CHARS } from './capture.js';
 import type { HostLLMCaller } from './provider.js';
 
@@ -287,6 +287,7 @@ export async function harvestSummary(
           const r = await d.storeMemory(decision.content, options);
           result.ids.push(...(r?.ids ?? []));
           for (const id of [...(r?.ids ?? []), ...(options.supersedes ? [options.supersedes] : [])]) result.written.push({ collection, id });
+          if (decision.demotes && await demoteForCandidate(collection, decision, r?.ids ?? [], d.log)) result.written.push({ collection, id: decision.demotes });
           result.stored++;
           if (options.supersedes) result.superseded++;
         } catch (e) {

@@ -4,7 +4,7 @@ import { sweepDeletedUpstream } from './trash.js';
 import { sweepSessionSummaries } from './summary-retention.js';
 import { isPinned } from './curatable.js';
 import { sweepExpiredMemories } from './expiry.js';
-import { applyDecay, type LifecycleMetadata } from '../lifecycle.js';
+import { applyDecay, decayPace, type LifecycleMetadata } from '../lifecycle.js';
 
 const DECAY_SENTINEL_ID = '__decay_sentinel__';
 const DAY = 86400;
@@ -48,13 +48,21 @@ export async function runDecaySweep(now: number = Math.floor(Date.now() / 1000))
         const anchor = typeof doc.metadata.decayed_at === 'number' ? doc.metadata.decayed_at : fallbackAnchor;
         const days = (now - anchor) / DAY;
         if (days <= 0) continue;
+        // Kind and status set the pace: a standing decision holds, finished
+        // work fades fast (vuldin-881). A held memory still moves its anchor,
+        // so time held never counts later.
+        const pace = decayPace(doc.metadata);
+        if (pace === 0) {
+          updates.push({ id: doc.id, patch: { decayed_at: now } });
+          continue;
+        }
         const lifecycleMeta: LifecycleMetadata = {
           salience: doc.metadata.salience ?? 1.0,
           accessed_at: doc.metadata.accessed_at ?? now,
           created_at: doc.metadata.created_at ?? now,
           sector: doc.metadata.sector ?? 'episodic',
         };
-        const decayed = applyDecay(lifecycleMeta, days);
+        const decayed = applyDecay(lifecycleMeta, days * pace);
         updates.push({ id: doc.id, patch: { salience: decayed.salience, decayed_at: now } });
       }
       if (updates.length > 0) {

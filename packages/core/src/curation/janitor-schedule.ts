@@ -13,6 +13,7 @@
 import { getConfig } from '../config.js';
 import { jobDue, jobFiles, readJobRecord, recordJob, tryAcquireJob, type JobRecord } from '../jobs.js';
 import { janitorSweep, type JanitorStats } from './janitor.js';
+import { demotionSweep, type DemotionStats } from './demote.js';
 import { useSubscriptionModelIfNoKey, type HostLLMCaller } from './provider.js';
 
 export const JANITOR_JOB = 'janitor';
@@ -25,6 +26,8 @@ export interface JanitorRunResult {
   scan_from?: number;
   /** Pair keys judged distinct, newest last. */
   kept_pairs: string[];
+  /** The demotion sweep's part of the run (curation/demote.ts). */
+  demotion?: { stats: Omit<DemotionStats, 'keptKeys'>; kept_keys: string[] };
 }
 
 export interface JanitorRunOptions {
@@ -70,16 +73,31 @@ export async function runJanitorIfDue(opts: JanitorRunOptions = {}): Promise<Jan
       skipPairs: new Set(prev?.kept_pairs ?? []),
       ...(opts.call ? { call: opts.call } : {}),
     });
-    const complete = stats.errors === 0 && stats.pairsConsidered < maxPairs;
+    // Memories newer ones made outdated, typed memories included (vuldin-770).
+    const maxDemotions = config.JANITOR_MAX_DEMOTIONS;
+    const demotion = maxDemotions > 0
+      ? await demotionSweep({
+        maxJudgements: maxDemotions,
+        since: prev?.scan_from,
+        skipKeys: new Set(prev?.demotion?.kept_keys ?? []),
+        ...(opts.call ? { call: opts.call } : {}),
+      })
+      : undefined;
+    const complete = stats.errors === 0 && stats.pairsConsidered < maxPairs
+      && (!demotion || (demotion.errors === 0 && demotion.considered < maxDemotions));
     const { keptPairs, ...rest } = stats;
     const result: JanitorRunResult = {
       stats: rest,
       scan_from: complete ? Math.floor(now / 1000) : prev?.scan_from,
       kept_pairs: [...(prev?.kept_pairs ?? []), ...keptPairs].slice(-MAX_KEPT_PAIRS),
+      ...(demotion ? (() => {
+        const { keptKeys, ...d } = demotion;
+        return { demotion: { stats: d, kept_keys: [...(prev?.demotion?.kept_keys ?? []), ...keptKeys].slice(-MAX_KEPT_PAIRS) } };
+      })() : {}),
     };
     recordJob(JANITOR_JOB, { startedAt: now, ...(opts.now !== undefined ? { finishedAt: now } : {}), version: opts.version, result });
     lastRunInProcess = now;
-    if (stats.skippedDuplicates || stats.superseded) opts.onChange?.();
+    if (stats.skippedDuplicates || stats.superseded || demotion?.demoted) opts.onChange?.();
     return stats;
   } finally {
     release();

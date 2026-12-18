@@ -11,7 +11,11 @@ import {
   rankScore,
 } from './filters.js';
 import { withoutSessionSummaries } from './summaries.js';
+import { isOutdated } from './outdated.js';
 import { CHARS_PER_TOKEN, recordImpact } from '../impact/ledger.js';
+
+/** Recall ranks this many candidates per requested result by distance and salience, then slices. */
+export const RECALL_POOL_FACTOR = 4;
 
 export interface RecallOptions {
   collection?: string;
@@ -38,6 +42,13 @@ export interface RecallOptions {
    * fence, below).
    */
   crossCollection?: number;
+  /**
+   * Automatic (per-prompt) recall: memories marked outdated, and memories
+   * below RECALL_MIN_SALIENCE, are never returned, so a demoted memory is not
+   * presented as current knowledge (YAPA-MEMORY-1). Explicit recall (the
+   * default) still returns them, ranked after current ones.
+   */
+  automatic?: boolean;
   /**
    * The asking session's scope. A scope linked to the remote never reads
    * `global`, `private-*` or `local-*` (session-fence.ts): naming one throws
@@ -90,60 +101,69 @@ export async function recallMemory(
   if (options.status) filter.status = options.status;
 
   const sessions = options.include_sessions === true;
-  const kept = <T extends { metadata: Record<string, any>; content?: string }>(docs: T[]) => (sessions ? docs : docs.filter(d => !isSessionSummary(d.metadata, d.content)));
-  // Without summaries, fetch more until enough are left or the store runs out.
+  const includeArchived = options.include_archived ?? false;
+  const tagged = (docs: { metadata: Record<string, any> }[]) => !options.tags?.length ? docs : docs.filter(r => {
+    // Tags are stored as a comma-separated string.
+    const docTags: string[] = Array.isArray(r.metadata.tags)
+      ? r.metadata.tags
+      : (r.metadata.tags ?? '').split(',').filter(Boolean);
+    return options.tags!.some(t => docTags.includes(t));
+  });
+  // What may be returned at all: archived memories (unless asked for),
+  // session summaries (unless asked for) and tag misses are dropped BEFORE
+  // the result count is taken, so they never use up a slot (vuldin-760).
+  const minSalience = getConfig().RECALL_MIN_SALIENCE;
+  const current = (d: { metadata: Record<string, any>; content?: string }) => !isOutdated(d.metadata, d.content)
+    && !(Number(d.metadata.salience ?? 1) < minSalience);
+  const kept = <T extends { metadata: Record<string, any>; content?: string }>(docs: T[]) => tagged(docs.filter(d =>
+    (includeArchived || d.metadata.archived !== true)
+    && (sessions || !isSessionSummary(d.metadata, d.content))
+    && (!options.automatic || current(d)))) as T[];
+  // Fetch more until enough are left or the store runs out.
   const enough = async <T extends { metadata: Record<string, any>; content?: string }>(want: number, get: (n: number) => Promise<T[]>): Promise<T[]> => {
-    if (sessions) return get(want);
-    for (let n = want * 3; ; n *= 2) {
+    for (let n = want * 2; ; n *= 2) {
       const got = await get(n);
       const left = kept(got);
       if (left.length >= want || got.length < n || n >= want * 12) return left;
     }
   };
+  // Salience ranks a candidate pool larger than the answer, then the answer
+  // is sliced from it: ranking only the n closest by distance could never
+  // bring a salient memory in or push a demoted one out (vuldin-759).
+  const pool = nResults * RECALL_POOL_FACTOR;
+  // An outdated memory never outranks current knowledge (YAPA-MEMORY-1):
+  // explicit recall still returns it, after every current hit.
+  const ranked = <T extends { distance: number; metadata: Record<string, any>; content?: string }>(docs: T[]) =>
+    [...docs].sort((a, b) => Number(isOutdated(a.metadata, a.content)) - Number(isOutdated(b.metadata, b.content))
+      || rankScore(a.distance, a.metadata.salience) - rankScore(b.distance, b.metadata.salience));
 
   let results: RecallResult[];
 
   if (options.collection) {
-    const docs = (await enough(nResults, n => queryDocuments(options.collection!, query, n, filter))).slice(0, nResults);
-    results = docs.map(d => ({ ...d, collection: options.collection }));
+    let docs: RecallResult[] = (await enough(pool, n => queryDocuments(options.collection!, query, n, filter)))
+      .map(d => ({ ...d, collection: options.collection }));
+    // A legacy summary's later chunks, before the background normalization stamped them.
+    if (!sessions) docs = await withoutSessionSummaries(docs, options.collection);
+    results = ranked(docs).slice(0, nResults);
     const extra = options.crossCollection ?? 0;
     if (extra > 0) {
       const maxDistance = getConfig().CROSS_COLLECTION_MAX_DISTANCE;
       // Over-fetch: the scope's own hits and weak matches are dropped below.
-      const others = (await enough(nResults + extra * 4, n => queryAllCollections(query, n, filter).catch(() => [])))
-        .filter(r => r.collection !== options.collection && r.distance < maxDistance && r.metadata.archived !== true
-          && !isFenced(r.collection, options.collection))
-        .slice(0, extra);
-      results = [...results, ...others];
+      let others: RecallResult[] = (await enough(nResults + extra * RECALL_POOL_FACTOR, n => queryAllCollections(query, n, filter).catch(() => [])))
+        .filter(r => r.collection !== options.collection && r.distance < maxDistance
+          && !isFenced(r.collection, options.collection));
+      if (!sessions) others = await withoutSessionSummaries(others);
+      results = [...results, ...ranked(others).slice(0, extra)];
     }
   } else {
     // No collection: the caller asked to search everything, so private and
     // local collections are included. The fence only keeps them out of
     // another scope's cross-collection extras.
     const readable = <T extends { collection?: string }>(docs: T[]) => docs.filter(d => !d.collection || sessionMayRead(options.within, d.collection));
-    results = (await enough(nResults, async n => readable(await queryAllCollections(query, n, filter)))).slice(0, nResults);
+    let docs: RecallResult[] = await enough(pool, async n => readable(await queryAllCollections(query, n, filter)));
+    if (!sessions) docs = await withoutSessionSummaries(docs);
+    results = ranked(docs).slice(0, nResults);
   }
-
-  // A legacy summary's later chunks, before the background normalization stamped them.
-  if (!sessions) results = await withoutSessionSummaries(results, options.collection);
-
-  // Client-side tag filter (tags are stored as a comma-separated string)
-  if (options.tags?.length) {
-    results = results.filter(r => {
-      const docTags: string[] = Array.isArray(r.metadata.tags)
-        ? r.metadata.tags
-        : (r.metadata.tags ?? '').split(',').filter(Boolean);
-      return options.tags!.some(t => docTags.includes(t));
-    });
-  }
-
-  const includeArchived = options.include_archived ?? false;
-  results = results.filter(r => includeArchived || r.metadata.archived !== true);
-
-  // Phase 0: re-rank by combined (distance, salience) score
-  results.sort((a, b) =>
-    rankScore(a.distance, a.metadata.salience) - rankScore(b.distance, b.metadata.salience),
-  );
 
   // Boost salience for hits that were actually relevant. Surfacing a weak
   // match (e.g. the per-prompt hook's top 3 on an unrelated prompt) is not a
@@ -152,7 +172,8 @@ export async function recallMemory(
   const boostMaxDistance = getConfig().SALIENCE_BOOST_MAX_DISTANCE;
   const boosts = new Map<string, Array<{ id: string; patch: Record<string, any> }>>();
   for (const r of results) {
-    if (options.boost === false || r.distance >= boostMaxDistance || isReadOnlyDoc(r.metadata)) continue;
+    // An outdated memory is never promoted again by use (YAPA-MEMORY-1).
+    if (options.boost === false || r.distance >= boostMaxDistance || isReadOnlyDoc(r.metadata) || isOutdated(r.metadata, r.content)) continue;
     if (r.collection) {
       const lifecycleMeta: LifecycleMetadata = {
         salience: r.metadata.salience ?? 1.0,

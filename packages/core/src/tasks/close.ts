@@ -276,6 +276,7 @@ export function completedText(id: string, result: CompleteResult, opts: { durati
     lines.push(isRecurring(result.metadata) ? `${recurrenceSentence(result.metadata)}.` : 'Series stopped: no next occurrence.');
   }
   if (result.claimNote) lines.push(result.claimNote);
+  if (result.resolvedFindings?.length) lines.push(`Resolved finding(s) that led to it: ${result.resolvedFindings.join(', ')}.`);
   if (result.verificationWarning) lines.push(result.verificationWarning);
   if (result.dependencyWarning) lines.push(result.dependencyWarning);
   lines.push(releaseText(result.release), closeText(result));

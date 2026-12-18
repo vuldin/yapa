@@ -17,6 +17,8 @@ import { normalizeTyped, type TypedFields } from './kinds.js';
 import { linkMemoryToTasks } from './links.js';
 import { pushMark } from './summaries.js';
 import { assertMayType } from './records-elsewhere.js';
+import { statusEndsIt } from '../lifecycle.js';
+import { clearOutdatedPatch, isOutdated, OUTDATED_KEYS, outdatedPatch, type OutdatedMark } from './outdated.js';
 
 export interface MemoryUpdate extends TypedFields {
   /** Appended to the memory's text as "<date> <user>: <note>". */
@@ -29,8 +31,14 @@ export interface MemoryUpdate extends TypedFields {
   salience?: number;
   /** Pin (never decays; compaction, the janitor and expiry leave it alone) or unpin. */
   pinned?: boolean;
-  /** Un-archive: the memory shows in recall and lists again. */
+  /** Un-archive: the memory shows in recall and lists again. Also clears the outdated state. */
   restore?: boolean;
+  /**
+   * Mark the memory outdated (YAPA-MEMORY-1): salience to the floor, with the
+   * reason, its replacement and who demoted it recorded; recall never boosts
+   * it again. `false` clears the state and gives back its earlier salience.
+   */
+  outdated?: OutdatedMark | false;
 }
 
 export interface MemoryUpdateResult {
@@ -63,8 +71,13 @@ export async function updateMemory(id: string, patch: MemoryUpdate, collection?:
   const found = await locate(id, collection);
   if (!found || found.doc.metadata.type !== 'memory') throw new MemoryNotFoundError(id);
   assertWritable(id, found.doc.metadata);
-  const { note, tags, content, salience, pinned, restore, ...typedPatch } = patch;
+  const { note, tags, content, salience, pinned, restore, outdated, ...typedPatch } = patch;
   if (salience !== undefined && !Number.isFinite(salience)) throw new Error(`salience must be a number between ${SALIENCE_FLOOR} and ${SALIENCE_MAX}`);
+  if (outdated && !outdated.reason?.trim()) throw new Error('marking a memory outdated needs a reason');
+  if (outdated && outdated.replaced_by) {
+    if (outdated.replaced_by === id) throw new Error('a memory cannot be replaced by itself');
+    if (!(await locate(outdated.replaced_by))) throw new MemoryNotFoundError(outdated.replaced_by);
+  }
   if (restore && found.doc.metadata.deleted_upstream) {
     throw new Error(`${id} was deleted by its owner: keep a copy with trash (action keep) instead`);
   }
@@ -83,17 +96,38 @@ export async function updateMemory(id: string, patch: MemoryUpdate, collection?:
       ? (await getDocumentsByFilter(found.collection, { parent_id: baseId }, 1000)).sort((a, b) => (a.metadata.chunk_index ?? 0) - (b.metadata.chunk_index ?? 0))
       : await getDocumentsByIds(found.collection, [found.doc.id]);
     if (!docs.length) throw new MemoryNotFoundError(id);
+    const lastDoc = docs[docs.length - 1];
+    const wasOutdated = isOutdated(lastDoc.metadata, lastDoc.content);
+    // Restoring an archived memory brings back an outdated one too.
+    const clearing = outdated === false || (restore === true && wasOutdated);
+    // An outdated memory is not raised by hand while it stays outdated: clear
+    // the state (outdated: false) to give it salience again.
+    if (salience !== undefined && salience > SALIENCE_FLOOR && (outdated || (wasOutdated && !clearing))) {
+      throw new Error(`${id} is outdated: clear it (outdated: false) before raising its salience`);
+    }
+    const by = getConfig().USERNAME;
 
     let metadata: Record<string, any> = docs[docs.length - 1].metadata;
     for (const [i, d] of docs.entries()) {
       metadata = { ...d.metadata, ...typed, ...(tags ? { tags } : {}), updated_at: now };
       if (pushMark(d.metadata).is_synced === false) metadata.is_synced = false;
       if (salience !== undefined) Object.assign(metadata, { salience: Math.min(Math.max(salience, SALIENCE_FLOOR), SALIENCE_MAX), decayed_at: now });
+      // Ending what a typed memory was about (a finding resolved, a decision
+      // superseded, ...) halves its salience now; an explicit salience wins.
+      else if (typed.status !== undefined && typed.status !== d.metadata.status && statusEndsIt(metadata.kind, typed.status)) {
+        metadata.salience = Math.max(Number(d.metadata.salience ?? 1) * 0.5, SALIENCE_FLOOR);
+        metadata.decayed_at = now;
+      }
       if (pinned === true) metadata.pinned = true;
       if (pinned === false) delete metadata.pinned;
       // Decay skips a pinned memory, so its time pinned never counts later.
       if (pinned !== undefined) metadata.decayed_at = now;
       if (restore) for (const k of ARCHIVE_REASON_KEYS) delete metadata[k];
+      if (outdated) Object.assign(metadata, outdatedPatch(d.metadata, outdated, by, now));
+      if (clearing && wasOutdated) {
+        Object.assign(metadata, clearOutdatedPatch(lastDoc.metadata, now));
+        for (const k of OUTDATED_KEYS) delete metadata[k];
+      }
       const last = i === docs.length - 1;
       if ((note?.trim() || content !== undefined) && last) {
         const day = new Date(now * 1000).toISOString().slice(0, 10);

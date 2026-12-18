@@ -148,10 +148,24 @@ describe('extractMemories', () => {
   it('v2: keeps a known kind, an owner on questions only, and drops unknown kinds', () => {
     const r = parseExtractorResponse(JSON.stringify([
       { content: 'Ask the vendor about limits', kind: 'question', owner: 'alex' },
-      { content: 'A finding', kind: 'finding', owner: 'ignored' },
+      { content: 'A finding', kind: 'finding', owner: 'ignored', needs_action: true },
       { content: 'Strange kind', kind: 'banana' },
     ]));
     expect(r.map(x => [x.kind, x.owner])).toEqual([['question', 'alex'], ['finding', undefined], [undefined, undefined]]);
+  });
+
+  it('keeps a finding typed only when someone must act on it; otherwise an ordinary memory tagged finding (vuldin-882)', () => {
+    const r = parseExtractorResponse(JSON.stringify([
+      { content: 'The importer drops rows with empty ids: needs a fix', kind: 'finding', needs_action: true, tags: ['importer'] },
+      { content: 'The importer drop was caused by a missing null check, now fixed', kind: 'finding', needs_action: false, tags: ['importer'] },
+      { content: 'The export job takes about four minutes on staging', kind: 'finding', tags: ['a', 'b', 'c', 'd'] },
+    ]));
+    expect(r[0]).toMatchObject({ kind: 'finding', tags: ['importer'] });
+    expect(r[1].kind).toBeUndefined();
+    expect(r[1].tags).toEqual(['importer', 'finding']);
+    expect(r[2].kind).toBeUndefined();
+    expect(r[2].tags).toHaveLength(4);
+    expect(r[2].tags).toContain('finding');
   });
 });
 
@@ -358,8 +372,9 @@ describe('extractTurn work items', () => {
     expect(prompt).not.toContain('more open task');
   });
 
-  it('pins the v12 prompt change', () => {
-    expect(EXTRACTOR_PROMPT_VERSION).toBe('v12');
+  it('pins the v13 prompt change', () => {
+    expect(EXTRACTOR_PROMPT_VERSION).toBe('v13');
+    expect(EXTRACTOR_SYSTEM_PROMPT).toContain('"needs_action": true ONLY when someone must still act on it');
     expect(EXTRACTOR_SYSTEM_PROMPT).toContain('definition-of-ready fields for planned or in-progress work');
     expect(EXTRACTOR_SYSTEM_PROMPT).not.toContain('The caller dedupes against existing open tasks; do not repeat a task already visible in the turn.');
   });

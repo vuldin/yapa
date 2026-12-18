@@ -171,6 +171,18 @@ describe('userPromptSubmit', () => {
     expect(start).not.toContain('Conversation compaction summary');
   });
 
+  it('leaves outdated memories out of prompt recall (vuldin-880)', async () => {
+    const { updateMemory } = await import('@yapa/core');
+    const stale = (await storeMemory('delta prod deploys go through the old jenkins pipeline', { collection: 'project-delta', salience: 4 })).ids[0];
+    await storeMemory('delta prod deploys go through GitHub Actions', { collection: 'project-delta', salience: 1 });
+    await updateMemory(stale, { outdated: { reason: 'moved to GitHub Actions' } });
+    capture();
+    await userPromptSubmit({ session_id: 's-delta', cwd: join(dir, 'proj', 'delta'), prompt: 'how do delta prod deploys run?' });
+    const ctx = restore().hookSpecificOutput.additionalContext as string;
+    expect(ctx).toContain('GitHub Actions');
+    expect(ctx).not.toContain('jenkins');
+  });
+
   it('adds strongly relevant hits from other customers, labeled with their collection', async () => {
     await storeMemory('acme prod maintenance window also applies to the globex prod cluster: Thursdays 02:00 UTC', { collection: 'customer-globex', salience: 2 });
     capture();

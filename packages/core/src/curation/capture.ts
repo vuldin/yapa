@@ -25,7 +25,7 @@ import {
   type ExtractedMemory, type ExtractedTask, type ExtractedWork, type ExtractedPrimary, type ExtractorWorkContext,
 } from './extractor.js';
 import { resolveConflict } from './resolver.js';
-import { candidateStoreOptions, decideCandidate } from './candidates.js';
+import { candidateStoreOptions, decideCandidate, demoteForCandidate } from './candidates.js';
 import { createTask } from '../tasks/create.js';
 import { fillReadyFieldsDeterministic } from '../tasks/ready-fields.js';
 import { listTasks } from '../tasks/list.js';
@@ -358,6 +358,7 @@ async function runCapture(
   let stored = 0;
   let skipped = 0;
   let superseded = 0;
+  let demoted = 0;
   const storedMemoryIds: string[] = [];
   const written: Array<{ collection: string; id: string }> = [...settledWritten];
   for (const candidate of candidates) {
@@ -377,6 +378,10 @@ async function runCapture(
       const r = await d.storeMemory(decision.content, opts);
       for (const id of r?.ids ?? []) storedMemoryIds.push(id);
       for (const id of [...(r?.ids ?? []), ...(opts.supersedes ? [opts.supersedes] : [])]) written.push({ collection, id });
+      if (decision.demotes && await demoteForCandidate(collection, decision, r?.ids ?? [], d.log)) {
+        demoted++;
+        written.push({ collection, id: decision.demotes });
+      }
     } catch (e) {
       state.storeError = e;
       d.log(`Storing a captured memory failed in ${collection}: ${e}`);
@@ -436,6 +441,7 @@ async function runCapture(
   const memoryNotice = stored > 0 || skipped > 0
     ? `Auto-captured ${stored} ${stored === 1 ? 'memory' : 'memories'} from last turn`
       + (superseded ? `, ${superseded} superseding stale ${superseded === 1 ? 'memory' : 'memories'}` : '')
+      + (demoted ? `, ${demoted} marking an older ${demoted === 1 ? 'memory' : 'memories'} outdated` : '')
       + (skipped ? ` (${skipped} skipped as already known)` : '')
       + ` → \`${collection}\``
     : undefined;

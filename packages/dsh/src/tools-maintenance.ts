@@ -15,6 +15,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import {
+  demotionLine,
   HOOK_GRACE_SECONDS,
   SUMMARY_HARVEST_JOB,
   applyHarvestPlan,
@@ -327,6 +328,7 @@ export function registerMaintenanceTools(
             ? `${r.result.stats.pairsConsidered} pair(s) judged: ${r.result.stats.skippedDuplicates} duplicate(s) archived, ${r.result.stats.superseded} superseded, ${r.result.stats.keptDistinct} kept distinct, ${r.result.stats.skippedNotOwned} left as teammates', ${r.result.stats.errors} error(s)`
             : 'no result recorded'}`
           : 'Last run: never',
+        ...(r?.result?.demotion ? [`Demotion: ${demotionLine(r.result.demotion.stats)}`] : []),
         ...(config.JANITOR_ENABLED ? [`Next due: ${next <= now ? 'now (runs at the next hourly check)' : `${day(next)} UTC`}`] : []),
       ];
       return { text: lines.join('\n') };

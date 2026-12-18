@@ -71,7 +71,7 @@ describe('typed memories are created and kept current by the work itself', () =>
     task = await createTask('Pick the queue for order events', { tags: ['auto'] }, C);
     extractorReply = JSON.stringify([{
       content: 'Under load the current queue drops messages once its in-memory buffer passes 10k entries.',
-      tags: ['queue'], sector: 'semantic', salience: 2, rationale: 'root cause', kind: 'finding',
+      tags: ['queue'], sector: 'semantic', salience: 2, rationale: 'root cause', kind: 'finding', needs_action: true,
     }]);
     const r = await captureTurn(turn('why are we losing events?', 'Found it: the buffer overflows past 10k entries and drops messages.'), opts([task]));
     expect(r.stored).toBe(1);

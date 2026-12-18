@@ -5,11 +5,14 @@
 Not all memories are equally important. YAPA scores each memory by salience (0.05 floor to 5.0 max), boosts it when it's actually used, and decays it with wall-clock time. Salience also weights retrieval ranking, so higher-salience memories surface ahead of lower-salience ones at similar vector distance. Low-salience memories surface less often, and your own long-inactive notes are eventually archived (see [Expiry](#expiry)); nothing is deleted.
 
 - **Decay** is time-based: `salience × rate^days` since the memory was last decayed (`decayed_at`), with `rate` = 0.98/day for episodic memories (half-life ~34 days) and √0.98 for semantic facts (~69 days). Sweeps run at most once per 24h (checked hourly), and re-running one decays nothing extra, so the curve doesn't depend on how often you open a session.
+- **Kind and status set the pace.** A memory that still governs work or waits on someone does not decay: an accepted, needed or proposed decision, an open or accepted limitation, an open question. Finished work fades three times as fast: a finding resolved with no action, a superseded or rejected decision, a closed limitation, a dropped idea. Everything else (notes, open findings, answered questions, findings resolved by a task or decision) decays at the normal rate. Ending what a typed memory was about (resolving a finding, superseding or rejecting a decision, closing a limitation, dropping an idea) also halves its salience at that moment, unless the same call sets a salience.
 - **Boosts** (+0.1) happen only when a recall hit is relevant (cosine distance < `YAPA_SALIENCE_BOOST_MAX_DISTANCE`, default 0.5) — merely being surfaced by the per-prompt hook doesn't count — and at most `YAPA_SALIENCE_MAX_BOOSTS_PER_DAY` (3) times per memory per day.
-- **Ranking**: `cosine distance − 0.15 × normalized salience`, so salience breaks ties between similarly relevant memories rather than overriding relevance.
+- **Ranking**: `cosine distance − 0.15 × normalized salience`, so salience breaks ties between similarly relevant memories rather than overriding relevance. Recall ranks a candidate pool of four times the requested count (the closest by distance, after dropping archived memories, session summaries and tag misses) and then returns the best of it, so a salient memory just outside the closest few can surface and a demoted one can drop out. Archived memories never take a result slot: asking for five returns five when five exist.
 - **Setting it yourself:** `memory_store` takes `salience` (default 1.0). Later, `memory_update` with `salience` changes it, clamped to 0.05-5, and decay counts from that moment. From a shell: `yapa memory update ID --salience 3`.
 - **Pinning:** `pinned: true` on `memory_store` or `memory_update` (`yapa memory update ID --pin`, `--unpin`) marks a memory as one to keep. It never decays (after unpinning, decay counts from then), and compaction, the janitor and expiry leave it alone. Labels in recall and lists show `pinned`.
-- **Restoring:** `memory_update` with `restore: true` (`--restore`) un-archives a memory archived by compaction, the janitor, a supersede or expiry, so recall and lists show it again. A copy whose owner deleted it is kept with `trash` instead.
+- **Restoring:** `memory_update` with `restore: true` (`--restore`) un-archives a memory archived by compaction, the janitor, a supersede or expiry, so recall and lists show it again. A copy whose owner deleted it is kept with `trash` instead. `restore` also clears the outdated state (below).
+- **Outdated memories:** a memory that turns out to be wrong or no longer true is demoted, not deleted or rewritten. `memory_update` with `outdated: "<reason>"` and, when there is one, `replaced_by: "<memory id>"` (`yapa memory update ID --outdated REASON --replaced-by ID`) keeps its text as it was and records the reason, the replacement, who demoted it (`agent:<session>` for an agent, else your user name) and when. Its salience drops to the floor (0.05), and recall never boosts it again; raising its salience by hand is refused while it stays outdated. The change is an ordinary edit, so it syncs. `restore: true` clears the state and gives back the salience it had before. Memories demoted by hand before this state existed (an appended `<date> <user>: OUTDATED …` note, with salience still below 0.5: recall had kept boosting some of them) count as outdated too, until they are restored.
+- **What recall does with them:** the per-prompt recall YAPA injects (DSH and Claude Code) never includes an outdated memory, nor any memory whose salience has fallen below `YAPA_RECALL_MIN_SALIENCE` (0.1), so neither is presented as current knowledge and neither takes a slot. Explicit `memory_recall` (and `memory_list`) still returns them: an outdated memory ranks after every current hit and is labelled `[outdated: <reason> (see <replacement>)]`. The ranking weight stays 0.15: with the candidate pool ranked before slicing, and outdated memories excluded or ranked last, salience no longer has to carry demotion by itself.
 - **Sharing:** salience and the pin travel with a memory when it syncs. A boost or decay changes only your copy until the memory is next pushed for another reason. Setting salience or pinning is an edit: it pushes, so teammates see the new value.
 
 ## Expiry
@@ -48,7 +51,33 @@ existed.
 Contradiction handling is also automatic. The capture after each turn routes
 every auto-captured candidate with near neighbors through a conservative LLM
 resolver (skip / add / supersede). The resolver only supersedes when a fact
-clearly changed; when unsure it keeps both.
+clearly changed; when unsure it keeps both. When the memory a candidate
+updates is typed (a finding, decision, limitation or question), it is never
+replaced: the candidate is stored on its own and the typed memory is marked
+outdated, pointing at it (see [Outdated memories](#salience)).
+
+### Automatic demotion
+
+Memories that later knowledge made outdated are demoted without anyone
+reviewing them one by one:
+- **Completing a task** resolves the open findings that led to it: findings
+  linked to the task (its `memory_ids` or `waits_on`) and recorded before
+  work on it started get status `resolved` with disposition `task`. Findings
+  recorded while the task was worked, or with its completion, keep their own
+  status. The completion reply names them.
+- **The daily janitor run** also looks for outdated memories, typed ones
+  included. Memories created or changed since the last run look for older
+  neighbours (cosine distance under 0.45), each older memory gathers its own
+  closest newer neighbours, and a memory that names a task completed as done
+  since the last run gets that task and its evidence. The model then judges,
+  once per older memory, whether a newer item makes it outdated, partly
+  outdated or neither. Only "outdated" demotes it (marked outdated with the
+  reason and the newer memory, by `yapa:demotion-sweep`); partly outdated,
+  unsure or an error keeps it. Only your own memories are demoted, never
+  pinned, read-only or project-published ones, and judgements that kept a
+  memory are not repeated. Up to `YAPA_JANITOR_MAX_DEMOTIONS` (20) judgements
+  a run; 0 turns it off. `yapa janitor status` and `janitor_now` report what
+  it demoted, and `memory_update` `restore: true` undoes any of it.
 
 ### The janitor
 
@@ -89,6 +118,7 @@ Tunables:
 | `YAPA_CONTRADICTION_MAX_RESULTS` | `3` | Max conflicts surfaced per write |
 | `YAPA_JANITOR_ENABLED` | `true` | Run the janitor daily in the background |
 | `YAPA_JANITOR_MAX_PAIRS` | `20` | Pairs the janitor judges per run |
+| `YAPA_JANITOR_MAX_DEMOTIONS` | `20` | Outdated-memory judgements per janitor run (0 turns automatic demotion off) |
 | `YAPA_JANITOR_INTERVAL_MS` | `86400000` | Time between janitor runs (at least an hour) |
 
 ### Automatic findings sweep

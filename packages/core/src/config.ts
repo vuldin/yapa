@@ -60,6 +60,8 @@ export interface YapaConfig {
   SALIENCE_RANKING_WEIGHT: number;
   /** Only recall hits closer than this cosine distance count as "use" and boost salience. */
   SALIENCE_BOOST_MAX_DISTANCE: number;
+  /** Automatic (per-prompt) recall leaves out memories below this salience; explicit recall still finds them. */
+  RECALL_MIN_SALIENCE: number;
   /** Cap on boosts per memory per UTC day, so one busy session can't pin a memory at the max. */
   SALIENCE_MAX_BOOSTS_PER_DAY: number;
   /** Extra recall hits drawn from OTHER collections (cross-customer answers); 0 disables. */
@@ -82,6 +84,8 @@ export interface YapaConfig {
   JANITOR_ENABLED: boolean;
   /** Resolver calls per janitor run. */
   JANITOR_MAX_PAIRS: number;
+  /** Model judgements per janitor run for automatic demotion of outdated memories (0 turns it off). */
+  JANITOR_MAX_DEMOTIONS: number;
   JANITOR_INTERVAL_MS: number;
   CONTRADICTION_MAX_RESULTS: number;
 
@@ -288,6 +292,7 @@ export function createConfig(env: Record<string, string | undefined> = process.e
     // squared-L2 distances legacy Chroma collections reported.
     SALIENCE_RANKING_WEIGHT: parseFloat(get(env, 'SALIENCE_RANKING_WEIGHT', '0.15')),
     SALIENCE_BOOST_MAX_DISTANCE: parseFloat(get(env, 'SALIENCE_BOOST_MAX_DISTANCE', '0.5')),
+    RECALL_MIN_SALIENCE: parseFloat(get(env, 'RECALL_MIN_SALIENCE', '0.1')),
     SALIENCE_MAX_BOOSTS_PER_DAY: parseInt(get(env, 'SALIENCE_MAX_BOOSTS_PER_DAY', '3'), 10),
     CROSS_COLLECTION_RESULTS: parseInt(get(env, 'CROSS_COLLECTION_RESULTS', '2'), 10),
     CROSS_COLLECTION_MAX_DISTANCE: parseFloat(get(env, 'CROSS_COLLECTION_MAX_DISTANCE', '0.45')),
@@ -301,6 +306,7 @@ export function createConfig(env: Record<string, string | undefined> = process.e
     CONTRADICTION_DISTANCE_THRESHOLD: parseFloat(get(env, 'CONTRADICTION_DISTANCE_THRESHOLD', '0.25')),
     JANITOR_ENABLED: get(env, 'JANITOR_ENABLED', 'true') !== 'false',
     JANITOR_MAX_PAIRS: Math.max(1, parseInt(get(env, 'JANITOR_MAX_PAIRS', '20'), 10) || 20),
+    JANITOR_MAX_DEMOTIONS: Math.max(0, parseInt(get(env, 'JANITOR_MAX_DEMOTIONS', '20'), 10) || 0),
     JANITOR_INTERVAL_MS: Math.max(3_600_000, parseInt(get(env, 'JANITOR_INTERVAL_MS', '86400000'), 10) || 86_400_000),
     CONTRADICTION_MAX_RESULTS: parseInt(get(env, 'CONTRADICTION_MAX_RESULTS', '3'), 10),
 

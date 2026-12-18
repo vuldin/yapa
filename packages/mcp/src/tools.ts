@@ -137,6 +137,9 @@ import {
   SessionFenceError,
   assertSessionMayRead,
   describeChildClosure,
+  demotionLine,
+  demotionSweep,
+  outdatedLabelFor,
   TaskParentClaimError,
 } from '@yapa/core';
 
@@ -306,6 +309,11 @@ async function readScope(): Promise<string | undefined> {
   return (await detectCollection(sessionFolder()).catch(() => undefined))?.collection;
 }
 
+/** A memory's labels for recall and lists: its kind/status, and outdated with its reason and replacement. */
+function memoryLabel(r: { metadata: Record<string, any>; content: string }): string {
+  return [typedLabel(r.metadata), outdatedLabelFor(r.metadata, r.content)].filter(Boolean).join(' ');
+}
+
 function typedError(e: unknown) {
   if (e instanceof SessionFenceError || e instanceof TaskWipCapError || e instanceof TypedMemoryError || e instanceof MemoryNotFoundError || e instanceof RecordsElsewhereError || e instanceof RecurrenceError || e instanceof TaskResolutionError || e instanceof TaskDefinitionOfDoneError || e instanceof TaskDefinitionOfReadyError || e instanceof TaskExperimentError || e instanceof TaskIntakeError || e instanceof TaskDependencyError || e instanceof TaskFlowError || e instanceof TaskSpecAdmissionError || e instanceof TaskParentClaimError) {
     return { content: [{ type: 'text' as const, text: e.message }], isError: true };
@@ -407,7 +415,7 @@ export function registerTools(server: McpServer): void {
         return { content: [{ type: 'text' as const, text: 'No memories found.' }] };
       }
       const text = results.map(r =>
-        `**${r.id}**${typedLabel(r.metadata) ? ` ${typedLabel(r.metadata)}` : ''} (${r.collection ?? 'unknown'}, salience: ${r.metadata.salience?.toFixed(2) ?? '?'}${r.metadata.pinned ? ', pinned' : ''}${r.metadata.archived ? ', archived' : ''}, distance: ${r.distance.toFixed(3)})\n${r.content}`
+        `**${r.id}**${memoryLabel(r) ? ` ${memoryLabel(r)}` : ''} (${r.collection ?? 'unknown'}, salience: ${r.metadata.salience?.toFixed(2) ?? '?'}${r.metadata.pinned ? ', pinned' : ''}${r.metadata.archived ? ', archived' : ''}, distance: ${r.distance.toFixed(3)})\n${r.content}`
       ).join('\n\n---\n\n');
       return { content: [{ type: 'text' as const, text }] };
     },
@@ -464,7 +472,7 @@ export function registerTools(server: McpServer): void {
         return { content: [{ type: 'text' as const, text: 'No memories found.' }] };
       }
       const text = results.map(r => {
-        const label = typedLabel(r.metadata) ? ` ${typedLabel(r.metadata)}` : '';
+        const label = memoryLabel(r) ? ` ${memoryLabel(r)}` : '';
         return `- **${r.id}**${label} [${r.collection}] (salience: ${r.metadata.salience?.toFixed(2) ?? '?'}${r.metadata.pinned ? ', pinned' : ''}${r.metadata.archived ? ', archived' : ''}, sector: ${r.metadata.sector ?? '?'}): ${r.content.slice(0, 100)}${r.content.length > 100 ? '...' : ''}`;
       }).join('\n');
       return { content: [{ type: 'text' as const, text }] };
@@ -481,16 +489,21 @@ export function registerTools(server: McpServer): void {
       tags: z.array(z.string()).optional().describe('Replace the tags'),
       salience: z.number().min(0).max(5).optional().describe('New importance (0.05-5); decay counts from now'),
       pinned: z.boolean().optional().describe('true pins it (never decays; compaction, the janitor and expiry skip it), false unpins'),
-      restore: z.boolean().optional().describe('true un-archives it, so recall and lists show it again'),
+      restore: z.boolean().optional().describe('true un-archives it and clears the outdated state, so recall and lists show it as current again'),
+      outdated: z.string().optional().describe('Mark it outdated (wrong or no longer true) with this reason: salience drops to the floor, recall stops boosting it and labels it; reversible with restore. Prefer this to deleting or rewriting it.'),
+      replaced_by: z.string().optional().describe('With outdated: the memory that replaces it'),
       ...TYPED_PARAMS,
     },
-    async ({ id, collection, note, tags, salience, pinned, restore, ...typedArgs }) => {
+    async ({ id, collection, note, tags, salience, pinned, restore, outdated, replaced_by, ...typedArgs }) => {
       const typed = Object.fromEntries(Object.entries(typedArgs).filter(([, v]) => v !== undefined));
       try {
+        if (replaced_by && !outdated) throw new TypedMemoryError('replaced_by goes with outdated: give the reason the memory is outdated');
         const target = collection ? await writeTarget(collection) : undefined;
-        const r = await updateMemory(id, { ...typed, ...(note !== undefined ? { note } : {}), ...(tags ? { tags } : {}), salience, pinned, restore }, target?.collection);
+        const session = currentSession();
+        const mark = outdated ? { outdated: { reason: outdated, ...(replaced_by ? { replaced_by } : {}), ...(session ? { by: `agent:${session}` } : {}) } } : {};
+        const r = await updateMemory(id, { ...typed, ...(note !== undefined ? { note } : {}), ...(tags ? { tags } : {}), salience, pinned, restore, ...mark }, target?.collection);
         recordLastWrite(r.collection);
-        const label = typedLabel(r.metadata);
+        const label = [typedLabel(r.metadata), r.metadata.outdated === true ? '[outdated]' : ''].filter(Boolean).join(' ');
         const moved = target?.redirectedFrom ? ` (${redirectNote(target)})` : '';
         return { content: [{ type: 'text' as const, text: `Updated ${r.id} in ${r.collection}${label ? ` ${label}` : ''}${moved}` }] };
       } catch (e) {
@@ -621,8 +634,11 @@ export function registerTools(server: McpServer): void {
           ...(collection && { collection }),
           ...(maxPairs !== undefined && { maxPairs: Math.max(1, Math.min(200, maxPairs)) }),
         });
+        const maxDemotions = getConfig().JANITOR_MAX_DEMOTIONS;
+        const demotion = maxDemotions > 0 ? await demotionSweep({ ...(collection && { collection }), maxJudgements: maxDemotions }) : undefined;
         const last = readJanitorRecord();
         const text = `Janitor sweep complete: ${stats.pairsConsidered} pairs judged across ${stats.collectionsScanned} collection(s) — ${stats.skippedDuplicates} duplicates archived, ${stats.superseded} superseded, ${stats.keptDistinct} kept distinct, ${stats.skippedNotOwned} left as teammates', ${stats.errors} error(s).`
+          + (demotion ? `\nDemotion: ${demotionLine(demotion)}.` : '')
           + (last ? `\nLast automatic run: ${new Date(last.finished_at).toISOString()}.` : getConfig().JANITOR_ENABLED ? '\nNo automatic run yet.' : '\nAutomatic runs are off.');
         return { content: [{ type: 'text' as const, text }] };
       } catch (e) {

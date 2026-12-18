@@ -81,6 +81,7 @@ import {
   isProgramTask,
   isWorkstreamFlowParent,
   describeChildClosure,
+  outdatedLabelFor,
   describeClaim,
   getConfig,
   DISPOSITIONS,
@@ -448,6 +449,11 @@ function completion(id: string, result: CompleteResult, seriesChanged = false) {
   };
 }
 
+/** A memory's labels for recall and lists: its kind/status, and outdated with its reason and replacement. */
+function memoryLabel(r: { metadata: Record<string, any>; content: string }): string {
+  return [typedLabel(r.metadata), outdatedLabelFor(r.metadata, r.content)].filter(Boolean).join(' ');
+}
+
 export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (name: string) => void): void {
   const registerTool = (def: any) => {
     const toolName = String(def?.name ?? '');
@@ -608,7 +614,9 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
       tags: { type: 'array', items: { type: 'string' }, description: 'Replace the tags' },
       salience: { type: 'number', description: 'New importance (0.05-5); decay counts from now' },
       pinned: { type: 'boolean', description: 'true pins it (never decays; compaction, the janitor and expiry skip it), false unpins' },
-      restore: { type: 'boolean', description: 'true un-archives it, so recall and lists show it again' },
+      restore: { type: 'boolean', description: 'true un-archives it and clears the outdated state, so recall and lists show it as current again' },
+      outdated: { type: 'string', description: 'Mark it outdated (wrong or no longer true) with this reason: salience drops to the floor, recall stops boosting it and labels it; reversible with restore. Prefer this to deleting or rewriting it.' },
+      replaced_by: { type: 'string', description: 'With outdated: the memory that replaces it' },
       ...typedParams,
     },
     output: {
@@ -624,6 +632,8 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
       render: (_args, v) => text(`Updated ${v.id} in ${v.collection}${v.label ? ` ${v.label}` : ''}`),
     },
     async execute(args, exec) {
+      if (args.replaced_by && !args.outdated) throw new Error('replaced_by goes with outdated: give the reason the memory is outdated');
+      const session = exec.agent?.id;
       const r = await updateMemory(args.id, {
         ...pickTyped(args),
         ...(args.note !== undefined ? { note: args.note } : {}),
@@ -631,8 +641,9 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
         salience: args.salience,
         pinned: args.pinned,
         restore: args.restore,
+        ...(args.outdated ? { outdated: { reason: args.outdated, ...(args.replaced_by ? { replaced_by: args.replaced_by } : {}), ...(session ? { by: `agent:${session}` } : {}) } } : {}),
       }, args.collection ? (await writeTarget(args.collection, exec)).collection : undefined);
-      const label = typedLabel(r.metadata);
+      const label = [typedLabel(r.metadata), r.metadata.outdated === true ? '[outdated]' : ''].filter(Boolean).join(' ');
       return { id: r.id, collection: r.collection, ...(label ? { label } : {}) };
     },
     presentCall: args => ({ card: 'generic', title: `Update memory ${args.id}`, kind: 'edit' }),
@@ -717,7 +728,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
           ...(r.collection !== undefined && { collection: r.collection }),
           distance: r.distance,
           ...(typeof r.metadata.salience === 'number' && { salience: r.metadata.salience }),
-          ...(typedLabel(r.metadata) && { label: typedLabel(r.metadata) }),
+          ...(memoryLabel(r) && { label: memoryLabel(r) }),
         })),
       };
     },
@@ -839,7 +850,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
           content: r.content,
           ...(r.collection !== undefined && { collection: r.collection }),
           ...(typeof r.metadata.salience === 'number' && { salience: r.metadata.salience }),
-          ...(typedLabel(r.metadata) && { label: typedLabel(r.metadata) }),
+          ...(memoryLabel(r) && { label: memoryLabel(r) }),
         })),
       };
     },

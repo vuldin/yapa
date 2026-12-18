@@ -18,7 +18,7 @@ task in another scope.
 |------|-------------|
 | `setup_instructions` | Generate behavioral instructions for CLAUDE.md / AGENTS.md |
 | `memory_store` | Store memory with content, tags, salience, sector, collection, `pinned`; optionally typed (`kind`: finding, decision, limitation, question, idea, with status, owner, options, links; see [Findings, decisions and what waits on people](tasks.md#findings-decisions-and-what-waits-on-people)) |
-| `memory_update` | Change a memory in place: status, owner, links, a dated note (records a decision, answers a question, resolves a finding); `salience`, `pinned`, or `restore` to un-archive |
+| `memory_update` | Change a memory in place: status, owner, links, a dated note (records a decision, answers a question, resolves a finding); `salience`, `pinned`, `outdated` (a reason, with optional `replaced_by`) to demote a wrong or outdated memory, or `restore` to un-archive it or clear the outdated state |
 | `memory_recall` | Semantic search ranked by distance + salience, with optional collection/tag filters |
 | `memory_forget` | Delete memory by ID. A session summary not harvested yet needs `force: true` (`task_delete` refuses one) ([Session summaries](memory.md#session-summaries)) |
 | `memory_list` | List memories with metadata filters (tag, sector, kind, status, owner); `include_archived` lists archived ones too |

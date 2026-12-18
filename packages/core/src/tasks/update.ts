@@ -797,6 +797,8 @@ export interface CompleteResult {
   parentCompletions?: import('./parent.js').ParentCompletion[];
   /** What claiming for completion did, when the task was not this session's claim before (vuldin-872). */
   claimNote?: string;
+  /** Open findings that led to the task, resolved by its completion (tasks/resolve-linked.ts). */
+  resolvedFindings?: string[];
 }
 
 interface Successor { id: string; due_date: number; opens_at: number; status: string; created: boolean }
@@ -871,6 +873,10 @@ export async function completeTask(
   const recorded = record.learned?.length || record.follow_ups?.length
     ? await recordForTask({ id: task.id, collection }, record)
     : undefined;
+  // The findings that led to this task are resolved by it (vuldin-770).
+  const resolvedFindings = closing && u.metadata
+    ? await (await import('./resolve-linked.js')).resolveLinkedFindings({ id: task.id, collection, metadata: u.metadata }, recorded?.memories ?? []).catch(() => [])
+    : [];
   const nudge = closing ? captureNudge(task.id, task.metadata, recorded) : undefined;
   return {
     metadata: u.metadata, collection,
@@ -879,6 +885,7 @@ export async function completeTask(
     ...(u.dependencyWarning ? { dependencyWarning: u.dependencyWarning } : {}),
     ...(u.parentCompletions ? { parentCompletions: u.parentCompletions } : {}),
     ...(claimNote ? { claimNote } : {}),
+    ...(resolvedFindings.length ? { resolvedFindings } : {}),
     ...(successor?.created ? { regeneratedId: successor.id, next: { due_date: successor.due_date, opens_at: successor.opens_at } } : {}),
     ...(successor && !successor.created && successor.status !== 'complete' ? { existingNext: successor.id } : {}),
   };
