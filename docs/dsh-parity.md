@@ -21,8 +21,8 @@ a documentation preference.
 | Session end | `SessionEnd` hook → journal | `session/disposed` → journal | Parity |
 | Skills | `/yapa:standup`, `/yapa:work`, `/yapa:statusline`, `/yapa:ready-done` | `yapa-standup`, `yapa-work`, `yapa-ready-done` (plus `yapa-reconcile`) | No statusline skill: the Session panel section is automatic |
 | Status / health | `yapa statusline …` | YAPA section in the DSH Session panel (Host `/api/yapa.status` + Client section) | Information parity, different surface: version, sync (when configured), scope, release hint |
-| Session tasks | not in Claude Code UI | this session's claimed tasks, open tasks behind a toggle grouped by whether this session opened them, in the same Session panel section | Other sessions' claims are not listed; open tasks are unclaimed open work, up to 12 rows per group plus any rows needed to keep a visible parent tree whole |
-| Flow metrics | `yapa flow` CLI | Last-seven-day flow in the Session panel plus a read-only cross-project portfolio | Visibility only; no cross-project cap; reuses the core flow report |
+| Session tasks | not in Claude Code UI | this session's claimed tasks, then **Needs a person** (expanded) and **Other open tasks** (collapsed), in the same Session panel section | Other sessions' claims are not listed; the two lists hold every unclaimed open task, the same in every session, paged 15 entries at a time on the Host |
+| Flow metrics | `yapa flow` CLI | `yapa flow` CLI (the Session panel shows no flow rows) | Same core flow report |
 | Sync | background cycle + prompt-hook pull | background cycle; `yapa_sync` | Parity except the per-prompt pull (DSH pulls in its 5-minute cycle) |
 | `yapa scope` | CLI + MCP scope tool | `yapa_scope` | Parity |
 | `yapa task …` | CLI | `yapa_task_*` tools | Parity (CLI's JSON/exit-code contract is for scripts) |
@@ -132,8 +132,8 @@ a documentation preference.
   the bundle's client half registers a YAPA section in the Session panel
   (`conversation.session.panel.section`, not the live-work
   `sessionPanelActivities` island). It shows version, sync (when configured),
-  and collection health, plus the session's claimed tasks and a toggled
-  open-task list grouped by opener. `yapa_status` and `yapa_capture_status` remain the detailed
+  and collection health, plus the session's claimed tasks, then **Needs a
+  person** (expanded) and **Other open tasks** (collapsed). `yapa_status` and `yapa_capture_status` remain the detailed
   tool surfaces. Every task row has one **Expand** control. Expanding opens a
   full-width task card above the composer in the current Session with the
   task's current details, including its definition-of-ready and experiment
@@ -162,9 +162,9 @@ a documentation preference.
   prompt). A new Session is opened in the same
   workspace only when a new-session action is chosen. Verifying and claimed
   tasks show details only; **Close/Dismiss** closes the card.
-  Workstream children sharing a claimed or
-  lifecycle group are indented under their parent; children shown in another
-  section carry an **Under …** parent reference. Every parent and child remains
+  A parent (program) task is one entry in Other open tasks while one of its
+  children can be claimed, with its children that don't need a person indented
+  under it; a child shown elsewhere carries an **Under …** parent reference. Every parent and child remains
   individually expandable.
 - **A linked local bundle does not hot-reload after its `dist` changes.**
   `install_bundle` applied the first time (`application: applied`), but after

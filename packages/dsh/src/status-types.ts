@@ -129,93 +129,44 @@ export interface YapaLinkedTask {
   relation: 'dependsOn' | 'blocks' | 'waitsOn';
 }
 
+/** One row of a panel task list: a task, or a parent with its children grouped under it. */
+export interface YapaTaskEntry {
+  task: YapaTaskView;
+  /** A parent's open children that an agent can work, in list order. */
+  children?: YapaTaskView[];
+}
+
+/** One page of a panel task list (Needs Human or Others). */
+export interface YapaTaskListPage {
+  /** Entries in the whole list (a parent with its children counts once). */
+  total: number;
+  /** Tasks in the whole list, children included. */
+  taskCount: number;
+  /** 1-based. */
+  page: number;
+  pageSize: number;
+  pages: number;
+  entries: YapaTaskEntry[];
+}
+
 export interface YapaTaskGroup {
   /** Group count; the open group's rows may be capped below this. */
   total: number;
   tasks: YapaTaskView[];
 }
 
-export interface YapaFlowPercentiles {
-  p50: number | null;
-  p85: number | null;
-  count: number;
-}
-
-/** A compact rendering of the core flow report; durations are seconds. */
-export interface YapaFlowSummary {
-  windowDays: number;
-  /** Epoch ms. */
-  generatedAt: number;
-  wip: {
-    total: number;
-    inProgress: number;
-    verifying: number;
-    age: YapaFlowPercentiles;
-  };
-  blocked: {
-    total: number;
-    age: YapaFlowPercentiles;
-  };
-  throughput: {
-    total: number;
-  };
-  lead: YapaFlowPercentiles;
-  cycle: YapaFlowPercentiles;
-  rework: {
-    done: number;
-    reopened: number;
-    duplicate: number;
-    superseded: number;
-    rate: number | null;
-  };
-}
-
-export interface YapaFlowPortfolioEntry extends YapaFlowSummary {
-  collection: string;
-}
-
-export interface YapaFlowPortfolio {
-  windowDays: number;
-  /** Epoch ms. */
-  generatedAt: number;
+/** The unclaimed open-task count; the rows themselves travel in `lists`. */
+export interface YapaOpenTasks {
+  /** Every unclaimed open task. */
   total: number;
-  collections: YapaFlowPortfolioEntry[];
-  /** Collections whose flow report could not be read in this snapshot. */
-  failedCollections?: string[];
-  /** True when the collection list itself could not be read. */
-  unavailable?: boolean;
-}
-
-export interface YapaOpenTasks extends YapaTaskGroup {
-  /** Open tasks whose `created_by_session` is this Session or one of its known lineage sessions. */
-  openedBySession: YapaTaskGroup;
-  /** Every other open task (including tasks without creator metadata). */
-  other: YapaTaskGroup;
-  /** Unclaimed tasks grouped by lifecycle state; omitted by older Hosts. */
-  byState?: YapaTaskStateGroup[];
-}
-
-export interface YapaSessionLineage {
-  /** Session ids in this Session's known ancestry: itself, parents, and subagent descendants. */
-  sessions: string[];
-  /** Tasks created or closed by any session in the lineage, open and closed. */
-  total: number;
-  tasks: YapaTaskView[];
-}
-
-export interface YapaTaskStateGroup {
-  /** Task status: proposed, pending, in_progress, blocked, verifying. */
-  state: string;
-  /** All unclaimed tasks in this state. */
-  total: number;
-  /** This Session's own task creations in this state. */
-  openedBySession: YapaTaskGroup;
-  /** Other unclaimed tasks in this state. */
-  other: YapaTaskGroup;
+  /** Always empty; kept so older clients that require an array still accept the snapshot. */
+  tasks: [];
 }
 
 export interface YapaStatusSnapshot {
   version: string;
+  /** The two open-task lists, one page each; the same in every session. */
+  lists?: { needsHuman: YapaTaskListPage; others: YapaTaskListPage };
   /** A newer release known to the local update check, when there is one. */
   latest?: string;
   sync: {
@@ -235,7 +186,7 @@ export interface YapaStatusSnapshot {
   };
   /** False when the session or its collection could not be resolved. */
   scopeKnown: boolean;
-  /** False when tasks are disabled; the Host skips task/flow reads and the panel hides their UI. */
+  /** False when tasks are disabled; the Host skips task reads and the panel hides their UI. */
   tasksEnabled: boolean;
   /** False when the collection's tasks could not be read. */
   tasksKnown: boolean;
@@ -247,11 +198,5 @@ export interface YapaStatusSnapshot {
   /** Only this Session's claims; claims held by other Sessions are omitted. */
   claimed: YapaTaskGroup;
   open: YapaOpenTasks;
-  /** Tasks created/closed by this Session's parent/subagent lineage (when known). */
-  lineage?: YapaSessionLineage;
-  /** The current collection's flow metrics (last seven days). */
-  flow?: YapaFlowSummary;
-  /** Read-only flow rows across local collections. */
-  portfolio?: YapaFlowPortfolio;
   refreshedAt: number;
 }

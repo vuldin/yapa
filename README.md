@@ -139,7 +139,7 @@ Shared collections sync directly to a PostgreSQL+pgvector database you run (`syn
 
 Teammates' items are labeled `by <user>`. Everyone with the database connection can read and write the shared collections; there is no server-side access control, secret check, or deletion feed, so use `private-*`/`local-*` for anything that must stay on this machine.
 
-The status line under the prompt shows the version, the remote and sync health, for example `yapa@v1.16.0 <-> acme ● synced 2m ago | project-api`. Under DeepSeek Harness the same health appears in the Session panel's YAPA section, which also lists the tasks this session has claimed and, behind a toggle, the collection's unclaimed open tasks.
+The status line under the prompt shows the version, the remote and sync health, for example `yapa@v1.16.0 <-> acme ● synced 2m ago | project-api`. Under DeepSeek Harness the same health appears in the Session panel's YAPA section, which also lists the tasks this session has claimed, then the collection's unclaimed open tasks in two lists: **Needs a person** (expanded) and **Other open tasks** (collapsed).
 
 Before connecting, read [Connecting to a remote](docs/connecting-to-a-remote.md): the first sync pushes every shared collection on this machine. How sync works: [Sync](docs/sync.md).
 

@@ -14,8 +14,7 @@ From a YAPA source checkout where `yapa` is not on PATH, use the built CLI:
 `node packages/mcp/dist/cli/index.js flow --since 7d --md`. If the flow report is unavailable, say so; use the standup
 and task lists for a partial review and do not invent numbers.
 
-In DSH, the YAPA Session panel also shows the current collection's last-seven-
-day flow and a read-only cross-project list using the same report.
+The DSH Session panel does not show flow metrics; use the report above.
 
 Compare with the previous review and, for the first review, with the saved
 baseline (for example `.cache/flow-baseline-2026-12-15.md`).

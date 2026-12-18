@@ -205,68 +205,26 @@ const baseSnapshot = {
   tasksKnown: true,
   scope: { collection: 'project-test', localOnly: false, ambiguous: false },
   claimed: { total: 0, tasks: [] },
-  open: {
-    total: 0, tasks: [],
-    openedBySession: { total: 0, tasks: [] },
-    other: { total: 0, tasks: [] },
-  },
+  open: { total: 0, tasks: [] },
   refreshedAt: 1_000_000_000,
 };
 
 describe('client Session panel rendering', () => {
-  it('shows no-data flow rows and opens the portfolio toggle with its rows', async () => {
+  it('shows no flow, cross-project or session lineage sections, even from an older Host that sends them', async () => {
     snapshotBody = {
       ...baseSnapshot,
-      flow: {
-        windowDays: 7,
-        generatedAt: Date.now(),
-        wip: { total: 0, inProgress: 0, verifying: 0, age: { p50: null, p85: null, count: 0 } },
-        blocked: { total: 0, age: { p50: null, p85: null, count: 0 } },
-        throughput: { total: 0 },
-        lead: { p50: null, p85: null, count: 0 },
-        cycle: { p50: null, p85: null, count: 0 },
-        rework: { done: 0, reopened: 0, duplicate: 0, superseded: 0, rate: null },
-      },
-      portfolio: {
-        windowDays: 7,
-        generatedAt: Date.now(),
-        total: 1,
-        collections: [{
-          collection: 'project-beta',
-          windowDays: 7,
-          generatedAt: Date.now(),
-          wip: { total: 0, inProgress: 0, verifying: 0, age: { p50: null, p85: null, count: 0 } },
-          blocked: { total: 1, age: { p50: 60, p85: 120, count: 1 } },
-          throughput: { total: 0 },
-          lead: { p50: null, p85: null, count: 0 },
-          cycle: { p50: null, p85: null, count: 0 },
-          rework: { done: 0, reopened: 0, duplicate: 0, superseded: 0, rate: null },
-        }],
-      },
+      flow: { windowDays: 7, generatedAt: Date.now() },
+      portfolio: { windowDays: 7, generatedAt: Date.now(), total: 1, collections: [{ collection: 'project-beta' }] },
+      lineage: { sessions: ['session-panel'], total: 1, tasks: [{ id: 'old-1', title: 'Lineage task', status: 'complete' }] },
     };
     const panel = renderPanel();
-    await until(() => textOf(panel.tree).includes('Flow (last 7d)'));
-    const buttons = findAll(panel.tree, node => node.type === 'button');
-    const flowToggle = buttons.find(node => textOf(node).includes('Flow (last 7d)'))!;
-    expect(textOf(panel.tree)).not.toContain('no data');
-    flowToggle.props.onClick();
-    expect(textOf(panel.tree)).toContain('no data');
-    expect(textOf(panel.tree)).toContain('age no data');
-
-    const projectsToggle = findAll(panel.tree, node => node.type === 'button')
-      .find(node => textOf(node).includes('Cross-project flow'))!;
-    expect(textOf(panel.tree)).not.toContain('project-beta');
-    projectsToggle.props.onClick();
-    expect(textOf(panel.tree)).toContain('project-beta');
-    expect(textOf(panel.tree)).toContain('blocked 1');
-  });
-
-  it('omits the flow and portfolio sections when the snapshot has neither', async () => {
-    snapshotBody = { ...baseSnapshot };
-    const panel = renderPanel();
-    await until(() => textOf(panel.tree).includes('Open tasks (0)') || textOf(panel.tree).includes('No open tasks'));
-    expect(textOf(panel.tree)).not.toContain('Flow (last 7d)');
-    expect(textOf(panel.tree)).not.toContain('Cross-project flow');
+    await until(() => textOf(panel.tree).includes('No open tasks'));
+    const text = textOf(panel.tree);
+    expect(text).not.toContain('Flow (last 7d)');
+    expect(text).not.toContain('Cross-project flow');
+    expect(text).not.toContain('project-beta');
+    expect(text).not.toContain('Session lineage');
+    expect(text).not.toContain('Lineage task');
   });
 
   it('shows the tasks-unavailable notice when task reads failed', async () => {
@@ -302,157 +260,94 @@ describe('client Session panel rendering', () => {
     expect(text).not.toContain('Foreign claim');
   });
 
-  it('shows a parent task with all its claimed and open children in one hierarchy', async () => {
-    const mine = {
-      kind: 'mine', mine: true, shared: true, user: 'tester', session: 'session-panel',
-    };
+  const page = (entries: any[], extra: Record<string, any> = {}) => ({
+    total: entries.length,
+    taskCount: entries.reduce((n: number, e: any) => n + 1 + (e.children?.length ?? 0), 0),
+    page: 1, pageSize: 15, pages: 1, entries, ...extra,
+  });
+
+  it('shows Needs a person and Other open tasks, with a parent entry and its children inline (vuldin-913)', async () => {
     snapshotBody = {
       ...baseSnapshot,
-      claimed: {
-        total: 2,
-        tasks: [
+      lists: {
+        needsHuman: page([{ task: { id: 'blocked-1', title: 'Blocked child', status: 'blocked', parentId: 'parent-1' } }]),
+        others: page([
           {
-            id: 'parent-1', title: 'Parent workstream', status: 'in_progress', priority: 'high',
-            claim: mine,
+            task: { id: 'parent-1', title: 'Parent workstream', status: 'pending', priority: 'critical', program: true },
+            children: [
+              { id: 'child-a', title: 'Child A', status: 'pending', parentId: 'parent-1' },
+              { id: 'child-b', title: 'Child B', status: 'pending', parentId: 'parent-1' },
+            ],
           },
-          {
-            id: 'child-claimed', title: 'Claimed child', status: 'in_progress', priority: 'medium',
-            parentId: 'parent-1', claim: mine,
-          },
-        ],
-      },
-      open: {
-        total: 3,
-        tasks: [
-          { id: 'child-pending', title: 'Pending child', status: 'pending', parentId: 'parent-1' },
-          { id: 'unrelated', title: 'Unrelated open', status: 'pending' },
-          { id: 'child-blocked', title: 'Blocked child', status: 'blocked', parentId: 'parent-1' },
-        ],
-        openedBySession: {
-          total: 3,
-          tasks: [
-            { id: 'child-pending', title: 'Pending child', status: 'pending', parentId: 'parent-1' },
-            { id: 'unrelated', title: 'Unrelated open', status: 'pending' },
-            { id: 'child-blocked', title: 'Blocked child', status: 'blocked', parentId: 'parent-1' },
-          ],
-        },
-        other: { total: 0, tasks: [] },
-        byState: [
-          {
-            state: 'pending',
-            total: 2,
-            openedBySession: {
-              total: 2,
-              tasks: [
-                { id: 'child-pending', title: 'Pending child', status: 'pending', parentId: 'parent-1' },
-                { id: 'unrelated', title: 'Unrelated open', status: 'pending' },
-              ],
-            },
-            other: { total: 0, tasks: [] },
-          },
-          {
-            state: 'blocked',
-            total: 1,
-            openedBySession: {
-              total: 1,
-              tasks: [
-                { id: 'child-blocked', title: 'Blocked child', status: 'blocked', parentId: 'parent-1' },
-              ],
-            },
-            other: { total: 0, tasks: [] },
-          },
-        ],
+          { task: { id: 'solo-1', title: 'Solo task', status: 'pending', priority: 'low' } },
+        ]),
       },
     };
     const panel = renderPanel();
-    await until(() => textOf(panel.tree).includes(t('tasks.parentCount', { count: 1 })));
-    const text = textOf(panel.tree);
-    expect(text).toContain(t('tasks.parentCount', { count: 1 }));
-    // The session's claims also show in the Claimed section (vuldin-885).
-    expect(text).toContain(t('tasks.claimedCount', { count: 2 }));
-    const order = ['Parent workstream', 'Claimed child', 'Pending child', 'Blocked child'].map(title => text.indexOf(title));
+    await until(() => textOf(panel.tree).includes(t('tasks.needsHumanCount', { count: 1 })));
+    let text = textOf(panel.tree);
+    expect(text).toContain(t('tasks.needsHumanCount', { count: 1 }));
+    expect(text).toContain('Blocked child');
+    expect(text).toContain(t('tasks.othersCount', { count: 4 }));
+    expect(text).not.toContain('Parent tasks');
+    expect(text).not.toContain('Proposed');
+    // Other open tasks starts collapsed; Needs a person starts expanded.
+    expect(text).not.toContain('Solo task');
+    findAll(panel.tree, node => node.type === 'button')
+      .find(node => textOf(node).includes(t('tasks.othersCount', { count: 4 })))!.props.onClick();
+    text = textOf(panel.tree);
+    const order = ['Parent workstream', 'Child A', 'Child B', 'Solo task'].map(title => text.indexOf(title));
     expect(order.every(index => index >= 0)).toBe(true);
     expect(order).toEqual([...order].sort((a, b) => a - b));
-    expect(text.split('Pending child').length - 1).toBe(1);
-    expect(text).not.toContain('Unrelated open');
-    expect(text).toContain(t('tasks.openCount', { count: 1 }));
+    expect(findAll(panel.tree, node => node.props?.className === 'yapa-pager')).toHaveLength(0);
   });
 
-  it('shows a claimed child of an open parent in the Claimed section and marks it in the tree (vuldin-885)', async () => {
+  it('keeps a claimed child in the Claimed section, above Needs a person, while its parent stays in the list', async () => {
     const mine = { kind: 'mine', mine: true, shared: true, user: 'tester', session: 'session-panel' };
     snapshotBody = {
       ...baseSnapshot,
-      claimed: {
-        total: 1,
-        tasks: [{ id: 'child-claimed', title: 'Claimed child', status: 'in_progress', priority: 'high', parentId: 'parent-1', claim: mine }],
-      },
-      open: {
-        total: 2,
-        tasks: [
-          { id: 'parent-1', title: 'Selected parent', status: 'pending', priority: 'high' },
-          { id: 'child-pending', title: 'Pending child', status: 'pending', parentId: 'parent-1' },
-        ],
+      claimed: { total: 1, tasks: [{ id: 'child-claimed', title: 'Claimed child', status: 'in_progress', priority: 'high', parentId: 'parent-1', claim: mine }] },
+      lists: {
+        needsHuman: page([{ task: { id: 'blocked-2', title: 'Waiting on a person', status: 'blocked' } }]),
+        others: page([{
+          task: { id: 'parent-1', title: 'Selected parent', status: 'pending', priority: 'high', program: true },
+          children: [{ id: 'child-pending', title: 'Pending child', status: 'pending', parentId: 'parent-1' }],
+        }]),
       },
     };
     const panel = renderPanel();
     await until(() => textOf(panel.tree).includes(t('tasks.claimedCount', { count: 1 })));
     const text = textOf(panel.tree);
-    expect(text).toContain(t('tasks.parentCount', { count: 1 }));
-    expect(text).toContain(t('tasks.claimedCount', { count: 1 }));
-    expect(text).toContain(t('tasks.claim.youThis'));
+    expect(text).toContain('Claimed child');
+    expect(text).toContain(t('tasks.othersCount', { count: 2 }));
+    const order = [
+      t('tasks.claimedCount', { count: 1 }),
+      'Claimed child',
+      t('tasks.needsHumanCount', { count: 1 }),
+      'Waiting on a person',
+      t('tasks.othersCount', { count: 2 }),
+    ].map(part => text.indexOf(part));
+    expect(order.every(index => index >= 0)).toBe(true);
+    expect(order).toEqual([...order].sort((a, b) => a - b));
   });
 
-  it('keeps the open list collapsed until toggled and shows the remaining open count', async () => {
+  it('pages a list: shows where it is and fetches the next page from the Host', async () => {
+    const entries = Array.from({ length: 15 }, (_, i) => ({ task: { id: `t-${i}`, title: `Task ${i}`, status: 'pending' } }));
     snapshotBody = {
       ...baseSnapshot,
-      open: {
-        total: 5,
-        tasks: [
-          { id: 'open-1', title: 'Open one', status: 'pending', priority: 'high' },
-          { id: 'open-2', title: 'Open two', status: 'pending', priority: 'medium' },
-        ],
-      },
+      lists: { needsHuman: page([]), others: { ...page(entries), total: 40, taskCount: 40, pages: 3 } },
     };
     const panel = renderPanel();
-    await until(() => textOf(panel.tree).includes(t('tasks.openCount', { count: 5 })));
-    expect(textOf(panel.tree)).not.toContain('Open one');
-    const toggle = findAll(panel.tree, node => node.type === 'button')
-      .find(node => textOf(node).includes(t('tasks.openCount', { count: 5 })))!;
-    toggle.props.onClick();
-    const text = textOf(panel.tree);
-    expect(text).toContain('Open one');
-    expect(text).toContain('Open two');
-    expect(text).toContain(t('tasks.moreOpen', { count: 3 }));
-  });
-
-  it('shows the session lineage toggle with closed and subagent tasks', async () => {
-    snapshotBody = {
-      ...baseSnapshot,
-      lineage: {
-        sessions: ['session-panel', 'child-review', 'grandchild-review'],
-        total: 2,
-        tasks: [
-          {
-            id: 'child-open', title: 'Child session open task', status: 'pending', priority: 'medium',
-            createdBySession: 'child-review',
-          },
-          {
-            id: 'child-closed', title: 'Child session closed task', status: 'complete', priority: 'high',
-            createdBySession: 'child-review', closedBySession: 'grandchild-review', resolution: 'done',
-          },
-        ],
-      },
-    };
-    const panel = renderPanel();
-    await until(() => textOf(panel.tree).includes(t('tasks.lineageCount', { count: 2 })));
-    expect(textOf(panel.tree)).not.toContain('Child session closed task');
-    const toggle = findAll(panel.tree, node => node.type === 'button')
-      .find(node => textOf(node).includes(t('tasks.lineageCount', { count: 2 })))!;
-    toggle.props.onClick();
-    const text = textOf(panel.tree);
-    expect(text).toContain('Child session open task');
-    expect(text).toContain('Child session closed task');
-    expect(text).toContain(t('taskStatus.complete'));
+    await until(() => textOf(panel.tree).includes(t('tasks.othersCount', { count: 40 })));
+    findAll(panel.tree, node => node.type === 'button')
+      .find(node => textOf(node).includes(t('tasks.othersCount', { count: 40 })))!.props.onClick();
+    expect(textOf(panel.tree)).toContain(t('tasks.pageOf', { page: 1, pages: 3 }));
+    const fetchMock = globalThis.fetch as any;
+    expect(String(fetchMock.mock.calls.at(-1)[0])).toContain('othersPage=1');
+    findAll(panel.tree, node => node.type === 'button')
+      .find(node => textOf(node) === t('tasks.nextPage'))!.props.onClick();
+    await until(() => String(fetchMock.mock.calls.at(-1)[0]).includes('othersPage=2'));
+    expect(String(fetchMock.mock.calls.at(-1)[0])).toContain('pageSize=15');
   });
 
   it('shows Retry after a failed status request and recovers when retried', async () => {

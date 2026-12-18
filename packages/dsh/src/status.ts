@@ -13,7 +13,6 @@
 import type { Context } from '@deepseek-ai/cordis';
 import {
   checkForUpdate,
-  buildFlowReport,
   claimMetadataOf,
   compareVersions,
   detectCollection,
@@ -21,12 +20,11 @@ import {
   isSyncableCollection,
   isSyncConfigured,
   getDocumentsByIds,
-  getDocumentsByFilter,
   getActiveProjectSpec,
   getProjectSpecHead,
+  openWaits,
   isProgramTask,
   isTaskClosed,
-  listCollectionsWithCounts,
   listTasks,
   localClaimsFor,
   metadataList,
@@ -36,7 +34,6 @@ import {
   readUpdateState,
   updateStatePath,
   type Lease,
-  type FlowReport,
   type SyncHealth,
   type TaskListResult,
   type ProjectSpecRevision,
@@ -47,46 +44,35 @@ import {
 import type { ResolvedConfig } from './config.js';
 import { VERSION } from './version.js';
 import { ensureSessionScope } from './scope.js';
+import { buildTaskLists } from './task-lists.js';
 import type {
   YapaStatusSnapshot,
   YapaSyncState,
   YapaLinkedMemory,
   YapaLinkedTask,
   YapaTaskClaim,
-  YapaTaskGroup,
-  YapaTaskStateGroup,
   YapaTaskView,
-  YapaSessionLineage,
-  YapaFlowPortfolio,
-  YapaFlowPortfolioEntry,
-  YapaFlowSummary,
 } from './status-types.js';
 
 /** Where the browser reaches the Host snapshot. */
 export const STATUS_PATH = '/api/yapa.status';
 
-/** Desired open-task rows per group; parent/child trees may add rows to stay whole. */
-export const OPEN_TASK_LIMIT = 12;
-/** State sections shown under the Open tasks toggle, in lifecycle order. */
-export const OPEN_TASK_STATE_ORDER = ['proposed', 'pending', 'in_progress', 'blocked', 'verifying'] as const;
-
 const DEFAULT_INTERVAL_MS = 300_000;
-/** The panel's rolling flow window. */
-export const FLOW_WINDOW_DAYS = 7;
-/** Cross-project rows returned; the count still reports the complete set. */
-export const PORTFOLIO_LIMIT = 12;
 /** An ok record older than this no longer says anything. */
 const STALE_INTERVALS = 3;
 
 export interface StatusHostContext {
   sessions?: {
-    get(id: any): { id?: string; header?: { cwd?: string; origin?: string; parentSession?: string } } | undefined;
-    list?(): Array<{ id?: string; header?: { cwd?: string; origin?: string; parentSession?: string } }>;
+    get(id: any): { header?: { cwd?: string } } | undefined;
   };
 }
 
 export interface StatusOptions {
   sessionId?: string;
+  /** Pages of the two open-task lists (1-based) and their size. */
+  needsHumanPage?: number;
+  othersPage?: number;
+  pageSize?: number;
   /** The client's current workspace path; used before the Host session is live. */
   cwd?: string;
   localUser?: string;
@@ -144,18 +130,14 @@ export function classifyTasks(
     taskLinks?: ReadonlyMap<string, { title: string; status?: string }>;
     /** Direct child id -> parent id for program/workstream parents. */
     parents?: ReadonlyMap<string, string>;
-    /** Related session ids (this session, its ancestors and subagent descendants). */
-    lineageSessionIds?: ReadonlySet<string>;
     /** The active project spec for the task's collection, when known. */
     activeSpec?: ProjectSpecRevision | null;
     /** When the project's spec head was created. */
     specHeadCreatedAt?: number;
   } = {},
-): { claimed: YapaTaskView[]; open: YapaTaskView[]; openedBySession: YapaTaskView[]; otherOpen: YapaTaskView[] } {
+): { claimed: YapaTaskView[]; open: YapaTaskView[] } {
   const claimed: YapaTaskView[] = [];
   const open: YapaTaskView[] = [];
-  const openedBySession: YapaTaskView[] = [];
-  const otherOpen: YapaTaskView[] = [];
   const sessionId = opts.sessionId;
   const localUser = opts.localUser;
   const held = opts.held;
@@ -344,53 +326,31 @@ export function classifyTasks(
     };
 
     if (disposition === 'claimed') claimed.push(view);
-    else {
-      open.push(view);
-      if (sessionId && (meta.created_by_session === sessionId || opts.lineageSessionIds?.has(meta.created_by_session))) openedBySession.push(view);
-      else otherOpen.push(view);
-    }
+    else open.push(view);
   }
 
-  return { claimed, open, openedBySession, otherOpen };
+  return { claimed, open };
 }
 
-/** Collect the current session, its known ancestors, and its live subagent descendants. */
-export function sessionLineageIds(ctx: StatusHostContext, sessionId: string | undefined): Set<string> {
-  const ids = new Set<string>();
-  if (!sessionId) return ids;
-  const known = new Map<string, { id?: string; header?: { parentSession?: string } }>();
-  for (const session of ctx.sessions?.list?.() ?? []) {
-    if (session?.id) known.set(String(session.id), session);
-  }
-  const get = (id: string): { id?: string; header?: { parentSession?: string } } | undefined => {
-    if (known.has(id)) return known.get(id);
-    const session = ctx.sessions?.get?.(id);
-    if (session) known.set(id, session);
-    return session;
-  };
-
-  let current: string | undefined = sessionId;
-  while (current && !ids.has(current)) {
-    ids.add(current);
-    const session = get(current);
-    const parent: string | undefined = session?.header?.parentSession;
-    current = typeof parent === 'string' && parent ? parent : undefined;
-  }
-  for (const id of known.keys()) {
-    if (ids.has(id)) continue;
-    let cursor: string | undefined = id;
-    const chain = new Set<string>();
-    while (cursor && !chain.has(cursor)) {
-      chain.add(cursor);
-      const parent: string | undefined = get(cursor)?.header?.parentSession;
-      if (parent === sessionId) {
-        for (const member of chain) ids.add(member);
-        break;
-      }
-      cursor = typeof parent === 'string' && parent ? parent : undefined;
+/**
+ * Ids in the open tasks' `waits_on` that are still open decisions or
+ * questions, by the ready queue's own rule (core `openWaits`: any collection,
+ * chunked ids, superseded memories followed to their replacement). Only tasks
+ * that wait on something are read.
+ */
+async function openWaitIdsFor(collection: string, tasks: readonly TaskListResult[]): Promise<Set<string>> {
+  const open = new Set<string>();
+  for (const task of tasks) {
+    if (!(stringList(task.metadata?.waits_on) ?? []).length) continue;
+    const waits = await openWaits(task.metadata ?? {}, collection).catch(() => []);
+    // The panel matches on the task's own waits_on ids, so mark the id it lists.
+    const listed = stringList(task.metadata?.waits_on) ?? [];
+    for (const wait of waits) {
+      open.add(wait.id);
+      if (!listed.includes(wait.id)) for (const id of listed) open.add(id);
     }
   }
-  return ids;
+  return open;
 }
 
 /** Direct children of program/workstream parents, mapped to their parent id. */
@@ -405,172 +365,11 @@ export function parentIdsByChild(tasks: readonly TaskListResult[]): Map<string, 
   return parents;
 }
 
-/**
- * Keep the first `limit` rows, but never split a parent/child group that is
- * otherwise visible. A selected parent brings its children in and a selected
- * child brings its parent in, repeatedly, so the panel can show the same tree
- * in every session even when the group is capped.
- */
-export function capTasksKeepingParents<T extends { id: string }>(
-  tasks: readonly T[],
-  limit: number,
-  parentIds: ReadonlyMap<string, string>,
-): T[] {
-  if (tasks.length <= limit) return [...tasks];
-  const byId = new Map(tasks.map(task => [task.id, task]));
-  const selected = new Set(tasks.slice(0, limit).map(task => task.id));
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const task of tasks) {
-      if (selected.has(task.id)) continue;
-      const parentId = parentIds.get(task.id);
-      if (parentId && selected.has(parentId)) {
-        selected.add(task.id);
-        changed = true;
-      }
-    }
-    for (const task of tasks) {
-      if (!selected.has(task.id)) continue;
-      const parentId = parentIds.get(task.id);
-      if (parentId && byId.has(parentId) && !selected.has(parentId)) {
-        selected.add(parentId);
-        changed = true;
-      }
-    }
-  }
-  return tasks.filter(task => selected.has(task.id));
-}
-
-/**
- * Split unclaimed tasks into lifecycle sections, keeping the existing
- * opened-by-this-session / other distinction inside each section. Each leaf
- * group is capped; section totals always count every task in the state.
- */
-export function groupOpenByState(
-  openedBySession: readonly YapaTaskView[],
-  other: readonly YapaTaskView[],
-  parentIds: ReadonlyMap<string, string> = new Map(),
-): YapaTaskStateGroup[] {
-  const buckets = new Map<string, { opened: YapaTaskView[]; other: YapaTaskView[] }>();
-  const bucket = (state: string) => {
-    let entry = buckets.get(state);
-    if (!entry) {
-      entry = { opened: [], other: [] };
-      buckets.set(state, entry);
-    }
-    return entry;
-  };
-  for (const task of openedBySession) bucket(task.status).opened.push(task);
-  for (const task of other) bucket(task.status).other.push(task);
-  const ordered = [
-    ...OPEN_TASK_STATE_ORDER.filter(state => buckets.has(state)),
-    ...[...buckets.keys()].filter(state => !(OPEN_TASK_STATE_ORDER as readonly string[]).includes(state)),
-  ];
-  return ordered.map(state => {
-    const entry = buckets.get(state)!;
-    return {
-      state,
-      total: entry.opened.length + entry.other.length,
-      openedBySession: {
-        total: entry.opened.length,
-        tasks: capTasksKeepingParents(entry.opened, OPEN_TASK_LIMIT, parentIds),
-      },
-      other: {
-        total: entry.other.length,
-        tasks: capTasksKeepingParents(entry.other, OPEN_TASK_LIMIT, parentIds),
-      },
-    };
-  });
-}
-
 function syncStateOf(health: SyncHealth | undefined, configured: boolean, now: number): YapaSyncState {
   if (!health) return configured ? 'unknown' : 'disabled';
   const interval = health.interval_ms && health.interval_ms > 0 ? health.interval_ms : DEFAULT_INTERVAL_MS;
   if (health.status === 'ok' && now - health.at > STALE_INTERVALS * interval) return 'unknown';
   return health.status;
-}
-
-function flowSummaryOf(report: FlowReport, now: number): YapaFlowSummary {
-  return {
-    windowDays: Math.max(0, Math.round(report.window.days)),
-    generatedAt: now,
-    wip: {
-      total: report.wip.total,
-      inProgress: report.wip.by_stage.in_progress.total,
-      verifying: report.wip.by_stage.verifying.total,
-      age: report.wip.age_seconds,
-    },
-    blocked: { total: report.blocked.total, age: report.blocked.age_seconds },
-    throughput: { total: report.throughput.total },
-    lead: report.lead_time_seconds,
-    cycle: report.cycle_time_seconds,
-    rework: report.rework,
-  };
-}
-
-function flowHasActivity(flow: YapaFlowSummary): boolean {
-  return flow.wip.total > 0
-    || flow.blocked.total > 0
-    || flow.throughput.total > 0
-    || flow.lead.count > 0
-    || flow.cycle.count > 0
-    || flow.rework.done > 0
-    || flow.rework.reopened > 0
-    || flow.rework.duplicate > 0
-    || flow.rework.superseded > 0;
-}
-
-async function readFlowPortfolio(
-  nowSec: number,
-  excludeCollection?: string,
-): Promise<YapaFlowPortfolio | undefined> {
-  let collections: Awaited<ReturnType<typeof listCollectionsWithCounts>>;
-  try {
-    collections = (await listCollectionsWithCounts())
-      .filter(c => c.documentCount > 0 && c.name !== excludeCollection);
-  } catch {
-    return {
-      windowDays: FLOW_WINDOW_DAYS,
-      generatedAt: Date.now(),
-      total: 0,
-      collections: [],
-      unavailable: true,
-    };
-  }
-  const failed: string[] = [];
-  const rows = await Promise.all(collections.map(async (c) => {
-    try {
-      // A collection with no task documents cannot contribute flow. Checking
-      // that first keeps memory-only collections from paying for a full report.
-      const taskDocs = await getDocumentsByFilter(c.name, { type: 'task' }, 1);
-      if (!taskDocs.length) return undefined;
-      const report = await buildFlowReport({
-        collection: c.name,
-        since: nowSec - FLOW_WINDOW_DAYS * 86_400,
-        until: nowSec,
-        now: nowSec,
-      });
-      // Stamp when this row was actually read, not when the snapshot began.
-      return { collection: c.name, ...flowSummaryOf(report, Date.now()) };
-    } catch {
-      failed.push(c.name);
-      return undefined;
-    }
-  }));
-  const active = rows
-    .filter((row): row is YapaFlowPortfolioEntry => !!row && flowHasActivity(row))
-    .sort((a, b) => b.wip.total - a.wip.total
-      || b.blocked.total - a.blocked.total
-      || b.throughput.total - a.throughput.total
-      || a.collection.localeCompare(b.collection));
-  return {
-    windowDays: FLOW_WINDOW_DAYS,
-    generatedAt: Date.now(),
-    total: active.length,
-    collections: active.slice(0, PORTFOLIO_LIMIT),
-    ...(failed.length ? { failedCollections: failed.sort() } : {}),
-  };
 }
 
 /** The release to advertise, if the current version is known and older. */
@@ -688,11 +487,8 @@ export async function buildStatusSnapshot(
 
   let scope: YapaStatusSnapshot['scope'];
   let claimed: YapaStatusSnapshot['claimed'] = { total: 0, tasks: [] };
-  let open: YapaTaskGroup = { total: 0, tasks: [] };
-  let openedBySession: YapaTaskGroup = { total: 0, tasks: [] };
-  let otherOpen: YapaTaskGroup = { total: 0, tasks: [] };
-  let openByState: YapaTaskStateGroup[] = [];
-  let lineage: YapaSessionLineage | undefined;
+  let openTotal = 0;
+  let lists: YapaStatusSnapshot['lists'];
   let scopeKnown = false;
   let tasksKnown = false;
 
@@ -718,7 +514,7 @@ export async function buildStatusSnapshot(
       if (tasksEnabled) {
         let tasks: TaskListResult[] = [];
         try {
-          tasks = await listTasks({ collection: detection.collection, includeComplete: true, includeUpcoming: false });
+          tasks = await listTasks({ collection: detection.collection, includeComplete: false, includeUpcoming: false });
           tasksKnown = true;
         } catch {
           tasksKnown = false;
@@ -733,7 +529,6 @@ export async function buildStatusSnapshot(
           specHead = null;
         }
         const openTasks = tasks.filter(t => !isTaskClosed(t.metadata));
-        const lineageSessionIds = sessionLineageIds(ctx, sessionId);
         const parentIds = parentIdsByChild(openTasks);
         // Resolve linked memories and related tasks so the task card can show
         // readable context instead of raw ids.
@@ -811,7 +606,6 @@ export async function buildStatusSnapshot(
         const grouped = classifyTasks(openTasks, claims, {
           sessionId,
           localUser,
-          lineageSessionIds,
           activeSpec,
           specHeadCreatedAt: specHead?.createdAt,
           ...(linkedMemories ? { memories: linkedMemories } : {}),
@@ -819,76 +613,19 @@ export async function buildStatusSnapshot(
           ...(parentIds.size > 0 ? { parents: parentIds } : {}),
         });
         // Only this Session's claims are "claimed"; the unclaimed backlog is
-        // the part that can be long.
+        // the part that can be long, so it goes out paged through `lists`.
         claimed = { total: grouped.claimed.length, tasks: grouped.claimed };
-        open = {
-          total: grouped.open.length,
-          tasks: capTasksKeepingParents(grouped.open, OPEN_TASK_LIMIT, parentIds),
-        };
-        openedBySession = {
-          total: grouped.openedBySession.length,
-          tasks: capTasksKeepingParents(grouped.openedBySession, OPEN_TASK_LIMIT, parentIds),
-        };
-        otherOpen = {
-          total: grouped.otherOpen.length,
-          tasks: capTasksKeepingParents(grouped.otherOpen, OPEN_TASK_LIMIT, parentIds),
-        };
-        openByState = groupOpenByState(grouped.openedBySession, grouped.otherOpen, parentIds);
-        const lineageTasks = tasks
-          .filter(task => {
-            const created = cleanText(task.metadata?.created_by_session, 128);
-            const closed = cleanText(task.metadata?.closed_by_session, 128);
-            return (!!created && lineageSessionIds.has(created)) || (!!closed && lineageSessionIds.has(closed));
-          })
-          .sort((a, b) => {
-            const stamp = (task: TaskListResult) => Number(
-              task.metadata?.closed_at ?? task.metadata?.completed_at ?? task.metadata?.updated_at ?? task.metadata?.created_at ?? 0,
-            );
-            return stamp(b) - stamp(a);
-          });
-        if (lineageTasks.length > 0) {
-          const views: YapaTaskView[] = [];
-          for (const task of lineageTasks.slice(0, 20)) {
-            const metadata = { ...task.metadata };
-            delete metadata.claim;
-            delete metadata.claim_unshared;
-            const groupedTask = classifyTasks([{ ...task, metadata }], new Map(), {
-              sessionId,
-              localUser,
-              lineageSessionIds,
-              activeSpec,
-              specHeadCreatedAt: specHead?.createdAt,
-              ...(parentIds.size > 0 ? { parents: parentIds } : {}),
-            });
-            const view = groupedTask.claimed[0] ?? groupedTask.open[0];
-            if (view) views.push(view);
-          }
-          lineage = {
-            sessions: [...lineageSessionIds],
-            total: lineageTasks.length,
-            tasks: views,
-          };
-        }
+        openTotal = grouped.open.length;
+        // The two lists see every open task (no cap); only the requested page is returned.
+        const openWaitIds = await safeAsync(() => openWaitIdsFor(detection.collection, openTasks), new Set<string>());
+        lists = buildTaskLists({
+          tasks: grouped.open,
+          openTaskIds: new Set(openTasks.map(task => task.id)),
+          openWaitIds,
+        }, { needsHumanPage: opts.needsHumanPage, othersPage: opts.othersPage, pageSize: opts.pageSize });
       }
     }
   }
-
-  const nowSec = Math.floor(now / 1000);
-  let flow: YapaFlowSummary | undefined;
-  if (tasksEnabled && scope) {
-    try {
-      const report = await buildFlowReport({
-        collection: scope.collection,
-        since: nowSec - FLOW_WINDOW_DAYS * 86_400,
-        until: nowSec,
-        now: nowSec,
-      });
-      flow = flowSummaryOf(report, now);
-    } catch {
-      flow = undefined;
-    }
-  }
-  const portfolio = tasksEnabled && sessionId ? await readFlowPortfolio(nowSec, scope?.collection) : undefined;
 
   return {
     version: VERSION,
@@ -909,10 +646,9 @@ export async function buildStatusSnapshot(
     tasksKnown,
     ...(scope ? { scope } : {}),
     claimed,
-    open: { ...open, openedBySession, other: otherOpen, byState: openByState },
-    ...(lineage ? { lineage } : {}),
-    ...(flow ? { flow } : {}),
-    ...(portfolio ? { portfolio } : {}),
+    ...(lists ? { lists } : {}),
+    // The open backlog is sent through `lists`; `open` keeps only the count.
+    open: { total: openTotal, tasks: [] },
     refreshedAt: now,
   };
 }
@@ -945,10 +681,17 @@ export function registerStatusRoute(ctx: Context, getResolved: () => ResolvedCon
           const url = new URL(request.url, 'http://localhost');
           const sessionId = url.searchParams.get('session')?.trim().slice(0, 256) || undefined;
           const cwd = url.searchParams.get('cwd')?.trim().slice(0, 4096) || undefined;
+          const num = (name: string) => {
+            const n = Number(url.searchParams.get(name));
+            return Number.isFinite(n) && n > 0 ? Math.floor(n) : undefined;
+          };
           await refreshUpdateForPanel();
           const snapshot = await buildStatusSnapshot(ctx as unknown as StatusHostContext, getResolved, {
             sessionId,
             cwd,
+            needsHumanPage: num('needsPage'),
+            othersPage: num('othersPage'),
+            pageSize: num('pageSize'),
           });
           return Response.json(snapshot, { headers: { 'cache-control': 'no-store' } });
         } catch {
