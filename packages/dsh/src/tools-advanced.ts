@@ -11,6 +11,7 @@ import { fenceTool } from './tool-fence.js';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import { defineTool } from '@deepseek-ai/dsh-tools';
+import { withSyncOnWrite } from './sync-on-write.js';
 import {
   demotionLine, demotionSweep,
   getSyncBackend,
@@ -50,7 +51,7 @@ export function registerAdvancedTools(ctx: Context, onRegister?: (name: string) 
   const disposers: Array<() => void> = [];
   const reg = (def: Parameters<Context['tools']['register']>[0]): void => {
     onRegister?.(def.name);
-    disposers.push(ctx.tools.register(fenceTool(def)));
+    disposers.push(ctx.tools.register(withSyncOnWrite(fenceTool(def))));
   };
 
   reg(defineTool({

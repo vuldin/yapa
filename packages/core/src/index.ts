@@ -80,6 +80,7 @@ export * from './curation/provider.js';
 
 // Remote sync (the remote PostgreSQL database, or a direct Postgres+pgvector database).
 export * from './sync/index.js';
+export * from './sync/on-write.js';
 export * from './sync/backend.js';
 export * from './sync/remotes.js';
 export * from './sync/coordination.js';

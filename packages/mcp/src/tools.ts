@@ -84,6 +84,8 @@ import {
   parseRelativeDate,
   pullCollection,
   scheduleSyncSoon,
+  isSyncOnWriteTool,
+  SYNC_ON_WRITE_TOOL_NAMES,
   getDeviceId,
   recallMemory,
   mergeCollections,
@@ -149,12 +151,8 @@ import {
 } from '@yapa/core';
 
 // Tools whose writes should reach the shared remote within seconds instead of
-// on the next sync interval tick.
-export const SYNC_ON_WRITE_TOOLS = new Set([
-  'memory_store', 'memory_update', 'memory_forget', 'compaction_apply', 'journal_consolidate', 'janitor_now',
-  'task_create', 'task_update', 'task_complete', 'task_close', 'task_delete', 'task_add_dependency', 'task_next',
-  'task_remove_dependency', 'collection_merge', 'trash',
-]);
+// on the next sync interval tick. Shared with the DSH plugin through core.
+export const SYNC_ON_WRITE_TOOLS = SYNC_ON_WRITE_TOOL_NAMES;
 
 function resultChars(result: unknown): number {
   if (typeof result === 'string') return result.length;
@@ -205,7 +203,7 @@ export function withSyncOnWrite(server: McpServer, onRegister?: (name: string) =
             tokens_est: Math.round(chars / CHARS_PER_TOKEN),
           });
         }
-        if (SYNC_ON_WRITE_TOOLS.has(name)) scheduleSyncSoon();
+        if (isSyncOnWriteTool(name)) scheduleSyncSoon();
         return result;
       };
     }

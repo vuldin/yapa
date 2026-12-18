@@ -15,6 +15,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import { defineTool } from '@deepseek-ai/dsh-tools';
+import { withSyncOnWrite } from './sync-on-write.js';
 import {
   demotionLine,
   HOOK_GRACE_SECONDS,
@@ -113,7 +114,7 @@ export function registerMaintenanceTools(
 ): void {
   const reg = (def: Parameters<Context['tools']['register']>[0]): void => {
     onRegister?.(def.name);
-    ctx.tools.register(fenceTool(def));
+    ctx.tools.register(withSyncOnWrite(fenceTool(def)));
   };
 
   // --- Capture health ---------------------------------------------------------
