@@ -91,8 +91,8 @@ need no database: memories and tasks live in `~/.local/share/yapa/store`.
   entries at a time on the Host. Claims held by other sessions are not
   listed. Claimed tasks
   come from the local task store (each task carries its claim metadata), not
-  from a remote/MCP reader. Every task row has one **Expand** control.
-  Expanding opens a full-width task card above the composer in the current
+  from a remote/MCP reader. Every task row's task ID is a button that opens a
+  full-width task card above the composer in the current
   Session with the task's current details (definition-of-ready and experiment
   fields, missing ready fields, notes, tags, dependency titles, recurrence,
   origin session, linked memory context, spec revision/check/gate, and any
@@ -125,14 +125,15 @@ need no database: memories and tasks live in `~/.local/share/yapa/store`.
   A parent (program) task is one entry in Other open tasks, ranked by its own
   priority, while one of its children can be claimed, with its children that
   don't need a person indented under it; a child shown without its parent
-  carries an **Under …** reference. Parent and child rows keep their own
-  **Expand** action and card. A parent without a claimable child is left out
+  carries an **Under …** reference. Parent and child rows each have their own
+  clickable task ID and card. A parent without a claimable child is left out
   (its children stand on their own), except that a parent that itself needs
   a person is listed alone under Needs a person.
   Task rows are two lines: the title, then a fixed priority glyph column
   (`⇑` critical, `↑` high,
   `–` medium, `↓` low), an ID column sized to the longest visible ID, and a
-  stable action column. A task ID is never truncated or ellipsized.
+  stable column for claim state. The task ID is a link-like button; it is
+  never truncated or ellipsized.
 
 ## Limits
 

@@ -311,6 +311,62 @@ describe('client Session panel rendering', () => {
     expect(findAll(panel.tree, node => node.props?.className === 'yapa-pager')).toHaveLength(0);
   });
 
+  it('makes each task ID a button that opens the card, with no Expand link (vuldin-1157)', async () => {
+    const mine = { kind: 'mine', mine: true, shared: true, user: 'tester', session: 'session-task-id' };
+    snapshotBody = {
+      ...baseSnapshot,
+      claimed: {
+        total: 1,
+        tasks: [{ id: 'claimed-1', title: 'Claimed work', status: 'in_progress', priority: 'high', claim: mine }],
+      },
+      lists: {
+        needsHuman: page([{ task: { id: 'blocked-1', title: 'Blocked task', status: 'blocked' } }]),
+        others: page([{ task: { id: 'solo-1', title: 'Solo task', status: 'pending', priority: 'low' } }]),
+      },
+    };
+    const pending: Array<() => void> = [];
+    const open = vi.fn(() => new Promise<void>(resolve => { pending.push(resolve); }));
+    globalThis.fetch = vi.fn(async () => ({ ok: true, json: async () => snapshotBody })) as any;
+    const panel = new MiniRenderer(YapaSection, { sessionId: 'session-task-id', t, taskActions: { open } });
+    await until(() => textOf(panel.tree).includes(t('tasks.claimedCount', { count: 1 })));
+    for (const heading of [t('tasks.needsHumanCount', { count: 1 }), t('tasks.othersCount', { count: 1 })]) {
+      findAll(panel.tree, node => node.type === 'button' && textOf(node) === heading)[0].props.onClick();
+    }
+    const idButtons = () => findAll(panel.tree, node =>
+      node.type === 'button' && String(node.props.className ?? '').includes('yapa-task-id-button'));
+    expect(textOf(panel.tree)).not.toContain('Expand');
+    expect(findAll(panel.tree, node => node.props?.className === 'yapa-task-action')).toHaveLength(0);
+    expect(idButtons().map(textOf)).toEqual(['claimed-1', 'blocked-1', 'solo-1']);
+    for (const button of idButtons()) {
+      const id = textOf(button);
+      expect(button.props.type).toBe('button');
+      expect(button.props['aria-label']).toBe(t('tasks.start.openTitle', { id }));
+      expect(button.props.title).toBe(t('tasks.start.openTitle', { id }));
+    }
+    // Claimed and parent rows keep their claim text beside the ID button.
+    expect(findAll(panel.tree, node => node.props?.className === 'yapa-task-claim').length).toBeGreaterThan(0);
+
+    idButtons()[0].props.onClick();
+    await until(() => open.mock.calls.length === 1);
+    expect(open).toHaveBeenCalledWith(expect.objectContaining({
+      task: expect.objectContaining({ id: 'claimed-1' }),
+      collection: 'project-test',
+      currentSessionId: 'session-task-id',
+    }));
+    // While the first open is pending, the ID buttons are disabled and a
+    // second click cannot trigger another open.
+    expect(idButtons().every(button => button.props.disabled)).toBe(true);
+    idButtons()[1].props.onClick();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(open).toHaveBeenCalledTimes(1);
+    pending.shift()!();
+    await until(() => idButtons().every(button => !button.props.disabled));
+    idButtons()[2].props.onClick();
+    await until(() => open.mock.calls.length === 2);
+    expect(open.mock.calls[1][0].task.id).toBe('solo-1');
+    pending.shift()?.();
+  });
+
   it('keeps a claimed child in the Claimed section, above Needs a person, while its parent stays in the list', async () => {
     const mine = { kind: 'mine', mine: true, shared: true, user: 'tester', session: 'session-panel' };
     snapshotBody = {
