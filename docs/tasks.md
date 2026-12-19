@@ -136,6 +136,14 @@ The rule kinds are:
 Unknown fields, malformed values, duplicate rule ids and a rules block that is
 not valid JSON are errors; YAPA does not guess at what was meant.
 
+A command rule can invoke project-local code. For example, project-yapa's
+prepared `scripts/project-yapa-rules.json` block runs
+`node scripts/check-release-versions.mjs`, which checks that the six manifests
+and five `package-lock.json` version lines agree and that dependency versions
+are unchanged from the base branch, and declares `npm run build:all` and
+`npm test` as integration checks. The block is added to project-yapa's spec by
+the owner-approved revision that introduces those rules.
+
 At integration, YAPA evaluates each applicable rule: path rules against the
 branch's changed paths, pull-request rules against the body YAPA opens the PR
 with (pass `body` to `task_integrate` to supply it), and command rules in the
