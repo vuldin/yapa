@@ -222,6 +222,11 @@ downloads the embedding model, so give it a minute.
 
 `npm test` mocks the remote (Postgres seam).
 
+Under vitest, the scope file, lease state, coordination state and impact
+directory default to temporary paths, and the sync health file (with the state
+derived from it), the status line and the update check are off. Tests set their
+own store and config rather than relying on those defaults.
+
 Backend contract suite against the direct-database backend on a throwaway
 pgvector container:
 

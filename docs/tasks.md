@@ -192,6 +192,19 @@ check denies the command with the missing precondition. Prepared project-yapa
 command rules run the same checks on the matching release-step tasks. Hosts
 without hooks rely on those task/integration gates.
 
+### Migrating a project's instruction files
+
+To move guidance out of a project's `CLAUDE.md` or `AGENTS.md` into YAPA:
+put the mechanically enforceable rules (path policies, commands, PR-body
+requirements) in the project spec's `yapa-rules` block and have the project
+owner approve that revision; move factual notes to the docs page or code
+comment that covers them; leave material that is already duplicated elsewhere
+in its canonical place; then remove the covered instructions from the
+instruction files. The active rules are shown in session context and enforced
+at integration and host pre-tool gates without those files. YAPA's own
+migration uses `scripts/project-yapa-rules.json` and the release template in
+`scripts/project-yapa-release-steps.json`.
+
 ### Changing the baseline
 
 The baseline is YAPA product code; changing it is not a project spec revision.

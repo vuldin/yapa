@@ -271,15 +271,16 @@ Checklist against the guide:
   [awesome-dsh-plugin/awesome-dsh-plugin#22857](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/22857)
   added the entry (merged); #23156 updates its tarball to the `v1.24.0` release.
 - Publication gate: release/tag/assets, then npm publish and verification,
-  then any listing/marketplace PR. `CLAUDE.md` and
-  `scripts/release-preflight.mjs` record and enforce the order.
+  then any listing/marketplace PR. The project spec's `yapa-rules` (prepared
+  in `scripts/project-yapa-rules.json`), `scripts/project-yapa-release-steps.json`
+  and `scripts/release-preflight.mjs` record and enforce the order.
 - Icon: optional for the listing (it needs a GitHub-hosted raster PNG/JPEG/WebP;
   the bundle's own `icon.svg` is for the DSH plugin manager, not the list).
 - One entry, under the three-entry limit; `category: memory` matches what the
   plugin does.
 - Release naming: tag and title are `vX.Y.Z` (`v1.24.0`); all historical
-  release titles were normalized to their tags, and `CLAUDE.md` records the
-  convention.
+  release titles were normalized to their tags, and the release flow template
+  records the convention.
 
 ## 8. Review notes (resolved or accepted)
 
