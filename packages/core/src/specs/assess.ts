@@ -14,6 +14,8 @@ import { getActiveProjectSpec, type ProjectSpecRevision } from './store.js';
  * and a timeout records an unavailable check that blocks the task.
  */
 export const SPEC_ASSESSMENT_TIMEOUT_MS = 45_000;
+/** A structurally invalid or unknown-clause answer is retried once with the rejection as feedback. */
+export const SPEC_ASSESSMENT_MAX_ATTEMPTS = 2;
 
 export const SPEC_ASSESSMENT_SYSTEM_PROMPT = `You perform YAPA's spec check for one proposed task. You do not approve the work or edit the spec; you report whether it fits the project's active specification revision. Return valid JSON only, no commentary or markdown fences.
 
@@ -40,6 +42,7 @@ When the task could be read either as a defect fix or as new or changed product 
 
 Rules:
 - Only cite clause IDs that literally appear in the spec. Never invent IDs.
+- A markdown heading or section title is not a clause ID; use only the valid clause IDs listed in the user message.
 - Keep clauses (the basis of the decision) and revise (the clauses the task would change) separate: citing a clause as the reason does not ask to revise it.
 - A task that changes a documented interface, default or data-sharing scope beyond restoring an existing clause is "needs-spec-change" or "unclear", not "defect-fix".
 - A "defect-fix" check must cite the clause or clauses whose intent the fix restores.
@@ -134,6 +137,7 @@ function taskPrompt(input: SpecAssessmentInput, spec: ProjectSpecRevision): stri
   ].filter(Boolean).join('\n');
   return [
     `Active spec revision: ${spec.id}`,
+    `Valid clause IDs (copy exactly; headings and section titles are not IDs): ${spec.clauses.map(c => c.id).join(', ')}`,
     `Spec content:\n${spec.content}`,
     `Proposed task title: ${clip(clean(input.title), 400)}`,
     fields ? `Task details:\n${fields}` : '',
@@ -169,47 +173,63 @@ export async function assessTaskSpec(
   const timeoutMs = typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
     ? options.timeoutMs
     : SPEC_ASSESSMENT_TIMEOUT_MS;
-  try {
-    const raw = await withTimeout(call({
-      messages: [
-        { role: 'system', content: SPEC_ASSESSMENT_SYSTEM_PROMPT },
-        { role: 'user', content: taskPrompt(input, spec) },
-      ],
-      temperature: 0,
-      max_tokens: 800,
-      json_mode: true,
-      purpose: 'task_spec_check',
-    }), timeoutMs);
-    if (typeof raw !== 'string') return unavailable(spec, 'automatic spec assessment timed out or returned no text');
+  const clauseIds = spec.clauses.map(c => c.id).join(', ');
+  let lastReason = 'automatic spec assessment returned no valid result';
+  for (let attempt = 0; attempt < SPEC_ASSESSMENT_MAX_ATTEMPTS; attempt++) {
+    const retry = attempt === 0
+      ? ''
+      : `\n\nYour previous answer was rejected: ${clip(lastReason, 400)}. Return JSON again. Use only these clause IDs: ${clauseIds}. A markdown heading or section title is not a clause ID.`;
+    try {
+      const raw = await withTimeout(call({
+        messages: [
+          { role: 'system', content: SPEC_ASSESSMENT_SYSTEM_PROMPT },
+          { role: 'user', content: `${taskPrompt(input, spec)}${retry}` },
+        ],
+        temperature: 0,
+        max_tokens: 800,
+        json_mode: true,
+        purpose: 'task_spec_check',
+      }), timeoutMs);
+      if (typeof raw !== 'string') return unavailable(spec, 'automatic spec assessment timed out or returned no text');
 
-    const obj = parseObject(raw);
-    if (!obj) return unavailable(spec, 'automatic spec assessment returned no valid JSON object');
-    const outcome = clean(obj.outcome);
-    const rationale = clean(obj.rationale);
-    const clauses = Array.isArray(obj.clauses) ? obj.clauses.map(clean).filter(Boolean) : [];
-    const reviseRaw = obj.revise;
-    if (reviseRaw !== undefined
-      && (!Array.isArray(reviseRaw) || !reviseRaw.every(value => typeof value === 'string' && clean(value)))) {
-      return unavailable(spec, 'automatic spec assessment was missing a valid revise list');
+      const obj = parseObject(raw);
+      if (!obj) {
+        lastReason = 'automatic spec assessment returned no valid JSON object';
+        continue;
+      }
+      const outcome = clean(obj.outcome);
+      const rationale = clean(obj.rationale);
+      const clauses = Array.isArray(obj.clauses) ? obj.clauses.map(clean).filter(Boolean) : [];
+      const reviseRaw = obj.revise;
+      if (reviseRaw !== undefined
+        && (!Array.isArray(reviseRaw) || !reviseRaw.every(value => typeof value === 'string' && clean(value)))) {
+        lastReason = 'automatic spec assessment was missing a valid revise list';
+        continue;
+      }
+      const revise = Array.isArray(reviseRaw) ? [...new Set(reviseRaw.map(clean))] : [];
+      if (!(TASK_SPEC_CHECK_OUTCOMES as readonly string[]).includes(outcome)
+        || clauses.length === 0 || !rationale) {
+        lastReason = 'automatic spec assessment was missing a valid outcome, clause IDs or rationale';
+        continue;
+      }
+      const check: TaskSpecCheck = {
+        revision: spec.id,
+        outcome: outcome as TaskSpecCheckOutcome,
+        clauses,
+        ...(revise.length ? { revise } : {}),
+        rationale,
+        assessor: options.assessor?.trim() || 'aux-llm',
+        assessed_at: options.now ?? Math.floor(Date.now() / 1000),
+      };
+      const valid = validateTaskSpecCheck(check, spec);
+      if (!valid.valid) {
+        lastReason = `automatic spec assessment was rejected: ${valid.reason}`;
+        continue;
+      }
+      return { applicable: true, revisionId: spec.id, check };
+    } catch (e) {
+      return unavailable(spec, `automatic spec assessment unavailable: ${clip(e instanceof Error ? e.message : String(e), 240)}`);
     }
-    const revise = Array.isArray(reviseRaw) ? [...new Set(reviseRaw.map(clean))] : [];
-    if (!(TASK_SPEC_CHECK_OUTCOMES as readonly string[]).includes(outcome)
-      || clauses.length === 0 || !rationale) {
-      return unavailable(spec, 'automatic spec assessment was missing a valid outcome, clause IDs or rationale');
-    }
-    const check: TaskSpecCheck = {
-      revision: spec.id,
-      outcome: outcome as TaskSpecCheckOutcome,
-      clauses,
-      ...(revise.length ? { revise } : {}),
-      rationale,
-      assessor: options.assessor?.trim() || 'aux-llm',
-      assessed_at: options.now ?? Math.floor(Date.now() / 1000),
-    };
-    const valid = validateTaskSpecCheck(check, spec);
-    if (!valid.valid) return unavailable(spec, `automatic spec assessment was rejected: ${valid.reason}`);
-    return { applicable: true, revisionId: spec.id, check };
-  } catch (e) {
-    return unavailable(spec, `automatic spec assessment unavailable: ${clip(e instanceof Error ? e.message : String(e), 240)}`);
   }
+  return unavailable(spec, `${lastReason} (after ${SPEC_ASSESSMENT_MAX_ATTEMPTS} attempts; the task was left unchanged and admission can be retried)`);
 }

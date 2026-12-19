@@ -195,7 +195,7 @@ describe('DSH task claims and collection output', () => {
     const C = 'private-claim-blockers-failed';
     const execA = ex('session-a');
     const prerequisite = await createReady({ title: 'read-only blocker', collection: C }, execA);
-    const dependent = await createReady({ title: 'dependent on read-only blocker', collection: C }, execA);
+    const dependent = await createReady({ title: 'dependent on read-only blocker', collection: C, allow_duplicate: true }, execA);
     await addDependency(dependent.value.id, prerequisite.value.id);
     await patchDocument(C, prerequisite.value.id, { read_only: true });
 
@@ -261,7 +261,7 @@ describe('DSH closed outcomes', () => {
 
   it('closes a duplicate through yapa_task_close and shows it as closed in lists and detail', async () => {
     const canonical = await createReady({ title: 'evaluate ad skipping', collection: C });
-    const dup = await createReady({ title: 'test ad skipping on one feed', collection: C });
+    const dup = await createReady({ title: 'test ad skipping on one feed', collection: C, allow_duplicate: true });
     expect(tools.get('yapa_task_close').parameters.properties.resolution.enum).toEqual(['cancelled', 'duplicate', 'superseded']);
 
     const closed = await run('yapa_task_close', { id: dup.value.id, resolution: 'duplicate', duplicate_of: canonical.value.id, reason: 'same work' });
@@ -339,7 +339,7 @@ describe('DSH task intake', () => {
     expect(accepted.text).toContain('Updated task');
     expect((await getTask(made.value.id))?.metadata.status).toBe('pending');
 
-    const legacy = await run('yapa_task_create', { title: 'legacy unready idea', collection: C });
+    const legacy = await run('yapa_task_create', { title: 'legacy unready idea', collection: C, allow_duplicate: true });
     await patchDocument(C, legacy.value.id, { value: null, acceptance: null, size_hint: null });
     await expect(run('yapa_task_update', { id: legacy.value.id, status: 'pending' })).rejects.toThrow(/definition of ready/);
     const acceptedLegacy = await run('yapa_task_update', {
@@ -510,5 +510,26 @@ describe('DSH yapa_memory_update outdated (vuldin-879)', () => {
     expect(recalled.text.indexOf(`**${now}**`)).toBeLessThan(recalled.text.indexOf(`**${old}**`));
     await run('yapa_memory_update', { id: old, restore: true }, ex);
     expect((await getDocumentsByIds(C, [old]))[0].metadata).toMatchObject({ outdated: false, salience: 2.5 });
+  });
+});
+
+describe('DSH task create possible-match candidates', () => {
+  it('surfaces a reworded existing task without creating, unless allow_duplicate is passed', async () => {
+    const C = 'private-dsh-create-candidates';
+    const first = await createReady({ title: 'Verify laptop can connect and control the dsh harness on this network', collection: C });
+    expect(first.value.created).toBe(true);
+
+    const second = await createReady({ title: 'Enable built-in LAN HTTPS access and verify laptop control', collection: C });
+    expect(second.value.created).toBe(false);
+    expect(second.value.candidates?.map((c: any) => c.id)).toContain(first.value.id);
+    expect(second.text).toContain('No task was created');
+    expect(second.text).toContain(first.value.id);
+    expect((await run('yapa_task_list', { collection: C })).value.tasks).toHaveLength(1);
+
+    const forced = await createReady({
+      title: 'Enable built-in LAN HTTPS access and verify laptop control', collection: C, allow_duplicate: true,
+    });
+    expect(forced.value.created).toBe(true);
+    expect(forced.value.id).not.toBe(first.value.id);
   });
 });

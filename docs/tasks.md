@@ -496,6 +496,18 @@ When it matches, the create returns the existing task (`created: false` in the D
 
 Creation dedupe is only the first line of defence: it catches the same work stated the same or almost the same way. Related-but-different work (the evaluation task and its "test on one feed" step) stays separate; when it turns out to be redundant, close it as a duplicate instead of deleting it.
 
+Creation also surfaces close candidates before creating: when no strict duplicate matched, `task_create`/`yapa_task_create` looks for other open tasks whose embedding is within the loose create-time distance (default `0.65`) and that share at least two meaningful title tokens, or that are named by task id in the request, and returns them with `created: false` while creating nothing. Reuse one of them (for a flow, attach it with `task_add_dependency` from the parent) or pass `allow_duplicate: true` only for genuinely separate work. A flow can adopt an existing open task from another flow as its implementation child instead of creating a duplicate: the same task keeps its id and moves into the workstream, with its old flow identity cleared. A workflow or goal-policy instruction is never treated as a new work item.
+
+## Workspaces, routing and access
+
+A YAPA **workspace** is the unit of task permission and visibility; a project or repository inside it remains the unit of task definition. A workspace's collection is the one its session folder maps to (see [Configuration](configuration.md)), and a workspace may contain more than one repository: a multi-repository workspace gets per-repo worktrees inside a per-session view, and work spanning projects is represented by a workspace-level parent with per-project children.
+
+**Create in the owning workspace.** Without an explicit `collection`, task creation (`task_create`/`yapa_task_create`, and DSH's prompt-created change/workstream flows) routes the new task from the request and its referenced repositories/files, not merely from the session's current folder. An explicit workspace/collection name in the request wins over incidental paths; otherwise referenced paths map through the folder rules. The chosen workspace is shown in the result (`workspace` in the structured result, "in workspace ..." in the reply). If the request points at two or more workspaces, nothing is created and the agent asks the person which workspace to use; pass `collection` to choose. A session can therefore file YAPA work in `project-yapa` from a `project-dsh` session.
+
+**See and claim only your workspace.** Task listing, search, update, audit and claiming tools, and the DSH Session panel, apply the same workspace rule: a session lists and claims tasks only in its own workspace, and naming or resolving a task in another workspace is refused. `global` is the personal collection, not a workspace. A person can record a standing access grant connecting two workspaces in the local-only `workspace-grants.json` file beside the local store; no cross-workspace grant exists by default.
+
+**Claim-time access check.** Before a claim (`task_update` to `in_progress` or `verifying`, `task_next` with `claim: true`), YAPA resolves the worktree/view files and repository git metadata the task needs and asks the host sandbox policy whether the live session can write them. The DSH helper (`packages/dsh/src/sandbox-access.ts`) reads `ctx.sandboxPolicy.resolve({ session })` and reports write capability for the session workspace root, registered/additional writable roots, repository git metadata and platform temporary roots, resolving symlinks and missing paths through their nearest existing ancestor; where the host has no such service the capability is reported unknown rather than assumed. If the paths are writable and the workspace is permitted, the claim proceeds. If not, YAPA raises the host's real approval prompt (`ctx.approval.request`), never a task flag an agent can set, describing the workspace, the policy mode, the paths and capability result, the choice to grant this live session write access, and the warning that granting a shared `.git` directory exposes hooks and config to later git operations. Allowing once registers the required roots for that live session and records the decision in `workspace-access-decisions.json` beside the local store; rejection or cancellation leaves the task unclaimed. Session grants are live-session only and are not saved, so later sessions ask again. A person's standing workspace grant in `workspace-grants.json` records `can_access` workspace pairs and/or `writable_roots` directories and is inherited automatically by new sessions in that workspace (as are the repository git dirs of a multi-repository workspace view).
+
 ## Program parents
 
 A workstream parent is an ordinary task with `program: true`. It is a tracker
@@ -584,11 +596,17 @@ A new workstream starts in `clarify` instead when its brief is incomplete.
 The brief (`flow_brief`) records six fields: outcome, acceptance, non_goals,
 constraints, access and human-only actions. The flow router's classifier
 supplies what the request states; YAPA asks the user only for the missing
-fields in one concise batch (the injector lists the questions). Each question
+fields, one question at a time. Each question is a host question card with
+optional suggested answers rendered as a multiple-choice list, the
+recommended answer first and labelled "(Recommended)", and the host's
+free-text answer field; the suggestions never duplicate the host's own
+free-text option. Each question
 states that it is part of generating the parent task and includes the parent's
 id/title and the plan details already known (outcome, acceptance, non-goals and
 any other collected brief fields), so the answer is given with the plan in
-view. Then
+view. The next missing question is shown after the previous answer. A skipped
+or empty answer fills an explicit safe default for that field instead of
+dead-ending the flow, and a later answer replaces the default. Then
 `extractFlowBriefAnswers`/`updateWorkstreamBrief` merge the answers and move
 the flow to `plan` once all are present. Answers are consumed from either a
 normal direct message or an `ask_user_question` question card: a successful
@@ -631,8 +649,9 @@ capture or the supervisor are attached with `attachImplementationChild`;
 optional items stay standalone. A required child added after the final
 documentation/tests/verification pass completed reopens those completed final
 children so they cover the new work. Existing-task dedupe leaves the existing
-task alone (attach is not forced), and attachment refuses cycles, cross-flow
-adoption and a closed flow parent. `flow_required` is the extractor's
+task alone unless the flow explicitly adopts it; adoption of an existing open
+task from another flow moves that task into the workstream and clears its old
+flow identity. Attachment refuses cycles and a closed flow parent. `flow_required` is the extractor's
 judgement, not a proof; a wrongly marked task can cause a final pass to be
 redone, so the expected-done checks still apply. While a flow is still in
 `clarify`, discovered tasks stay standalone until the brief is complete and

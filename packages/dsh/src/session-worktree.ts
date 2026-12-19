@@ -16,15 +16,24 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import {
   cleanupSessionWorktree,
+  cleanupWorkspaceSessionView,
+  detectCollection,
   ensureSessionWorktree,
+  ensureWorkspaceSessionView,
   inspectGitCheckout,
   readSessionWorktreeRecord,
   removeSessionWorktreeRecord,
   sessionWorktreeName,
+  workspaceWritableRoots,
   writeSessionWorktreeRecord,
   type WorktreeCleanupResult,
+  type SessionWorktreeRepositoryRecord,
 } from '@yapa/core';
-import { basename, resolve } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
+import {
+  registerSessionWritableRoot,
+  sandboxPolicyService,
+} from './sandbox-access.js';
 
 const log = (msg: string): void => { process.stderr.write(`[yapa] Session worktree: ${msg}\n`); };
 
@@ -33,6 +42,7 @@ interface SessionWorktreeState {
   branch: string;
   repositoryRoot: string;
   created: boolean;
+  repositories?: SessionWorktreeRepositoryRecord[];
 }
 
 interface CreatedByHost {
@@ -61,6 +71,7 @@ export class SessionWorktreeManager implements SessionWorktreeViewer {
   private skipped = new Set<string>();
   private failures = new Map<string, string>();
   private inflight = new Map<string, Promise<void>>();
+  private accessDisposers = new Map<string, Array<() => void>>();
 
   constructor(private ctx: Context) {}
 
@@ -103,6 +114,7 @@ export class SessionWorktreeManager implements SessionWorktreeViewer {
       path: state.path,
       branch: state.branch,
       repositoryRoot: state.repositoryRoot,
+      ...(state.repositories?.length ? { repositories: state.repositories } : {}),
       ...(baseCommit ? { baseCommit } : {}),
       createdAt: Math.floor(Date.now() / 1000),
     });
@@ -139,8 +151,39 @@ export class SessionWorktreeManager implements SessionWorktreeViewer {
       return;
     }
     const info = await inspectGitCheckout(folder);
+    const workspaceCollection = (await detectCollection(folder).catch(() => undefined))?.collection;
+    const grantRoots = workspaceCollection ? workspaceWritableRoots(workspaceCollection) : [];
     if (!info) {
-      // No git repository: keep the existing shared-directory behavior.
+      // A multi-repository workspace gets its own per-session view with all
+      // sibling repository worktrees; a plain folder keeps the shared-directory
+      // behavior, while any inherited workspace grant still applies.
+      const workspaceFolder = this.workspaceFolderFor(folder, sessionId);
+      const view = await ensureWorkspaceSessionView({ folder: workspaceFolder, sessionId });
+      if (view) {
+        const workingDirectory = this.service<WorkingDirectoryLike>('workingDirectory');
+        if (!workingDirectory?.set) throw new Error('this host provides neither a worktree nor a working-directory service');
+        if (resolve(folder) !== resolve(view.path)) await workingDirectory.set(agent, view.path, signal);
+        const state: SessionWorktreeState = {
+          path: view.path,
+          branch: sessionWorktreeName(sessionId),
+          repositoryRoot: view.workspaceFolder,
+          created: view.created,
+          repositories: view.repositories.map(repository => ({
+            name: repository.name,
+            path: repository.path,
+            branch: repository.branch,
+            repositoryRoot: repository.repositoryRoot,
+            commonDir: repository.commonDir,
+            baseCommit: repository.baseCommit,
+          })),
+        };
+        this.remember(sessionId, state);
+        this.registerWorktreeAccess(agent, state, {}, grantRoots);
+        return;
+      }
+      if (grantRoots.length) this.registerWorktreeAccess(agent, {
+        path: folder, branch: '', repositoryRoot: folder, created: false,
+      }, {}, grantRoots);
       this.skipped.add(sessionId);
       return;
     }
@@ -162,6 +205,7 @@ export class SessionWorktreeManager implements SessionWorktreeViewer {
       };
       this.states.set(sessionId, state);
       if (!record) this.remember(sessionId, state);
+      this.registerWorktreeAccess(agent, state, info, grantRoots);
       return;
     }
     const name = sessionWorktreeName(sessionId);
@@ -174,6 +218,12 @@ export class SessionWorktreeManager implements SessionWorktreeViewer {
         repositoryRoot: made.repositoryRoot,
         created: true,
       }, made.baseCommit);
+      this.registerWorktreeAccess(agent, {
+        path: made.path,
+        branch: made.branch ?? name,
+        repositoryRoot: made.repositoryRoot,
+        created: true,
+      }, info, grantRoots);
       return;
     }
     const workingDirectory = this.service<WorkingDirectoryLike>('workingDirectory');
@@ -190,6 +240,59 @@ export class SessionWorktreeManager implements SessionWorktreeViewer {
       repositoryRoot: made.repositoryRoot,
       created: made.created,
     }, made.baseCommit);
+    this.registerWorktreeAccess(agent, {
+      path: made.path,
+      branch: made.branch,
+      repositoryRoot: made.repositoryRoot,
+      created: made.created,
+    }, info, grantRoots);
+  }
+
+  /** The workspace folder whose repositories a session view isolates. */
+  private workspaceFolderFor(folder: string, sessionId: string): string {
+    const resolved = resolve(folder);
+    const name = sessionWorktreeName(sessionId);
+    if (basename(resolved) === name
+      && basename(dirname(resolved)) === 'worktrees'
+      && basename(dirname(dirname(resolved))) === '.agents') {
+      return dirname(dirname(dirname(resolved)));
+    }
+    return resolved;
+  }
+
+  /**
+   * Make the session's worktree and the repository's shared git metadata
+   * writable for this live session through the host sandbox policy
+   * (YAPA-WORKTREE-1, vuldin-1061). Paths already writable under the session's
+   * policy are skipped. The host owns the grant lifetime; cleanup disposes it.
+   */
+  private registerWorktreeAccess(
+    agent: Agent,
+    state: SessionWorktreeState,
+    info: { commonDir?: string },
+    extraRoots: readonly string[] = [],
+  ): void {
+    if (this.accessDisposers.has(agent.id)) return;
+    if (!sandboxPolicyService(this.ctx)) return;
+    const repositoryRoots = (state.repositories ?? []).flatMap(repository =>
+      [repository.commonDir, repository.path].filter((dir): dir is string => typeof dir === 'string' && dir.length > 0));
+    const targets = [...new Set([
+      state.path,
+      info.commonDir,
+      ...repositoryRoots,
+      ...extraRoots,
+    ].filter((dir): dir is string => typeof dir === 'string' && dir.length > 0))];
+    const disposers: Array<() => void> = [];
+    for (const directory of targets) {
+      const registration = registerSessionWritableRoot(this.ctx, agent.session, directory);
+      if (registration.registered && registration.dispose) {
+        disposers.push(registration.dispose);
+        log(`registered writable root ${registration.directory ?? directory} for session ${agent.id}`);
+      } else if (!registration.registered) {
+        log(`could not register writable root ${directory} for session ${agent.id}: ${registration.reason ?? 'unknown reason'}`);
+      }
+    }
+    if (disposers.length) this.accessDisposers.set(agent.id, disposers);
   }
 
   /** Lines for the injected YAPA context: the session's checkout, or a visible failure. */
@@ -204,6 +307,13 @@ export class SessionWorktreeManager implements SessionWorktreeViewer {
     }
     const state = this.states.get(sessionId);
     if (!state) return [];
+    if (state.repositories?.length) {
+      return [
+        '## Session worktree',
+        `- Multi-repository workspace view ${state.path} (repositories: ${state.repositories.map(repo => `${repo.name} at ${repo.path}`).join(', ')})`,
+        '- Work in these per-repository worktrees; other sessions have their own view and branches.',
+      ];
+    }
     return [
       '## Session worktree',
       `- ${state.path} (branch ${state.branch || '(detached)'})`,
@@ -214,14 +324,35 @@ export class SessionWorktreeManager implements SessionWorktreeViewer {
   /** Clean up the session's worktree at session end when clean; never force or delete branches. */
   async cleanup(sessionId: string): Promise<WorktreeCleanupResult | null> {
     const live = this.states.get(sessionId);
+    const disposers = this.accessDisposers.get(sessionId);
+    this.accessDisposers.delete(sessionId);
+    for (const dispose of disposers ?? []) {
+      try {
+        dispose();
+      } catch (e) {
+        log(`could not dispose a writable-root grant for session ${sessionId}: ${e}`);
+      }
+    }
     this.states.delete(sessionId);
     this.skipped.delete(sessionId);
     this.failures.delete(sessionId);
     const record = live
-      ? { path: live.path, repositoryRoot: live.repositoryRoot }
+      ? {
+        path: live.path,
+        repositoryRoot: live.repositoryRoot,
+        ...(live.repositories?.length ? { repositories: live.repositories } : {}),
+      }
       : readSessionWorktreeRecord(sessionId);
     if (!record) return null;
-    const result = await cleanupSessionWorktree({ path: record.path, repositoryRoot: record.repositoryRoot });
+    const result = record.repositories?.length
+      ? await cleanupWorkspaceSessionView({
+        path: record.path,
+        repositories: record.repositories.map(repository => ({
+          path: repository.path,
+          repositoryRoot: repository.repositoryRoot,
+        })),
+      })
+      : await cleanupSessionWorktree({ path: record.path, repositoryRoot: record.repositoryRoot });
     if (result.removed || result.reason === 'missing' || result.reason === 'not-registered') {
       removeSessionWorktreeRecord(sessionId);
       if (result.removed) log(`removed ${record.path}`);

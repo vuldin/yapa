@@ -26,6 +26,7 @@ import {
   isProgramTask,
   isTaskClosed,
   listTasks,
+  sessionMayAccessTaskWorkspace,
   localClaimsFor,
   metadataList,
   missingDefinitionOfReady,
@@ -546,7 +547,8 @@ export async function buildStatusSnapshot(
       if (tasksEnabled) {
         let tasks: TaskListResult[] = [];
         try {
-          tasks = await listTasks({ collection: detection.collection, includeComplete: false, includeUpcoming: false });
+          tasks = (await listTasks({ collection: detection.collection, includeComplete: false, includeUpcoming: false }))
+            .filter(task => sessionMayAccessTaskWorkspace(detection.collection, task.collection));
           tasksKnown = true;
         } catch {
           tasksKnown = false;

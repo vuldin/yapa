@@ -69,7 +69,10 @@ describe('task spec admission', () => {
     expect(evaluateTaskSpecAdmission(check('auto-amendable'), spec)).toMatchObject({ gate: 'spec-change' });
     expect(evaluateTaskSpecAdmission(check('needs-spec-change'), spec)).toMatchObject({ gate: 'spec-change' });
     expect(evaluateTaskSpecAdmission(check('conflict'), spec)).toMatchObject({ gate: 'human-decision' });
-    expect(evaluateTaskSpecAdmission(check('unclear'), spec)).toMatchObject({ gate: 'spec-clarity' });
+    const unclear = evaluateTaskSpecAdmission(check('unclear', { rationale: 'The task could be verification or new behavior.' }), spec);
+    expect(unclear).toMatchObject({ gate: 'spec-clarity' });
+    expect(unclear.reason).toContain('The task could be verification or new behavior.');
+    expect(unclear.reason).toContain('Clarify the task scope');
   });
 
   it('requires a defect-fix check to cite the clauses it restores', () => {

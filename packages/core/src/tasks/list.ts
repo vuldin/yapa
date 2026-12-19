@@ -1,5 +1,6 @@
 import { getDocumentsByFilter, listCollections, type Collection } from '../store/index.js';
 import { assertSessionMayRead, sessionReadable } from '../memory/session-fence.js';
+import { assertTaskWorkspaceAccess, sessionMayAccessTaskWorkspace } from '../workspace-access.js';
 import type { TaskStatus, TaskPriority } from './create.js';
 import { isUpcoming } from './recurrence.js';
 import { metadataList } from '../metadata-adapter.js';
@@ -44,9 +45,13 @@ export async function listTasks(filters: TaskListFilters = {}): Promise<TaskList
 /** listTasks, plus how many upcoming occurrences it left out (0 with includeUpcoming). */
 export async function listTasksCounted(filters: TaskListFilters = {}): Promise<{ tasks: TaskListResult[]; upcomingHidden: number }> {
   assertSessionMayRead(filters.within, filters.collection);
+  if (filters.within && filters.collection && filters.collection !== 'global') {
+    assertTaskWorkspaceAccess(filters.within, filters.collection);
+  }
   const collectionNames = filters.collection
     ? [filters.collection]
-    : sessionReadable(filters.within, (await listCollections()).map((c: Collection) => c.name));
+    : sessionReadable(filters.within, (await listCollections()).map((c: Collection) => c.name))
+      .filter(name => !filters.within || sessionMayAccessTaskWorkspace(filters.within, name));
 
   const allTasks: TaskListResult[] = [];
   const now = Math.floor(Date.now() / 1000);

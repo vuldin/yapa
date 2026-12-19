@@ -17,6 +17,8 @@ export * from './chunking.js';
 export * from './lifecycle.js';
 export * from './scope.js';
 export * from './scope-file.js';
+export * from './workspace-access.js';
+export * from './workspace-grants.js';
 export * from './metadata-adapter.js';
 export * from './impact/index.js';
 

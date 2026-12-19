@@ -3,7 +3,8 @@
  * vuldin-852/854): every YAPA tool call is judged against the scope of the
  * session's folder (its header cwd) before it runs.
  */
-import { assertToolMayTouch, detectCollection } from '@yapa/core';
+import { assertTaskToolWorkspaceAccess, assertToolMayTouch, detectCollection } from '@yapa/core';
+import { liveWorkspaceGrants } from './workspace-access-gate.js';
 
 type ExecLike = { agent?: { session?: { id?: string; header?: { cwd?: string } } } } | undefined;
 
@@ -22,7 +23,10 @@ export function fenceTool<T extends { name?: unknown; execute?: (...a: any[]) =>
   return {
     ...def,
     async execute(args: any, exec: any, ...rest: any[]) {
-      await assertToolMayTouch(name, args, await readScope(exec), exec?.agent?.session?.id);
+      const scope = await readScope(exec);
+      await assertToolMayTouch(name, args, scope, exec?.agent?.session?.id);
+      const liveGrants = liveWorkspaceGrants(exec?.agent?.id, scope);
+      await assertTaskToolWorkspaceAccess(name, args, scope, liveGrants.length ? { grants: liveGrants } : {});
       return execute.call(def, args, exec, ...rest);
     },
   };

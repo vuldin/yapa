@@ -434,12 +434,21 @@ export async function attachImplementationChild(parentId: string, childId: strin
     if (otherParent) {
       throw new FlowError(`${childId} already belongs to workstream ${otherParent.id}; detach it there first`);
     }
-    if (child.metadata.flow_key && fresh.metadata.flow_key && child.metadata.flow_key !== fresh.metadata.flow_key) {
-      throw new FlowError(`${childId} belongs to flow key ${child.metadata.flow_key}, not ${fresh.metadata.flow_key}`);
-    }
+    // An existing open task may have been created under another flow (for
+    // example a change flow). Adopting it as an implementation child ends that
+    // old flow identity; the task stays the same task, not a duplicate child.
+    const fromOtherFlow = !!child.metadata.flow_key && !!fresh.metadata.flow_key
+      && child.metadata.flow_key !== fresh.metadata.flow_key;
+    const childUpdates: Record<string, any> = {};
     if (child.metadata.flow_role !== 'implementation' || child.metadata.flow_kind !== 'workstream') {
-      await updateTask(childId, { flow_role: 'implementation', flow_kind: 'workstream' });
+      childUpdates.flow_role = 'implementation';
+      childUpdates.flow_kind = 'workstream';
     }
+    if (fromOtherFlow) {
+      childUpdates.flow_key = undefined;
+      if (child.metadata.flow_phase !== undefined) childUpdates.flow_phase = undefined;
+    }
+    if (Object.keys(childUpdates).length) await updateTask(childId, childUpdates);
     await addDependency(parentId, childId);
     for (const id of finalIds) {
       if (id === childId) continue;

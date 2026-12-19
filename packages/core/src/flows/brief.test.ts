@@ -12,7 +12,7 @@ import {
   attachImplementationChild, ensureWorkstreamFlow, updateWorkstreamBrief,
 } from './workstream.js';
 import {
-  briefQuestionsFor, extractFlowBriefAnswers, missingBriefFields, normalizeFlowBrief,
+  FLOW_BRIEF_FIELDS, briefQuestionsFor, extractFlowBriefAnswers, missingBriefFields, normalizeFlowBrief,
 } from './brief.js';
 
 let root: string;
@@ -59,6 +59,18 @@ describe('flow brief', () => {
     expect(withId.question).toBe('Part of generating the parent task vuldin-7. What check or evidence proves the workstream is done?');
     const [bare] = briefQuestionsFor(['acceptance'], {});
     expect(bare.question).toBe('Part of generating the parent task. What check or evidence proves the workstream is done?');
+  });
+
+  it('suggests distinct optional answers with one recommendation and no duplicate free-text option', () => {
+    for (const field of FLOW_BRIEF_FIELDS) {
+      const [question] = briefQuestionsFor([field]);
+      expect(question.suggestions.length).toBeGreaterThan(1);
+      expect(question.suggestions.filter(option => option.recommended)).toHaveLength(1);
+      expect(question.suggestions[0].recommended).toBe(true);
+      const labels = question.suggestions.map(option => option.label);
+      expect(new Set(labels).size).toBe(labels.length);
+      expect(labels.some(label => /free.?text|type my|type your|let'?s discuss/i.test(label))).toBe(false);
+    }
   });
 
   it('extracts only answered brief fields through the auxiliary LLM', async () => {

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
@@ -575,6 +575,24 @@ describe('registered tools over the local store', () => {
     }
   });
 
+  it('routes task creation to the referenced workspace and shows it, then refuses cross-workspace listing', async () => {
+    await mkdir(join(dir, 'projects', 'other'), { recursive: true });
+    await createNewCollection('project-other');
+    const made = await createReady({
+      title: 'Other workspace task',
+      notes: 'Work in the project-other workspace and finish the change.',
+      status: 'proposed',
+    });
+    expect(made.isError).toBeFalsy();
+    expect(made.content[0].text).toContain('in workspace project-other (routed from the request)');
+    const id = made.content[0].text.match(/(tester-\d+)/)?.[1];
+    expect(id).toBeTruthy();
+    expect((await getTask(id!))?.collection).toBe('project-other');
+    const refused = await call('task_list', { collection: 'project-other' });
+    expect(refused.isError).toBe(true);
+    expect(refused.content[0].text).toContain("not visible from this session's workspace");
+  });
+
   it('collection_delete: for everyone needs confirm; here only refuses while your unpushed documents cannot be pushed', async () => {
     await expect(call('collection_delete', { name: 'project-acme', scope: 'everyone' })).rejects.toThrow(/for everyone removes your documents.*collection_merge/s);
     // No remote database here: the unpushed tasks can't reach the team copy, so a local delete would lose them.
@@ -592,7 +610,7 @@ describe('registered tools over the local store', () => {
     const C = 'private-mcp-closed';
     const idOf = (r: any) => r.content[0].text.match(/(tester-\d+)/)[1];
     const canonicalId = idOf(await createReady({ title: 'evaluate ad skipping', collection: C }));
-    const dupId = idOf(await createReady({ title: 'test ad skipping on one feed', collection: C }));
+    const dupId = idOf(await createReady({ title: 'test ad skipping on one feed', collection: C, allow_duplicate: true }));
     const closed = await call('task_close', { id: dupId, resolution: 'duplicate', duplicate_of: canonicalId, reason: 'same work' });
     expect(closed.content[0].text).toBe(`Closed task ${dupId} as a duplicate of ${canonicalId}: same work`);
     expect((await getTask(dupId))?.metadata).toMatchObject({ status: 'complete', resolution: 'duplicate', duplicate_of: canonicalId });
@@ -624,6 +642,19 @@ describe('registered tools over the local store', () => {
     expect((await call('task_list', { collection: C })).content[0].text.match(/tester-\d+/g)).toHaveLength(2);
   });
 
+  it('task_create surfaces reworded possible duplicates without creating', async () => {
+    const C = 'private-mcp-candidates';
+    const first = await createReady({ title: 'Verify laptop can connect and control the dsh harness on this network', collection: C });
+    const firstId = first.content[0].text.match(/(tester-\d+)/)[1];
+    const second = await createReady({ title: 'Enable built-in LAN HTTPS access and verify laptop control', collection: C });
+    expect(second.content[0].text).toContain('No task was created');
+    expect(second.content[0].text).toContain(firstId);
+    expect((await call('task_list', { collection: C })).content[0].text.match(/tester-\d+/g)).toHaveLength(1);
+
+    const forced = await createReady({ title: 'Enable built-in LAN HTTPS access and verify laptop control', collection: C, allow_duplicate: true });
+    expect(forced.content[0].text).toMatch(/^Created task tester-\d+/);
+  });
+
   it('task_create starts proposed with filled ready fields and legacy proposals still need them', async () => {
     const C = 'private-mcp-intake';
     const made = await call('task_create', { title: 'unready idea', collection: C });
@@ -637,7 +668,7 @@ describe('registered tools over the local store', () => {
     expect(accepted.isError).not.toBe(true);
     expect((await getTask(id))?.metadata.status).toBe('pending');
 
-    const legacy = await call('task_create', { title: 'legacy unready idea', collection: C });
+    const legacy = await call('task_create', { title: 'legacy unready idea', collection: C, allow_duplicate: true });
     const legacyId = legacy.content[0].text.match(/(tester-\d+)/)[1];
     await patchDocument(C, legacyId, { value: null, acceptance: null, size_hint: null });
     const refused = await call('task_update', { id: legacyId, status: 'pending' });
