@@ -101,14 +101,14 @@ const CSS = `
 .yapa-task-children { margin-left: 10px; padding-left: 10px; border-left: 1px solid var(--dsw-alias-border-l2); }
 .yapa-task-meta-line { display: grid; grid-template-columns: 16px auto minmax(0, 1fr); align-items: center; gap: 4px 8px; min-width: 0; min-height: 17px; }
 .yapa-task-priority { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 17px; font-size: 12px; line-height: 17px; font-weight: 600; color: var(--dsw-alias-label-secondary); }
-.yapa-task-id { display: inline-block; min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 17px; color: var(--dsw-alias-label-secondary); white-space: nowrap; }
+.yapa-task-id { display: inline-block; min-width: 0; padding: 0; border: 0; background: transparent; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 17px; color: var(--dsw-alias-label-secondary); white-space: nowrap; text-align: start; }
+.yapa-task-id-button { cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+.yapa-task-id-button:hover { color: var(--dsw-alias-brand-primary); }
+.yapa-task-id-button:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; border-radius: 2px; }
+.yapa-task-id-button:disabled { opacity: .5; cursor: default; }
 .yapa-task-claim { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; line-height: 17px; color: var(--dsw-alias-label-secondary); }
 .yapa-task-actions { display: inline-flex; align-items: center; justify-self: stretch; gap: 4px; width: 100%; min-width: 0; padding: 0; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 17px; white-space: nowrap; }
 .yapa-task-actions .yapa-task-claim { flex: 1 1 auto; }
-.yapa-task-actions .yapa-task-action { flex: none; }
-.yapa-task-action { padding: 0; border: 0; background: transparent; color: inherit; font: inherit; font-size: 12px; line-height: 17px; cursor: pointer; text-decoration: underline; }
-.yapa-task-action:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; border-radius: 2px; }
-.yapa-task-action:disabled { opacity: .5; cursor: default; }
 .yapa-task-approval { display: flex; flex-direction: column; gap: 6px; margin: 2px 0 8px; padding: 10px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; background: var(--dsw-alias-bg-layer-2); }
 .yapa-task-approval-dock { margin: 8px 0; max-height: min(60vh, 560px); overflow-y: auto; }
 .yapa-task-approval-dock .yapa-task-approval-details { grid-template-columns: minmax(120px, 180px) 1fr; }
@@ -481,23 +481,26 @@ export function YapaSection(props: YapaSectionProps): any {
           title: priorityLabel,
         }, priorityGlyph(task.priority))
         : h('span', { className: 'yapa-task-priority', key: 'priority', 'aria-hidden': true });
-      const tail = group === 'claimed' || group === 'parent' || canExpand
-        ? h('span', { className: 'yapa-task-actions', key: 'actions' }, [
-          group === 'claimed' || group === 'parent'
-            ? h('span', { className: 'yapa-task-claim', key: 'claim', title: taskMetaText }, taskMetaText)
-            : null,
-          canExpand
-            ? h('button', {
-              type: 'button',
-              key: 'expand',
-              className: 'yapa-task-action',
-              disabled: opening,
-              title: translate('tasks.start.expandTitle'),
-              'aria-label': translate('tasks.start.expandTitle'),
-              onClick: () => showTask(task),
-            }, translate('tasks.start.expand'))
-            : null,
-        ])
+      const taskIdNode = canExpand
+        ? h('button', {
+          type: 'button',
+          key: 'id',
+          className: 'yapa-task-id yapa-task-id-button',
+          style: { width: `${taskIdChars}ch` },
+          disabled: opening,
+          title: translate('tasks.start.openTitle', { id: task.id }),
+          'aria-label': translate('tasks.start.openTitle', { id: task.id }),
+          onClick: () => showTask(task),
+        }, task.id)
+        : h('span', {
+          className: 'yapa-task-id',
+          key: 'id',
+          style: { width: `${taskIdChars}ch` },
+          title: task.id,
+        }, task.id);
+      const tail = group === 'claimed' || group === 'parent'
+        ? h('span', { className: 'yapa-task-actions', key: 'actions' },
+          h('span', { className: 'yapa-task-claim', key: 'claim', title: taskMetaText }, taskMetaText))
         : null;
       const row = h('div', { className: 'yapa-task', key: task.id, title: task.title }, [
         h('div', { className: 'yapa-task-title', key: 'title' }, task.title),
@@ -510,12 +513,7 @@ export function YapaSection(props: YapaSectionProps): any {
           : null,
         h('div', { className: 'yapa-task-meta-line', key: 'meta-line' }, [
           priorityNode,
-          h('span', {
-            className: 'yapa-task-id',
-            key: 'id',
-            style: { width: `${taskIdChars}ch` },
-            title: task.id,
-          }, task.id),
+          taskIdNode,
           tail,
         ]),
       ]);

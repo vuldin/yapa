@@ -136,8 +136,8 @@ a documentation preference.
   `sessionPanelActivities` island). It shows version, sync (when configured),
   and collection health, plus the session's claimed tasks, then **Needs a
   person** (collapsed) and **Other open tasks** (collapsed). `yapa_status` and `yapa_capture_status` remain the detailed
-  tool surfaces. Every task row has one **Expand** control. Expanding opens a
-  full-width task card above the composer in the current Session with the
+  tool surfaces. Every task row's task ID is a button that opens a full-width
+  task card above the composer in the current Session with the
   task's current details, including its definition-of-ready and experiment
   fields, any fields still missing for readiness, the active spec revision,
   the task's spec check, its admission gate and next actor, and any
