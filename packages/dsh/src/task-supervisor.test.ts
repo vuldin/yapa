@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,6 +12,7 @@ vi.mock('@yapa/core', async importOriginal => {
 import {
   captureTurn, claimsFor, closeTask, createConfig, createLocalStore, createTaskWithMetadata as createTaskWithMetadataRaw, getTask, listTasks,
   editScopeSettings, ensureWorkstreamFlow, getConfig, installBaselineProjectSpec, resetConfig, resetStore, setConfig, setStore, updateTask,
+  publishProjectSpecRevision, recordHumanSpecApproval,
 } from '@yapa/core';
 import { TaskSupervisor, looksLikeRequest } from './task-supervisor.js';
 import { taskReviewPrompt } from './client/task-details.js';
@@ -85,6 +87,33 @@ function setup(tasksEnabled = true, flowRouter?: { flowForSession: (sessionId: s
 describe('DSH task supervisor', () => {
   const BRIEF = { outcome: 'v', acceptance: 'a', non_goals: 'none', constraints: 'c', access: 'local', human_actions: 'none' };
 
+  async function publishRules(project: string, rules: unknown[]) {
+    const installed = await installBaselineProjectSpec(project);
+    const content = `${installed.revision.content}
+
+\`\`\`yapa-rules
+${JSON.stringify({ rules })}
+\`\`\`
+`;
+    const approval = await recordHumanSpecApproval({
+      project,
+      content,
+      parentRevisionId: installed.revision.id,
+      evidence: 'supervisor rule gate test',
+      approvedBy: 'tester',
+      channel: 'supervisor-rule-test',
+    });
+    await publishProjectSpecRevision({
+      project,
+      parentRevisionId: installed.revision.id,
+      content,
+      origin: 'human-approved',
+      authorityBasis: `human approval ${approval.id}`,
+      evidence: 'supervisor rule gate test',
+      approvalId: approval.id,
+    });
+  }
+
   it('ignores all session work when tasks are disabled', async () => {
     const { supervisor, send, session, cwdOf } = setup(false);
     const cwd = cwdOf('tasks-off');
@@ -95,6 +124,39 @@ describe('DSH task supervisor', () => {
     await supervisor.whenIdle();
     expect(supervisor.activeTaskId('sess-tasks-off')).toBeUndefined();
     expect(await listTasks({ collection: 'project-tasks-off', includeComplete: true })).toEqual([]);
+  });
+
+  it('applies project path rules before edits and git commits, and surfaces warnings', async () => {
+    const { runTool, cwdOf } = setup();
+    const cwd = cwdOf('rules-gate');
+    const collection = 'project-rules-gate';
+    await publishRules(collection, [
+      { id: 'no-changelog', kind: 'paths', mode: 'block', forbid: ['CHANGELOG.md'] },
+      { id: 'warn-readme', kind: 'paths', mode: 'warn', forbid: ['README.md'] },
+    ]);
+    const denied = await runTool('sess-rules-gate', cwd, 'Write', { file_path: join(cwd, 'CHANGELOG.md') });
+    expect(denied.pre).toMatchObject({ kind: 'deny' });
+    expect(denied.pre.reason).toContain('no-changelog');
+
+    const warned = await runTool('sess-rules-gate', cwd, 'Edit', { file_path: join(cwd, 'README.md') });
+    expect(warned.pre).toEqual({ kind: 'allow' });
+    const text = (warned.post.additionalContexts ?? [])
+      .flatMap((message: any) => message.content ?? [])
+      .map((block: any) => block.text ?? '')
+      .join('\n');
+    expect(text).toContain('warn-readme');
+
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd });
+    writeFileSync(join(cwd, 'base.txt'), 'base\n');
+    execFileSync('git', ['add', 'base.txt'], { cwd });
+    execFileSync('git', ['commit', '-q', '-m', 'base'], { cwd });
+    writeFileSync(join(cwd, 'CHANGELOG.md'), 'change\n');
+    execFileSync('git', ['add', 'CHANGELOG.md'], { cwd });
+    const committed = await runTool('sess-rules-gate', cwd, 'Bash', { command: 'git commit -m "change"' });
+    expect(committed.pre).toMatchObject({ kind: 'deny' });
+    expect(committed.pre.reason).toContain('no-changelog');
   });
 
   it('titles an umbrella from the active todo, not a short status message (vuldin-803)', async () => {

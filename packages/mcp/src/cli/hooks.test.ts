@@ -12,7 +12,7 @@ const { pullCollection, captureTurn, heartbeatIfDue, pushDocsNow, harvestSummary
 }));
 vi.mock('@yapa/core', async importOriginal => ({ ...(await importOriginal<any>()), pullCollection, captureTurn, heartbeatIfDue, pushDocsNow, harvestSummary }));
 
-import { addDocument, setConfig, createConfig, resetConfig, setStore, resetStore, createLocalStore, storeMemory, listMemories, createTask, deleteCollection, updateMemory, createTaskWithMetadata as createTaskWithMetadataRaw, getTask, listTasks, claimsFor, updateTask, readImpactEvents, setImpactContext, getActiveProjectSpec, projectSpecHeadDocumentId, installBaselineProjectSpec } from '@yapa/core';
+import { addDocument, setConfig, createConfig, resetConfig, setStore, resetStore, createLocalStore, storeMemory, listMemories, createTask, deleteCollection, updateMemory, createTaskWithMetadata as createTaskWithMetadataRaw, getTask, listTasks, claimsFor, updateTask, readImpactEvents, setImpactContext, getActiveProjectSpec, projectSpecHeadDocumentId, installBaselineProjectSpec, publishProjectSpecRevision, recordHumanSpecApproval } from '@yapa/core';
 import { userPromptSubmit, userText, sessionStart, stop, preToolUse, postToolUse, postCompact, sessionEnd, freshenFromRemote, attribution, presenceLines, syncDownLine, prepareStatusLine, waitingLines, pushWritten, fitContext, harvestPendingLine, syncTranscriptUsage } from './hooks.js';
 import { noteClosedWork, readSupervisorState } from './hooks-supervisor.js';
 
@@ -1070,6 +1070,60 @@ describe('task supervisor in Claude Code hooks', () => {
     mkdirSync(cwd, { recursive: true });
     return cwd;
   };
+
+  it('applies project path rules before edits and injects the active rules', async () => {
+    configure({ YAPA_SYNC_ENABLED: 'false' });
+    const cwd = cwdFor('sup-rules');
+    const sid = 'sup-rules';
+    const project = 'project-sup-rules';
+    const installed = await installBaselineProjectSpec(project);
+    const content = `${installed.revision.content}
+
+\`\`\`yapa-rules
+{"rules":[{"id":"no-changelog","kind":"paths","mode":"block","forbid":["CHANGELOG.md"]},{"id":"warn-readme","kind":"paths","mode":"warn","forbid":["README.md"]}]}
+\`\`\`
+`;
+    const approval = await recordHumanSpecApproval({
+      project,
+      content,
+      parentRevisionId: installed.revision.id,
+      evidence: 'hooks rule gate test',
+      approvedBy: 'tester',
+      channel: 'hooks-rule-test',
+    });
+    await publishProjectSpecRevision({
+      project,
+      parentRevisionId: installed.revision.id,
+      content,
+      origin: 'human-approved',
+      authorityBasis: `human approval ${approval.id}`,
+      evidence: 'hooks rule gate test',
+      approvalId: approval.id,
+    });
+
+    capture();
+    await preToolUse({ session_id: sid, cwd, tool_name: 'Edit', tool_input: { file_path: join(cwd, 'CHANGELOG.md') } });
+    expect(restore().hookSpecificOutput).toMatchObject({
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: expect.stringContaining('no-changelog'),
+    });
+
+    capture();
+    await preToolUse({ session_id: sid, cwd, tool_name: 'Edit', tool_input: { file_path: join(cwd, 'README.md') } });
+    expect(restore()).toEqual({});
+    capture();
+    await postToolUse({
+      session_id: sid, cwd, tool_name: 'Edit', tool_input: { file_path: join(cwd, 'README.md') }, tool_response: {},
+    });
+    expect(restore().hookSpecificOutput.additionalContext).toContain('warn-readme');
+
+    capture();
+    await sessionStart({ session_id: sid, cwd, source: 'startup' });
+    const context = restore().hookSpecificOutput.additionalContext as string;
+    expect(context).toContain('## Project rules');
+    expect(context).toContain('no-changelog');
+  });
 
   it('records the todo context, creates and claims an umbrella, and injects the active task', async () => {
     configure({ YAPA_SYNC_ENABLED: 'false' });

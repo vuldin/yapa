@@ -44,6 +44,8 @@ import {
   getTask,
   taskStatusText,
   ensureProjectSpec,
+  getProjectRules,
+  projectRulesContextLines,
   listCollections,
   collectionSize,
   getConfig,
@@ -95,6 +97,8 @@ interface AgentState {
   pendingReuse?: RecallReuseHit[];
   /** Collections whose open tasks were already surfaced this session. */
   tasksSurfaced: Set<string>;
+  /** Collections whose project rules were already surfaced this session. */
+  rulesSurfaced?: Set<string>;
   /** "Waiting on you" is shown once per session. */
   waitingSurfaced?: boolean;
 }
@@ -226,6 +230,16 @@ export function registerInjector(
       // memory-derived waiting (decisions and questions) survives when off.
       const tasksEnabled = resolved.tasksEnabled;
       const doTasks = tasksEnabled && !state.tasksSurfaced.has(collection);
+      let ruleLines: string[] = [];
+      if (!state.rulesSurfaced?.has(collection)) {
+        (state.rulesSurfaced ??= new Set<string>()).add(collection);
+        try {
+          ruleLines = projectRulesContextLines(await getProjectRules(collection));
+        } catch (e) {
+          const message = (e instanceof Error ? e.message : String(e)).slice(0, 240);
+          ruleLines = [`- _Project rules could not be read: ${message}_`];
+        }
+      }
       const captureNotice = takeCaptureNotice(agent.id);
       const claimNotices = takeClaimNotices();
       const activeTaskId = supervisor?.activeTaskId(agent.id);
@@ -258,7 +272,7 @@ export function registerInjector(
       }
 
       const worktreeLines = sessionWorktrees?.contextLines(agent.id) ?? [];
-      if (!doRecall && !doTasks && !waitingLines.length && !captureNotice && !claimNotices.length && !active && !flow && !flowNotice && !worktreeLines.length) return decision;
+      if (!doRecall && !doTasks && !ruleLines.length && !waitingLines.length && !captureNotice && !claimNotices.length && !active && !flow && !flowNotice && !worktreeLines.length) return decision;
       const lines: string[] = ['# YAPA Context', ''];
       if (detection.ambiguous) {
         lines.push(
@@ -274,6 +288,7 @@ export function registerInjector(
       if (flowNotice) lines.push('', `**YAPA flow:** ${flowNotice}`);
       for (const n of claimNotices) lines.push('', `**YAPA claim:** ${n}`);
       if (worktreeLines.length) lines.push('', ...worktreeLines);
+      if (ruleLines.length) lines.push('', '## Project rules', ...ruleLines);
 
       let fresh: RecallResult[] = [];
       let recallRepeats = 0;

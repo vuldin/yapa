@@ -24,6 +24,8 @@ import {
   detectCollection,
   ensureAutoScope,
   ensureProjectSpec,
+  getProjectRules,
+  projectRulesContextLines,
   scopeNotes,
   pullCollection,
   getSyncPullTimestamp,
@@ -98,6 +100,7 @@ import { YAPA_VERSION } from '../version.js';
 import {
   clearSupervisorState,
   hookClaimGate,
+  hookRuleGate,
   noteClosedWork,
   recordHookPrompt,
   recordHookToolUse,
@@ -995,6 +998,14 @@ export async function sessionStart(input: SessionStartInput): Promise<void> {
   const sections: ContextSection[] = [{ lines: head }];
 
   try {
+    const ruleLines = projectRulesContextLines(await getProjectRules(collection));
+    if (ruleLines.length) sections.push({ lines: ['', '## Project rules', ...ruleLines], shrink: [[]], priority: 8 });
+  } catch (e) {
+    const message = clip(e instanceof Error ? e.message : String(e), 200);
+    sections.push({ lines: ['', '## Project rules', `_Project rules could not be read: ${message}_`], shrink: [[]], priority: 8 });
+  }
+
+  try {
     const tasks = await listTasks({ collection, includeComplete: false });
     if (tasks.length) {
       const line = (t: (typeof tasks)[number]) => {
@@ -1291,6 +1302,11 @@ export async function preToolUse(input: PostToolUseInput): Promise<void> {
     const { deny } = await hookClaimGate(input.session_id, folder, collection, input.tool_name, input.tool_input);
     if (deny) {
       emit({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: deny } });
+      return;
+    }
+    const rule = await hookRuleGate(input.session_id, folder, collection, input.tool_name, input.tool_input);
+    if (rule.deny) {
+      emit({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: rule.deny } });
       return;
     }
   } catch (e) {

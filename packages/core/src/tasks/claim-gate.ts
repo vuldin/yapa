@@ -42,7 +42,7 @@ const SHELL_TOOLS = new Set(['bash', 'shell', 'exec', 'run_command', 'terminal',
 const STATE_CHANGING_COMMAND = /(?:^|[;&|(\s"'`])(?:git\s+(?:-[^\s]+\s+(?:[^\s-][^\s]*\s+)?)*(?:commit|push|merge|rebase|cherry-pick|tag|revert|am|apply|reset|stash\s+(?:push|pop|apply|drop))\b|gh\s+pr\s+(?:create|merge)\b)/;
 
 /** The command a shell tool call runs, from its arguments (string or object form). */
-function commandOf(args: unknown): string {
+export function commandOf(args: unknown): string {
   let a: unknown = args;
   if (typeof a === 'string') { try { a = JSON.parse(a); } catch { return a as string; } }
   if (!a || typeof a !== 'object') return '';

@@ -4,6 +4,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { addDependency, addDocument, createConfig, createLocalStore, createTask as createTaskRaw, editScopeSettings, ensureWorkstreamFlow, getActiveProjectSpec, projectSpecHeadDocumentId, resetConfig, resetStore, setConfig, setStore, storeMemory, updateTask } from '@yapa/core';
+import { installBaselineProjectSpec, publishProjectSpecRevision, recordHumanSpecApproval } from '@yapa/core';
 import { registerInjector } from './injector.js';
 import { isDshDefaultWorkspace } from './scope.js';
 import { resolveConfig } from './config.js';
@@ -54,6 +55,44 @@ async function scopeLine(agent: any, text: string): Promise<string | undefined> 
 }
 
 describe('the DSH injector', () => {
+  it('injects the active project rules with the context', async () => {
+    const cwd = join(dir, 'projects', 'rules-ctx');
+    const project = 'project-rules-ctx';
+    const installed = await installBaselineProjectSpec(project);
+    const content = `${installed.revision.content}
+
+\`\`\`yapa-rules
+{"rules":[{"id":"no-changelog","kind":"paths","mode":"block","forbid":["CHANGELOG.md"]}]}
+\`\`\`
+`;
+    const approval = await recordHumanSpecApproval({
+      project,
+      content,
+      parentRevisionId: installed.revision.id,
+      evidence: 'injector rules test',
+      approvedBy: 'tester',
+      channel: 'injector-rule-test',
+    });
+    await publishProjectSpecRevision({
+      project,
+      parentRevisionId: installed.revision.id,
+      content,
+      origin: 'human-approved',
+      authorityBasis: `human approval ${approval.id}`,
+      evidence: 'injector rules test',
+      approvalId: approval.id,
+    });
+    const agent = { id: 'agent-rules', session: { id: 's-rules', header: { cwd } } };
+    const prompt = createUserMessage({ content: [{ type: 'text', text: 'check this project' }], source: { kind: 'user' } as any });
+    const decision = await preStep({ agent, messages: [prompt], signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [prompt] }));
+    const body = decision.messages
+      .filter((m: any) => m.source?.kind === 'yapa')
+      .map((m: any) => m.content.map((c: any) => c.text).join(''))
+      .join('\n');
+    expect(body).toContain('## Project rules');
+    expect(body).toContain('no-changelog');
+  });
+
   it('re-detects the session\'s collection when the folder rules change mid-session', async () => {
     const cwd = join(dir, 'projects', 'acme');
     const agent = { id: 'agent-1', session: { id: 's1', header: { cwd } } };
