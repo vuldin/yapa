@@ -1,12 +1,14 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createConfig, resetConfig, setConfig } from '../config.js';
 import { createLocalStore, resetStore, setStore } from '../store/index.js';
 import { createTaskWithMetadata } from './create.js';
 import { updateTask } from './update.js';
-import { releaseActionBeforeWork, type ReleaseCommandRunner } from './release-gate.js';
+import { RELEASE_STEPS, releaseActionBeforeWork, type ReleaseCommandRunner } from './release-gate.js';
+import { parseProjectRules } from '../specs/rules.js';
 
 let root: string;
 let storeDir: string;
@@ -140,5 +142,28 @@ describe('ordered release actions', () => {
     });
     expect(result).toMatchObject({ action: 'deny' });
     if (result.action === 'deny') expect(result.reason).toContain('requires a release flow');
+  });
+
+  it('keeps the prepared project-yapa rules block and release step template in sync', () => {
+    const rulesText = readFileSync(fileURLToPath(new URL('../../../../scripts/project-yapa-rules.json', import.meta.url)), 'utf8');
+    const { rules } = parseProjectRules(`\`\`\`yapa-rules\n${rulesText}\n\`\`\`\n`);
+    expect(rules.map(rule => rule.id)).toEqual([
+      'feature-pr-leaves-release-files', 'release-version-files', 'release-changelog', 'release-bundles',
+      'release-version-consistency', 'build-and-test', 'build-all', 'feature-pr-release-note',
+      'release-assets-check', 'release-preflight', 'release-listing-preflight',
+    ]);
+    expect(rules.filter(rule => rule.kind === 'command')).toEqual([
+      expect.objectContaining({ id: 'release-version-consistency', args: ['scripts/check-release-versions.mjs'], timeoutMs: 60000 }),
+      expect.objectContaining({ id: 'build-and-test', args: ['test'], timeoutMs: 600000 }),
+      expect.objectContaining({ id: 'build-all', args: ['run', 'build:all'], timeoutMs: 300000 }),
+      expect.objectContaining({ id: 'release-assets-check', args: ['scripts/release-check.mjs', 'assets'], timeoutMs: 600000 }),
+      expect.objectContaining({ id: 'release-preflight', args: ['scripts/release-check.mjs', 'preflight'], timeoutMs: 120000 }),
+      expect.objectContaining({ id: 'release-listing-preflight', args: ['scripts/release-check.mjs', 'listing'], timeoutMs: 120000 }),
+    ]);
+    const template = JSON.parse(readFileSync(
+      fileURLToPath(new URL('../../../../scripts/project-yapa-release-steps.json', import.meta.url)),
+      'utf8',
+    ));
+    expect(template.steps).toEqual(RELEASE_STEPS);
   });
 });
