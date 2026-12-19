@@ -305,5 +305,32 @@ describe('DSH session worktrees', () => {
     ]);
     expect(manager.contextLines('session-view-one').join('\n')).toContain('Multi-repository workspace view');
     expect(readSessionWorktreeRecord('session-view-one')?.repositories?.map(row => row.name)).toEqual(['repo-a', 'repo-b']);
+
+    // Resuming from the view itself resolves back to the workspace folder and
+    // reuses the view without moving the session again.
+    const resumedMoves: string[] = [];
+    const { ctx: resumeCtx } = makeCtx({
+      workingDirectory: {
+        get: (sessionAgent: any) => sessionAgent.session.header.cwd,
+        set: async (_agent: any, path: string) => { resumedMoves.push(path); return path; },
+      },
+      sandboxPolicy,
+    });
+    const resumed = new SessionWorktreeManager(resumeCtx);
+    await resumed.ensure(agent('session-view-one', moved[0]));
+    expect(resumedMoves).toEqual([]);
+    expect(resumed.contextLines('session-view-one').join('\n')).toContain(moved[0]);
+
+    // Cleanup removes a clean multi-repository view and retains one with a
+    // dirty repository, leaving its record for the user.
+    expect(await manager.cleanup('session-view-one')).toEqual({ removed: true });
+    expect(existsSync(moved[0])).toBe(false);
+    expect(readSessionWorktreeRecord('session-view-one')).toBeNull();
+    const dirtyRecord = readSessionWorktreeRecord('session-view-two');
+    expect(dirtyRecord?.repositories?.map(row => row.name)).toEqual(['repo-a', 'repo-b']);
+    writeFileSync(join(dirtyRecord!.repositories!.find(row => row.name === 'repo-a')!.path, 'dirty.txt'), 'uncommitted\n');
+    expect(await manager.cleanup('session-view-two')).toMatchObject({ removed: false, reason: 'dirty' });
+    expect(existsSync(moved[1])).toBe(true);
+    expect(readSessionWorktreeRecord('session-view-two')).not.toBeNull();
   });
 });
