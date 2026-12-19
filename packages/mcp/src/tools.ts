@@ -1113,8 +1113,9 @@ export function registerTools(server: McpServer): void {
       has_conflicts: z.boolean().optional().describe('Whether the branch conflicts with the base branch'),
       base_branch: z.string().optional().describe('Base branch for the pull request (default: the remote HEAD or main)'),
       remote: z.string().optional().describe('Git remote (default: origin)'),
+      body: z.string().optional().describe('Pull-request body (default: "Task <id>: <title>"); include any project-rule-required sections such as a release-note entry'),
     },
-    async ({ id, tests_passed, review_passed, has_conflicts, base_branch, remote }) => {
+    async ({ id, tests_passed, review_passed, has_conflicts, base_branch, remote, body }) => {
       try {
         const session = currentSession();
         if (!session) {
@@ -1130,8 +1131,14 @@ export function registerTools(server: McpServer): void {
           },
           ...(base_branch ? { baseBranch: base_branch } : {}),
           ...(remote ? { remote } : {}),
+          ...(body ? { body } : {}),
         });
         const o = result.outcome;
+        const ruleResults = 'ruleResults' in o ? o.ruleResults ?? [] : [];
+        const warnings = ruleResults.filter(rule => !rule.passed && rule.mode === 'warn');
+        const warningText = warnings.length
+          ? `\nProject rule warning${warnings.length === 1 ? '' : 's'}: ${warnings.map(rule => `${rule.id}: ${rule.reason ?? 'failed'}`).join('; ')}`
+          : '';
         const text = o.status === 'merged'
           ? `Merged task ${id}: ${o.commit} -> ${o.mergeCommit} (${o.pullRequest.url})`
           : o.status === 'needs-human'
@@ -1139,7 +1146,7 @@ export function registerTools(server: McpServer): void {
             : o.status === 'blocked'
               ? `Task ${id} integration blocked at ${o.stage}: ${o.reason}`
               : `Task ${id}: no code changes to integrate`;
-        return { content: [{ type: 'text' as const, text }] };
+        return { content: [{ type: 'text' as const, text: `${text}${warningText}` }] };
       } catch (e) {
         return typedError(e);
       }

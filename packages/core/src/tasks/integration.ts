@@ -41,6 +41,8 @@ export interface RunTaskIntegrationInput {
   };
   baseBranch?: string;
   remote?: string;
+  /** Pull-request body; when omitted YAPA uses "Task <id>: <title>". */
+  body?: string;
   /** When omitted, the active project spec's lifecycle policy is resolved. */
   policy?: LifecyclePolicy;
   pullRequests?: PullRequestService;
@@ -73,6 +75,7 @@ export async function runTaskIntegration(input: RunTaskIntegrationInput): Promis
     worktreePath: worktree.path,
     branch: worktree.branch,
     repositoryRoot: worktree.repositoryRoot,
+    taskTags: metadataList(task.metadata.tags),
     gates: {
       specCheckConforms: admission.ready,
       testsPassed: input.gates.testsPassed,
@@ -82,6 +85,7 @@ export async function runTaskIntegration(input: RunTaskIntegrationInput): Promis
     },
     ...(input.baseBranch ? { baseBranch: input.baseBranch } : {}),
     ...(input.remote ? { remote: input.remote } : {}),
+    ...(input.body ? { body: input.body } : {}),
     ...(input.policy ? { policy: input.policy } : {}),
     ...(input.pullRequests ? { pullRequests: input.pullRequests } : {}),
     ...(input.run ? { run: input.run } : {}),
@@ -96,6 +100,7 @@ export async function runTaskIntegration(input: RunTaskIntegrationInput): Promis
       commit: outcome.commit,
       mergeCommit: outcome.mergeCommit,
       pullRequest: outcome.pullRequest.url,
+      ...(outcome.ruleResults?.length ? { ruleResults: outcome.ruleResults } : {}),
       updatedAt: now,
     };
     await updateTask(task.id, { integration }, ctx);
@@ -113,6 +118,7 @@ export async function runTaskIntegration(input: RunTaskIntegrationInput): Promis
       ...(outcome.commit ? { commit: outcome.commit } : {}),
       ...(outcome.pullRequest ? { pullRequest: outcome.pullRequest.url } : {}),
       reason: outcome.reason,
+      ...(outcome.ruleResults?.length ? { ruleResults: outcome.ruleResults } : {}),
       updatedAt: now,
     };
     const tags = [...new Set([...metadataList(task.metadata.tags), 'needs-human'])];

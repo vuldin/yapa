@@ -14,6 +14,7 @@
  */
 import { getActiveProjectSpec } from './store.js';
 import { LIFECYCLE_CATEGORIES, type LifecycleCategory } from './lifecycle.js';
+import { matchesGlob } from '../globs.js';
 
 export const PROJECT_RULE_MODES = ['warn', 'block'] as const;
 export type ProjectRuleMode = (typeof PROJECT_RULE_MODES)[number];
@@ -298,4 +299,82 @@ export function describeProjectRule(rule: ProjectRule): string {
     detail = `pull_request: ${parts.join('; ')}`;
   }
   return `${rule.id} [${rule.mode}] ${detail}${conditions.length ? ` (${conditions.join('; ')})` : ''}`;
+}
+
+/** What a rule is evaluated against: the task's tags and the change's categories. */
+export interface ProjectRuleContext {
+  tags: string[];
+  categories: LifecycleCategory[];
+}
+
+function conditionMatches(condition: ProjectRuleCondition, context: ProjectRuleContext): boolean {
+  if (condition.tags && !condition.tags.every(tag => context.tags.includes(tag))) return false;
+  if (condition.anyTags && !condition.anyTags.some(tag => context.tags.includes(tag))) return false;
+  if (condition.categories && !condition.categories.some(category => context.categories.includes(category))) return false;
+  return true;
+}
+
+/** Whether a rule applies to a task/change: its `when` holds and no `unless` matches. */
+export function projectRuleApplies(rule: ProjectRule, context: ProjectRuleContext): boolean {
+  if (rule.when && !conditionMatches(rule.when, context)) return false;
+  if (rule.unless && conditionMatches(rule.unless, context)) return false;
+  return true;
+}
+
+export interface ProjectRuleCheck {
+  passed: boolean;
+  reason?: string;
+}
+
+/** Check a path rule against the branch's changed paths. */
+export function checkProjectPathRule(rule: ProjectPathRule, changedPaths: readonly string[]): ProjectRuleCheck {
+  const failures: string[] = [];
+  if (rule.forbid?.length) {
+    for (const path of changedPaths) {
+      const pattern = rule.forbid.find(candidate => matchesGlob(candidate, path));
+      if (pattern) failures.push(`changed path "${path}" matches forbidden "${pattern}"`);
+    }
+  }
+  for (const pattern of rule.require ?? []) {
+    if (!changedPaths.some(path => matchesGlob(pattern, path))) {
+      failures.push(`no changed path matches required "${pattern}"`);
+    }
+  }
+  if (rule.requireAny?.length && !changedPaths.some(path => rule.requireAny!.some(pattern => matchesGlob(pattern, path)))) {
+    failures.push(`no changed path matches any of ${rule.requireAny.join(', ')}`);
+  }
+  return failures.length ? { passed: false, reason: failures.join('; ') } : { passed: true };
+}
+
+function markdownHeadingTitles(body: string): string[] {
+  return body.split(/\r?\n/).flatMap(line => {
+    const match = /^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$/.exec(line);
+    return match ? [match[1].trim().toLowerCase()] : [];
+  });
+}
+
+/** Check a pull-request body rule against the body YAPA opens the PR with. */
+export function checkProjectPullRequestRule(rule: ProjectPullRequestRule, body: string): ProjectRuleCheck {
+  const failures: string[] = [];
+  for (const text of rule.bodyIncludes ?? []) {
+    if (!body.includes(text)) failures.push(`PR body must include "${text}"`);
+  }
+  if (rule.bodySections?.length) {
+    const headings = new Set(markdownHeadingTitles(body));
+    for (const section of rule.bodySections) {
+      if (!headings.has(section.trim().toLowerCase())) failures.push(`PR body must have a heading "${section}"`);
+    }
+  }
+  return failures.length ? { passed: false, reason: failures.join('; ') } : { passed: true };
+}
+
+/** One rule's recorded result, stored with the integration outcome and task evidence. */
+export interface ProjectRuleResult {
+  id: string;
+  kind: ProjectRuleKind;
+  mode: ProjectRuleMode;
+  passed: boolean;
+  reason?: string;
+  /** Captured command output (abbreviated) for a command rule. */
+  output?: string;
 }

@@ -13,6 +13,7 @@ import { ensureSessionWorktree } from '../worktrees/git.js';
 import { writeSessionWorktreeRecord } from '../worktrees/registry.js';
 import { DEFAULT_PROJECT_SPEC_CONTENT } from '../specs/default-project-spec.generated.js';
 import { parseLifecyclePolicy } from '../specs/lifecycle.js';
+import { installBaselineProjectSpec, publishProjectSpecRevision, recordHumanSpecApproval } from '../specs/store.js';
 import type { PullRequestService } from '../worktrees/integration.js';
 
 let root: string;
@@ -118,6 +119,62 @@ describe('merge-gated task lifecycle', () => {
     await updateTask(id, { status: 'verifying', evidence: 'tests pass' }, { session: 'sess-merged', actor: 'agent' });
     await expect(completeTask(id, undefined, { session: 'sess-merged', actor: 'agent' })).resolves.toMatchObject({
       metadata: { status: 'complete' },
+    });
+  });
+
+  it('evaluates the active project rules and stores their results on the task', async () => {
+    const project = 'project-task-integration-rules';
+    const installed = await installBaselineProjectSpec(project);
+    const content = `${installed.revision.content}
+
+\`\`\`yapa-rules
+{"rules":[{"id":"no-blocked-file","kind":"paths","mode":"block","forbid":["blocked.txt"]}]}
+\`\`\`
+`;
+    const approval = await recordHumanSpecApproval({
+      project,
+      content,
+      parentRevisionId: installed.revision.id,
+      evidence: 'rules integration test',
+      approvedBy: 'tester',
+      channel: 'integration-test-human',
+    });
+    const revision = await publishProjectSpecRevision({
+      project,
+      parentRevisionId: installed.revision.id,
+      content,
+      origin: 'human-approved',
+      authorityBasis: `human approval ${approval.id}`,
+      evidence: 'rules integration test',
+      approvalId: approval.id,
+    });
+    const specCheck = {
+      revision: revision.id,
+      outcome: 'conforms',
+      clauses: ['SCOPE-2'],
+      rationale: 'The task is tests for a permitted change.',
+      assessor: 'agent:test',
+      assessed_at: 1_800_000_000,
+    };
+    const id = await createTask('Rule-gated task', { ...DOR, spec_check: specCheck }, project);
+    const worktree = await ensureSessionWorktree({ folder: repo, sessionId: 'sess-rules' });
+    writeFileSync(join(worktree!.path, 'blocked.txt'), 'change\n');
+    const result = await runTaskIntegration({
+      taskId: id,
+      sessionId: 'sess-rules',
+      gates: { testsPassed: true, reviewPassed: true },
+      baseBranch: 'main',
+      policy: YAPA_POLICY,
+      pullRequests: new FakePr(),
+      worktree: { path: worktree!.path, branch: worktree!.branch, repositoryRoot: repo },
+    });
+    expect(result.outcome).toMatchObject({ status: 'blocked', stage: 'gates' });
+    if (result.outcome.status === 'blocked') {
+      expect(result.outcome.reason).toContain('project rule "no-blocked-file" failed');
+    }
+    expect((await getTask(id))?.metadata.integration).toMatchObject({
+      status: 'blocked',
+      ruleResults: [expect.objectContaining({ id: 'no-blocked-file', kind: 'paths', mode: 'block', passed: false })],
     });
   });
 

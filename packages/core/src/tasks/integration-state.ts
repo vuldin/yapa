@@ -1,4 +1,6 @@
 /** State recorded on a task once its code changes go through the integration lifecycle. */
+import type { ProjectRuleResult } from '../specs/rules.js';
+
 export type TaskIntegrationStatus = 'required' | 'merged' | 'needs-human' | 'blocked';
 
 export interface TaskIntegrationState {
@@ -13,6 +15,8 @@ export interface TaskIntegrationState {
   pullRequest?: string;
   /** Why the task is blocked or needs a person. */
   reason?: string;
+  /** Evaluated project-rule results for the change (passed, warn or block). */
+  ruleResults?: ProjectRuleResult[];
   /** Epoch seconds when the state was recorded. */
   updatedAt?: number;
 }

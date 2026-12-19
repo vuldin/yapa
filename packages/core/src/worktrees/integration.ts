@@ -10,12 +10,21 @@
  * route it to a person.
  */
 import { execFile } from 'node:child_process';
+import { matchesGlob } from '../globs.js';
 import {
   getProjectLifecyclePolicy,
   lifecycleStepRequiresHuman,
   type LifecycleCategory,
   type LifecyclePolicy,
 } from '../specs/lifecycle.js';
+import {
+  checkProjectPathRule,
+  checkProjectPullRequestRule,
+  getProjectRules,
+  projectRuleApplies,
+  type ProjectRuleResult,
+  type ProjectRules,
+} from '../specs/rules.js';
 
 const COMMAND_TIMEOUT_MS = 120_000;
 const COMMAND_MAX_BUFFER = 1024 * 1024;
@@ -26,15 +35,21 @@ export interface IntegrationCommandResult {
   stderr: string;
 }
 
+export interface IntegrationCommandOptions {
+  /** Override the default command timeout (used by project command rules). */
+  timeoutMs?: number;
+}
+
 export type IntegrationCommandRunner = (
   command: string,
   args: string[],
   cwd: string,
+  options?: IntegrationCommandOptions,
 ) => Promise<IntegrationCommandResult>;
 
-export const defaultIntegrationCommandRunner: IntegrationCommandRunner = (command, args, cwd) =>
+export const defaultIntegrationCommandRunner: IntegrationCommandRunner = (command, args, cwd, options) =>
   new Promise(resolvePromise => {
-    execFile(command, args, { cwd, timeout: COMMAND_TIMEOUT_MS, maxBuffer: COMMAND_MAX_BUFFER }, (error, stdout, stderr) => {
+    execFile(command, args, { cwd, timeout: options?.timeoutMs ?? COMMAND_TIMEOUT_MS, maxBuffer: COMMAND_MAX_BUFFER }, (error, stdout, stderr) => {
       const code = error
         ? typeof (error as NodeJS.ErrnoException).code === 'number' ? (error as NodeJS.ErrnoException).code as unknown as number : 1
         : 0;
@@ -175,31 +190,9 @@ export async function changedFilesSince(input: {
   return output ? output.split(/\r?\n/).map(line => line.trim()).filter(Boolean) : [];
 }
 
-function globToRegExp(pattern: string): RegExp {
-  const normalized = pattern.replace(/\\/g, '/').replace(/^\.\//, '');
-  let out = '^';
-  for (let i = 0; i < normalized.length; i += 1) {
-    const ch = normalized[i];
-    if (ch === '*') {
-      if (normalized[i + 1] === '*') {
-        out += '.*';
-        i += 1;
-      } else {
-        out += '[^/]*';
-      }
-    } else if (ch === '?') {
-      out += '[^/]';
-    } else {
-      out += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
-    }
-  }
-  return new RegExp(`${out}$`);
-}
-
 /** Whether a repository-relative path matches a lifecycle protected-path glob. */
 export function matchesProtectedPath(pattern: string, path: string): boolean {
-  const normalized = path.replace(/\\/g, '/').replace(/^\.\//, '');
-  return globToRegExp(pattern).test(normalized);
+  return matchesGlob(pattern, path);
 }
 
 export interface IntegrationGateEvidence {
@@ -226,6 +219,7 @@ export type IntegrationOutcome =
       branch: string;
       pullRequest: OpenedPullRequest;
       categories: LifecycleCategory[];
+      ruleResults?: ProjectRuleResult[];
     }
   | {
       status: 'needs-human';
@@ -234,6 +228,7 @@ export type IntegrationOutcome =
       branch: string;
       pullRequest: OpenedPullRequest;
       categories: LifecycleCategory[];
+      ruleResults?: ProjectRuleResult[];
     }
   | {
       status: 'blocked';
@@ -243,6 +238,7 @@ export type IntegrationOutcome =
       branch: string;
       pullRequest?: OpenedPullRequest;
       categories?: LifecycleCategory[];
+      ruleResults?: ProjectRuleResult[];
     };
 
 export interface IntegrateWorktreeInput {
@@ -256,6 +252,10 @@ export interface IntegrateWorktreeInput {
   remote?: string;
   /** Resolved project policy; when omitted it is read from the active project spec. */
   policy?: LifecyclePolicy;
+  /** Resolved active project rules; when omitted they are read from the active project spec. */
+  rules?: ProjectRules;
+  /** Tags on the task, used by rule conditions. */
+  taskTags?: string[];
   pullRequests?: PullRequestService;
   run?: IntegrationCommandRunner;
   gates: IntegrationGateEvidence;
@@ -347,6 +347,17 @@ export async function integrateWorktree(input: IntegrateWorktreeInput): Promise<
     }
   }
 
+  const prBody = input.body ?? `Task ${input.taskId}: ${input.taskTitle}`;
+  let rules: ProjectRules;
+  try {
+    rules = input.rules ?? await getProjectRules(input.collection);
+  } catch (e) {
+    return {
+      status: 'blocked', stage: 'gates', branch, commit: headCommit, categories,
+      reason: `could not read project rules: ${e instanceof Error ? e.message : String(e)}`,
+    };
+  }
+
   try {
     await pushWorktreeBranch({ worktreePath: input.worktreePath, branch, remote, run });
   } catch (e) {
@@ -363,7 +374,7 @@ export async function integrateWorktree(input: IntegrateWorktreeInput): Promise<
       branch,
       baseBranch,
       title: `Task ${input.taskId}: ${input.taskTitle}`,
-      body: input.body ?? `Task ${input.taskId}: ${input.taskTitle}`,
+      body: prBody,
       headCommit,
     });
   } catch (e) {
@@ -373,14 +384,48 @@ export async function integrateWorktree(input: IntegrateWorktreeInput): Promise<
     };
   }
 
-  const failures: string[] = [];
+  const ruleContext = { tags: input.taskTags ?? [], categories };
+  const ruleResults: ProjectRuleResult[] = [];
+  for (const rule of rules.rules) {
+    if (!projectRuleApplies(rule, ruleContext)) continue;
+    if (rule.kind === 'paths') {
+      const check = checkProjectPathRule(rule, changedPaths);
+      ruleResults.push({
+        id: rule.id, kind: rule.kind, mode: rule.mode, passed: check.passed,
+        ...(check.reason ? { reason: check.reason } : {}),
+      });
+    } else if (rule.kind === 'pull_request') {
+      const check = checkProjectPullRequestRule(rule, prBody);
+      ruleResults.push({
+        id: rule.id, kind: rule.kind, mode: rule.mode, passed: check.passed,
+        ...(check.reason ? { reason: check.reason } : {}),
+      });
+    } else if (rule.kind === 'command') {
+      let result: IntegrationCommandResult;
+      try {
+        result = await run(rule.command, rule.args, input.worktreePath, { timeoutMs: rule.timeoutMs });
+      } catch (e) {
+        result = { code: 1, stdout: '', stderr: e instanceof Error ? e.message : String(e) };
+      }
+      const passed = result.code === 0;
+      const output = [result.stdout.trim(), result.stderr.trim()].filter(Boolean).join('\n');
+      ruleResults.push({
+        id: rule.id, kind: rule.kind, mode: rule.mode, passed,
+        ...(passed ? {} : { reason: `command exited with code ${result.code}` }),
+        ...(output ? { output: output.length > 2000 ? `${output.slice(0, 2000)}…` : output } : {}),
+      });
+    }
+  }
+  const failures: string[] = ruleResults
+    .filter(result => !result.passed && result.mode === 'block')
+    .map(result => `project rule "${result.id}" failed: ${result.reason ?? 'failed'}`);
   if (!input.gates.specCheckConforms) failures.push('spec check does not conform');
   if (!input.gates.testsPassed) failures.push('required tests did not pass');
   if (!input.gates.reviewPassed) failures.push('independent review did not pass');
   if (input.gates.hasConflicts) failures.push('branch conflicts with the base branch');
   if (failures.length) {
     return {
-      status: 'blocked', stage: 'gates', branch, commit: headCommit, pullRequest, categories,
+      status: 'blocked', stage: 'gates', branch, commit: headCommit, pullRequest, categories, ruleResults,
       reason: `merge gates failed: ${failures.join('; ')}`,
     };
   }
@@ -388,7 +433,7 @@ export async function integrateWorktree(input: IntegrateWorktreeInput): Promise<
   if (lifecycleStepRequiresHuman(policy, 'merge', categories)) {
     const why = categories.filter(category => category !== 'code').join(', ') || 'a person must approve the merge';
     return {
-      status: 'needs-human', commit: headCommit, branch, pullRequest, categories,
+      status: 'needs-human', commit: headCommit, branch, pullRequest, categories, ruleResults,
       reason: `the project lifecycle requires a human merge (${why})`,
     };
   }
@@ -402,7 +447,7 @@ export async function integrateWorktree(input: IntegrateWorktreeInput): Promise<
     });
   } catch (e) {
     return {
-      status: 'blocked', stage: 'merge', branch, commit: headCommit, pullRequest, categories,
+      status: 'blocked', stage: 'merge', branch, commit: headCommit, pullRequest, categories, ruleResults,
       reason: `merge failed: ${e instanceof Error ? e.message : String(e)}`,
     };
   }
@@ -415,7 +460,7 @@ export async function integrateWorktree(input: IntegrateWorktreeInput): Promise<
     });
     if (!state.merged || !state.mergeCommit) {
       return {
-        status: 'blocked', stage: 'verify-merged', branch, commit: headCommit, pullRequest, categories,
+        status: 'blocked', stage: 'verify-merged', branch, commit: headCommit, pullRequest, categories, ruleResults,
         reason: 'the pull request is not verified as merged',
       };
     }
@@ -423,7 +468,7 @@ export async function integrateWorktree(input: IntegrateWorktreeInput): Promise<
     const ancestor = await git(run, ['merge-base', '--is-ancestor', state.mergeCommit, baseRef], input.worktreePath);
     if (ancestor.code !== 0) {
       return {
-        status: 'blocked', stage: 'verify-merged', branch, commit: headCommit, pullRequest, categories,
+        status: 'blocked', stage: 'verify-merged', branch, commit: headCommit, pullRequest, categories, ruleResults,
         reason: `merge commit ${state.mergeCommit} is not on ${baseRef}`,
       };
     }
@@ -434,6 +479,7 @@ export async function integrateWorktree(input: IntegrateWorktreeInput): Promise<
       branch,
       pullRequest,
       categories,
+      ruleResults,
     };
   } catch (e) {
     return {
