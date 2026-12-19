@@ -7,6 +7,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { bundleManifest, providerEntries, pruneProviderFiles } from './build-release-assets.mjs';
 import { MANIFEST_PATHS, validateReleaseVersions } from './check-release-versions.mjs';
+import { readReleaseVersion, releaseCheckCommand } from './release-check.mjs';
 
 test('pruneProviderFiles removes only onnxruntime GPU provider libraries', () => {
   const dir = mkdtempSync(join(tmpdir(), 'yapa-release-assets-'));
@@ -166,6 +167,25 @@ test('check-release-versions CLI fails when no base ref can be resolved', () => 
     const result = runCheck(dir);
     assert.equal(result.status, 1);
     assert.match(result.stderr, /could not read package-lock\.json from a base ref/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('releaseCheckCommand builds the version-dependent release commands', () => {
+  assert.deepEqual(releaseCheckCommand('assets', '1.25.0', 'node'), {
+    command: 'npm', args: ['run', 'release:assets', '--', '1.25.0'],
+  });
+  assert.deepEqual(releaseCheckCommand('preflight', '1.25.0', 'node'), {
+    command: 'node', args: ['scripts/release-preflight.mjs', '1.25.0'],
+  });
+  assert.deepEqual(releaseCheckCommand('listing', '1.25.0', 'node'), {
+    command: 'node', args: ['scripts/release-preflight.mjs', '1.25.0', '--listing'],
+  });
+  const dir = mkdtempSync(join(tmpdir(), 'yapa-release-version-read-'));
+  try {
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ version: '1.25.0' }));
+    assert.equal(readReleaseVersion(dir), '1.25.0');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

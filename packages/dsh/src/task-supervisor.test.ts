@@ -159,6 +159,14 @@ ${JSON.stringify({ rules })}
     expect(committed.pre.reason).toContain('no-changelog');
   });
 
+  it('denies a public release action when no release flow exists for its version', async () => {
+    const { runTool, cwdOf } = setup();
+    const cwd = cwdOf('release-gate');
+    const result = await runTool('sess-release-gate', cwd, 'Bash', { command: 'git tag v9.9.9' });
+    expect(result.pre).toMatchObject({ kind: 'deny' });
+    expect(result.pre.reason).toContain('requires a release flow');
+  });
+
   it('titles an umbrella from the active todo, not a short status message (vuldin-803)', async () => {
     const { supervisor, send, session, cwdOf } = setup();
     const cwd = cwdOf('umbrella-title');

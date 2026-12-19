@@ -4,14 +4,14 @@
       "id": "feature-pr-leaves-release-files",
       "kind": "paths",
       "mode": "block",
-      "unless": { "tags": ["release"] },
+      "unless": { "anyTags": ["release", "release-flow"] },
       "forbid": ["CHANGELOG.md", "plugin/dist/**"]
     },
     {
       "id": "release-version-files",
       "kind": "paths",
       "mode": "block",
-      "when": { "tags": ["release"] },
+      "when": { "tags": ["release-step:release-pr"] },
       "require": [
         "package.json",
         "packages/core/package.json",
@@ -26,21 +26,21 @@
       "id": "release-changelog",
       "kind": "paths",
       "mode": "block",
-      "when": { "tags": ["release"] },
+      "when": { "tags": ["release-step:release-pr"] },
       "require": ["CHANGELOG.md"]
     },
     {
       "id": "release-bundles",
       "kind": "paths",
       "mode": "block",
-      "when": { "tags": ["release"] },
+      "when": { "tags": ["release-step:release-pr"] },
       "require": ["plugin/dist/**"]
     },
     {
       "id": "release-version-consistency",
       "kind": "command",
       "mode": "block",
-      "when": { "tags": ["release"] },
+      "when": { "tags": ["release-step:release-pr"] },
       "command": "node",
       "args": ["scripts/check-release-versions.mjs"],
       "timeoutMs": 60000
@@ -65,8 +65,35 @@
       "id": "feature-pr-release-note",
       "kind": "pull_request",
       "mode": "block",
-      "unless": { "tags": ["release"] },
+      "unless": { "anyTags": ["release", "release-flow"] },
       "bodySections": ["Release note"]
+    },
+    {
+      "id": "release-assets-check",
+      "kind": "command",
+      "mode": "block",
+      "when": { "tags": ["release-step:assets"] },
+      "command": "node",
+      "args": ["scripts/release-check.mjs", "assets"],
+      "timeoutMs": 600000
+    },
+    {
+      "id": "release-preflight",
+      "kind": "command",
+      "mode": "block",
+      "when": { "tags": ["release-step:publish"] },
+      "command": "node",
+      "args": ["scripts/release-check.mjs", "preflight"],
+      "timeoutMs": 120000
+    },
+    {
+      "id": "release-listing-preflight",
+      "kind": "command",
+      "mode": "block",
+      "when": { "tags": ["release-step:listing"] },
+      "command": "node",
+      "args": ["scripts/release-check.mjs", "listing"],
+      "timeoutMs": 120000
     }
   ]
 }

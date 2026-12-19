@@ -1125,6 +1125,20 @@ describe('task supervisor in Claude Code hooks', () => {
     expect(context).toContain('no-changelog');
   });
 
+  it('denies a public release action when no release flow exists for its version', async () => {
+    configure({ YAPA_SYNC_ENABLED: 'false' });
+    const cwd = cwdFor('sup-release-gate');
+    capture();
+    await preToolUse({
+      session_id: 'sup-release-gate', cwd, tool_name: 'Bash', tool_input: { command: 'git tag v9.9.9' },
+    });
+    expect(restore().hookSpecificOutput).toMatchObject({
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: expect.stringContaining('requires a release flow'),
+    });
+  });
+
   it('records the todo context, creates and claims an umbrella, and injects the active task', async () => {
     configure({ YAPA_SYNC_ENABLED: 'false' });
     const cwd = cwdFor('sup-todo');

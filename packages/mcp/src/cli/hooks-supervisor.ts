@@ -26,6 +26,7 @@ import {
   listTasks,
   localClaimsFor,
   matchOpenTask,
+  releaseActionBeforeWork,
   rulesBeforeWork,
   taskIdsInText,
   TaskClaimedError,
@@ -635,6 +636,25 @@ export async function hookRuleGate(
   state.gateWarning = state.gateWarning ? `${state.gateWarning}\n${result.reason}` : result.reason;
   saveSupervisorState(state);
   return {};
+}
+
+/** PreToolUse public-release gate: ordered release steps, human completion, and checks. */
+export async function hookReleaseGate(
+  sessionId: string,
+  cwd: string | undefined,
+  collection: string,
+  toolName: string,
+  toolInput?: unknown,
+): Promise<{ deny?: string }> {
+  if (!isWorkToolCall(toolName, toolInput)) return {};
+  const result = await releaseActionBeforeWork({
+    collection,
+    sessionId,
+    toolName,
+    args: toolInput,
+    ...(cwd ? { cwd } : {}),
+  });
+  return result.action === 'deny' ? { deny: result.reason } : {};
 }
 async function findFlowParent(state: SupervisorState, collection: string): Promise<TaskResult | null> {
   const acceptable = (t: TaskResult | null): t is TaskResult =>
