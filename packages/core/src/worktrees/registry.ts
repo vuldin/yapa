@@ -17,8 +17,19 @@ export interface SessionWorktreeRecord {
   path: string;
   branch: string;
   repositoryRoot: string;
+  /** Per-repository worktrees when the session works in a multi-repository workspace view. */
+  repositories?: SessionWorktreeRepositoryRecord[];
   baseCommit?: string;
   createdAt: number;
+}
+
+export interface SessionWorktreeRepositoryRecord {
+  name: string;
+  path: string;
+  branch: string;
+  repositoryRoot: string;
+  commonDir?: string;
+  baseCommit?: string;
 }
 
 /** Directory holding one record per session, beside the local store. */
@@ -38,11 +49,25 @@ export function readSessionWorktreeRecord(
   try {
     const raw = JSON.parse(readFileSync(recordFile(sessionId, dir), 'utf8')) as Partial<SessionWorktreeRecord>;
     if (raw?.sessionId !== sessionId || typeof raw.path !== 'string' || typeof raw.repositoryRoot !== 'string') return null;
+    const repositories = Array.isArray(raw.repositories)
+      ? (raw.repositories as unknown[])
+        .filter((item): item is Record<string, unknown> => !!item && typeof item === 'object')
+        .filter(item => typeof item.name === 'string' && typeof item.path === 'string' && typeof item.repositoryRoot === 'string')
+        .map(item => ({
+          name: String(item.name),
+          path: String(item.path),
+          branch: typeof item.branch === 'string' ? item.branch : '',
+          repositoryRoot: String(item.repositoryRoot),
+          ...(typeof item.commonDir === 'string' ? { commonDir: item.commonDir } : {}),
+          ...(typeof item.baseCommit === 'string' ? { baseCommit: item.baseCommit } : {}),
+        }))
+      : undefined;
     return {
       sessionId,
       path: raw.path,
       branch: typeof raw.branch === 'string' ? raw.branch : '',
       repositoryRoot: raw.repositoryRoot,
+      ...(repositories?.length ? { repositories } : {}),
       ...(typeof raw.baseCommit === 'string' ? { baseCommit: raw.baseCommit } : {}),
       createdAt: typeof raw.createdAt === 'number' ? raw.createdAt : 0,
     };

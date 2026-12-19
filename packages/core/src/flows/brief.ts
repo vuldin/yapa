@@ -33,6 +33,18 @@ export interface FlowBrief {
 export interface FlowBriefQuestion {
   field: FlowBriefField;
   question: string;
+  /**
+   * Optional multiple-choice answers for the question, with the recommended
+   * answer first. The host's question card supplies the free-text answer
+   * field; there is deliberately no "type my own answer" option here.
+   */
+  suggestions: FlowBriefSuggestedAnswer[];
+}
+
+export interface FlowBriefSuggestedAnswer {
+  label: string;
+  description?: string;
+  recommended?: boolean;
 }
 
 /** Known plan details for the parent task a clarification question belongs to. */
@@ -52,6 +64,75 @@ const QUESTIONS: Record<FlowBriefField, string> = {
   constraints: 'What constraints or invariants must hold (compatibility, dependencies, style)?',
   access: 'What access, credentials, services or test environment is available or needed (or that none is needed)?',
   human_actions: 'What may only a person do (publish, deploy, spend, delete), and where should I stop and ask?',
+};
+
+const SUGGESTIONS: Record<FlowBriefField, FlowBriefSuggestedAnswer[]> = {
+  outcome: [
+    {
+      label: 'Keep the requested outcome (Recommended)',
+      description: 'Use the outcome already described for this workstream.',
+      recommended: true,
+    },
+    {
+      label: 'Narrow the outcome to the smallest useful result',
+      description: 'Reduce to the smallest deliverable that still satisfies the request.',
+    },
+  ],
+  acceptance: [
+    {
+      label: 'Verify the requested outcome with recorded evidence (Recommended)',
+      description: 'Run the relevant checks and record the evidence on the workstream children.',
+      recommended: true,
+    },
+    {
+      label: 'Verify with the project tests and an independent review',
+      description: 'Use the repository test suite and a review of the combined diff as the evidence.',
+    },
+  ],
+  non_goals: [
+    {
+      label: 'Keep to the request; no unrelated scope (Recommended)',
+      description: 'Exclude unrelated features and changes beyond the requested work.',
+      recommended: true,
+    },
+    {
+      label: 'Only the listed tasks and their direct follow-ups',
+      description: 'Limit the workstream to the tasks named in the request and their direct follow-ups.',
+    },
+  ],
+  constraints: [
+    {
+      label: 'Follow project conventions and rules (Recommended)',
+      description: 'Use the repository instructions, build and test commands, and lifecycle rules.',
+      recommended: true,
+    },
+    {
+      label: 'Follow conventions and add no new dependencies',
+      description: 'Keep to existing dependencies and tooling.',
+    },
+  ],
+  access: [
+    {
+      label: 'Use the existing local workspace and tools (Recommended)',
+      description: 'Use the current session checkout, local store, and installed tools.',
+      recommended: true,
+    },
+    {
+      label: 'Local only; stop before remote actions',
+      description: 'Work locally and ask before pushes, pull requests, or remote service calls.',
+    },
+  ],
+  human_actions: [
+    {
+      label: 'Stop for actions reserved to a person (Recommended)',
+      description: 'Ask before spec changes, releases, protected-path merges, deleting shared data or dirty worktrees, spending money, or external commitments.',
+      recommended: true,
+    },
+    {
+      label: 'Ask before any publish, delete, spend, or spec change',
+      description: 'Use a narrow human-only boundary for those actions.',
+    },
+  ],
 };
 
 const QUESTION_CONTEXT_LABELS: Record<FlowBriefField, string> = {
@@ -110,6 +191,7 @@ export function briefQuestionsFor(
   return fields.map(field => ({
     field,
     question: prefix ? `${prefix} ${QUESTIONS[field]}` : QUESTIONS[field],
+    suggestions: SUGGESTIONS[field].map(option => ({ ...option })),
   }));
 }
 

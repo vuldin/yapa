@@ -41,6 +41,89 @@ export interface TaskReferenceMatch {
   match: 'reference';
 }
 
+/** A possible existing task for a create-time "did you mean this?" check. */
+export interface OpenTaskCandidate {
+  id: string;
+  title: string;
+  metadata: Record<string, any>;
+  distance?: number;
+}
+
+export interface OpenTaskCandidateOptions {
+  /** Maximum candidates to return (default 5). */
+  limit?: number;
+  /** Looser cosine distance than strict duplicate detection (default 0.65). */
+  maxDistance?: number;
+  /** Extra text (for example the new task's notes) whose task-id references are considered too. */
+  text?: string;
+  excludeId?: string;
+}
+
+/** The default loose distance for surfacing possible matches before task creation. */
+export const TASK_CANDIDATE_MAX_DISTANCE = 0.65;
+
+/** Number of meaningful title words two titles share. */
+function sharedTitleTokens(a: string, b: string): number {
+  const other = new Set(titleTokens(b));
+  return [...new Set(titleTokens(a))].filter(t => other.has(t)).length;
+}
+
+/**
+ * Find open tasks that may already cover a proposed task title. This is the
+ * create-time "possible match" check, deliberately looser than the strict
+ * duplicate rule: it should surface reworded duplicates for reuse or explicit
+ * confirmation without silently merging genuinely distinct work. Closed and
+ * archived tasks are ignored, and task ids named in the title or extra text
+ * are always considered.
+ */
+export async function findOpenTaskCandidates(
+  collection: string,
+  title: string,
+  opts: OpenTaskCandidateOptions = {},
+): Promise<OpenTaskCandidate[]> {
+  const limit = opts.limit ?? 5;
+  const maxDistance = opts.maxDistance ?? TASK_CANDIDATE_MAX_DISTANCE;
+  if (limit <= 0 || !normalizeTaskTitle(title)) return [];
+  const referenced = taskIdsInText([title, opts.text ?? ''].filter(Boolean).join('\n'));
+  const referencedIds = new Set(referenced);
+
+  const candidates = new Map<string, OpenTaskCandidate>();
+  const isOpenTask = (metadata: Record<string, any> | undefined, id: unknown): boolean =>
+    !!metadata && metadata.archived !== true && metadata.type === 'task'
+    && !isTaskClosed(metadata) && typeof id === 'string' && id !== opts.excludeId;
+
+  try {
+    const near = await queryDocuments(collection, title, Math.max(12, limit * 2), { type: 'task' }) as DuplicateTaskNeighbor[];
+    for (const n of near) {
+      if (typeof n.distance !== 'number' || n.distance >= maxDistance) continue;
+      if (!isOpenTask(n.metadata, n.id)) continue;
+      // A lone shared generic word ("work", "approach") is not enough to
+      // suggest a duplicate; require at least two meaningful shared words, or
+      // an explicit task-id reference handled below.
+      if (!referencedIds.has(n.id) && sharedTitleTokens(title, n.content) < 2) continue;
+      candidates.set(n.id, { id: n.id, title: n.content, metadata: n.metadata, distance: n.distance });
+    }
+  } catch (e) {
+    process.stderr.write(`[yapa] Task candidate check could not embed ${collection}: ${e}\n`);
+  }
+
+  if (referenced.length) {
+    try {
+      const docs = await getDocumentsByIds(collection, referenced);
+      for (const d of docs) {
+        if (!isOpenTask(d.metadata, d.id) || candidates.has(d.id)) continue;
+        candidates.set(d.id, { id: d.id, title: d.content, metadata: d.metadata });
+      }
+    } catch (e) {
+      process.stderr.write(`[yapa] Task candidate check could not read referenced tasks: ${e}\n`);
+    }
+  }
+
+  return [...candidates.values()]
+    .sort((a, b) => (a.distance ?? Number.POSITIVE_INFINITY) - (b.distance ?? Number.POSITIVE_INFINITY))
+    .slice(0, limit);
+}
+
 export const normalizeTaskTitle = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 
 const STOPWORDS = new Set(['a', 'an', 'the', 'of', 'for', 'to', 'in', 'on', 'at', 'and', 'or', 'is', 'are', 'be', 'by', 'from', 'with', 'as', 'it', 'its', 'this', 'that', 'when', 'only', 'one']);

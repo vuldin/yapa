@@ -4,8 +4,11 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  cleanupWorkspaceSessionView,
   cleanupSessionWorktree,
   ensureSessionWorktree,
+  ensureWorkspaceSessionView,
+  inspectWorkspaceRepositories,
   inspectGitCheckout,
   sessionWorktreeName,
 } from './git.js';
@@ -160,10 +163,73 @@ describe('session git worktrees', () => {
 
   it('inspects the main checkout and a linked worktree', async () => {
     const main = await inspectGitCheckout(repo);
-    expect(main).toMatchObject({ topLevel: repo, repositoryRoot: repo, linked: false });
+    expect(main).toMatchObject({
+      topLevel: repo,
+      repositoryRoot: repo,
+      linked: false,
+      commonDir: join(repo, '.git'),
+    });
+    expect(main?.gitDir).toBe(join(repo, '.git'));
     expect(main?.branch).toBeTruthy();
     const made = await ensureSessionWorktree({ folder: repo, sessionId: 'session-inspect' });
     const linked = await inspectGitCheckout(made!.path);
     expect(linked).toMatchObject({ topLevel: made!.path, repositoryRoot: repo, linked: true, branch: made!.branch });
+    expect(linked?.commonDir).toBe(join(repo, '.git'));
+    expect(linked?.gitDir).toContain(join(repo, '.git', 'worktrees'));
+  });
+
+  it('gives each session its own worktree view in a multi-repository workspace', async () => {
+    const workspace = join(root, 'drasil');
+    const repoA = join(workspace, 'repo-a');
+    const repoB = join(workspace, 'repo-b');
+    initRepo(repoA);
+    initRepo(repoB);
+    expect((await inspectWorkspaceRepositories(workspace)).map(repository => repository.name)).toEqual(['repo-a', 'repo-b']);
+    expect(await ensureWorkspaceSessionView({ folder: repo, sessionId: 'single' })).toBeNull();
+
+    const first = await ensureWorkspaceSessionView({ folder: workspace, sessionId: 'session-multi-one' });
+    const second = await ensureWorkspaceSessionView({ folder: workspace, sessionId: 'session-multi-two' });
+    expect(first).toMatchObject({ workspaceFolder: workspace, created: true });
+    expect(first!.repositories.map(repository => repository.name)).toEqual(['repo-a', 'repo-b']);
+    expect(second!.repositories.map(repository => repository.name)).toEqual(['repo-a', 'repo-b']);
+    expect(first!.path).not.toBe(second!.path);
+    expect(first!.repositories[0].path).not.toBe(second!.repositories[0].path);
+    expect(git(['status', '--porcelain'], repoA)).toBe('');
+    expect(git(['status', '--porcelain'], repoB)).toBe('');
+    expect(existsSync(join(first!.path, 'repo-a', 'README.md'))).toBe(true);
+    expect(existsSync(join(first!.path, 'repo-b', 'README.md'))).toBe(true);
+    expect(git(['rev-parse', '--abbrev-ref', 'HEAD'], first!.repositories[0].path)).toBe(first!.repositories[0].branch);
+    const again = await ensureWorkspaceSessionView({ folder: workspace, sessionId: 'session-multi-one' });
+    expect(again!.repositories.map(repository => repository.path)).toEqual(first!.repositories.map(repository => repository.path));
+    expect(again!.repositories.every(repository => !repository.created)).toBe(true);
+    expect(again!.repositories.map(repository => repository.branch)).toEqual(first!.repositories.map(repository => repository.branch));
+    expect(again!.repositories.every(repository => repository.branch.length > 0)).toBe(true);
+    expect(await cleanupWorkspaceSessionView({
+      path: first!.path,
+      repositories: first!.repositories.map(repository => ({
+        path: repository.path,
+        repositoryRoot: repository.repositoryRoot,
+      })),
+    })).toEqual({ removed: true });
+    expect(existsSync(first!.path)).toBe(false);
+    expect(existsSync(second!.path)).toBe(true);
+  });
+
+  it('keeps a multi-repository view when one repository worktree is dirty', async () => {
+    const workspace = join(root, 'drasil-dirty');
+    initRepo(join(workspace, 'repo-a'));
+    initRepo(join(workspace, 'repo-b'));
+    const view = await ensureWorkspaceSessionView({ folder: workspace, sessionId: 'session-multi-dirty' });
+    writeFileSync(join(view!.repositories[0].path, 'notes.txt'), 'keep me\n');
+    const result = await cleanupWorkspaceSessionView({
+      path: view!.path,
+      repositories: view!.repositories.map(repository => ({
+        path: repository.path,
+        repositoryRoot: repository.repositoryRoot,
+      })),
+    });
+    expect(result).toMatchObject({ removed: false, reason: 'dirty' });
+    expect(existsSync(view!.repositories[0].path)).toBe(true);
+    expect(existsSync(view!.path)).toBe(true);
   });
 });

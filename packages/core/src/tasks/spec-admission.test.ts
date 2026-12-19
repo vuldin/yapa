@@ -302,7 +302,7 @@ describe('task spec admission enforcement', () => {
         .rejects.toMatchObject({ code: 'task_spec_admission', gate: expectedGate });
       const after = await getTask(task.id);
       expect(after?.metadata).toMatchObject({
-        status: 'proposed',
+        status: 'pending',
         spec_gate: { kind: expectedGate, next_actor: 'agent' },
       });
       if (outcome === 'unclear') {
@@ -529,7 +529,7 @@ describe('task spec admission enforcement', () => {
       .rejects.toMatchObject({ code: 'task_spec_admission', gate: 'spec-check' });
     const after = await getTask(task.id);
     expect(after?.metadata).toMatchObject({
-      status: 'proposed',
+      status: 'pending',
       spec_gate: { kind: 'spec-check', next_actor: 'agent', reason: expect.stringContaining('assessment offline') },
     });
     expect(after?.metadata.spec_check).toBeUndefined();
@@ -599,7 +599,7 @@ describe('task spec admission enforcement', () => {
     const claimed = await nextTasks({ collection: project, claim: true, session: 'claim-next' });
     expect(claimed.claimed).toMatchObject({ id: clear.id });
     expect((await getTask(ambiguous.id))?.metadata).toMatchObject({
-      status: 'proposed',
+      status: 'pending',
       spec_gate: { kind: 'spec-clarity', next_actor: 'agent' },
     });
     expect((await getTask(clear.id))?.metadata).toMatchObject({

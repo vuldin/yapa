@@ -45,6 +45,7 @@ import { FlowEnforcer } from './flow-enforcement.js';
 import { SessionWorktreeManager } from './session-worktree.js';
 import { registerFlowGoalGate } from './flow-goal-gate.js';
 import { registerApprovalGate } from './approval-gate.js';
+import { registerWorkspaceAccessGate } from './workspace-access-gate.js';
 import { registerStatusRoute } from './status.js';
 import { registerSettingsRoute } from './settings-route.js';
 import { credentialsOf, migratePlaintextSyncUrl, resolveSyncUrl, SYNC_URL_REF, type CredentialsLike } from './sync-secret.js';
@@ -124,6 +125,7 @@ export function apply(ctx: Context, config: Config): void {
   supervisor?.register();
   registerResponseCapture(ctx, getResolved, supervisor);
   registerApprovalGate(ctx);
+  if (resolved.tasksEnabled) registerWorkspaceAccessGate(ctx, getResolved);
   registerStatusRoute(ctx, getResolved);
   // --- The sync URL is a secret: the Host credential store holds it -----------
   // The credentials service is not guaranteed to be up when apply runs (it

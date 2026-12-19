@@ -207,8 +207,17 @@ async function preparePendingTaskForClaim(task: TaskResult, updates: TaskUpdates
   };
 
   const admitted = await resolveTaskAdmission(updates.title ?? task.title, options, task.collection, 'pending');
+  // A claim-time check that is unavailable or does not admit the task must not
+  // demote an already accepted task. It stays pending with its gate, and the
+  // admission check below still refuses the claim; only an admitting check
+  // moves a proposed task into ready. A definition-of-ready failure is a task
+  // state defect, not a spec-assessment failure, so it still sends the task
+  // back to intake.
+  const preservePending = task.metadata.status === 'pending'
+    && admitted.status !== 'pending'
+    && admitted.spec_gate?.kind !== 'definition-of-ready';
   const patch: TaskUpdates = {
-    status: admitted.status ?? 'pending',
+    status: admitted.status === 'pending' || preservePending ? 'pending' : admitted.status ?? 'pending',
     spec_gate: admitted.spec_gate,
     spec_check: admitted.spec_check,
     ...(admitted.depends_on ? { depends_on: admitted.depends_on } : {}),

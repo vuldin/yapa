@@ -1,5 +1,6 @@
 import { queryDocuments, listCollections, type Collection } from '../store/index.js';
 import { assertSessionMayRead, sessionReadable } from '../memory/session-fence.js';
+import { assertTaskWorkspaceAccess, sessionMayAccessTaskWorkspace } from '../workspace-access.js';
 
 export interface TaskSearchResult {
   id: string;
@@ -15,9 +16,13 @@ export async function searchTasks(
   filters: { customer?: string; project?: string; collection?: string; within?: string } = {},
 ): Promise<TaskSearchResult[]> {
   assertSessionMayRead(filters.within, filters.collection);
+  if (filters.within && filters.collection && filters.collection !== 'global') {
+    assertTaskWorkspaceAccess(filters.within, filters.collection);
+  }
   const collectionNames = filters.collection
     ? [filters.collection]
-    : sessionReadable(filters.within, (await listCollections()).map((c: Collection) => c.name));
+    : sessionReadable(filters.within, (await listCollections()).map((c: Collection) => c.name))
+      .filter(name => !filters.within || sessionMayAccessTaskWorkspace(filters.within, name));
 
   const results: TaskSearchResult[] = [];
 
