@@ -11,6 +11,7 @@ import {
   describeProjectRule,
   getProjectRules,
   parseProjectRules,
+  projectRulesContextLines,
 } from './rules.js';
 import { installBaselineProjectSpec, publishProjectSpecRevision, recordHumanSpecApproval } from './store.js';
 import { projectSpecReadView } from './surface.js';
@@ -201,6 +202,20 @@ ${rulesBlock('{"id":"two","kind":"command","mode":"block","command":"npm","args"
     expect(parse(rulesBlock('{"id":"x","kind":"paths","mode":"block","when":{"categories":["nope"]},"forbid":["a"]}'))).toThrow(/unknown lifecycle category/);
     expect(parse(`${rulesBlock('{"id":"dup","kind":"paths","mode":"warn","forbid":["a"]}')}
 ${rulesBlock('{"id":"dup","kind":"paths","mode":"warn","forbid":["b"]}')}`)).toThrow(/duplicate project rule id/);
+  });
+
+  it('keeps the context summary within its fixed budget', () => {
+    const raw = {
+      rules: Array.from({ length: 50 }, (_, i) => ({
+        id: `rule-${i}`, kind: 'paths', mode: 'warn', forbid: [`file-${i}.txt`],
+      })),
+    };
+    const { rules } = parseProjectRules(`\`\`\`yapa-rules\n${JSON.stringify(raw)}\n\`\`\``);
+    const lines = projectRulesContextLines({ rules }, 200);
+    expect(lines.length).toBeGreaterThan(0);
+    expect(lines.join('\n').length).toBeLessThanOrEqual(260);
+    expect(lines.at(-1)).toContain('more project rule(s)');
+    expect(projectRulesContextLines({ rules: [] })).toEqual([]);
   });
 });
 

@@ -28,6 +28,7 @@ import {
   listTasks,
   localClaimsFor,
   matchOpenTask,
+  rulesBeforeWork,
   taskIdsInText,
   TaskClaimedError,
   updateTask,
@@ -204,6 +205,8 @@ export class TaskSupervisor {
       try {
         const decision = await this.claimGate(exec as any);
         if (decision) return decision;
+        const ruleDecision = await this.ruleGate(exec as any);
+        if (ruleDecision) return ruleDecision;
       } catch (e) {
         log(`claim gate failed (non-fatal): ${e}`);
       }
@@ -276,6 +279,39 @@ export class TaskSupervisor {
       state.gateWarnedTurn = state.turn;
       const key = exec.token ?? exec.callId;
       if (key !== undefined) this.gateWarnings.set(key, result.reason);
+    }
+    return undefined;
+  }
+
+  /**
+   * Before a file edit or git commit/push, apply the project's path rules:
+   * block-mode violations deny the call; warn-mode violations queue a warning
+   * for its result. Command and pull-request rules stay at integration.
+   */
+  private async ruleGate(exec: { name?: string; agent?: any; token?: unknown; callId?: unknown; arguments?: unknown }): Promise<{ kind: 'deny'; reason: string } | undefined> {
+    const sessionId: string | undefined = exec.agent?.id;
+    if (!sessionId) return undefined;
+    const cwd = exec.agent?.session?.header?.cwd;
+    const state = this.stateFor(sessionId, cwd);
+    if (state.disposed) return undefined;
+    const { collection } = await this.collectionFor(state);
+    const taskId = state.gateHolding ?? state.primaryTaskId;
+    const result = await rulesBeforeWork({
+      collection,
+      sessionId,
+      toolName: String(exec.name ?? ''),
+      args: exec.arguments,
+      ...(cwd ?? state.cwd ? { cwd: (cwd ?? state.cwd) as string } : {}),
+      ...(taskId ? { taskId } : {}),
+    });
+    if (result.action === 'allow') return undefined;
+    if (result.action === 'deny') return { kind: 'deny', reason: result.reason };
+    const key = exec.token ?? exec.callId;
+    if (key !== undefined) {
+      const existing = this.gateWarnings.get(key);
+      this.gateWarnings.set(key, existing ? `${existing}\n${result.reason}` : result.reason);
+    } else {
+      log(result.reason);
     }
     return undefined;
   }

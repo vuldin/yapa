@@ -378,3 +378,29 @@ export interface ProjectRuleResult {
   /** Captured command output (abbreviated) for a command rule. */
   output?: string;
 }
+
+/** Fixed upper bound for the project-rules summary injected into session context. */
+export const PROJECT_RULES_CONTEXT_MAX_CHARS = 1200;
+
+/**
+ * Bounded, readable summary of a project's rules for session context. The
+ * output stays under a fixed budget regardless of how many rules the spec
+ * declares; omitted rules are counted and pointed at the project spec.
+ */
+export function projectRulesContextLines(rules: ProjectRules, maxChars = PROJECT_RULES_CONTEXT_MAX_CHARS): string[] {
+  if (!rules.rules.length) return [];
+  const lines: string[] = [];
+  let used = 0;
+  let omitted = 0;
+  for (const rule of rules.rules) {
+    const line = `- ${describeProjectRule(rule)}`;
+    if (used + line.length + 1 > maxChars) {
+      omitted += 1;
+      continue;
+    }
+    lines.push(line);
+    used += line.length + 1;
+  }
+  if (omitted) lines.push(`- _…${omitted} more project rule(s); read the project spec for all_`);
+  return lines;
+}

@@ -26,6 +26,7 @@ import {
   listTasks,
   localClaimsFor,
   matchOpenTask,
+  rulesBeforeWork,
   taskIdsInText,
   TaskClaimedError,
   updateTask,
@@ -595,6 +596,45 @@ export function takeGateWarning(sessionId: string): string | undefined {
   state.gateWarning = undefined;
   saveSupervisorState(state);
   return warning;
+}
+
+/**
+ * PreToolUse project-rule gate (vuldin-1146): apply the project's path rules
+ * before file edits and git commit/push. Block-mode violations deny the call;
+ * warn-mode violations queue a warning for the call's PostToolUse. Command and
+ * pull-request rules stay at the integration gate.
+ */
+export async function hookRuleGate(
+  sessionId: string,
+  cwd: string | undefined,
+  collection: string,
+  toolName: string,
+  toolInput?: unknown,
+): Promise<{ deny?: string }> {
+  if (!isWorkToolCall(toolName, toolInput)) return {};
+  const state = readSupervisorState(sessionId);
+  state.cwd = cwd ?? state.cwd;
+  state.collection = collection;
+  const taskId = state.gateHolding ?? state.primaryTaskId;
+  const result = await rulesBeforeWork({
+    collection,
+    sessionId,
+    toolName,
+    args: toolInput,
+    ...(state.cwd ? { cwd: state.cwd } : {}),
+    ...(taskId ? { taskId } : {}),
+  });
+  if (result.action === 'allow') {
+    saveSupervisorState(state);
+    return {};
+  }
+  if (result.action === 'deny') {
+    saveSupervisorState(state);
+    return { deny: result.reason };
+  }
+  state.gateWarning = state.gateWarning ? `${state.gateWarning}\n${result.reason}` : result.reason;
+  saveSupervisorState(state);
+  return {};
 }
 async function findFlowParent(state: SupervisorState, collection: string): Promise<TaskResult | null> {
   const acceptable = (t: TaskResult | null): t is TaskResult =>
