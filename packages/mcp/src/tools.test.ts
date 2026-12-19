@@ -9,6 +9,7 @@ vi.mock('@yapa/core', async importOriginal => ({ ...(await importOriginal<any>()
 
 import {
   createConfig, createLocalStore, createNewCollection, createTask as createTaskRaw, ensureWorkstreamFlow, getActiveProjectSpec, getCollectionCount, getConfig, getTask, listCollections, patchDocument,
+  installBaselineProjectSpec, publishProjectSpecRevision, recordHumanSpecApproval,
   readImpactEvents, readLastWrite, resetConfig, resetStore, setConfig, setStore, claimsFor, updateTask,
 } from '@yapa/core';
 import { withSyncOnWrite, SYNC_ON_WRITE_TOOLS, registerTools } from './tools.js';
@@ -711,5 +712,39 @@ describe('registered tools over the local store', () => {
     expect(audit.content[0].text).toContain('Needs attention: yes');
     expect(audit.content[0].text).toContain(legacy);
     expect(audit.content[0].text).toContain('Definition of ready missing**: 1');
+  });
+
+  it('project_spec exposes parsed project rules and reports a rules error', async () => {
+    const publishRules = async (name: string, rulesBlock: string) => {
+      const installed = await installBaselineProjectSpec(name);
+      const content = `${installed.revision.content}\n${rulesBlock}\n`;
+      const approval = await recordHumanSpecApproval({
+        project: name,
+        content,
+        parentRevisionId: installed.revision.id,
+        evidence: 'rules render test',
+        approvedBy: 'tester',
+        channel: 'test-human',
+      });
+      await publishProjectSpecRevision({
+        project: name,
+        parentRevisionId: installed.revision.id,
+        content,
+        origin: 'human-approved',
+        authorityBasis: `human approval ${approval.id}`,
+        evidence: 'rules render test',
+        approvalId: approval.id,
+      });
+    };
+
+    await publishRules('private-mcp-rules-test', '```yapa-rules\n{"rules":[{"id":"no-release-files","kind":"paths","mode":"block","forbid":["CHANGELOG.md"]}]}\n```');
+    const result = await call('project_spec', { collection: 'private-mcp-rules-test' });
+    expect(result.content[0].text).toContain('**Rules:**');
+    expect(result.content[0].text).toContain('- no-release-files [block] paths: forbid CHANGELOG.md');
+
+    await publishRules('private-mcp-bad-rules-test', '```yapa-rules\n{not json\n```');
+    const bad = await call('project_spec', { collection: 'private-mcp-bad-rules-test' });
+    expect(bad.content[0].text).toContain('- (none)');
+    expect(bad.content[0].text).toContain('Rules error:');
   });
 });

@@ -15,6 +15,7 @@ import {
   type TaskSpecCheckOutcome,
 } from './admission.js';
 import { parseSpecDocument } from './format.js';
+import { parseProjectRules, type ProjectRule } from './rules.js';
 import type { ProjectSpecRevision } from './store.js';
 
 const TASK_GATE_KINDS: readonly TaskGateKind[] = [
@@ -51,12 +52,23 @@ export interface ProjectSpecReadView {
   requestId?: string;
   contentHash: string;
   clauses: ProjectSpecClauseView[];
+  /** Parsed `yapa-rules` blocks from this revision; empty when the spec has none. */
+  rules: ProjectRule[];
+  /** Why the rules block could not be parsed, when malformed; never silently dropped. */
+  rulesError?: string;
   content: string;
 }
 
 /** Project a stored revision onto the public read-only view. */
 export function projectSpecReadView(project: string, revision: ProjectSpecRevision): ProjectSpecReadView {
   const bodies = new Map(parseSpecDocument(revision.content).blocks.map(block => [block.id, block.body]));
+  let rules: ProjectRule[] = [];
+  let rulesError: string | undefined;
+  try {
+    rules = parseProjectRules(revision.content).rules;
+  } catch (error) {
+    rulesError = error instanceof Error ? error.message : String(error);
+  }
   return {
     project,
     revision: revision.id,
@@ -77,6 +89,8 @@ export function projectSpecReadView(project: string, revision: ProjectSpecRevisi
       ...(clause.overrides ? { overrides: clause.overrides } : {}),
       body: bodies.get(clause.id) ?? '',
     })),
+    rules,
+    ...(rulesError ? { rulesError } : {}),
     content: revision.content,
   };
 }

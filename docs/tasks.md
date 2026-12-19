@@ -94,6 +94,48 @@ commit on the task, while a human-required, conflicted or failed merge blocks
 the task with `needs-human` and a reason. A task with unmerged integration
 state cannot complete.
 
+### Project rules (`yapa-rules`)
+
+A project spec may add machine-readable `yapa-rules` fenced blocks next to its
+clauses, like `yapa-lifecycle`. The block is part of the human-approved
+revision that carries it. YAPA parses and validates it and shows the parsed
+rules with the active spec (`project_spec`, `yapa_project_spec` and
+`yapa spec show`); a malformed block is reported with the read view instead of
+being silently ignored.
+
+Each block is a JSON object with one field, `rules`, whose value is an array.
+Multiple blocks accumulate, and rule ids must be unique across them. A rule
+carries:
+
+- `id` — a stable identifier without whitespace;
+- `kind` — `paths`, `command` or `pull_request`;
+- `mode` — `warn` or `block`, deciding whether a failing check warns or
+  refuses when a gate evaluates the rule;
+- optional `when` and `unless` conditions. A condition may set `tags` (the
+  task carries every listed tag), `anyTags` (the task carries at least one) or
+  `categories` (at least one of the change's lifecycle categories — `code`,
+  `spec`, `release`, `protected_paths`). A `when` condition must hold; a
+  matching `unless` condition skips the rule.
+
+The rule kinds are:
+
+- `paths` — `forbid`, `require` and/or `requireAny`, each a list of
+  repository-relative globs. `forbid` means no changed path matches any
+  listed glob; `require` means every listed glob matches at least one changed
+  path; `requireAny` means at least one changed path matches one of the listed
+  globs.
+- `command` — `command` (the executable), optional `args`, `trigger`
+  (currently `integration`) and optional `timeoutMs` (default 600000, maximum
+  3600000). Rules are argv-based: `command` names the executable and `args`
+  are passed as separate arguments, never through a shell. The command is
+  run in the session worktree at its trigger.
+- `pull_request` — `bodyIncludes` (literal fragments) and/or `bodySections`
+  (Markdown heading titles, matched at any heading level). Both must be
+  present in the PR body.
+
+Unknown fields, malformed values, duplicate rule ids and a rules block that is
+not valid JSON are errors; YAPA does not guess at what was meant.
+
 ### Changing the baseline
 
 The baseline is YAPA product code; changing it is not a project spec revision.

@@ -52,6 +52,7 @@ import {
   getActiveProjectSpec,
   getProjectSpecHead,
   projectSpecReadView,
+  describeProjectRule,
   recordedSpecChangeTarget,
   specChangeTargetPlainText,
   taskSpecSurfaceView,
@@ -237,6 +238,12 @@ function projectSpecToolText(spec: ReturnType<typeof projectSpecReadView>): stri
       `- **${clause.id}** ${clause.title} [${clause.authority}]${clause.overrides ? ` overrides ${clause.overrides}` : ''}`,
       ...(clause.body ? [`  ${clause.body.replace(/\n/g, '\n  ')}`] : []),
     ]),
+    '',
+    '**Rules:**',
+    ...(spec.rules.length
+      ? spec.rules.map(rule => `- ${describeProjectRule(rule)}`)
+      : ['- (none)']),
+    ...(spec.rulesError ? [`Rules error: ${spec.rulesError}`] : []),
     '',
     '**Content:**',
     '```markdown',
@@ -1045,7 +1052,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
 
   registerTool(defineTool({
     name: 'yapa_project_spec',
-    description: 'Read the active project spec revision for a collection: revision identity and provenance, every clause with authority and body, and the full content. This is the spec task admission is checked against. Read-only.',
+    description: 'Read the active project spec revision for a collection: revision identity and provenance, every clause with authority and body, the parsed yapa-rules (or a rules error), and the full content. This is the spec task admission is checked against. Read-only.',
     parameters: {
       collection: { type: 'string', description: 'Collection whose active spec to read (default: this session\'s collection)' },
     },
