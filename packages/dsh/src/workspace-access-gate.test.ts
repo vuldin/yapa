@@ -205,21 +205,28 @@ describe('claim-time workspace access', () => {
     expect(readWorkspaceAccessDecisions().at(-1)).toMatchObject({ outcome: 'denied' });
   });
 
-  it('records cancellation and unknown approval outcomes as denials (only allowed-once grants access)', async () => {
-    const session = worktreeSession('session-cancel', yapaFolder);
-    const { ctx } = fakeCtx({
-      mode: 'workspace-write',
-      workspaceRoot: join(root, 'other-workspace'),
-      additionalWritableRoots: [],
-    }, 'cancelled');
-    const cancelled = await ensureClaimAccess(ctx, session.agent, {
-      toolName: 'yapa_task_update',
-      taskId: 'tester-cancel',
-      collection: 'project-yapa',
-    });
-    expect(cancelled).toMatchObject({ ok: false, outcome: 'cancelled' });
-    expect(cancelled.reason).toContain('cancelled');
-    expect(readWorkspaceAccessDecisions().at(-1)).toMatchObject({ outcome: 'cancelled' });
+  it('records cancelled, unavailable, and unknown approval outcomes as denials (only allowed-once grants access)', async () => {
+    const cases = [
+      { outcome: 'cancelled', recorded: 'cancelled', reason: /cancelled/ },
+      { outcome: 'unavailable', recorded: 'unavailable', reason: /unavailable/ },
+      { outcome: 'maybe', recorded: 'denied', reason: /did not allow workspace access \(maybe\)/ },
+    ] as const;
+    for (const entry of cases) {
+      const session = worktreeSession(`session-outcome-${entry.outcome}`, yapaFolder);
+      const { ctx } = fakeCtx({
+        mode: 'workspace-write',
+        workspaceRoot: join(root, 'other-workspace'),
+        additionalWritableRoots: [],
+      }, entry.outcome);
+      const result = await ensureClaimAccess(ctx, session.agent, {
+        toolName: 'yapa_task_update',
+        taskId: `tester-${entry.outcome}`,
+        collection: 'project-yapa',
+      });
+      expect(result).toMatchObject({ ok: false, requestedApproval: true, outcome: entry.outcome });
+      expect(result.reason).toMatch(entry.reason);
+      expect(readWorkspaceAccessDecisions().at(-1)).toMatchObject({ outcome: entry.recorded, workspace: 'project-yapa' });
+    }
   });
 
   it('registers the claim gate and only checks claim transitions', async () => {
