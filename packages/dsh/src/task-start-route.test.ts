@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -65,12 +65,13 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-function route() {
+function route(sessions?: Map<string, any>) {
   const routes: any[] = [];
   const ctx = {
     inject: (_deps: string[], callback: (child: any) => void) => {
       callback({ connection: { fetch: { register: (value: any) => { routes.push(value); return () => {}; } } } });
     },
+    ...(sessions ? { sessions: { get: (id: string) => sessions.get(id) } } : {}),
   };
   registerTaskStartRoute(ctx as any);
   return routes[0];
@@ -181,7 +182,7 @@ describe('task start route', () => {
       gate: 'spec-clarity',
     });
     expect((await getTask('task-spec-unclear'))?.metadata).toMatchObject({
-      status: 'proposed',
+      status: 'pending',
       spec_gate: { kind: 'spec-clarity', next_actor: 'agent' },
     });
   });
@@ -243,5 +244,24 @@ describe('task start route', () => {
   it('rejects malformed requests without claiming', async () => {
     const response = await route().fetch(post(Object.create(null)));
     expect(response.status).toBe(400);
+  });
+
+  it('refuses to claim a task in another workspace from the session panel', async () => {
+    const projects = join(dir, 'projects');
+    const dsh = join(projects, 'dsh');
+    const yapa = join(projects, 'yapa');
+    mkdirSync(dsh, { recursive: true });
+    mkdirSync(yapa, { recursive: true });
+    writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [projects] }));
+    await getStore().addDocument('project-yapa', 'task-yapa', 'YAPA task', {
+      type: 'task', status: 'pending', priority: 'medium', tags: [], notes: '',
+    });
+    const handler = route(new Map([['ds-dsh', { header: { cwd: dsh } }]]));
+    const response = await handler.fetch(post({
+      taskId: 'task-yapa', collection: 'project-yapa', sessionId: 'ds-dsh',
+    }));
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: 'workspace_access' });
+    expect((await getTask('task-yapa'))?.metadata.status).toBe('pending');
   });
 });

@@ -237,6 +237,13 @@ describe('the DSH injector', () => {
       expect(body).toContain('acceptance: "a"');
       expect(body).toContain('non-goals: "none"');
       expect(body).toContain('What constraints or invariants must hold');
+      expect(body).toContain('one question at a time');
+      expect(body).not.toContain('one concise batch');
+      expect(body).toContain('Suggested options');
+      expect(body).toContain('(Recommended)');
+      expect(body).toContain('already provides the free-text answer field');
+      expect(body).not.toContain('What access');
+      expect(body).not.toContain('What may only a person do');
     } finally {
       activeFlow = undefined;
       injectTasks = false;

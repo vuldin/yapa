@@ -47,6 +47,8 @@ import {
   closedTaskText,
   createNewCollection,
   createTaskWithMetadata,
+  findDuplicateTask,
+  findOpenTaskCandidates,
   deleteTask,
   forgetMemory,
   UnharvestedSummaryError,
@@ -74,6 +76,7 @@ import {
   recordedSpecChangeTarget,
   specChangeTargetPlainText,
   taskSpecSurfaceView,
+  taskSpecClausesText,
   taskSpecOutcomeLabel,
   type TaskSpecSurfaceView,
   recordLastWrite,
@@ -144,6 +147,10 @@ import {
   SessionFenceError,
   assertSessionMayRead,
   assertToolMayTouch,
+  assertTaskToolWorkspaceAccess,
+  routeTaskWorkspace,
+  TaskWorkspaceRoutingError,
+  WorkspaceAccessError,
   sessionReadable,
   describeChildClosure,
   demotionLine,
@@ -186,10 +193,16 @@ export function withSyncOnWrite(server: McpServer, onRegister?: (name: string) =
     if (typeof handler === 'function') {
       rest[rest.length - 1] = async (...args: any[]) => {
         // The session read fence (core memory/session-fence.ts): refused before the tool runs.
+        const scope = await readScope();
         try {
-          await assertToolMayTouch(name, args[0] && typeof args[0] === 'object' ? args[0] : undefined, await readScope(), currentSession());
+          const input = args[0] && typeof args[0] === 'object' ? args[0] as Record<string, unknown> : undefined;
+          await assertToolMayTouch(name, input, scope, currentSession());
+          await assertTaskToolWorkspaceAccess(name, input, scope);
         } catch (e) {
           if (e instanceof SessionFenceError) return typedError(e);
+          if (e instanceof WorkspaceAccessError) {
+            return { content: [{ type: 'text' as const, text: e.message }], isError: true };
+          }
           throw e;
         }
         const result = await handler(...args);
@@ -265,7 +278,7 @@ function taskSpecBrief(view: TaskSpecSurfaceView | undefined): string {
   if (!view) return '';
   const parts: string[] = [];
   if (view.check) {
-    parts.push(`spec check ${taskSpecOutcomeLabel(view.check.outcome)} @ ${view.check.revision} (${view.check.clauses.join(', ')})`);
+    parts.push(`spec check ${taskSpecOutcomeLabel(view.check.outcome)} @ ${view.check.revision} (${taskSpecClausesText(view.check.clauses, view.overrides)})`);
   } else if (view.applicable && !view.ready) {
     parts.push('spec check missing');
   } else if (view.applicable) {
@@ -284,8 +297,8 @@ function taskSpecDetailLines(view: TaskSpecSurfaceView | undefined): string[] {
   const lines: string[] = [];
   if (view.revision) lines.push(`Spec revision: ${view.revision}`);
   if (view.check) {
-    lines.push(`Spec check: ${taskSpecOutcomeLabel(view.check.outcome)} @ ${view.check.revision}; clauses: ${view.check.clauses.join(', ')}`
-      + (view.check.revise?.length ? `; revise: ${view.check.revise.join(', ')}` : '')
+    lines.push(`Spec check: ${taskSpecOutcomeLabel(view.check.outcome)} @ ${view.check.revision}; clauses: ${taskSpecClausesText(view.check.clauses, view.overrides)}`
+      + (view.check.revise?.length ? `; revise: ${taskSpecClausesText(view.check.revise, view.overrides)}` : '')
       + (view.check.rationale ? ` — ${view.check.rationale}` : ''));
   } else if (view.applicable) {
     lines.push(`Spec check: none${view.reason ? ` — ${view.reason}` : ''}`);
@@ -690,7 +703,7 @@ export function registerTools(server: McpServer): void {
           '',
           '**Clauses:**',
           ...spec.clauses.flatMap(clause => [
-            `- **${clause.id}** ${clause.title} [${clause.authority}]`,
+            `- **${clause.id}** ${clause.title} [${clause.authority}]${clause.overrides ? ` overrides ${clause.overrides}` : ''}`,
             ...(clause.body ? [`  ${clause.body.replace(/\n/g, '\n  ')}`] : []),
           ]),
           '',
@@ -715,7 +728,7 @@ export function registerTools(server: McpServer): void {
   // --- Tasks ---
   server.tool(
     'task_create',
-    'Create a task with title, priority, due date, tags, and collection. New tasks start proposed (intake) with suggested value, acceptance and size_hint filled when omitted; review them in the task card and accept the task before working it. If an open task already covers the same work (normalized title or very close wording), returns that task instead of making a duplicate; pass allow_duplicate for genuinely separate work.',
+    'Create a task with title, priority, due date, tags, and collection. New tasks start proposed (intake) with suggested value, acceptance and size_hint filled when omitted; review them in the task card and accept the task before working it. If an open task already covers the same work (normalized title or very close wording), returns that task instead of making a duplicate; pass allow_duplicate for genuinely separate work. When a reworded title may match existing open work, returns candidates and creates nothing; reuse one of those tasks or pass allow_duplicate only if this is genuinely separate work.',
     {
       title: z.string().describe('Task title'),
       status: z.enum(['proposed', 'pending']).optional().describe('proposed (default) is intake awaiting acceptance; pending is ready and requires value, acceptance and size_hint'),
@@ -743,8 +756,36 @@ export function registerTools(server: McpServer): void {
     },
     async ({ title, status, priority, due, tags, notes, value, acceptance, non_goals, size_hint, task_type, program, hypothesis, discard_criteria, customer, project, collection, is_recurring, recurrence_pattern, recurrence_interval, lead_days, claim_scope, allow_duplicate }) => {
       const due_date = due ? parseRelativeDate(due) ?? undefined : undefined;
-      const target = await writeTarget(collection ?? await sessionCollection());
+      let route: Awaited<ReturnType<typeof routeTaskWorkspace>> | undefined;
+      let chosen = collection;
+      if (!chosen) {
+        const sessionColl = await sessionCollection();
+        route = await routeTaskWorkspace({
+          text: [title, notes, value, acceptance, non_goals, ...(tags ?? [])]
+            .filter((part): part is string => typeof part === 'string' && part.trim().length > 0)
+            .join('\n'),
+          sessionFolder: sessionFolder(),
+          sessionCollection: sessionColl,
+        });
+        if (route.ambiguous?.length) {
+          return { content: [{ type: 'text' as const, text: new TaskWorkspaceRoutingError(route.ambiguous).message }], isError: true };
+        }
+        chosen = route.collection;
+      }
+      const target = await writeTarget(chosen);
       const session = currentSession();
+      if (allow_duplicate !== true) {
+        const strict = await findDuplicateTask(target.collection, title).catch(() => undefined);
+        if (!strict) {
+          const candidates = await findOpenTaskCandidates(target.collection, title, { text: notes }).catch(() => []);
+          if (candidates.length) {
+            const lines = [`No task was created: possible existing task(s) already cover this work in workspace ${target.collection}:`];
+            for (const c of candidates) lines.push(`- ${c.id}: ${c.title}`);
+            lines.push('Reuse one of them (for a flow, attach it) or pass allow_duplicate: true only if this is genuinely separate work.');
+            return { content: [{ type: 'text' as const, text: lines.join('\n') }] };
+          }
+        }
+      }
       let made;
       try {
         made = await createTaskWithMetadata(title, {
@@ -761,9 +802,9 @@ export function registerTools(server: McpServer): void {
       const { id, metadata: m, created, existing } = made;
 
       if (!created && existing) {
-        return { content: [{ type: 'text' as const, text: `Task ${existing.id} already exists: "${existing.title}" (${existing.match} match). Use it instead of creating a duplicate; pass allow_duplicate: true only if this is genuinely separate work.` }] };
+        return { content: [{ type: 'text' as const, text: `Task ${existing.id} already exists: "${existing.title}" (${existing.match} match) in workspace ${target.collection}. Use it instead of creating a duplicate; pass allow_duplicate: true only if this is genuinely separate work.` }] };
       }
-      let text = `Created task ${id}: "${title}" [${m.status}]`;
+      let text = `Created task ${id}: "${title}" [${m.status}] in workspace ${target.collection}${route?.routed ? ' (routed from the request)' : ''}`;
       if (m.due_date) text += ` (due: ${formatTaskDate(m.due_date)})`;
       if (recurrenceNote(m)) text += `\n${recurrenceLine(m)}`;
       if (target.redirectedFrom) text += `\n${redirectNote(target)}`;

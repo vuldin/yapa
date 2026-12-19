@@ -24,6 +24,8 @@ import {
   completeTask,
   createNewCollection,
   createTaskWithMetadata,
+  findDuplicateTask,
+  findOpenTaskCandidates,
   deleteTask,
   forgetMemory,
   getStore,
@@ -55,6 +57,7 @@ import {
   specChangeTargetPlainText,
   taskSpecSurfaceView,
   taskSpecOutcomeLabel,
+  taskSpecClausesText,
   type TaskSpecSurfaceView,
   journalAppend,
   journalConsolidate,
@@ -107,6 +110,8 @@ import {
   type TaskResolution,
   assertSessionMayRead,
   sessionReadable,
+  routeTaskWorkspace,
+  TaskWorkspaceRoutingError,
 } from '@yapa/core';
 
 const text = (t: string): ContentBlock[] => [{ type: 'text', text: t }];
@@ -179,7 +184,7 @@ const sessionCollection = async (exec: ExecLike): Promise<string> => {
 function taskSpecBriefText(view: TaskSpecSurfaceView | undefined): string {
   if (!view) return '';
   const parts: string[] = [];
-  if (view.check) parts.push(`spec check ${taskSpecOutcomeLabel(view.check.outcome)} @ ${view.check.revision} (${view.check.clauses.join(', ')})`);
+  if (view.check) parts.push(`spec check ${taskSpecOutcomeLabel(view.check.outcome)} @ ${view.check.revision} (${taskSpecClausesText(view.check.clauses, view.overrides)})`);
   else if (view.applicable && !view.ready) parts.push('spec check missing');
   else if (view.applicable) parts.push('spec check none');
   if (view.gate) {
@@ -195,8 +200,8 @@ function taskSpecDetailTextLines(view: TaskSpecSurfaceView | undefined): string[
   const lines: string[] = [];
   if (view.revision) lines.push(`Spec revision: ${view.revision}`);
   if (view.check) {
-    lines.push(`Spec check: ${taskSpecOutcomeLabel(view.check.outcome)} @ ${view.check.revision}; clauses: ${view.check.clauses.join(', ')}`
-      + (view.check.revise?.length ? `; revise: ${view.check.revise.join(', ')}` : '')
+    lines.push(`Spec check: ${taskSpecOutcomeLabel(view.check.outcome)} @ ${view.check.revision}; clauses: ${taskSpecClausesText(view.check.clauses, view.overrides)}`
+      + (view.check.revise?.length ? `; revise: ${taskSpecClausesText(view.check.revise, view.overrides)}` : '')
       + (view.check.rationale ? ` — ${view.check.rationale}` : ''));
   } else if (view.applicable) {
     lines.push(`Spec check: none${view.reason ? ` — ${view.reason}` : ''}`);
@@ -230,7 +235,7 @@ function projectSpecToolText(spec: ReturnType<typeof projectSpecReadView>): stri
     '',
     '**Clauses:**',
     ...spec.clauses.flatMap(clause => [
-      `- **${clause.id}** ${clause.title} [${clause.authority}]`,
+      `- **${clause.id}** ${clause.title} [${clause.authority}]${clause.overrides ? ` overrides ${clause.overrides}` : ''}`,
       ...(clause.body ? [`  ${clause.body.replace(/\n/g, '\n  ')}`] : []),
     ]),
     '',
@@ -299,6 +304,17 @@ const specAdmissionSchema = {
     ready: { type: 'boolean' },
     revision: { type: 'string' },
     reason: { type: 'string' },
+    overrides: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          clause: { type: 'string' },
+          by: { type: 'array', items: { type: 'string' } },
+        },
+      },
+    },
   },
 } as const;
 
@@ -420,6 +436,7 @@ function toTaskItem(t: { id: string; title: string; collection: string; metadata
         ready: specView.ready,
         ...(specView.revision ? { revision: specView.revision } : {}),
         ...(specView.reason ? { reason: specView.reason } : {}),
+        ...(specView.overrides ? { overrides: specView.overrides } : {}),
       },
     } : {}),
     ...(t.metadata.spec_change_request && typeof t.metadata.spec_change_request === 'object'
@@ -1079,7 +1096,11 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
       + 'New tasks start proposed (intake) with suggested value, acceptance and size_hint filled when omitted; review them in the task card and accept the task before working it. '
       + 'Write notes so someone picking it up later understands why it exists and what done looks like. '
       + 'If an open task already covers the same work (normalized title or very close wording), returns that task with created: false '
-      + 'instead of making a duplicate; pass allow_duplicate for genuinely separate work.',
+      + 'instead of making a duplicate; pass allow_duplicate for genuinely separate work. '
+      + 'When a reworded title may match existing open work, returns candidates with created: false and creates nothing; '
+      + 'reuse one of those tasks or pass allow_duplicate only if this is genuinely separate work. '
+      + 'Without an explicit collection, the target workspace is routed from the title/notes and referenced projects or repos, '
+      + 'not the session folder; the chosen workspace is shown in the result, and an ambiguous request asks the user which workspace to use.',
     parameters: {
       title: { type: 'string', required: true, description: 'Task title' },
       status: { type: 'string', enum: ['proposed', 'pending'], description: 'proposed (default) is intake awaiting acceptance; pending is ready and requires value, acceptance and size_hint' },
@@ -1116,6 +1137,8 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
           recurrence: { type: 'string' },
           redirect: { type: 'string' },
           created: { type: 'boolean' },
+          workspace: { type: 'string' },
+          workspace_routed: { type: 'boolean' },
           existing: {
             type: 'object',
             additionalProperties: false,
@@ -1125,16 +1148,70 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
               match: { type: 'string', required: true },
             },
           },
+          candidates: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                id: { type: 'string', required: true },
+                title: { type: 'string', required: true },
+                distance: { type: 'number' },
+              },
+            },
+          },
         },
       },
-      render: (_args, v) => text(v.created === false && v.existing
-        ? `Task ${v.existing.id} already exists: "${v.existing.title}" (${v.existing.match} match). Use it instead of creating a duplicate; pass allow_duplicate: true only if this is genuinely separate work.`
-        : `Created task ${v.id}: "${v.title}"${v.status ? ` [${v.status}]` : ''}${v.due_date ? ` (due: ${formatTaskDate(v.due_date)})` : ''}${v.recurrence ? `\n${v.recurrence}` : ''}${v.redirect ? `\n${v.redirect}` : ''}`
-          + (v.status === 'proposed' ? '\nProposed intake: review the suggested value, acceptance and size_hint, then accept it into ready (status pending) before working it.' : '')),
+      render: (_args, v) => {
+        const workspace = v.workspace ? ` in workspace ${v.workspace}${v.workspace_routed ? ' (routed from the request)' : ''}` : '';
+        if (v.created === false && v.existing) {
+          return text(`Task ${v.existing.id} already exists: "${v.existing.title}" (${v.existing.match} match)${workspace}. Use it instead of creating a duplicate; pass allow_duplicate: true only if this is genuinely separate work.`);
+        }
+        if (v.created === false && v.candidates?.length) {
+          return text(`No task was created: possible existing task(s) already cover this work${workspace}:\n${v.candidates.map(c => `- ${c.id}: ${c.title}`).join('\n')}\nReuse one of them (for a flow, attach it with yapa_task_add_dependency) or call yapa_task_create again with allow_duplicate: true only if this is genuinely separate work.`);
+        }
+        return text(`Created task ${v.id}: "${v.title}"${v.status ? ` [${v.status}]` : ''}${workspace}${v.due_date ? ` (due: ${formatTaskDate(v.due_date)})` : ''}${v.recurrence ? `\n${v.recurrence}` : ''}${v.redirect ? `\n${v.redirect}` : ''}`
+          + (v.status === 'proposed' ? '\nProposed intake: review the suggested value, acceptance and size_hint, then accept it into ready (status pending) before working it.' : ''));
+      },
     },
     async execute(args, exec) {
       const due_date = args.due ? parseRelativeDate(args.due) ?? undefined : undefined;
-      const target = await writeTarget(args.collection ?? await sessionCollection(exec), exec);
+      let route: Awaited<ReturnType<typeof routeTaskWorkspace>> | undefined;
+      let chosen = args.collection as string | undefined;
+      if (!chosen) {
+        const sessionColl = await sessionCollection(exec);
+        route = await routeTaskWorkspace({
+          text: [args.title, args.notes, args.value, args.acceptance, args.non_goals, ...(args.tags ?? [])]
+            .filter((part): part is string => typeof part === 'string' && part.trim().length > 0)
+            .join('\n'),
+          sessionFolder: folderOf(exec),
+          sessionCollection: sessionColl,
+        });
+        if (route.ambiguous?.length) throw new TaskWorkspaceRoutingError(route.ambiguous);
+        chosen = route.collection;
+      }
+      const target = await writeTarget(chosen, exec);
+      const allowDuplicate = args.allow_duplicate === true;
+      if (!allowDuplicate) {
+        const strict = await findDuplicateTask(target.collection, args.title).catch(() => undefined);
+        if (!strict) {
+          const candidates = await findOpenTaskCandidates(target.collection, args.title, { text: args.notes }).catch(() => []);
+          if (candidates.length) {
+            return {
+              id: candidates[0]!.id,
+              title: args.title,
+              created: false,
+              workspace: target.collection,
+              ...(route?.routed ? { workspace_routed: true } : {}),
+              candidates: candidates.map(c => ({
+                id: c.id,
+                title: c.title,
+                ...(typeof c.distance === 'number' ? { distance: c.distance } : {}),
+              })),
+            };
+          }
+        }
+      }
       const { id, metadata: m, created, existing } = await createTaskWithMetadata(args.title, {
         status: args.status ?? 'proposed',
         priority: args.priority,
@@ -1157,10 +1234,12 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
         lead_days: args.lead_days,
         created_by_session: exec.agent?.id,
         created_by_actor: 'agent',
-      }, target.collection, { allowDuplicate: args.allow_duplicate === true });
+      }, target.collection, { allowDuplicate });
       const due = m.due_date ?? due_date;
       return {
         id, title: existing?.title ?? args.title, created, status: m.status,
+        workspace: target.collection,
+        ...(route?.routed ? { workspace_routed: true } : {}),
         ...(existing && { existing: { id: existing.id, title: existing.title, match: existing.match } }),
         ...(due !== undefined && { due_date: due }), ...(isRecurring(m) && { recurrence: recurrenceLine(m) }),
         ...(target.redirectedFrom ? { redirect: redirectNote(target) } : {}),
@@ -1225,8 +1304,8 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
             `Collection: ${t.collection}`,
             ...(t.spec_admission?.revision ? [`Spec revision: ${t.spec_admission.revision}`] : []),
             ...(t.spec_check
-              ? [`Spec check: ${taskSpecOutcomeLabel(t.spec_check.outcome)} @ ${t.spec_check.revision}; clauses: ${(t.spec_check.clauses ?? []).join(', ')}`
-                + (Array.isArray(t.spec_check.revise) && t.spec_check.revise.length ? `; revise: ${t.spec_check.revise.join(', ')}` : '')
+              ? [`Spec check: ${taskSpecOutcomeLabel(t.spec_check.outcome)} @ ${t.spec_check.revision}; clauses: ${taskSpecClausesText(t.spec_check.clauses, t.spec_admission?.overrides)}`
+                + (Array.isArray(t.spec_check.revise) && t.spec_check.revise.length ? `; revise: ${taskSpecClausesText(t.spec_check.revise, t.spec_admission?.overrides)}` : '')
                 + (t.spec_check.rationale ? ` — ${t.spec_check.rationale}` : '')]
               : t.spec_admission?.applicable
                 ? [`Spec check: none${t.spec_admission.reason ? ` — ${t.spec_admission.reason}` : ''}`]
@@ -1269,7 +1348,8 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
           if (t.task_type === 'experiment') line += ' (experiment)';
           if (t.upcoming) line += ` (${t.upcoming})`;
           else if (t.due_date) line += ` (due: ${formatTaskDate(t.due_date)})`;
-          if (t.spec_check) line += ` [spec check ${taskSpecOutcomeLabel(t.spec_check.outcome)} @ ${t.spec_check.revision} (${(t.spec_check.clauses ?? []).join(', ')})]`;
+          const overrides = t.spec_admission?.overrides as Array<{ clause: string; by: string[] }> | undefined;
+          if (t.spec_check) line += ` [spec check ${taskSpecOutcomeLabel(t.spec_check.outcome)} @ ${t.spec_check.revision} (${taskSpecClausesText(t.spec_check.clauses, overrides)})]`;
           else if (t.spec_admission?.applicable && t.spec_admission.ready === false) line += ' [spec check missing]';
           else if (t.spec_admission?.applicable) line += ' [spec check none]';
           if (t.spec_gate) line += ` [gate ${t.spec_gate.kind}→${t.spec_gate.next_actor}${t.spec_gate.target ? ` ${t.spec_gate.target}` : ''}]`;

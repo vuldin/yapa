@@ -20,6 +20,7 @@ import type { FlowBrief } from '../flows/brief.js';
 import { isAdmittingTaskSpecOutcome, isSpecExemptTask, taskSpecAdmission, type SpecChangeRequest, type TaskAdmissionGate, type TaskSpecCheck } from '../specs/admission.js';
 import type { TaskIntegrationState } from './integration-state.js';
 import { assessTaskSpec, type SpecAssessmentOptions } from '../specs/assess.js';
+import { DEFAULT_PROJECT_SPEC_VERSION } from '../specs/baseline.js';
 import { baselineDerivedClauseIds } from '../specs/store.js';
 import {
   inferSpecChangeTarget,
@@ -375,6 +376,52 @@ async function createSpecConflictDecision(
   return stored.ids[0];
 }
 
+/** Baseline-derived clauses in a non-admitting check's revise list, if any. */
+export function revisedBaselineClauseIds(check: TaskSpecCheck | undefined, baselineIds: readonly string[]): string[] {
+  if (!check || (check.outcome !== 'needs-spec-change' && check.outcome !== 'auto-amendable')) return [];
+  const baseline = new Set(baselineIds);
+  return [...new Set((check.revise ?? []).filter(id => baseline.has(id)))];
+}
+
+/**
+ * A human decision memory for a task whose spec check edits baseline content.
+ * The owner decides whether the rule belongs in the baseline and whether the
+ * change is offered to existing project copies; nothing is upgraded automatically.
+ */
+export async function createBaselineChangeDecision(
+  collection: string,
+  taskTitle: string,
+  revisionId: string,
+  clauses: string[],
+  rationale: string,
+  otherClauses: string[] = [],
+): Promise<string> {
+  const title = taskTitle.length > 200 ? `${taskTitle.slice(0, 199)}…` : taskTitle;
+  const target = specChangeTargetPlainText(collection, 'baseline');
+  const other = otherClauses.length
+    ? `The check also revises project clause(s) ${otherClauses.join(', ')}, which need a separate project spec-change request. `
+    : '';
+  const stored = await storeMemory(
+    `A spec check for "${title}" needs a baseline change to clause(s) ${clauses.join(', ')} (target: ${target}; baseline version ${DEFAULT_PROJECT_SPEC_VERSION}; checked against spec revision ${revisionId}).\n\n${rationale}\n\n${other}Decide whether this rule belongs in the baseline every managed project copies (how any project governs itself) rather than in ${collection}'s own spec. If yes, the change is YAPA product code: edit packages/core/specs/default-project-spec.md, regenerate default-project-spec.generated.ts, bump DEFAULT_PROJECT_SPEC_VERSION, and record the content hash and rollout choice (not-offered by default, or offered). Existing project copies are never changed automatically.`,
+    {
+      collection,
+      tags: ['spec-baseline-change'],
+      typed: {
+        kind: 'decision',
+        status: 'needed',
+        owner: getConfig().USERNAME,
+        options: [
+          'Approve the baseline change (not offered to existing copies)',
+          'Approve the baseline change (offered to existing copies)',
+          'Reject or reshape the task',
+          'Use a local override clause in the project spec',
+        ],
+      },
+    },
+  );
+  return stored.ids[0];
+}
+
 /**
  * Run the shared spec admission for one new task. A conforming check with a
  * complete definition of ready makes the task ready (unless it was explicitly
@@ -469,8 +516,35 @@ async function admitNewTask(
   };
 
   if (gate === 'spec-change' && check) {
+    const baselineIds = await baselineDerivedClauseIds(collection);
+    const baselineClauses = revisedBaselineClauseIds(check, baselineIds);
+    if (baselineClauses.length) {
+      try {
+        const otherClauses = reviseClauses.filter(id => !baselineClauses.includes(id));
+        const decisionId = await createBaselineChangeDecision(collection, title, check.revision, baselineClauses, check.rationale, otherClauses);
+        return {
+          ...base,
+          waits_on: [...new Set([...(options.waits_on ?? []), decisionId])],
+          spec_gate: {
+            kind: 'human-decision',
+            reason: `baseline change to clause(s) ${baselineClauses.join(', ')} needs a person's decision — target: ${specChangeTargetPlainText(collection, 'baseline')}`,
+            next_actor: 'human',
+            target: decisionId,
+          },
+        };
+      } catch (e) {
+        const reason = e instanceof Error ? e.message : String(e);
+        return {
+          ...base,
+          spec_gate: {
+            kind: 'human-decision',
+            reason: `baseline change to clause(s) ${baselineClauses.join(', ')} needs a person's decision — target: ${specChangeTargetPlainText(collection, 'baseline')} (the decision record could not be stored: ${reason})`,
+            next_actor: 'human',
+          },
+        };
+      }
+    }
     try {
-      const baselineIds = await baselineDerivedClauseIds(collection);
       const requestTarget = inferSpecChangeTarget(collection, reviseClauses, baselineIds);
       const gateId = await ensureSpecChangeTask(collection, title, check.revision, reviseClauses, check.rationale, requestTarget);
       const reason = `${gateReason ?? check.rationale} — target: ${specChangeTargetPlainText(collection, requestTarget)}`;

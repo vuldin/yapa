@@ -136,6 +136,36 @@ The rule kinds are:
 Unknown fields, malformed values, duplicate rule ids and a rules block that is
 not valid JSON are errors; YAPA does not guess at what was meant.
 
+### Changing the baseline
+
+The baseline is YAPA product code; changing it is not a project spec revision.
+A task whose spec check revises a baseline-derived clause (a clause id in the
+project's revision 1, origin `baseline`) gets a `human-decision` gate owned by
+the configured YAPA user (vuldin for this project) instead of a project
+spec-change request. The decision states the clause change and why it belongs
+in the baseline rather than in the project's own spec. On the owner's
+decision, the change is made in YAPA:
+
+1. Edit `packages/core/specs/default-project-spec.md`.
+2. Run `node scripts/build-default-spec.mjs` (the build does this too) to
+   regenerate `packages/core/src/specs/default-project-spec.generated.ts`.
+3. Bump `DEFAULT_PROJECT_SPEC_VERSION` in
+   `packages/core/src/specs/baseline.ts` and add that version's `{ hash, rollout }`
+   record to `BASELINE_CHANGE_RECORDS`; the record's `hash` pins the baseline
+   content hash to the version, so changing the Markdown without the bump and
+   record fails the test.
+4. Record the rollout choice in that record: `not-offered` (the default;
+   existing copies keep their baseline version) or `offered` (each project
+   gets a per-project `baseline-upgrade` request listing only the baseline
+   clauses that differ from its recorded version, approved by a person in the
+   approval prompt; never applied automatically, and a project with a local
+   override on a changed clause is shown the conflict). Offering upgrades to
+   existing copies can be a follow-up when first needed; `ensureProjectSpec`
+   never refreshes an existing copy.
+5. In the release notes, the CHANGELOG entry for a release that changes the
+   baseline says that the baseline version changed and whether existing
+   projects are offered the upgrade.
+
 ### Revisions and authority
 
 When YAPA first meets such a collection, it copies the generic baseline into
@@ -265,10 +295,10 @@ never from the clauses those checks cite as their basis; when a check has no
 A `project:<collection>` request whose clauses include a baseline-derived
 clause is refused: baseline-derived clauses are the clause ids in the
 project's revision 1 (origin `baseline`), and changing one needs a baseline
-change (or a local `{overrides=<BASELINE-ID>}` clause). In a project revision, a new clause id
+change (or a local `{overrides=<BASELINE-ID>}` clause; see Local overrides
+below). In a project revision, a new clause id
 must carry a project prefix (for example `YAPA-...`); a new unprefixed,
-baseline-style id is refused. The spec format accepts a project clause marked
-`{overrides=<BASELINE-ID>}` (the override rules are separate). The request
+baseline-style id is refused. The request
 task's title starts with the target: `Revise <collection>'s spec: <clauses>`
 or `Change the baseline spec: <clauses>`. A waiting task's gate text names
 the target in plain words (`target: project-yapa's own spec (YAPA product
@@ -287,6 +317,34 @@ changed clauses for agent publications, so a direct store call cannot skip
 the request workflow. Every published project revision is also checked
 against the project's baseline-derived clauses and the project-prefix rule,
 including human-approved revisions and direct edits.
+
+### Local overrides of baseline clauses
+
+A project that truly needs to differ from a baseline clause may override it
+for itself with a project clause whose heading carries `{overrides=<BASELINE-ID>}`
+and `{authority=human-only}`:
+
+```
+### DEMO-SCOPE-1 — Local scope {authority=human-only} {overrides=SCOPE-2}
+This project keeps its data on this machine.
+```
+
+- The marker must name an existing baseline-derived clause (a clause id in the
+  project's revision 1, origin `baseline`), and the overriding clause must be
+  human-only. Publication refuses an unknown target
+  (`override-unknown-baseline`) or another authority
+  (`override-not-human-only`).
+- Only a human-approved project revision may add or change an override clause;
+  implicit overrides, agent lanes and agent-delegated revisions cannot
+  (`override-not-human-approved`, and the ordinary agent lane rules already
+  refuse adding clauses and changing human-only clauses).
+- A spec check that cites the overridden clause shows the override wherever the
+  check is shown (DSH tools and task card, MCP/Claude Code and CLI), for
+  example `SCOPE-2 (overridden by DEMO-SCOPE-1)`.
+- A baseline-upgrade offer that touches an overridden clause lists that clause
+  among the differing baseline clauses and shows the conflict with the
+  overriding clause (`baselineUpgradeOfferFor` returns the differing clauses
+  and the conflicts). Upgrading is never applied automatically.
 
 ### Human approval and agent lanes
 
@@ -322,10 +380,13 @@ approval. In DSH a person approves a revision in one of two ways:
   the `dsh-approval-prompt` channel. It fails closed, and in a session that
   never asks for approvals it refuses instead of running. An agent can propose
   a revision but cannot approve it.
-- **In the task card.** A spec-change request task opens an approval form: it
-  loads the active spec, requires the revision the form was loaded against and
-  evidence, and submits through an authenticated Web route that records the
-  local YAPA user and the `dsh-web` channel, not values supplied by a caller.
+- **In the task card.** A spec-change request task with a pending spec
+  proposal shows the same before/after diff card as the proposal view, with
+  Approve and Reject, in place of the generic task details. Without a pending
+  proposal it opens an approval form: it loads the active spec, requires the
+  revision the form was loaded against and evidence, and submits through an
+  authenticated Web route that records the local YAPA user and the `dsh-web`
+  channel, not values supplied by a caller.
 
 Both paths are reachable only by the DSH owner: the Web route sits behind
 DSH's authentication (401 without credentials, 403 for non-owner peers), and
@@ -477,6 +538,18 @@ When it matches, the create returns the existing task (`created: false` in the D
 
 Creation dedupe is only the first line of defence: it catches the same work stated the same or almost the same way. Related-but-different work (the evaluation task and its "test on one feed" step) stays separate; when it turns out to be redundant, close it as a duplicate instead of deleting it.
 
+Creation also surfaces close candidates before creating: when no strict duplicate matched, `task_create`/`yapa_task_create` looks for other open tasks whose embedding is within the loose create-time distance (default `0.65`) and that share at least two meaningful title tokens, or that are named by task id in the request, and returns them with `created: false` while creating nothing. Reuse one of them (for a flow, attach it with `task_add_dependency` from the parent) or pass `allow_duplicate: true` only for genuinely separate work. A flow can adopt an existing open task from another flow as its implementation child instead of creating a duplicate: the same task keeps its id and moves into the workstream, with its old flow identity cleared. A workflow or goal-policy instruction is never treated as a new work item.
+
+## Workspaces, routing and access
+
+A YAPA **workspace** is the unit of task permission and visibility; a project or repository inside it remains the unit of task definition. A workspace's collection is the one its session folder maps to (see [Configuration](configuration.md)), and a workspace may contain more than one repository: a multi-repository workspace gets per-repo worktrees inside a per-session view, and work spanning projects is represented by a workspace-level parent with per-project children.
+
+**Create in the owning workspace.** Without an explicit `collection`, task creation (`task_create`/`yapa_task_create`, and DSH's prompt-created change/workstream flows) routes the new task from the request and its referenced repositories/files, not merely from the session's current folder. An explicit workspace/collection name in the request wins over incidental paths; otherwise referenced paths map through the folder rules. The chosen workspace is shown in the result (`workspace` in the structured result, "in workspace ..." in the reply). If the request points at two or more workspaces, nothing is created and the agent asks the person which workspace to use; pass `collection` to choose. A session can therefore file YAPA work in `project-yapa` from a `project-dsh` session.
+
+**See and claim only your workspace.** Task listing, search, update, audit and claiming tools, and the DSH Session panel, apply the same workspace rule: a session lists and claims tasks only in its own workspace, and naming or resolving a task in another workspace is refused. `global` is the personal collection, not a workspace. A person can record a standing access grant connecting two workspaces in the local-only `workspace-grants.json` file beside the local store; no cross-workspace grant exists by default.
+
+**Claim-time access check.** Before a claim (`task_update` to `in_progress` or `verifying`, `task_next` with `claim: true`), YAPA resolves the worktree/view files and repository git metadata the task needs and asks the host sandbox policy whether the live session can write them. The DSH helper (`packages/dsh/src/sandbox-access.ts`) reads `ctx.sandboxPolicy.resolve({ session })` and reports write capability for the session workspace root, registered/additional writable roots, repository git metadata and platform temporary roots, resolving symlinks and missing paths through their nearest existing ancestor; where the host has no such service the capability is reported unknown rather than assumed. If the paths are writable and the workspace is permitted, the claim proceeds. If not, YAPA raises the host's real approval prompt (`ctx.approval.request`), never a task flag an agent can set, describing the workspace, the policy mode, the paths and capability result, the choice to grant this live session write access, and the warning that granting a shared `.git` directory exposes hooks and config to later git operations. Allowing once registers the required roots for that live session and records the decision in `workspace-access-decisions.json` beside the local store; rejection or cancellation leaves the task unclaimed. Session grants are live-session only and are not saved, so later sessions ask again. A person's standing workspace grant in `workspace-grants.json` records `can_access` workspace pairs and/or `writable_roots` directories and is inherited automatically by new sessions in that workspace (as are the repository git dirs of a multi-repository workspace view).
+
 ## Program parents
 
 A workstream parent is an ordinary task with `program: true`. It is a tracker
@@ -565,11 +638,17 @@ A new workstream starts in `clarify` instead when its brief is incomplete.
 The brief (`flow_brief`) records six fields: outcome, acceptance, non_goals,
 constraints, access and human-only actions. The flow router's classifier
 supplies what the request states; YAPA asks the user only for the missing
-fields in one concise batch (the injector lists the questions). Each question
+fields, one question at a time. Each question is a host question card with
+optional suggested answers rendered as a multiple-choice list, the
+recommended answer first and labelled "(Recommended)", and the host's
+free-text answer field; the suggestions never duplicate the host's own
+free-text option. Each question
 states that it is part of generating the parent task and includes the parent's
 id/title and the plan details already known (outcome, acceptance, non-goals and
 any other collected brief fields), so the answer is given with the plan in
-view. Then
+view. The next missing question is shown after the previous answer. A skipped
+or empty answer fills an explicit safe default for that field instead of
+dead-ending the flow, and a later answer replaces the default. Then
 `extractFlowBriefAnswers`/`updateWorkstreamBrief` merge the answers and move
 the flow to `plan` once all are present. Answers are consumed from either a
 normal direct message or an `ask_user_question` question card: a successful
@@ -612,8 +691,9 @@ capture or the supervisor are attached with `attachImplementationChild`;
 optional items stay standalone. A required child added after the final
 documentation/tests/verification pass completed reopens those completed final
 children so they cover the new work. Existing-task dedupe leaves the existing
-task alone (attach is not forced), and attachment refuses cycles, cross-flow
-adoption and a closed flow parent. `flow_required` is the extractor's
+task alone unless the flow explicitly adopts it; adoption of an existing open
+task from another flow moves that task into the workstream and clears its old
+flow identity. Attachment refuses cycles and a closed flow parent. `flow_required` is the extractor's
 judgement, not a proof; a wrongly marked task can cause a final pass to be
 redone, so the expected-done checks still apply. While a flow is still in
 `clarify`, discovered tasks stay standalone until the brief is complete and
@@ -688,7 +768,7 @@ A task title names the work; its notes must tell a future reader why the work ex
 
 The Session panel's task card shows those notes, the definition-of-ready fields (value, acceptance, size_hint, non_goals), experiment fields (hypothesis, discard criteria), any fields still missing for a proposed task (normally none for newly created proposals), the origin session's title, readable titles and statuses for linked tasks/blockers, and the readable content of memories the task links to or waits on, not just ids, so a task can be understood and decided without the conversation that created it.
 
-The panel has one **Expand** control per task row, and the task card carries the actions. It shows the active spec revision, the task's spec check, its gate and next actor, and any spec-change request. A proposed task can be moved directly from the card: **Move to ready** accepts it into `pending` in one decision when its current spec check admits and its definition of ready is complete (missing fields are listed; when a spec gate blocks admission, the gate and reason are shown and this action is not offered), **Reject** closes it as cancelled with the reason "Rejected at task review", and **Close** dismisses the card without changing it. **Edit in session** and **Edit in new session** send a refinement prompt: the agent helps edit the task's details and fills missing or unclear definition-of-ready answers in one pass with a recommended answer for each, writes confirmed changes while keeping the task proposed, shows the updated details, and stops. It does not ask for acceptance or rejection, move the task to pending, or start work; the user makes that single decision from the card once the details are ready. A pending task whose check is missing, stale or non-admitting can still be started: the start attempt runs a fresh check and refuses it if the task cannot be admitted. A pending task behind a human-next spec gate is shown with that gate and is not offered a start action. A spec-change request task instead offers a human-only approval form that loads the active spec and requires the expected revision and evidence; the card does not offer an ordinary start action, and no agent tool can submit that approval.
+The panel has one **Expand** control per task row, and the task card carries the actions. It shows the active spec revision, the task's spec check, its gate and next actor, and any spec-change request. A proposed task can be moved directly from the card: **Move to ready** accepts it into `pending` in one decision when its current spec check admits and its definition of ready is complete (missing fields are listed; when a spec gate blocks admission, the gate and reason are shown and this action is not offered), **Reject** closes it as cancelled with the reason "Rejected at task review", and **Close** dismisses the card without changing it. **Edit in session** and **Edit in new session** send a refinement prompt: the agent helps edit the task's details and fills missing or unclear definition-of-ready answers in one pass with a recommended answer for each, writes confirmed changes while keeping the task proposed, shows the updated details, and stops. It does not ask for acceptance or rejection, move the task to pending, or start work; the user makes that single decision from the card once the details are ready. A pending task whose check is missing, stale or non-admitting can still be started: the start attempt runs a fresh check and refuses it if the task cannot be admitted. A pending task behind a human-next spec gate is shown with that gate and is not offered a start action. A spec-change request task with a pending spec proposal instead shows the same before/after diff card as the proposal view (with Approve and Reject) in place of the generic task details; without a pending proposal it offers a human-only approval form that loads the active spec and requires the expected revision and evidence. The card does not offer an ordinary start action, and no agent tool can submit that approval.
 
 The Session panel's task area shows, in order:
 

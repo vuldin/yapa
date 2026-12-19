@@ -43,7 +43,7 @@ vi.mock('./scope.js', async importOriginal => {
 
 import {
   briefQuestionsFor, createConfig, createLocalStore, ensureWorkstreamFlow, getTask, listTasks, resetConfig, resetStore,
-  completeTask, setConfig, setStore, updateTask,
+  completeTask, getStore, setConfig, setStore, updateTask,
 } from '@yapa/core';
 import { FlowRouter } from './flow-router.js';
 import { sessionParent } from './parent-scope.js';
@@ -334,6 +334,43 @@ describe('DSH flow router', () => {
     expect(sessionParent('agent-workstream')).toBe(parent!.id);
     expect(tasks.filter(t => t.metadata.flow_kind === 'workstream' && t.metadata.flow_role)).toHaveLength(3);
     expect(router.flowForSession('agent-workstream')).toMatchObject({ kind: 'workstream', id: parent!.id });
+  });
+
+  it('routes a flow created from a prompt naming another workspace into that workspace', async () => {
+    const dsh = join(dir, 'projects', 'dsh');
+    mkdirSync(dsh, { recursive: true });
+    await getStore().addDocument('project-yapa', 'seed-routed', 'seed', { type: 'note' });
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'YAPA plan', value: 'v', acceptance: 'a', size_hint: 'program tracker',
+      non_goals: 'none', constraints: 'follow project rules', access: 'local repo', human_actions: 'none',
+    });
+    await routePrompt('agent-routed-workspace', 'Work in the project-yapa workspace and port the changes', undefined, undefined, dsh);
+    const flow = router.flowForSession('agent-routed-workspace');
+    expect(flow).toMatchObject({ kind: 'workstream', collection: 'project-yapa' });
+    const parent = await getTask(flow!.id);
+    expect(parent?.collection).toBe('project-yapa');
+  });
+
+  it('creates no flow and says so when the request spans two workspaces', async () => {
+    const projects = join(dir, 'projects');
+    const dsh = join(projects, 'dsh');
+    const yapa = join(projects, 'yapa');
+    mkdirSync(dsh, { recursive: true });
+    mkdirSync(yapa, { recursive: true });
+    await getStore().addDocument('project-dsh', 'seed-ambiguous-dsh', 'seed', { type: 'note' });
+    await getStore().addDocument('project-yapa', 'seed-ambiguous-yapa', 'seed', { type: 'note' });
+    classify.mockResolvedValueOnce({
+      kind: 'change', title: 'Cross-workspace change', value: 'v', acceptance: 'a', size_hint: 'small',
+    });
+    await routePrompt(
+      'agent-ambiguous-workspace',
+      `Touch ${join(dsh, 'a.ts')} and ${join(yapa, 'b.ts')}`,
+      undefined,
+      undefined,
+      dsh,
+    );
+    expect(router.flowForSession('agent-ambiguous-workspace')).toBeUndefined();
+    expect(router.takeNotice('agent-ambiguous-workspace')).toMatch(/more than one workspace/i);
   });
 
   it('fails open when classification fails', async () => {
@@ -918,7 +955,9 @@ describe('DSH flow router', () => {
     classify.mockClear();
     extractBrief.mockClear();
 
-    // A malformed payload, an empty answer batch, and a skipped answer are ignored safely.
+    // A malformed payload and an empty answer batch are ignored. A skipped
+    // answer fills only its own field with a safe default and leaves the
+    // other missing fields open, so the flow stays in clarify.
     fireQuestionCardResult('agent-ignored', 'bad-json', [{ id: 'constraints', question: 'q' }], [], { value: 'not json' });
     fireQuestionCardResult('agent-ignored', 'empty', [{ id: 'constraints', question: 'q' }], []);
     fireQuestionCardResult('agent-ignored', 'skipped', [{ id: 'constraints', question: 'q' }], [{ id: 'constraints', selected: [] }]);
@@ -946,6 +985,37 @@ describe('DSH flow router', () => {
 
     expect((await listTasks({ collection: 'project-acme', includeComplete: true })).map(t => t.id).sort())
       .toEqual(tasksBefore.map(t => t.id).sort());
+  });
+
+  it('completes the brief with safe defaults when the user skips the clarification card', async () => {
+    classify.mockResolvedValueOnce({
+      kind: 'workstream', title: 'Skipped card', value: 'v', acceptance: 'a', size_hint: 'program tracker', non_goals: 'none',
+    });
+    await routePrompt('agent-skip-card', 'please rework this project');
+    const flow = router.flowForSession('agent-skip-card');
+    expect(flow).toMatchObject({ kind: 'workstream' });
+    const classifyCalls = classify.mock.calls.length;
+    extractBrief.mockClear();
+
+    fireQuestionCardResult('agent-skip-card', 'skip-all', CLARIFY_QUESTIONS, [
+      { id: 'constraints', selected: [] },
+      { id: 'access', selected: [] },
+      { id: 'human_actions', selected: [] },
+    ]);
+    await router.whenIdle();
+
+    expect(extractBrief).not.toHaveBeenCalled();
+    expect(classify).toHaveBeenCalledTimes(classifyCalls);
+    const parent = (await getTask(flow!.id))!.metadata;
+    expect(parent.flow_phase).toBe('plan');
+    expect(parent.flow_brief).toMatchObject({
+      constraints: expect.stringContaining('question skipped'),
+      access: expect.stringContaining('question skipped'),
+      human_actions: expect.stringContaining('question skipped'),
+    });
+    expect(goalState.created).toHaveLength(1);
+    expect(goalState.created[0].objective).toContain(flow!.id);
+    expect(sessionParent('agent-skip-card')).toBe(flow!.id);
   });
 
   it('skips a newer unrelated card in history and still consumes an older clarify card', async () => {

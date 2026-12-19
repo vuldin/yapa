@@ -17,9 +17,13 @@ import {
 import {
   AGENT_SPEC_REVISION_ORIGINS,
   assertAgentSpecRevisionAllowed,
+  baselineUpgradeOffer,
   checkProjectRevisionContent,
+  checkSpecOverrides,
   projectRevisionIssueMessage,
+  specOverrideIssueMessage,
   SpecChangeAuthorizationError,
+  type BaselineUpgradeOffer,
 } from './change-policy.js';
 
 export const PROJECT_SPEC_HEAD_TYPE = 'project_spec';
@@ -431,6 +435,40 @@ export async function baselineDerivedClauseIds(project: string): Promise<string[
   return base ? base.clauses.map(clause => clause.id) : [];
 }
 
+/** A baseline-upgrade offer for one project, including override conflicts. */
+export interface ProjectBaselineUpgradeOffer extends BaselineUpgradeOffer {
+  project: string;
+  fromVersion: number;
+  toVersion: number;
+}
+
+/**
+ * Compare a project's baseline copy with a target baseline version and list
+ * only the baseline clauses that differ, plus any local override on one of
+ * those clauses as a conflict. Returns null when the project has no baseline
+ * copy or is not behind the target baseline version. The offer is read-only:
+ * nothing is applied or offered automatically.
+ */
+export async function baselineUpgradeOfferFor(
+  project: string,
+  target: { version?: number; content?: string } = {},
+): Promise<ProjectBaselineUpgradeOffer | null> {
+  const active = await getActiveProjectSpec(project);
+  if (!active) return null;
+  const revisions = await listProjectSpecRevisions(project);
+  const baseline = revisions.find(revision => revision.sequence === 1 && revision.origin === 'baseline');
+  if (!baseline) return null;
+  const fromVersion = baseline.baseline?.version ?? 1;
+  const toVersion = target.version ?? DEFAULT_PROJECT_SPEC.version;
+  if (fromVersion >= toVersion) return null;
+  const offer = baselineUpgradeOffer(
+    baseline.content,
+    target.content ?? DEFAULT_PROJECT_SPEC.content,
+    active.content,
+  );
+  return { project, fromVersion, toVersion, ...offer };
+}
+
 function clausesFor(content: string): SpecClause[] {
   const clauses = parseSpecClauses(content);
   if (!clauses.length) {
@@ -702,6 +740,11 @@ export async function publishProjectSpecRevision(input: NewProjectSpecRevision):
     if (issues.length) {
       const issue = issues[0];
       throw new ProjectSpecAuthorizationError(projectRevisionIssueMessage(issue), issue.reason, issue.clauseIds);
+    }
+    const overrideIssues = checkSpecOverrides(parent.content, input.content, baselineIds, input.origin);
+    if (overrideIssues.length) {
+      const issue = overrideIssues[0];
+      throw new ProjectSpecAuthorizationError(specOverrideIssueMessage(issue), issue.reason, issue.clauseIds);
     }
 
     const now = Math.floor(Date.now() / 1000);

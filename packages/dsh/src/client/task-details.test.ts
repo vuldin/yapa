@@ -234,6 +234,23 @@ describe('task start details', () => {
     expect(revisingKey.specCheck).toBe('needs-spec-change · spec-rev-2 · SCOPE-2 · revise SCOPE-1 — Needs a scope revision.');
   });
 
+  it('shows the override next to the overridden clause on a spec check', () => {
+    const lines = taskDetailLines({
+      ...task,
+      status: 'pending',
+      specAdmission: { applicable: true, ready: true, revision: 'spec-rev-2' },
+      specCheck: {
+        revision: 'spec-rev-2', outcome: 'conforms', clauses: ['SCOPE-2'], revise: ['SCOPE-2'],
+        overrides: [{ clause: 'SCOPE-2', by: ['DEMO-SCOPE-1'] }],
+        rationale: 'Allowed by the local scope override.', assessor: 'agent:test', assessedAt: 1_800_000_000_000,
+      },
+    }, 'project-yapa', now, 'en', t);
+    const byKey = Object.fromEntries(lines.map(line => [line.key, line.value]));
+    expect(byKey.specCheck).toBe(
+      'conforms · spec-rev-2 · SCOPE-2 (overridden by DEMO-SCOPE-1) · revise SCOPE-2 (overridden by DEMO-SCOPE-1) — Allowed by the local scope override.',
+    );
+  });
+
   it('shows a missing check, a conflict gate needing a person, and a published request', () => {
     const lines = taskDetailLines({
       ...task,

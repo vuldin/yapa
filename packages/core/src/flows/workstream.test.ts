@@ -144,6 +144,20 @@ describe('workstream flows', () => {
     await expect(attachImplementationChild(flow.parentId, flow.final.documentation!)).rejects.toThrow(/required documentation/);
   });
 
+  it('adopts an existing open task from another flow as an implementation child', async () => {
+    const C = 'private-flow-adopt';
+    const flow = await ensureWorkstreamFlow({ brief: BRIEF, collection: C, title: 'Adopt existing work', key: 'adopt-1' });
+    const existing = await createTask('Existing change work', DOR, C);
+    await updateTask(existing, { flow_kind: 'change', flow_key: 'dsh:some-session:message-1' });
+
+    const view = await attachImplementationChild(flow.parentId, existing);
+    expect(view.phase).toBe('execute');
+    expect(view.implementation).toContain(existing);
+    const adopted = (await getTask(existing))!.metadata;
+    expect(adopted).toMatchObject({ flow_kind: 'workstream', flow_role: 'implementation' });
+    expect(adopted.flow_key).toBeUndefined();
+  });
+
   it('rejects cross-flow adoption, program children, self/missing ids and invalid flow fields', async () => {
     const C = 'private-flow-guards';
     const first = await ensureWorkstreamFlow({ brief: BRIEF, collection: C, title: 'First flow', key: 'guard-1' });

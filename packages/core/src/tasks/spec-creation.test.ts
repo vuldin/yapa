@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createConfig, resetConfig, setConfig } from '../config.js';
 import { createLocalStore, getDocumentsByIds, getDocumentsByFilter, resetStore, setStore } from '../store/index.js';
-import { installBaselineProjectSpec, type ProjectSpecRevision } from '../specs/store.js';
+import { installBaselineProjectSpec, publishProjectSpecRevision, recordHumanSpecApproval, type ProjectSpecRevision } from '../specs/store.js';
 import type { TaskSpecCheck, TaskSpecCheckOutcome } from '../specs/admission.js';
 import { createTask, createTaskWithMetadata } from './create.js';
 import { completeTask, getTask } from './update.js';
@@ -68,6 +68,26 @@ async function install(project: string): Promise<ProjectSpecRevision> {
   return (await installBaselineProjectSpec(project)).revision;
 }
 
+async function installWithClause(
+  project: string, id: string, title: string, body: string,
+): Promise<ProjectSpecRevision> {
+  const base = (await installBaselineProjectSpec(project)).revision;
+  const content = `${base.content}\n### ${id} — ${title} {authority=human-only}\n${body}\n`;
+  const evidence = 'test project clause';
+  const approval = await recordHumanSpecApproval({
+    project, content, parentRevisionId: base.id, evidence, approvedBy: 'owner', channel: 'test-human',
+  });
+  return publishProjectSpecRevision({
+    project,
+    parentRevisionId: base.id,
+    content,
+    origin: 'human-approved',
+    authorityBasis: `owner approved (${approval.id})`,
+    evidence,
+    approvalId: approval.id,
+  });
+}
+
 describe('task creation spec admission', () => {
   it('auto-readies a task with a conforming automatic check and records the check', async () => {
     const project = 'private-spec-create-auto';
@@ -115,7 +135,7 @@ describe('task creation spec admission', () => {
 
   it('admits a defect-fix check like conforms while a needs-spec-change task stays gated', async () => {
     const project = 'private-spec-create-defect-fix';
-    const revision = await install(project);
+    const revision = await installWithClause(project, 'DEMO-CATEGORY-1', 'Category', 'A project category.');
     const fix = await createTaskWithMetadata('Restore behavior an existing clause already requires', {
       ...dor,
       spec_check: check(revision, 'defect-fix', ['SCOPE-2']),
@@ -128,7 +148,7 @@ describe('task creation spec admission', () => {
 
     const needs = await createTaskWithMetadata('Add a brand-new externally visible behavior', {
       ...dor,
-      spec_check: check(revision, 'needs-spec-change', ['SCOPE-2']),
+      spec_check: { ...check(revision, 'needs-spec-change', ['SCOPE-2']), revise: ['DEMO-CATEGORY-1'] },
     }, project);
     expect(needs.metadata).toMatchObject({
       status: 'proposed',
@@ -144,22 +164,54 @@ describe('task creation spec admission', () => {
 
   it('builds an automatic spec-change request from the assessor\'s revise list', async () => {
     const project = 'private-spec-create-revise';
-    await install(project);
+    await installWithClause(project, 'DEMO-CATEGORY-1', 'Category', 'A project category.');
     const id = await createTask('Change an existing rule', { ...dor }, project, {
-      specAssessmentCall: model('needs-spec-change', ['SCOPE-2'], 'Needs a scope revision.'),
+      specAssessmentCall: async () => JSON.stringify({
+        outcome: 'needs-spec-change',
+        clauses: ['SCOPE-2'],
+        revise: ['DEMO-CATEGORY-1'],
+        rationale: 'Needs a category revision.',
+      }),
     });
     const made = await getTask(id);
     expect(made?.metadata.status).toBe('proposed');
     expect(made?.metadata.spec_gate).toMatchObject({ kind: 'spec-change', next_actor: 'agent' });
-    expect(String(made?.metadata.spec_gate.reason)).toContain('target: the default spec every new project copies');
+    expect(String(made?.metadata.spec_gate.reason)).toContain(`target: ${project}'s own spec`);
     const gateId = made?.metadata.spec_gate?.target as string;
     expect(gateId).toBeTruthy();
     const gate = await getTask(gateId);
-    expect(gate?.title).toBe('Change the baseline spec: SCOPE-2');
+    expect(gate?.title).toBe(`Revise ${project}'s spec: DEMO-CATEGORY-1`);
     expect(gate?.metadata.spec_change_request).toMatchObject({
-      clauses: ['SCOPE-2'],
-      target: 'baseline',
+      clauses: ['DEMO-CATEGORY-1'],
+      target: `project:${project}`,
     });
+  });
+
+  it('routes a baseline-content spec check to a human decision owned by the user', async () => {
+    const project = 'private-spec-create-baseline';
+    const revision = await install(project);
+    const id = await createTask('Change a baseline governance rule', { ...dor }, project, {
+      specAssessmentCall: model('needs-spec-change', ['SCOPE-2'], 'A baseline rule needs to change.'),
+    });
+    const made = await getTask(id);
+    expect(made?.metadata.status).toBe('proposed');
+    expect(made?.metadata.spec_gate).toMatchObject({
+      kind: 'human-decision', next_actor: 'human', target: expect.any(String),
+    });
+    expect(String(made?.metadata.spec_gate.reason)).toContain('target: the default spec every new project copies');
+    const decisionId = made?.metadata.spec_gate.target as string;
+    expect(made?.metadata.waits_on).toContain(decisionId);
+    const [decision] = await getDocumentsByIds(project, [decisionId]);
+    expect(decision?.metadata).toMatchObject({ kind: 'decision', status: 'needed', owner: 'tester' });
+    expect(decision?.content).toContain('SCOPE-2');
+    expect(decision?.content).toContain('baseline');
+    expect(decision?.content).toContain(revision.id);
+    const options = (decision?.metadata.options ?? []).join(' | ');
+    expect(options).toContain('not offered to existing copies');
+    expect(options).toContain('offered to existing copies');
+    const requests = (await getDocumentsByFilter(project, { type: 'task' }, 1000))
+      .filter(doc => doc.metadata.spec_change_request);
+    expect(requests).toHaveLength(0);
   });
 
   it('admits a defect-fix produced by the assessor without a gate', async () => {
@@ -183,14 +235,14 @@ describe('task creation spec admission', () => {
 
   it('gates needs-spec-change and auto-amendable tasks behind one reusable spec-change task', async () => {
     const project = 'private-spec-create-change';
-    const revision = await install(project);
+    const revision = await installWithClause(project, 'DEMO-CATEGORY-1', 'Category', 'A project category.');
     const first = await createTaskWithMetadata('Store a new data category', {
       ...dor,
-      spec_check: check(revision, 'needs-spec-change'),
+      spec_check: { ...check(revision, 'needs-spec-change'), revise: ['DEMO-CATEGORY-1'] },
     }, project);
     const second = await createTaskWithMetadata('Expose the new data category through a flag', {
       ...dor,
-      spec_check: check(revision, 'auto-amendable'),
+      spec_check: { ...check(revision, 'auto-amendable'), revise: ['DEMO-CATEGORY-1'] },
     }, project);
 
     expect(first.metadata).toMatchObject({
@@ -215,7 +267,7 @@ describe('task creation spec admission', () => {
       id: firstGate,
       metadata: {
         status: 'pending',
-        spec_change_request: { revisionId: revision.id, clauses: ['SCOPE-2'] },
+        spec_change_request: { revisionId: revision.id, clauses: ['DEMO-CATEGORY-1'], target: `project:${project}` },
       },
     });
     const queue = await nextTasks({ collection: project });

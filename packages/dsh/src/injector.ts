@@ -386,9 +386,15 @@ export function registerInjector(
           if (view) {
             lines.push(`- Required final children: documentation ${view.final.documentation ?? '(missing)'}, tests ${view.final.tests ?? '(missing)'}, verification ${view.final.verification ?? '(missing)'}`);
             if (view.phase === 'clarify') {
-              lines.push('- Clarification needed before work can start. Ask the user in one concise batch with ask_user_question; use each brief field name as the question id and pass its question text as written (it states the question is part of generating the parent task and includes the known plan details), and do not edit files or run commands:');
-              for (const q of briefQuestionsFor(view.missing_brief, { parentId: view.parentId, title: view.title, brief: view.brief })) {
+              lines.push('- Clarification needed before work can start. Ask the user one question at a time with ask_user_question: use one question per call (not a batch), use the brief field name as the question id, and pass the question text as written (it states the question is part of generating the parent task and includes the known plan details). For each question, put its suggested answers in the multiple-choice options with the recommended answer first and labelled "(Recommended)"; the host question card already provides the free-text answer field, so do not add a separate free-text option. Wait for the answer before asking the next question. Do not edit files or run commands until the brief is complete:');
+              // One question per step: after the answer is applied, the next
+              // step's injected context carries the next missing field.
+              for (const q of briefQuestionsFor(view.missing_brief.slice(0, 1), { parentId: view.parentId, title: view.title, brief: view.brief })) {
                 lines.push(`  - ${q.field}: ${q.question}`);
+                lines.push('    Suggested options:');
+                for (const option of q.suggestions) {
+                  lines.push(`    - ${option.label}${option.description ? ` — ${option.description}` : ''}`);
+                }
               }
             } else if (view.phase === 'plan' && view.implementation.length === 0) {
               lines.push('- Next: create implementation child tasks under the parent and attach each with yapa_task_add_dependency from the parent. Mutations and shell commands are blocked until the first implementation child is attached.');

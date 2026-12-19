@@ -12,7 +12,7 @@
  */
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, rmdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
 const GIT_TIMEOUT_MS = 60_000;
@@ -28,6 +28,10 @@ export interface GitCheckoutInfo {
   linked: boolean;
   /** Current branch, or undefined when HEAD is detached. */
   branch?: string;
+  /** Absolute git directory for this checkout (the per-worktree admin dir when linked). */
+  gitDir: string;
+  /** Absolute shared git directory for the repository (the common dir). */
+  commonDir: string;
 }
 
 export interface SessionWorktree {
@@ -40,6 +44,36 @@ export interface SessionWorktree {
   /** Main checkout's top-level directory the worktree came from. */
   repositoryRoot: string;
   /** False when an existing worktree for this session was reused. */
+  created: boolean;
+}
+
+/** One git repository directly inside a multi-repository workspace folder. */
+export interface WorkspaceRepository {
+  name: string;
+  path: string;
+  repositoryRoot: string;
+  commonDir: string;
+  gitDir: string;
+  branch?: string;
+}
+
+/** One per-session worktree of a repository inside a workspace view. */
+export interface SessionWorkspaceRepositoryView {
+  name: string;
+  path: string;
+  branch: string;
+  baseCommit: string;
+  repositoryRoot: string;
+  commonDir: string;
+  gitDir: string;
+  created: boolean;
+}
+
+/** A session's own multi-repository worktree view inside its workspace. */
+export interface SessionWorkspaceView {
+  path: string;
+  workspaceFolder: string;
+  repositories: SessionWorkspaceRepositoryView[];
   created: boolean;
 }
 
@@ -100,7 +134,14 @@ export async function inspectGitCheckout(folder: string): Promise<GitCheckoutInf
   const linked = !samePath(gitDir, commonDir);
   const repositoryRoot = linked ? dirname(commonDir) : topLevel;
   const branch = await currentBranch(topLevel);
-  return { topLevel: resolve(topLevel), repositoryRoot: resolve(repositoryRoot), linked, ...(branch ? { branch } : {}) };
+  return {
+    topLevel: resolve(topLevel),
+    repositoryRoot: resolve(repositoryRoot),
+    linked,
+    ...(branch ? { branch } : {}),
+    gitDir: resolve(gitDir),
+    commonDir: resolve(commonDir),
+  };
 }
 
 /**
@@ -238,6 +279,170 @@ export async function cleanupSessionWorktree(options: {
   if (status) return { removed: false, reason: 'dirty', detail: status.split(/\r?\n/)[0] };
   try {
     await runGit(['worktree', 'remove', path], root);
+    return { removed: true };
+  } catch (e) {
+    return { removed: false, reason: 'failed', detail: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+function workspaceCheckoutIgnored(name: string): boolean {
+  return name.startsWith('.') || name === 'node_modules';
+}
+
+/**
+ * The git repositories directly inside a multi-repository workspace folder.
+ * Returns [] when the folder itself is inside a git checkout (that checkout
+ * owns the session's single-repository worktree) or has no direct sub-repo.
+ */
+export async function inspectWorkspaceRepositories(folder: string): Promise<WorkspaceRepository[]> {
+  if (!folder?.trim() || !existsSync(folder)) return [];
+  if (await inspectGitCheckout(folder)) return [];
+  let entries: Array<{ name: string; isDirectory(): boolean }>;
+  try {
+    entries = readdirSync(folder, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const out: WorkspaceRepository[] = [];
+  for (const entry of entries
+    .filter(item => item.isDirectory() && !workspaceCheckoutIgnored(item.name))
+    .sort((a, b) => a.name.localeCompare(b.name))) {
+    const child = resolve(folder, entry.name);
+    const info = await inspectGitCheckout(child);
+    if (!info || info.linked || !samePath(info.topLevel, child)) continue;
+    out.push({
+      name: entry.name,
+      path: child,
+      repositoryRoot: info.repositoryRoot,
+      commonDir: info.commonDir,
+      gitDir: info.gitDir,
+      ...(info.branch ? { branch: info.branch } : {}),
+    });
+  }
+  return out;
+}
+
+/** The deterministic view directory for a session in a multi-repository workspace. */
+export function sessionWorkspaceViewRoot(folder: string, sessionId: string): string {
+  return join(resolve(folder), '.agents', 'worktrees', sessionWorktreeName(sessionId));
+}
+
+async function ensureWorktreeCheckout(
+  repositoryRoot: string,
+  targetPath: string,
+  branchName: string,
+): Promise<{ path: string; branch: string; baseCommit: string; created: boolean }> {
+  const target = resolve(targetPath);
+  const existing = (await registeredWorktrees(repositoryRoot)).find(w => samePath(w.path, target));
+  if (existing && existsSync(target)) {
+    return {
+      path: target,
+      branch: existing.branch?.replace(/^refs\/heads\//, '') ?? (await currentBranch(target)) ?? '',
+      baseCommit: await gitText(['rev-parse', 'HEAD'], target),
+      created: false,
+    };
+  }
+  mkdirSync(dirname(target), { recursive: true });
+  const branchExists = await runGit(
+    ['show-ref', '--verify', '--quiet', `refs/heads/${branchName}`],
+    repositoryRoot,
+  ).then(() => true, () => false);
+  try {
+    if (branchExists) {
+      await runGit(['worktree', 'add', target, branchName], repositoryRoot);
+    } else {
+      await runGit(['worktree', 'add', '-b', branchName, target, 'HEAD'], repositoryRoot);
+    }
+  } catch (e) {
+    const raced = (await registeredWorktrees(repositoryRoot)).find(w => samePath(w.path, target));
+    if (!raced || !existsSync(target)) throw e;
+    return {
+      path: target,
+      branch: raced.branch?.replace(/^refs\/heads\//, '') ?? (await currentBranch(target)) ?? branchName,
+      baseCommit: await gitText(['rev-parse', 'HEAD'], target),
+      created: false,
+    };
+  }
+  return {
+    path: target,
+    branch: branchName,
+    baseCommit: await gitText(['rev-parse', 'HEAD'], target),
+    created: true,
+  };
+}
+
+/**
+ * Create or reuse this session's own worktree for every repository in a
+ * multi-repository workspace. Concurrent sessions get distinct view
+ * directories and branches, while each view contains all sibling repositories.
+ * Returns null when the folder is not such a workspace.
+ */
+export async function ensureWorkspaceSessionView(options: {
+  folder: string;
+  sessionId: string;
+}): Promise<SessionWorkspaceView | null> {
+  const repositories = await inspectWorkspaceRepositories(options.folder);
+  if (!repositories.length) return null;
+  const branchName = sessionWorktreeName(options.sessionId);
+  const workspaceFolder = resolve(options.folder);
+  const viewRoot = sessionWorkspaceViewRoot(workspaceFolder, options.sessionId);
+  const existed = existsSync(viewRoot);
+  mkdirSync(viewRoot, { recursive: true });
+  const views: SessionWorkspaceRepositoryView[] = [];
+  let createdAny = false;
+  for (const repository of repositories) {
+    const made = await ensureWorktreeCheckout(
+      repository.repositoryRoot,
+      join(viewRoot, repository.name),
+      branchName,
+    );
+    createdAny = createdAny || made.created;
+    const info = await inspectGitCheckout(made.path);
+    views.push({
+      name: repository.name,
+      path: made.path,
+      branch: made.branch,
+      baseCommit: made.baseCommit,
+      repositoryRoot: repository.repositoryRoot,
+      commonDir: info?.commonDir ?? repository.commonDir,
+      gitDir: info?.gitDir ?? join(repository.commonDir, 'worktrees', branchName),
+      created: made.created,
+    });
+  }
+  return {
+    path: viewRoot,
+    workspaceFolder,
+    repositories: views,
+    created: !existed || createdAny,
+  };
+}
+
+/**
+ * Remove a session's multi-repository worktree view when every repository
+ * worktree in it is clean and safe to remove. Branches are kept.
+ */
+export async function cleanupWorkspaceSessionView(options: {
+  path: string;
+  repositories: Array<{ path: string; repositoryRoot: string }>;
+}): Promise<WorktreeCleanupResult> {
+  const viewRoot = resolve(options.path);
+  let retained: WorktreeCleanupResult | undefined;
+  for (const repository of options.repositories) {
+    const result = await cleanupSessionWorktree({
+      path: repository.path,
+      repositoryRoot: repository.repositoryRoot,
+    });
+    if (!result.removed && result.reason !== 'missing' && result.reason !== 'not-registered') {
+      retained = retained ?? result;
+    }
+  }
+  if (retained) return retained;
+  try {
+    if (existsSync(viewRoot)) {
+      const remaining = readdirSync(viewRoot);
+      if (remaining.length) return { removed: false, reason: 'dirty', detail: `left in the session view: ${remaining.join(', ')}` };
+      rmdirSync(viewRoot);
+    }
     return { removed: true };
   } catch (e) {
     return { removed: false, reason: 'failed', detail: e instanceof Error ? e.message : String(e) };

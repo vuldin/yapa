@@ -15,7 +15,7 @@ import {
   recordLastWrite, releaseTaskClaim, requestDecision, withDocLock, TaskClaimedError, TypedMemoryError, updateTask, validateLearned, checkFollowUpCollections, sessionFolder, SharedCollectionNotAllowedError, RecordsElsewhereError,
   TaskWipCapError,
   closeText, nextOccurrenceText, releaseText, listTasksCounted, metadataList, seriesInfo, taskStatusText,
-  auditTaskBacklog, formatTaskAudit, getActiveProjectSpec, getProjectSpecHead, recordedSpecChangeTarget, specChangeTargetPlainText, taskSpecOutcomeLabel, taskSpecSurfaceView,
+  auditTaskBacklog, formatTaskAudit, getActiveProjectSpec, getProjectSpecHead, recordedSpecChangeTarget, specChangeTargetPlainText, taskSpecClausesText, taskSpecOutcomeLabel, taskSpecSurfaceView,
   type ClaimResult, type DecisionNeeded, type FollowUp, type LearnedItem, type Lease, type TaskStatus,
 } from '@yapa/core';
 import { EXIT } from '../coord.js';
@@ -90,6 +90,7 @@ function taskJson(
         ready: spec.ready,
         ...(spec.revision ? { revision: spec.revision } : {}),
         ...(spec.reason ? { reason: spec.reason } : {}),
+        ...(spec.overrides ? { overrides: spec.overrides } : {}),
       },
     } : {}),
     ...(m.spec_change_request && typeof m.spec_change_request === 'object' ? { spec_change_request: m.spec_change_request } : {}),
@@ -205,8 +206,8 @@ async function dispatch(sub: string | undefined, args: string[]): Promise<TaskCl
       const text = [
         `${t.id} [${taskStatusText(t.metadata.status, t.metadata.resolution)}] ${t.title}`,
         ...(spec.revision ? [`Spec revision: ${spec.revision}`] : []),
-        ...(spec.check ? [`Spec check: ${taskSpecOutcomeLabel(spec.check.outcome)} @ ${spec.check.revision}; clauses: ${spec.check.clauses.join(', ')}`
-          + (spec.check.revise?.length ? `; revise: ${spec.check.revise.join(', ')}` : '')
+        ...(spec.check ? [`Spec check: ${taskSpecOutcomeLabel(spec.check.outcome)} @ ${spec.check.revision}; clauses: ${taskSpecClausesText(spec.check.clauses, spec.overrides)}`
+          + (spec.check.revise?.length ? `; revise: ${taskSpecClausesText(spec.check.revise, spec.overrides)}` : '')
           + (spec.check.rationale ? ` — ${spec.check.rationale}` : '')] : []),
         ...(!spec.check && spec.applicable ? [`Spec check: none${spec.reason ? ` — ${spec.reason}` : ''}`] : []),
         ...(spec.gate ? [`Spec gate: ${spec.gate.kind} → ${spec.gate.next_actor}${spec.gate.target ? ` (${spec.gate.target})` : ''}: ${spec.gate.reason}`] : []),

@@ -168,7 +168,7 @@ export function evaluateTaskSpecAdmission(
     case 'unclear':
       return {
         applicable: true, ready: false, gate: 'spec-clarity', outcome: check.outcome, revision,
-        reason: 'spec check cannot decide conformance; refine the task or the spec and re-check',
+        reason: `spec check cannot decide conformance: ${check.rationale} Clarify the task scope (for example in value, notes or non_goals: is this verification of existing behavior or new behavior?) or revise the spec, then re-check.`,
       };
   }
 }

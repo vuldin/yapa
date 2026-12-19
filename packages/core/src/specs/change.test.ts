@@ -4,9 +4,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createConfig, resetConfig, setConfig } from '../config.js';
 import { addDocument, createLocalStore, getDocumentsByFilter, getDocumentsByIds, resetStore, setStore } from '../store/index.js';
-import { DEFAULT_PROJECT_SPEC } from './baseline.js';
+import { DEFAULT_PROJECT_SPEC, DEFAULT_PROJECT_SPEC_VERSION } from './baseline.js';
 import {
   getProjectSpecApproval,
+  baselineUpgradeOfferFor,
   installBaselineProjectSpec,
   listProjectSpecRevisions,
   PROJECT_SPEC_APPROVAL_TYPE,
@@ -20,7 +21,7 @@ import {
   createSpecChangeRequest, publishAgentSpecChange, publishHumanSpecChange, publishHumanSpecEdit,
   rejectSpecChangeRequest, SpecChangeError, withdrawSpecChangeRequest,
 } from './change.js';
-import { checkProjectRevisionContent } from './change-policy.js';
+import { checkProjectRevisionContent, checkSpecOverrides } from './change-policy.js';
 import type { TaskSpecCheck, TaskSpecCheckOutcome } from './admission.js';
 import { createTaskWithMetadata } from '../tasks/create.js';
 import { completeTask, getTask, updateTask } from '../tasks/update.js';
@@ -512,8 +513,8 @@ describe('spec-change requests and publication', () => {
 
   it('cannot complete a spec-change request before its revision is published', async () => {
     const project = 'private-spec-change-guard';
-    const base = await install(project);
-    const waiting = await waitingTask(project, 'Work that needs a spec change', base, 'needs-spec-change', ['SCOPE-2']);
+    const active = await installLanes(project);
+    const waiting = await waitingTask(project, 'Work that needs a spec change', active, 'auto-amendable', ['AGENT-RELEASE-1']);
     const requestId = waiting.metadata.spec_gate.target as string;
     await expect(completeTask(requestId, undefined, { actor: 'agent' }, {}, { evidence: 'pretend this is done' }))
       .rejects.toMatchObject({ code: 'task_spec_change' });
@@ -652,8 +653,8 @@ describe('spec-change requests and publication', () => {
   it('withdraws and rejects requests without publishing or unblocking their waiting tasks', async () => {
     for (const mode of ['withdraw', 'reject'] as const) {
       const project = `private-spec-change-${mode}`;
-      const base = await install(project);
-      const waiting = await waitingTask(project, `${mode} waiting task`, base, 'needs-spec-change', ['SCOPE-2']);
+      const active = await installLanes(project);
+      const waiting = await waitingTask(project, `${mode} waiting task`, active, 'auto-amendable', ['AGENT-RELEASE-1']);
       const requestId = waiting.metadata.spec_gate.target as string;
       const before = (await getProjectSpecRevisionsCount(project));
       if (mode === 'withdraw') await withdrawSpecChangeRequest(requestId, 'no longer needed', { actor: 'agent' });
@@ -672,7 +673,7 @@ describe('spec-change requests and publication', () => {
       expect(String(afterClose?.metadata.spec_gate.reason)).toContain(mode === 'withdraw' ? 'withdrawn' : 'rejected');
       expect((await nextTasks({ collection: project })).ready.map(t => t.id)).not.toContain(waiting.id);
       await expect(publishAgentSpecChange(requestId, {
-        content: setClauseBody(base.content, 'SCOPE-1', 'This would be published.'),
+        content: setClauseBody(active.content, 'AGENT-RELEASE-1', 'Agents may rewrite release notes.'),
         lane: 'editorial', evidence: 'after rejection',
       })).rejects.toMatchObject({ code: 'spec_change' });
     }
@@ -801,6 +802,71 @@ describe('spec-change requests and publication', () => {
     });
   });
 
+  it('refuses an override marker that names no baseline clause or is not human-only', async () => {
+    const project = 'private-spec-change-override-invalid';
+    const base = await install(project);
+    const unknown = `${base.content}\n### DEMO-SCOPE-1 — Local scope {authority=human-only} {overrides=NOPE-1}\nBody.\n`;
+    await expect(publishHumanRevision(project, base, unknown)).rejects.toMatchObject({
+      code: 'project_spec_authorization', reason: 'override-unknown-baseline', clauseIds: ['DEMO-SCOPE-1'],
+    });
+    const delegated = `${base.content}\n### DEMO-SCOPE-1 — Local scope {authority=agent-delegated} {overrides=SCOPE-2}\nBody.\n`;
+    await expect(publishHumanRevision(project, base, delegated)).rejects.toMatchObject({
+      code: 'project_spec_authorization', reason: 'override-not-human-only', clauseIds: ['DEMO-SCOPE-1'],
+    });
+    const twoBad = `${base.content}\n### DEMO-SCOPE-1 — Local scope {authority=human-only} {overrides=NOPE-1}\nBody.\n### DEMO-SCOPE-2 — Local scope two {authority=agent-delegated} {overrides=SCOPE-2}\nBody.\n`;
+    expect(checkSpecOverrides(base.content, twoBad, ['SCOPE-2'], 'human-approved')).toEqual([
+      { reason: 'override-unknown-baseline', clauseIds: ['DEMO-SCOPE-1'], overrideIds: ['NOPE-1'] },
+      { reason: 'override-not-human-only', clauseIds: ['DEMO-SCOPE-2'], overrideIds: [] },
+    ]);
+  });
+
+  it('allows only a human-approved revision to add or change an override clause', async () => {
+    const project = 'private-spec-change-override-human-only';
+    const base = await install(project);
+    const content = `${base.content}\n### DEMO-SCOPE-1 — Local scope {authority=human-only} {overrides=SCOPE-2}\nLocal scope.\n`;
+    const published = await publishHumanRevision(project, base, content);
+    const changed = content.replace('Local scope.', 'Local scope, changed by an agent.');
+    await expect(publishProjectSpecRevision({
+      project,
+      parentRevisionId: published.id,
+      content: changed,
+      origin: 'editorial',
+      authorityBasis: 'agent edit',
+      evidence: 'agent tries to change an override clause',
+    })).rejects.toMatchObject({ code: 'project_spec_authorization' });
+    const next = `${base.content}\n### DEMO-SCOPE-1 — Local scope {authority=human-only} {overrides=SCOPE-2}\nBody.\n`;
+    expect(checkSpecOverrides(base.content, next, ['SCOPE-2'], 'editorial')).toContainEqual({
+      reason: 'override-not-human-approved', clauseIds: ['DEMO-SCOPE-1'], overrideIds: [],
+    });
+    expect(checkSpecOverrides(base.content, next, ['SCOPE-2'], 'human-approved')).toEqual([]);
+  });
+
+  it('builds a baseline-upgrade offer with only differing clauses and override conflicts', async () => {
+    const project = 'private-spec-upgrade-offer';
+    const base = await install(project);
+    const content = `${base.content}\n### DEMO-SCOPE-1 — Local scope override {authority=human-only} {overrides=SCOPE-2}\nLocal.\n### DEMO-SAFETY-1 — Local safety override {authority=human-only} {overrides=SAFETY-1}\nLocal safety.\n`;
+    await publishHumanRevision(project, base, content);
+    const newBaseline = DEFAULT_PROJECT_SPEC.content.replace(
+      'The absence of a prohibition is not permission.',
+      'Silence is never permission.',
+    );
+    const offer = await baselineUpgradeOfferFor(project, {
+      version: DEFAULT_PROJECT_SPEC_VERSION + 1,
+      content: newBaseline,
+    });
+    expect(offer).toMatchObject({
+      project,
+      fromVersion: DEFAULT_PROJECT_SPEC_VERSION,
+      toVersion: DEFAULT_PROJECT_SPEC_VERSION + 1,
+      clauses: ['SCOPE-2'],
+    });
+    expect(offer?.clauses).not.toContain('SAFETY-1');
+    expect(offer?.conflicts).toEqual([{ clause: 'SCOPE-2', overrides: ['DEMO-SCOPE-1'] }]);
+    expect(await baselineUpgradeOfferFor(project, { version: DEFAULT_PROJECT_SPEC_VERSION })).toBeNull();
+    expect(await baselineUpgradeOfferFor(project, { version: DEFAULT_PROJECT_SPEC_VERSION - 1 })).toBeNull();
+    expect(await baselineUpgradeOfferFor(project)).toBeNull();
+  });
+
   it('flags added, changed and removed baseline clauses and unprefixed additions in content analysis', () => {
     const projectOnly = '### DEMO-PROJECT-1 — Project {authority=human-only}\nBody.\n';
     const withBaseline = `${projectOnly}\n### SCOPE-2 — Spec silence is not permission {authority=human-only}\nOriginal.\n`;
@@ -820,7 +886,7 @@ describe('spec-change requests and publication', () => {
     ]);
   });
 
-  it('keeps the baseline-path refusal visible when a mixed revise list cannot become a project request', async () => {
+  it('routes a mixed baseline revise to a human decision and creates no project request', async () => {
     const project = 'private-spec-change-mixed';
     const base = await install(project);
     const seeded = await publishHumanRevision(project, base,
@@ -832,10 +898,15 @@ describe('spec-change requests and publication', () => {
       spec_check: check(seeded, 'needs-spec-change', ['SCOPE-2'], ['SCOPE-2', 'DEMO-PROJECT-1']),
     }, project);
     expect(task.metadata.status).toBe('proposed');
-    expect(task.metadata.spec_gate).toMatchObject({ kind: 'spec-change', next_actor: 'agent' });
-    expect(task.metadata.spec_gate.target).toBeUndefined();
-    expect(String(task.metadata.spec_gate.reason)).toContain('baseline-derived clause(s) SCOPE-2');
-    expect(String(task.metadata.spec_gate.reason)).toContain('baseline-change path');
+    expect(task.metadata.spec_gate).toMatchObject({
+      kind: 'human-decision', next_actor: 'human', target: expect.any(String),
+    });
+    expect(task.metadata.waits_on).toContain(task.metadata.spec_gate.target);
+    expect(String(task.metadata.spec_gate.reason)).toContain('baseline change to clause(s) SCOPE-2');
+    expect(String(task.metadata.spec_gate.reason)).toContain('target: the default spec every new project copies');
+    const [decision] = await getDocumentsByIds(project, [task.metadata.spec_gate.target as string]);
+    expect(decision?.content).toContain('DEMO-PROJECT-1');
+    expect(decision?.content).toContain('separate project spec-change request');
     const requestsAfter = (await getDocumentsByFilter(project, { type: 'task' }, 1000))
       .filter(doc => doc.metadata.spec_change_request).length;
     expect(requestsAfter).toBe(requestsBefore);

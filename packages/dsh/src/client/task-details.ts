@@ -87,8 +87,14 @@ export function taskDetailLines(
       : undefined);
   add('specRevision', 'tasks.detail.specRevision', task.specAdmission?.revision);
   if (task.specCheck) {
-    const clauses = task.specCheck.clauses.join(', ');
-    const revise = task.specCheck.revise?.length ? ` · revise ${task.specCheck.revise.join(', ')}` : '';
+    const clauseText = (clause: string): string => {
+      const by = task.specCheck?.overrides?.find(entry => entry.clause === clause)?.by;
+      return by?.length ? `${clause} (overridden by ${by.join(', ')})` : clause;
+    };
+    const clauses = task.specCheck.clauses.map(clauseText).join(', ');
+    const revise = task.specCheck.revise?.length
+      ? ` · revise ${task.specCheck.revise.map(clauseText).join(', ')}`
+      : '';
     const outcome = task.specCheck.outcome === 'defect-fix'
       ? translated(t, 'tasks.detail.specFix', 'fix (defect-fix)')
       : task.specCheck.outcome;

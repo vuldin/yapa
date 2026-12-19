@@ -22,7 +22,8 @@ import type {} from '@deepseek-ai/dsh-tools';
 import {
   briefQuestionsFor, classifyFlowRequest, ensureChangeFlow, ensureWorkstreamFlow,
   extractFlowBriefAnswers, FLOW_BRIEF_FIELDS, describeParentCoverage, getTask, getWorkstreamFlow, isTaskClosed, isTaskDone, parentCoverage,
-  isWorkflowInstruction, isWorkstreamFlowParent, listTasks, taskIdsInText, updateWorkstreamBrief, workstreamParentsOfTask,
+  isWorkflowInstruction, isWorkstreamFlowParent, listCollections, listTasks, routeTaskWorkspace, taskIdsInText, updateWorkstreamBrief, workstreamParentsOfTask,
+  ensureProjectSpec,
 } from '@yapa/core';
 import type { FlowBrief, FlowBriefField } from '@yapa/core';
 import type { ResolvedConfig } from './config.js';
@@ -48,6 +49,8 @@ export interface ActiveFlow {
   kind: 'change' | 'workstream';
   id: string;
   title: string;
+  /** Workspace collection the flow's task lives in (routed from the request, not just the session cwd). */
+  collection?: string;
 }
 
 export interface FlowStateViewer {
@@ -170,7 +173,9 @@ function parseCardAnswers(raw: unknown): QuestionCardAnswerItem[] {
       ? a.selected.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
       : [];
     const custom = typeof a.custom === 'string' && a.custom.trim() ? a.custom.trim() : undefined;
-    if (!selected.length && !custom) continue; // skipped question
+    // Keep skipped questions (empty selection and no custom answer): the flow
+    // router treats a skip as an explicit "no additional input" answer and
+    // applies a safe default so a card cannot dead-end the session.
     out.push({ id: a.id.trim(), selected, ...(custom ? { custom } : {}) });
   }
   return out;
@@ -240,8 +245,9 @@ function questionMatchesField(question: CardQuestion, field: FlowBriefField): bo
 function matchedQuestionCard(
   exchange: QuestionCardExchange,
   missing: readonly FlowBriefField[],
-): { prompt: string; missing: FlowBriefField[] } | undefined {
+): { prompt: string; missing: FlowBriefField[]; skipped: FlowBriefField[] } | undefined {
   const matched = new Set<FlowBriefField>();
+  const answered = new Set<FlowBriefField>();
   const lines = ['The user answered a DSH question card (ask_user_question):'];
   for (const answer of exchange.answers) {
     // Fall back to the answer id when a timed reply omitted its questions; a
@@ -250,6 +256,7 @@ function matchedQuestionCard(
     const fields = missing.filter(field => questionMatchesField(question, field));
     if (!fields.length) continue;
     for (const field of fields) matched.add(field);
+    if (answer.selected.length || answer.custom) for (const field of fields) answered.add(field);
     const header = question.header && question.header.trim() ? ` (${question.header.trim()})` : '';
     lines.push(`- Question id: ${answer.id}${header}`);
     if (question.question && question.question.trim()) lines.push(`  Question: ${question.question.trim()}`);
@@ -258,11 +265,23 @@ function matchedQuestionCard(
     if (answer.custom) lines.push(`  Custom answer: ${answer.custom}`);
   }
   if (!matched.size) return undefined;
+  const matchedMissing = missing.filter(field => matched.has(field));
   return {
     prompt: lines.join('\n'),
-    missing: missing.filter(field => matched.has(field)),
+    missing: matchedMissing,
+    skipped: matchedMissing.filter(field => !answered.has(field)),
   };
 }
+
+/** Explicit safe defaults for a brief field the user skipped on the question card. */
+const SKIPPED_BRIEF_DEFAULTS: Record<FlowBriefField, string> = {
+  outcome: 'Not specified (question skipped): use the originally requested outcome.',
+  acceptance: 'Not specified (question skipped): verify the requested outcome with recorded evidence.',
+  non_goals: 'Not specified (question skipped): keep to the request and do not widen scope.',
+  constraints: 'Not specified (question skipped): follow existing project conventions and rules.',
+  access: 'Not specified (question skipped): use the existing local workspace and tools.',
+  human_actions: 'Not specified (question skipped): stop for actions the project policy reserves to a person.',
+};
 
 /** Recover ask_user_question cards (tool results and timed-mode replies) from the session event log. */
 function questionCardExchanges(events: readonly SessionEvent[]): QuestionCardExchange[] {
@@ -484,19 +503,24 @@ export class FlowRouter implements FlowStateViewer {
       if (exchange.callId) this.markConsumed(agent.id, exchange.callId);
       return false;
     }
-    let answers: Partial<FlowBrief>;
-    try {
-      answers = await extractFlowBriefAnswers({
-        prompt: matched.prompt,
-        brief: view.brief,
-        missing: matched.missing,
-        collection: view.collection,
-      });
-    } catch (e) {
-      log(`could not extract live question-card answers (non-fatal): ${e}`);
-      this.scanned.delete(agent.id);
-      return false;
+    const skipped = new Set(matched.skipped);
+    const answeredFields = matched.missing.filter(field => !skipped.has(field));
+    const answers: Partial<FlowBrief> = {};
+    if (answeredFields.length) {
+      try {
+        Object.assign(answers, await extractFlowBriefAnswers({
+          prompt: matched.prompt,
+          brief: view.brief,
+          missing: answeredFields,
+          collection: view.collection,
+        }));
+      } catch (e) {
+        log(`could not extract live question-card answers (non-fatal): ${e}`);
+        this.scanned.delete(agent.id);
+        return false;
+      }
     }
+    for (const field of matched.skipped) answers[field] = SKIPPED_BRIEF_DEFAULTS[field];
     let applied = false;
     try {
       applied = await this.applyBriefAnswers(agent, active, answers, matched.missing);
@@ -555,19 +579,24 @@ export class FlowRouter implements FlowStateViewer {
         if (exchange.callId) this.markConsumed(agent.id, exchange.callId);
         continue;
       }
-      let answers: Partial<FlowBrief>;
-      try {
-        answers = await extractFlowBriefAnswers({
-          prompt: matched.prompt,
-          brief: current.brief,
-          missing: matched.missing,
-          collection: current.collection,
-        });
-      } catch (e) {
-        log(`could not extract historical question-card answers (non-fatal): ${e}`);
-        transient = true;
-        continue;
+      const skipped = new Set(matched.skipped);
+      const answeredFields = matched.missing.filter(field => !skipped.has(field));
+      const answers: Partial<FlowBrief> = {};
+      if (answeredFields.length) {
+        try {
+          Object.assign(answers, await extractFlowBriefAnswers({
+            prompt: matched.prompt,
+            brief: current.brief,
+            missing: answeredFields,
+            collection: current.collection,
+          }));
+        } catch (e) {
+          log(`could not extract historical question-card answers (non-fatal): ${e}`);
+          transient = true;
+          continue;
+        }
       }
+      for (const field of matched.skipped) answers[field] = SKIPPED_BRIEF_DEFAULTS[field];
       let didApply = false;
       try {
         didApply = await this.applyBriefAnswers(agent, active, answers, matched.missing);
@@ -586,17 +615,27 @@ export class FlowRouter implements FlowStateViewer {
   /** Restore the session's durable active flow after a process/session restart. */
   private async activeFlowFromStore(collection: string, sessionId: string): Promise<ActiveFlow | undefined> {
     const prefix = `dsh:${sessionId}:`;
-    const open = await listTasks({ collection, includeComplete: false, includeUpcoming: true }).catch(() => []);
-    const candidates = open
-      .filter(t => typeof t.metadata.flow_key === 'string' && t.metadata.flow_key.startsWith(prefix))
-      .filter(t => (isWorkstreamFlowParent(t.metadata))
-        || t.metadata.flow_kind === 'change')
-      .sort((a, b) => Number(b.metadata.created_at ?? 0) - Number(a.metadata.created_at ?? 0));
-    const task = candidates[0];
+    const findIn = async (name: string) => {
+      const open = await listTasks({ collection: name, includeComplete: false, includeUpcoming: true }).catch(() => []);
+      return open
+        .filter(t => typeof t.metadata.flow_key === 'string' && t.metadata.flow_key.startsWith(prefix))
+        .filter(t => (isWorkstreamFlowParent(t.metadata))
+          || t.metadata.flow_kind === 'change')
+        .sort((a, b) => Number(b.metadata.created_at ?? 0) - Number(a.metadata.created_at ?? 0))[0];
+    };
+    let task = await findIn(collection);
+    if (!task) {
+      // A flow may have been routed to another workspace; find it there too.
+      for (const other of await listCollections().catch(() => [])) {
+        if (other.name === collection) continue;
+        task = await findIn(other.name);
+        if (task) break;
+      }
+    }
     if (!task) return undefined;
     return isWorkstreamFlowParent(task.metadata)
-      ? { kind: 'workstream', id: task.id, title: task.title }
-      : { kind: 'change', id: task.id, title: task.title };
+      ? { kind: 'workstream', id: task.id, title: task.title, collection: task.collection }
+      : { kind: 'change', id: task.id, title: task.title, collection: task.collection };
   }
 
   private async collectionFor(agent: Agent): Promise<string> {
@@ -612,7 +651,7 @@ export class FlowRouter implements FlowStateViewer {
     const active = await this.activeFlowFromStore(collection, agent.id).catch(() => undefined);
     this.hydrated.add(agent.id);
     if (active) this.active.set(agent.id, active);
-    if (active?.kind === 'workstream') setSessionParent(agent.id, active.id, collection);
+    if (active?.kind === 'workstream') setSessionParent(agent.id, active.id, active.collection ?? collection);
   }
 
   /**
@@ -625,7 +664,7 @@ export class FlowRouter implements FlowStateViewer {
     if (!selected || this.active.get(agent.id)?.id === selected) return;
     const task = await getTask(selected).catch(() => null);
     if (!task || isTaskClosed(task.metadata) || !isWorkstreamFlowParent(task.metadata)) return;
-    await this.activateFlow(agent, { kind: 'workstream', id: task.id, title: task.title }, { resumePaused: true });
+    await this.activateFlow(agent, { kind: 'workstream', id: task.id, title: task.title, collection: task.collection }, { resumePaused: true });
   }
 
   /** Drop a completed/missing active flow from memory before the injector or enforcer sees it. */
@@ -695,7 +734,7 @@ export class FlowRouter implements FlowStateViewer {
             prompt: text,
             brief: view.brief,
             missing: view.missing_brief,
-            collection,
+            collection: active.collection ?? collection,
           });
           if (await this.applyBriefAnswers(agent, active, answers, view.missing_brief)) return;
         }
@@ -716,23 +755,25 @@ export class FlowRouter implements FlowStateViewer {
     // continuation cue) starts that flow rather than classifying new work.
     if (CONTINUATION_CUE.test(text)) {
       const ids = taskIdsInText(text);
-      let selected: { id: string; title: string } | undefined;
+      let selected: { id: string; title: string; collection: string } | undefined;
       if (isTaskSelection(text, ids)) for (const id of ids) {
         const candidate = await getTask(id).catch(() => null);
         if (candidate && !isTaskClosed(candidate.metadata) && isWorkstreamFlowParent(candidate.metadata)) {
-          selected = { id: candidate.id, title: candidate.title };
+          selected = { id: candidate.id, title: candidate.title, collection: candidate.collection };
           break;
         }
         for (const parent of await workstreamParentsOfTask(id).catch(() => [])) {
           if (!isTaskClosed(parent.metadata) && isWorkstreamFlowParent(parent.metadata)) {
-            selected = { id: parent.id, title: parent.title };
+            selected = { id: parent.id, title: parent.title, collection: parent.collection };
             break;
           }
         }
         if (selected) break;
       }
       if (selected) {
-        await this.activateFlow(agent, { kind: 'workstream', id: selected.id, title: selected.title }, { resumePaused: true });
+        await this.activateFlow(agent, {
+          kind: 'workstream', id: selected.id, title: selected.title, collection: selected.collection,
+        }, { resumePaused: true });
         return;
       }
     }
@@ -754,6 +795,20 @@ export class FlowRouter implements FlowStateViewer {
     const key = `dsh:${sessionId}:${message.id}`;
     const title = route.title?.trim() || clipTitle(text.split('\n')[0] ?? '');
     if (!title) return;
+    // Route the new task to the workspace the request names or references,
+    // not merely the session's folder (YAPA-SCOPE-1, YAPA-DATA-1). Ambiguous
+    // requests create nothing and leave the question to the person.
+    const workspaceRoute = await routeTaskWorkspace({
+      text,
+      sessionFolder: agent.session.header.cwd,
+      sessionCollection: collection,
+    });
+    if (workspaceRoute.ambiguous?.length) {
+      this.notices.set(agent.id, `The request could belong to more than one workspace (${workspaceRoute.ambiguous.map(c => `\`${c}\``).join(', ')}). Ask the user which workspace it belongs to, then continue with a message that names it; no task was created.`);
+      return;
+    }
+    const targetCollection = workspaceRoute.collection;
+    if (targetCollection !== collection) await ensureProjectSpec(targetCollection).catch(() => undefined);
     if (route.kind === 'workstream') {
       // A workstream already active in this session is the canonical flow;
       // a continuation prompt must not spawn a second program parent.
@@ -762,7 +817,7 @@ export class FlowRouter implements FlowStateViewer {
         return;
       }
       const flow = await ensureWorkstreamFlow({
-        collection,
+        collection: targetCollection,
         title,
         key,
         request: text,
@@ -783,11 +838,13 @@ export class FlowRouter implements FlowStateViewer {
         createdBySession: sessionId,
         createdByActor: 'flow-router',
       });
-      await this.activateFlow(agent, { kind: 'workstream', id: flow.parentId, title: flow.title });
+      await this.activateFlow(agent, {
+        kind: 'workstream', id: flow.parentId, title: flow.title, collection: targetCollection,
+      });
       return;
     }
     const change = await ensureChangeFlow({
-      collection,
+      collection: targetCollection,
       title,
       key,
       request: text,
@@ -799,7 +856,7 @@ export class FlowRouter implements FlowStateViewer {
       createdBySession: sessionId,
       createdByActor: 'flow-router',
     });
-    this.active.set(sessionId, { kind: 'change', id: change.taskId, title: change.title });
+    this.active.set(sessionId, { kind: 'change', id: change.taskId, title: change.title, collection: change.collection });
   }
 
   /**
@@ -824,6 +881,7 @@ export class FlowRouter implements FlowStateViewer {
       this.activated.delete(agent.id);
       return;
     }
+    if (!flow.collection && parentTask?.collection) flow = { ...flow, collection: parentTask.collection };
     this.active.set(agent.id, flow);
     if (flow.kind !== 'workstream') {
       this.activated.delete(agent.id);

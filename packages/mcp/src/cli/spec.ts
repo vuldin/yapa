@@ -43,7 +43,7 @@ function formatSpecText(project: string, spec: NonNullable<Awaited<ReturnType<ty
     '',
     'Clauses:',
     ...view.clauses.flatMap(clause => [
-      `- ${clause.id} ${clause.title} [${clause.authority}]`,
+      `- ${clause.id} ${clause.title} [${clause.authority}]${clause.overrides ? ` overrides ${clause.overrides}` : ''}`,
       ...(clause.body ? [`  ${clause.body.replace(/\n/g, '\n  ')}`] : []),
     ]),
     '',

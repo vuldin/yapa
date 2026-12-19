@@ -632,14 +632,18 @@ export class TaskSupervisor {
 
   /** The active workstream parent for this session, preferring router state, then the goal/primary task graph. */
   private async findFlowParent(state: SessionState): Promise<TaskResult | null> {
+    const active = this.flowRouter?.flowForSession(state.sessionId);
+    if (active?.kind === 'workstream') {
+      const activeTask = await getTask(active.id).catch(() => null);
+      if (activeTask && !isTaskClosed(activeTask.metadata) && isWorkstreamFlowParent(activeTask.metadata)) {
+        // A routed flow may live in another workspace from the session folder.
+        return activeTask;
+      }
+    }
     const { collection } = await this.collectionFor(state);
     const acceptable = (t: TaskResult | null): t is TaskResult =>
       !!t && t.collection === collection && !isTaskClosed(t.metadata) && isWorkstreamFlowParent(t.metadata);
     let task: TaskResult | null = null;
-    const active = this.flowRouter?.flowForSession(state.sessionId);
-    if (active?.kind === 'workstream') {
-      task = await getTask(active.id).catch(() => null);
-    }
     if (!task && state.goal?.objective) {
       for (const id of taskIdsInText(state.goal.objective)) {
         const candidate = await getTask(id).catch(() => null);

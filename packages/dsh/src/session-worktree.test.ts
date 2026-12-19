@@ -1,10 +1,10 @@
-import { describe, expect, it, beforeEach, afterEach } from 'vitest';
+import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  createConfig, ensureSessionWorktree, readSessionWorktreeRecord, resetConfig, sessionWorktreeName, setConfig,
+  createConfig, ensureSessionWorktree, readSessionWorktreeRecord, recordWorkspaceGrant, resetConfig, sessionWorktreeName, setConfig,
 } from '@yapa/core';
 import { SessionWorktreeManager } from './session-worktree.js';
 
@@ -201,5 +201,136 @@ describe('DSH session worktrees', () => {
     // The registry file is readable by the cleanup path.
     const record = readSessionWorktreeRecord('session-hook');
     expect(record?.path).toContain('.agents/worktrees');
+  });
+
+  it('declares the shared git dir writable for the live session and disposes it at cleanup', async () => {
+    const made = await ensureSessionWorktree({ folder: repo, sessionId: 'session-access' });
+    const registrations: Array<{ session: unknown; directory: string }> = [];
+    const disposers: Array<ReturnType<typeof vi.fn>> = [];
+    const sandboxPolicy = {
+      resolve: () => ({ mode: 'workspace-write', workspaceRoot: made!.path, additionalWritableRoots: [] }),
+      registerWritableRoot: (session: unknown, directory: string) => {
+        registrations.push({ session, directory });
+        const dispose = vi.fn();
+        disposers.push(dispose);
+        return dispose;
+      },
+    };
+    const { ctx } = makeCtx({ sandboxPolicy });
+    const manager = new SessionWorktreeManager(ctx);
+    const session = agent('session-access', made!.path);
+    await manager.ensure(session);
+    await manager.ensure(session);
+    expect(registrations.map(r => r.directory)).toEqual([
+      realpathSync(made!.path),
+      realpathSync(join(repo, '.git')),
+    ]);
+    expect(registrations.every(r => r.session === session.session)).toBe(true);
+    expect(await manager.cleanup('session-access')).toEqual({ removed: true });
+    expect(disposers.every(dispose => dispose.mock.calls.length === 1)).toBe(true);
+  });
+
+  it('also declares the worktree directory when the session workspace does not cover it', async () => {
+    const made = await ensureSessionWorktree({ folder: repo, sessionId: 'session-cross-workspace' });
+    const registrations: string[] = [];
+    const sandboxPolicy = {
+      resolve: () => ({
+        mode: 'workspace-write',
+        workspaceRoot: join(root, 'unrelated-workspace'),
+        additionalWritableRoots: [],
+      }),
+      registerWritableRoot: (_session: unknown, directory: string) => {
+        registrations.push(directory);
+        return () => undefined;
+      },
+    };
+    const { ctx } = makeCtx({ sandboxPolicy });
+    const manager = new SessionWorktreeManager(ctx);
+    await manager.ensure(agent('session-cross-workspace', made!.path));
+    expect(registrations).toEqual(expect.arrayContaining([
+      realpathSync(made!.path),
+      realpathSync(join(repo, '.git')),
+    ]));
+  });
+
+  it('gives each session its own multi-repository view and inherits the workspace grant', async () => {
+    const projects = join(root, 'projects');
+    const workspace = join(projects, 'drasil');
+    const repoA = join(workspace, 'repo-a');
+    const repoB = join(workspace, 'repo-b');
+    const shared = join(workspace, 'shared');
+    initRepo(repoA);
+    initRepo(repoB);
+    mkdirSync(shared);
+    const scopeFile = join(root, 'scope.json');
+    writeFileSync(scopeFile, JSON.stringify({ project_roots: [projects] }));
+    setConfig(createConfig({
+      YAPA_USERNAME: 'tester',
+      YAPA_LOCAL_STORE_PATH: join(root, 'store-multi'),
+      YAPA_SCOPE_FILE: scopeFile,
+    }));
+    recordWorkspaceGrant({
+      workspace: 'project-drasil',
+      writable_roots: [shared],
+      approved_by: 'tester',
+    });
+    const moved: string[] = [];
+    const registrations: Array<{ session: unknown; directory: string }> = [];
+    const sandboxPolicy = {
+      resolve: ({ session }: any) => ({ mode: 'workspace-write', workspaceRoot: session.header.cwd, additionalWritableRoots: [] }),
+      registerWritableRoot: (session: unknown, directory: string) => {
+        registrations.push({ session, directory });
+        return () => undefined;
+      },
+    };
+    const { ctx } = makeCtx({
+      workingDirectory: { get: () => workspace, set: async (_agent: any, path: string) => { moved.push(path); return path; } },
+      sandboxPolicy,
+    });
+    const manager = new SessionWorktreeManager(ctx);
+    const first = agent('session-view-one', workspace);
+    const second = agent('session-view-two', workspace);
+    await manager.ensure(first);
+    await manager.ensure(second);
+    expect(moved).toHaveLength(2);
+    expect(moved[0]).not.toBe(moved[1]);
+    for (const view of moved) {
+      expect(existsSync(join(view, 'repo-a', 'README.md'))).toBe(true);
+      expect(existsSync(join(view, 'repo-b', 'README.md'))).toBe(true);
+    }
+    const sharedGrant = realpathSync(shared);
+    expect(registrations.filter(row => row.directory === sharedGrant).map(row => row.session)).toEqual([
+      first.session,
+      second.session,
+    ]);
+    expect(manager.contextLines('session-view-one').join('\n')).toContain('Multi-repository workspace view');
+    expect(readSessionWorktreeRecord('session-view-one')?.repositories?.map(row => row.name)).toEqual(['repo-a', 'repo-b']);
+
+    // Resuming from the view itself resolves back to the workspace folder and
+    // reuses the view without moving the session again.
+    const resumedMoves: string[] = [];
+    const { ctx: resumeCtx } = makeCtx({
+      workingDirectory: {
+        get: (sessionAgent: any) => sessionAgent.session.header.cwd,
+        set: async (_agent: any, path: string) => { resumedMoves.push(path); return path; },
+      },
+      sandboxPolicy,
+    });
+    const resumed = new SessionWorktreeManager(resumeCtx);
+    await resumed.ensure(agent('session-view-one', moved[0]));
+    expect(resumedMoves).toEqual([]);
+    expect(resumed.contextLines('session-view-one').join('\n')).toContain(moved[0]);
+
+    // Cleanup removes a clean multi-repository view and retains one with a
+    // dirty repository, leaving its record for the user.
+    expect(await manager.cleanup('session-view-one')).toEqual({ removed: true });
+    expect(existsSync(moved[0])).toBe(false);
+    expect(readSessionWorktreeRecord('session-view-one')).toBeNull();
+    const dirtyRecord = readSessionWorktreeRecord('session-view-two');
+    expect(dirtyRecord?.repositories?.map(row => row.name)).toEqual(['repo-a', 'repo-b']);
+    writeFileSync(join(dirtyRecord!.repositories!.find(row => row.name === 'repo-a')!.path, 'dirty.txt'), 'uncommitted\n');
+    expect(await manager.cleanup('session-view-two')).toMatchObject({ removed: false, reason: 'dirty' });
+    expect(existsSync(moved[1])).toBe(true);
+    expect(readSessionWorktreeRecord('session-view-two')).not.toBeNull();
   });
 });

@@ -10,8 +10,9 @@
  */
 import type { Context } from '@deepseek-ai/cordis';
 import { setSessionParent } from './parent-scope.js';
+import { detectCollection } from './scope.js';
 import {
-  getTask, isProgramTask, isTaskClosed, TaskClaimedError, TaskDefinitionOfReadyError, TaskIntakeError, TaskSpecAdmissionError, updateTask,
+  assertTaskWorkspaceAccess, getTask, isProgramTask, isTaskClosed, TaskClaimedError, TaskDefinitionOfReadyError, TaskIntakeError, TaskSpecAdmissionError, updateTask, WorkspaceAccessError,
 } from '@yapa/core';
 
 export const TASK_START_PATH = '/api/yapa.task-start';
@@ -75,6 +76,14 @@ export function registerTaskStartRoute(ctx: Context): void {
               message: 'This task is in the verification lane and cannot be started as new work.',
             }, { status: 409, headers: headers() });
           }
+          // Workspace permission is the same rule the task tools use: the
+          // session may start/claim only tasks its workspace permits.
+          const liveSession = (ctx as any).sessions?.get?.(sessionId);
+          const cwd = typeof liveSession?.header?.cwd === 'string' ? liveSession.header.cwd.trim() : '';
+          if (cwd) {
+            const detection = await detectCollection(cwd).catch(() => undefined);
+            if (detection) assertTaskWorkspaceAccess(detection.collection, task.collection);
+          }
           // A parent is never claimed: starting it selects it as the
           // session's scope, and the session claims its children one at a
           // time (YAPA-FLOW-1, vuldin-786/872).
@@ -91,6 +100,13 @@ export function registerTaskStartRoute(ctx: Context): void {
             collection: updated.collection ?? collection,
           }, { headers: headers() });
         } catch (error) {
+          if (error instanceof WorkspaceAccessError) {
+            return Response.json({
+              code: 'workspace_access',
+              error: 'Workspace access denied',
+              message: error.message,
+            }, { status: 409, headers: headers() });
+          }
           if (error instanceof TaskIntakeError) {
             return Response.json({
               code: 'task_intake',

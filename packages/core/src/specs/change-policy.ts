@@ -137,6 +137,117 @@ export function checkProjectRevisionContent(
   return issues;
 }
 
+export type SpecOverrideIssueReason =
+  | 'override-unknown-baseline'
+  | 'override-not-human-only'
+  | 'override-not-human-approved';
+
+export interface SpecOverrideIssue {
+  reason: SpecOverrideIssueReason;
+  clauseIds: string[];
+  overrideIds: string[];
+}
+
+/** The message shown when a project clause's override marker is invalid. */
+export function specOverrideIssueMessage(issue: SpecOverrideIssue): string {
+  const clauses = issue.clauseIds.join(', ');
+  if (issue.reason === 'override-unknown-baseline') {
+    return `override clause(s) ${clauses} must name an existing baseline-derived clause; ${issue.overrideIds.join(', ') || '(none)'} is not one in this project's revision 1`;
+  }
+  if (issue.reason === 'override-not-human-only') {
+    return `override clause(s) ${clauses} must be marked {authority=human-only}`;
+  }
+  return `only a human-approved project revision may add or change override clause(s) ${clauses}`;
+}
+
+/**
+ * Check the override markers in a candidate project revision. Pure content
+ * analysis; the store calls this for every project revision before publishing.
+ * An override clause must be human-only and must name an existing
+ * baseline-derived clause, and only a human-approved revision may add or
+ * change an override marker.
+ */
+export function checkSpecOverrides(
+  parentContent: string,
+  nextContent: string,
+  baselineDerivedClauseIds: readonly string[],
+  origin: string,
+): SpecOverrideIssue[] {
+  const before = parseSpecDocument(parentContent);
+  const after = parseSpecDocument(nextContent);
+  const baseline = new Set(baselineDerivedClauseIds);
+  const unknown: string[] = [];
+  const unknownTargets: string[] = [];
+  const notHumanOnly: string[] = [];
+  for (const block of after.blocks) {
+    if (!block.overrides) continue;
+    if (!baseline.has(block.overrides)) {
+      unknown.push(block.id);
+      unknownTargets.push(block.overrides);
+    }
+    if (block.authority !== 'human-only') notHumanOnly.push(block.id);
+  }
+  const analysis = analyzeSpecRevision(parentContent, nextContent);
+  const old = new Map(before.blocks.map(block => [block.id, block]));
+  const fresh = new Map(after.blocks.map(block => [block.id, block]));
+  const changed = new Set([
+    ...analysis.addedClauseIds,
+    ...analysis.changedClauseIds,
+    ...analysis.removedClauseIds,
+  ]);
+  const overrideTouched = [...changed].filter(id => old.get(id)?.overrides || fresh.get(id)?.overrides);
+  const issues: SpecOverrideIssue[] = [];
+  if (unknown.length) issues.push({ reason: 'override-unknown-baseline', clauseIds: unknown, overrideIds: unknownTargets });
+  if (notHumanOnly.length) issues.push({ reason: 'override-not-human-only', clauseIds: notHumanOnly, overrideIds: [] });
+  if (overrideTouched.length && origin !== 'human-approved') {
+    issues.push({ reason: 'override-not-human-approved', clauseIds: overrideTouched, overrideIds: [] });
+  }
+  return issues;
+}
+
+/** A baseline-upgrade offer: differing baseline clauses and any override conflicts. */
+export interface BaselineUpgradeOffer {
+  /** Baseline clauses that differ between the project's baseline copy and the new baseline. */
+  clauses: string[];
+  /** Overrides that touch an offered clause, shown as conflicts. */
+  conflicts: Array<{ clause: string; overrides: string[] }>;
+}
+
+/**
+ * Compare a project's baseline copy with a new baseline and list only the
+ * baseline clauses that differ. A project clause overriding one of those
+ * clauses is shown as a conflict for the offer.
+ */
+export function baselineUpgradeOffer(
+  projectBaselineContent: string,
+  newBaselineContent: string,
+  projectActiveContent: string,
+): BaselineUpgradeOffer {
+  const beforeDoc = parseSpecDocument(projectBaselineContent);
+  const afterDoc = parseSpecDocument(newBaselineContent);
+  const activeDoc = parseSpecDocument(projectActiveContent);
+  const before = new Map(beforeDoc.blocks.map(block => [block.id, block]));
+  const after = new Map(afterDoc.blocks.map(block => [block.id, block]));
+  const ids = [...new Set([...before.keys(), ...after.keys()])];
+  const clauses = ids.filter(id => {
+    const prior = before.get(id);
+    const next = after.get(id);
+    if (!prior || !next) return true;
+    return prior.title !== next.title || prior.authority !== next.authority || prior.body !== next.body;
+  });
+  const overridesByClause = new Map<string, string[]>();
+  for (const block of activeDoc.blocks) {
+    if (!block.overrides) continue;
+    const list = overridesByClause.get(block.overrides) ?? [];
+    list.push(block.id);
+    overridesByClause.set(block.overrides, list);
+  }
+  const conflicts = clauses
+    .filter(clause => overridesByClause.has(clause))
+    .map(clause => ({ clause, overrides: overridesByClause.get(clause)! }));
+  return { clauses, conflicts };
+}
+
 /**
  * Validate an agent-authored revision and return the changed clause ids.
  * Throws `SpecChangeAuthorizationError` with the reason and clause ids.

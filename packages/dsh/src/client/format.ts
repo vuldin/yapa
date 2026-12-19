@@ -141,7 +141,8 @@ export function syncView(
   t: Translate,
 ): SyncView {
   const view = syncStateView(sync, now, locale, t);
-  // Named remotes (multi-remote design, vuldin-845): every one is listed by name.
+  // Named remotes (vuldin-845): the host sends only the remote the Session's
+  // collection syncs to once the collection is known (vuldin-1048).
   const names = Array.isArray(sync.remotes) ? sync.remotes.map(r => r.name).filter(Boolean) : [];
   return names.length ? { ...view, text: `${names.join(', ')} · ${view.text}` } : view;
 }

@@ -48,6 +48,7 @@ describe('automatic spec assessment', () => {
     expect(SPEC_ASSESSMENT_SYSTEM_PROMPT).toContain('revise');
     expect(SPEC_ASSESSMENT_SYSTEM_PROMPT).toContain('never guess "needs-spec-change"');
     expect(SPEC_ASSESSMENT_SYSTEM_PROMPT).toContain('changes a documented interface, default or data-sharing scope');
+    expect(SPEC_ASSESSMENT_SYSTEM_PROMPT).toContain('markdown heading or section title is not a clause ID');
   });
 
   it('returns no check when the project has no spec and does not call the model', async () => {
@@ -82,6 +83,7 @@ describe('automatic spec assessment', () => {
       expect(seen.messages[1].content).toContain('Add an optional flag to an existing command');
       expect(seen.messages[1].content).toContain(spec.id);
       expect(seen.messages[1].content).toContain('SCOPE-2');
+      expect(seen.messages[1].content).toContain('Valid clause IDs');
       expect(seen.purpose).toBe('task_spec_check');
     }
   });
@@ -144,6 +146,43 @@ describe('automatic spec assessment', () => {
       expect(result).toMatchObject({ applicable: true, gate: 'spec-check' });
       expect(result.check).toBeUndefined();
     }
+  });
+
+  it('retries an invalid assessor answer with clause-ID feedback and accepts the corrected check', async () => {
+    const calls: any[] = [];
+    const result = await assessTaskSpec(input, {
+      call: async (options) => {
+        calls.push(options);
+        if (calls.length === 1) {
+          return JSON.stringify({
+            outcome: 'conforms', clauses: ['SCOPE-2'], revise: ['## Project-specific clauses'],
+            rationale: 'Wrong heading as clause.',
+          });
+        }
+        return JSON.stringify({ outcome: 'conforms', clauses: ['SCOPE-2'], rationale: 'Fits.' });
+      },
+    });
+    expect(calls).toHaveLength(2);
+    expect(calls[1].messages[1].content).toContain('previous answer was rejected');
+    expect(calls[1].messages[1].content).toContain('Valid clause IDs');
+    expect(result).toMatchObject({ applicable: true, check: { outcome: 'conforms', clauses: ['SCOPE-2'] } });
+  });
+
+  it('reports a retried invalid answer as unavailable, never as a check', async () => {
+    let calls = 0;
+    const result = await assessTaskSpec(input, {
+      call: async () => {
+        calls++;
+        return JSON.stringify({
+          outcome: 'needs-spec-change', clauses: ['SCOPE-2'], revise: ['## Project-specific clauses'],
+          rationale: 'Bad heading.',
+        });
+      },
+    });
+    expect(calls).toBe(2);
+    expect(result).toMatchObject({ applicable: true, gate: 'spec-check' });
+    expect(result.check).toBeUndefined();
+    expect(result.reason).toContain('after 2 attempts');
   });
 
   it('parses a revise list and rejects unknown, malformed or non-string revise ids', async () => {

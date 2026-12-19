@@ -213,11 +213,11 @@ describe('task spec admission enforcement', () => {
 
     setHostLLMCaller(model('needs-spec-change'));
     await expect(updateTask(task.id, { status: 'pending' })).rejects.toMatchObject({
-      code: 'task_spec_admission', gate: 'spec-change',
+      code: 'task_spec_admission', gate: 'human-decision',
     });
     expect((await getTask(task.id))?.metadata).toMatchObject({
       status: 'proposed',
-      spec_gate: { kind: 'spec-change' },
+      spec_gate: { kind: 'human-decision', next_actor: 'human' },
     });
   });
 
@@ -302,7 +302,7 @@ describe('task spec admission enforcement', () => {
         .rejects.toMatchObject({ code: 'task_spec_admission', gate: expectedGate });
       const after = await getTask(task.id);
       expect(after?.metadata).toMatchObject({
-        status: 'proposed',
+        status: 'pending',
         spec_gate: { kind: expectedGate, next_actor: 'agent' },
       });
       if (outcome === 'unclear') {
@@ -337,7 +337,7 @@ describe('task spec admission enforcement', () => {
       const revision = await install(project);
       setHostLLMCaller(model('needs-spec-change'));
       const task = await propose(project, 'Add an override flag for personal reads');
-      expect(gateOf((await getTask(task.id))!.metadata)).toMatchObject({ kind: 'spec-change' });
+      expect(gateOf((await getTask(task.id))!.metadata)).toMatchObject({ kind: 'human-decision' });
 
       // The owner drops the override: the text changes in one call, acceptance comes later.
       await updateTask(task.id, { acceptance: 'Personal reads are refused; there is no override.' });
@@ -529,7 +529,7 @@ describe('task spec admission enforcement', () => {
       .rejects.toMatchObject({ code: 'task_spec_admission', gate: 'spec-check' });
     const after = await getTask(task.id);
     expect(after?.metadata).toMatchObject({
-      status: 'proposed',
+      status: 'pending',
       spec_gate: { kind: 'spec-check', next_actor: 'agent', reason: expect.stringContaining('assessment offline') },
     });
     expect(after?.metadata.spec_check).toBeUndefined();
@@ -599,7 +599,7 @@ describe('task spec admission enforcement', () => {
     const claimed = await nextTasks({ collection: project, claim: true, session: 'claim-next' });
     expect(claimed.claimed).toMatchObject({ id: clear.id });
     expect((await getTask(ambiguous.id))?.metadata).toMatchObject({
-      status: 'proposed',
+      status: 'pending',
       spec_gate: { kind: 'spec-clarity', next_actor: 'agent' },
     });
     expect((await getTask(clear.id))?.metadata).toMatchObject({

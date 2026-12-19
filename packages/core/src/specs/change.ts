@@ -36,7 +36,7 @@ import {
   evaluateTaskSpecAdmission, isAdmittingTaskSpecOutcome, isSpecChangeRequestTask,
   type SpecChangeRequest, type TaskAdmissionGate, type TaskSpecCheck,
 } from './admission.js';
-import { ensureSpecChangeTask } from '../tasks/create.js';
+import { createBaselineChangeDecision, ensureSpecChangeTask, revisedBaselineClauseIds } from '../tasks/create.js';
 import { addDependency } from '../tasks/dependencies.js';
 import { closeTask, completeTask, getTask, updateTask, type TaskUpdateContext } from '../tasks/update.js';
 import { isTaskClosed, missingDefinitionOfReady } from '../tasks/status.js';
@@ -344,6 +344,30 @@ async function recheckWaitingTasks(
       let gate = gateFromAssessment(check, revision, { gate: assessed.gate, reason: assessed.reason });
       if (gate.kind === 'spec-change' && check) {
         const baselineIds = await baselineDerivedClauseIds(project);
+        const baselineClauses = revisedBaselineClauseIds(check, baselineIds);
+        if (baselineClauses.length) {
+          const otherClauses = (check.revise ?? []).filter(id => !baselineClauses.includes(id));
+          const decisionId = await createBaselineChangeDecision(project, title, check.revision, baselineClauses, check.rationale, otherClauses);
+          const waitsOn = [...new Set([...metadataList(doc.metadata.waits_on), decisionId])];
+          await updateTask(doc.id, {
+            status: 'proposed',
+            spec_check: check,
+            waits_on: waitsOn,
+            spec_gate: {
+              kind: 'human-decision',
+              reason: `baseline change to clause(s) ${baselineClauses.join(', ')} needs a person's decision — target: ${specChangeTargetPlainText(project, 'baseline')}`,
+              next_actor: 'human',
+              target: decisionId,
+            },
+          }, options.ctx);
+          out.push({
+            taskId: doc.id,
+            admitted: false,
+            outcome: check.outcome,
+            reason: `baseline change to clause(s) ${baselineClauses.join(', ')} needs a person's decision`,
+          });
+          continue;
+        }
         const target = inferSpecChangeTarget(project, check.revise ?? [], baselineIds);
         gate = { ...gate, reason: `${gate.reason} — target: ${specChangeTargetPlainText(project, target)}` };
       }

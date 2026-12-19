@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { createConfig, resetConfig, setConfig } from '../config.js';
 import { createLocalStore, resetStore, setStore } from '../store/index.js';
 import { installBaselineProjectSpec } from './store.js';
-import { projectSpecReadView, taskSpecOutcomeLabel, taskSpecSurfaceView } from './surface.js';
+import { projectSpecReadView, taskSpecClausesText, taskSpecOutcomeLabel, taskSpecSurfaceView } from './surface.js';
 import type { TaskSpecCheck } from './admission.js';
 
 let root: string;
@@ -83,6 +83,28 @@ describe('task spec surface view', () => {
     expect(taskSpecOutcomeLabel('defect-fix')).toBe('fix (defect-fix)');
     expect(taskSpecOutcomeLabel('conforms')).toBe('conforms');
     expect(taskSpecOutcomeLabel(undefined)).toBe('unknown');
+  });
+
+  it('shows the active override next to a cited overridden clause', () => {
+    const override = `${spec.content}\n### DEMO-SCOPE-1 — Local scope {authority=human-only} {overrides=SCOPE-2}\nLocal scope.\n`;
+    const active = {
+      ...spec,
+      id: 'spec-rev-override',
+      content: override,
+      clauses: [
+        ...spec.clauses,
+        { id: 'DEMO-SCOPE-1', title: 'Local scope', authority: 'human-only', overrides: 'SCOPE-2' },
+      ],
+    };
+    const view = taskSpecSurfaceView({ spec_check: check('conforms', { revision: active.id }) }, active);
+    expect(view.overrides).toEqual([{ clause: 'SCOPE-2', by: ['DEMO-SCOPE-1'] }]);
+    expect(taskSpecClausesText(view.check?.clauses, view.overrides)).toBe('SCOPE-2 (overridden by DEMO-SCOPE-1)');
+    const notCited = taskSpecSurfaceView({
+      spec_check: check('conforms', { revision: active.id, clauses: ['SAFETY-1'] }),
+    }, active);
+    expect(notCited.overrides).toBeUndefined();
+    const read = projectSpecReadView('private-spec-surface', active);
+    expect(read.clauses.find(clause => clause.id === 'DEMO-SCOPE-1')).toMatchObject({ overrides: 'SCOPE-2' });
   });
 
   it('retains a stale check and exposes the synthesized spec-check gate', () => {

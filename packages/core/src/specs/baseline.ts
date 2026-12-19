@@ -6,6 +6,30 @@ export const DEFAULT_PROJECT_SPEC_ID = 'generic-project';
 /** Bump this when the baseline content changes; copies already made keep their version. */
 export const DEFAULT_PROJECT_SPEC_VERSION = 3;
 
+/** Whether a baseline change offers the upgrade to existing project copies. */
+export type BaselineRollout = 'not-offered' | 'offered';
+
+/** What a baseline change records about itself: its content hash and rollout choice. */
+export interface BaselineChangeRecord {
+  /** Content hash of the baseline at this version. */
+  hash: string;
+  /** Rollout choice for existing copies; not-offered is the default. */
+  rollout: BaselineRollout;
+}
+
+/**
+ * One record per baseline change. Changing the baseline content requires
+ * bumping DEFAULT_PROJECT_SPEC_VERSION and adding that version's hash and
+ * rollout choice here; the test fails otherwise. Existing copies are offered
+ * an upgrade only when the record's rollout is `offered`.
+ */
+export const BASELINE_CHANGE_RECORDS: Readonly<Record<number, BaselineChangeRecord>> = Object.freeze({
+  3: Object.freeze({
+    hash: '543dc2eb7a4f69b3217c823508a097b4f25ed73f30a7701638c952452674455a',
+    rollout: 'not-offered',
+  }),
+});
+
 export const DEFAULT_PROJECT_SPEC = Object.freeze({
   id: DEFAULT_PROJECT_SPEC_ID,
   version: DEFAULT_PROJECT_SPEC_VERSION,

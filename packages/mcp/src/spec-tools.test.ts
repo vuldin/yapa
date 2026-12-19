@@ -51,7 +51,15 @@ describe('MCP project spec tools', () => {
   let revision: string;
 
   beforeAll(async () => {
-    revision = (await installBaselineProjectSpec(project)).revision.id;
+    const installed = await installBaselineProjectSpec(project);
+    const seeded = await publishHumanSpecEdit({
+      project,
+      expectedRevision: installed.revision.id,
+      content: `${installed.revision.content}\n### DEMO-CATEGORY-1 — Category {authority=human-only}\nA project category.\n`,
+      approvedBy: 'owner',
+      channel: 'test-human',
+    });
+    revision = seeded.revision.id;
   });
 
   const check = (outcome: string, clauses = ['SCOPE-2']) => ({
@@ -159,7 +167,7 @@ describe('MCP project spec tools', () => {
       status: 'pending', ...DOR, spec_check: check('defect-fix'),
     }, project);
     const gated = await createTaskWithMetadata('Needs a spec change', {
-      status: 'pending', ...DOR, spec_check: { ...check('needs-spec-change'), revise: ['SCOPE-2'] },
+      status: 'pending', ...DOR, spec_check: { ...check('needs-spec-change'), revise: ['DEMO-CATEGORY-1'] },
     }, project);
     const conflict = await createTaskWithMetadata('Conflicts with the spec', {
       status: 'pending', ...DOR, spec_check: check('conflict'),
@@ -168,13 +176,13 @@ describe('MCP project spec tools', () => {
     const detail = textOf(await call('task_list', { id: gated.id }));
     expect(detail).toContain(`Spec revision: ${revision}`);
     expect(detail).toContain('Spec check: needs-spec-change @ ' + revision);
-    expect(detail).toContain('; revise: SCOPE-2');
+    expect(detail).toContain('; revise: DEMO-CATEGORY-1');
     expect(detail).toContain('Spec gate: spec-change → agent');
-    expect(detail).toContain('target: the default spec every new project copies');
+    expect(detail).toContain(`target: ${project}'s own spec`);
     const fixDetail = textOf(await call('task_list', { id: fix.id }));
     expect(fixDetail).toContain('Spec check: fix (defect-fix) @ ' + revision);
     const requestDetail = textOf(await call('task_list', { id: gated.metadata.spec_gate.target }));
-    expect(requestDetail).toContain(`Spec change request — target: the default spec every new project copies; clauses SCOPE-2 against revision ${revision}`);
+    expect(requestDetail).toContain(`Spec change request — target: ${project}'s own spec; clauses DEMO-CATEGORY-1 against revision ${revision}`);
 
     const list = textOf(await call('task_list', { collection: project }));
     expect(list).toContain(`[spec check needs-spec-change @ ${revision} (SCOPE-2); gate spec-change→agent ${gated.metadata.spec_gate.target}:`);
@@ -193,5 +201,34 @@ describe('MCP project spec tools', () => {
     expect(next).toContain('gate spec-change→agent');
     expect(next).toContain(`${conflict.id}:`);
     expect(next).toContain('gate human-decision→human');
+  });
+
+  it('shows an override next to the overridden clause in task detail and list', async () => {
+    const overrideProject = 'private-spec-mcp-tools-override';
+    const installed = await installBaselineProjectSpec(overrideProject);
+    const published = await publishHumanSpecEdit({
+      project: overrideProject,
+      expectedRevision: installed.revision.id,
+      content: `${installed.revision.content}\n### DEMO-SCOPE-1 — Local scope {authority=human-only} {overrides=SCOPE-2}\nLocal scope.\n`,
+      approvedBy: 'owner',
+      channel: 'test-human',
+    });
+    const task = await createTaskWithMetadata('Task citing an overridden clause', {
+      status: 'pending', ...DOR,
+      spec_check: {
+        revision: published.revision.id,
+        outcome: 'conforms',
+        clauses: ['SCOPE-2'],
+        rationale: 'The local override still permits this.',
+        assessor: 'agent:test',
+        assessed_at: 1_800_000_000,
+      },
+    }, overrideProject);
+    const detail = textOf(await call('task_list', { id: task.id }));
+    expect(detail).toContain('SCOPE-2 (overridden by DEMO-SCOPE-1)');
+    const list = textOf(await call('task_list', { collection: overrideProject }));
+    expect(list).toContain(`spec check conforms @ ${published.revision.id} (SCOPE-2 (overridden by DEMO-SCOPE-1))`);
+    const specRead = textOf(await call('project_spec', { collection: overrideProject }));
+    expect(specRead).toContain('**DEMO-SCOPE-1** Local scope [human-only] overrides SCOPE-2');
   });
 });

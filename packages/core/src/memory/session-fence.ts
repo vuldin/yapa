@@ -8,7 +8,7 @@
  * read everything, as before.
  */
 import { isRemoteLinked } from '../sync/backend.js';
-import { domainOf } from '../sync/remotes.js';
+import { domainOf, isUnassignedDomain } from '../sync/remotes.js';
 import { isSyncableCollection } from '../sync/syncable.js';
 import { getDocumentsByFilter, getDocumentsByIds, listCollections } from '../store/index.js';
 
@@ -34,8 +34,22 @@ export function sessionMayRead(scope: string | undefined, collection: string): b
   return !sessionFenced(scope) || domainOf(collection) === domainOf(scope);
 }
 
+/** How a domain reads to a person. */
+function describeDomain(domain: string): string {
+  if (!domain) return 'personal';
+  if (isUnassignedDomain(domain)) return `a shared project with no remote assigned (${domain.slice(1)})`;
+  return `on the remote ${domain}`;
+}
+
 /** The refusal for `collection`, worded for whether it is personal or on another remote. */
 function fenceError(collection: string, scope: string, what?: string): SessionFenceError {
+  // The session's own project has no remote yet: it is kept on its own.
+  if (isUnassignedDomain(domainOf(scope))) {
+    return new SessionFenceError(collection, scope, undefined,
+      `${what ?? `\`${collection}\``} is outside this session's project \`${scope}\`, which has no remote assigned yet, so YAPA keeps it on its own `
+      + '(YAPA-DATA-1): nothing from another collection enters it until it is assigned. Assign it a remote (scope tool assign_remote, '
+      + '`yapa scope assign-remote`) or put its folder under a remote\'s project root.');
+  }
   if (!isSyncableCollection(collection) || !domainOf(collection)) return new SessionFenceError(collection, scope, what);
   return new SessionFenceError(collection, scope, undefined,
     `${what ?? `\`${collection}\``} syncs to another remote (${domainOf(collection)}) than this session's scope \`${scope}\` (${domainOf(scope)}), `
@@ -123,7 +137,7 @@ export async function assertToolMayTouch(
     if (first === undefined) sessionDomains.set(session, domain);
     else if (first !== domain) {
       throw new SessionFenceError(scope, scope, undefined,
-        `This session started ${first ? `on the remote ${first}` : 'in a personal scope'}, and its scope \`${scope}\` is now ${domain ? `on the remote ${domain}` : 'personal'}; `
+        `This session started ${first ? describeDomain(first) : 'in a personal scope'}, and its scope \`${scope}\` is now ${describeDomain(domain)}; `
         + 'YAPA keeps a session on one side, so its context never carries the other\'s data. Start a new session for this folder.');
     }
   }

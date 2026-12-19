@@ -26,6 +26,7 @@ import {
   isProgramTask,
   isTaskClosed,
   listTasks,
+  sessionMayAccessTaskWorkspace,
   localClaimsFor,
   metadataList,
   missingDefinitionOfReady,
@@ -42,6 +43,7 @@ import {
   taskSpecSurfaceView,
   remoteStatuses,
   isAnySyncConfigured,
+  collectionRemote,
 } from '@yapa/core';
 import type { ResolvedConfig } from './config.js';
 import { VERSION } from './version.js';
@@ -282,6 +284,7 @@ export function classifyTasks(
           outcome: specView.check.outcome,
           clauses: specView.check.clauses,
           ...(specView.check.revise?.length ? { revise: specView.check.revise } : {}),
+          ...(specView.overrides ? { overrides: specView.overrides } : {}),
           rationale: specView.check.rationale,
           assessor: specView.check.assessor,
           assessedAt: specView.check.assessed_at,
@@ -465,28 +468,34 @@ export async function buildStatusSnapshot(
   const core = getResolved().core;
   const tasksEnabled = getResolved().tasksEnabled;
   const remoteView = safe(() => remoteStatuses(core), { remotes: [], problems: [] } as ReturnType<typeof remoteStatuses>);
-  const named = remoteView.remotes.filter(r => !r.implicit);
+  const allNamed = remoteView.remotes.filter(r => !r.implicit);
   // A remote setup that keeps sync off is shown as an error, not as "sync off".
   const remoteProblem = remoteView.problems.length ? `Sync is off: ${remoteView.problems.join('; ')}.` : undefined;
-  const configured = safe(() => isAnySyncConfigured(core), false) || !!remoteProblem;
-  // With several remotes, the process has no record of its own: the first
-  // remote that is not healthy speaks for all, else the first one.
-  const routedHealth = core.SYNC_ROUTED
-    ? (named.find(r => r.health && r.health.status !== 'ok') ?? named[0])?.health
-    : undefined;
-  const health = core.SYNC_ROUTED ? routedHealth : safe(() => readSyncHealth(core.SYNC_HEALTH_FILE), undefined as SyncHealth | undefined);
-  const state = remoteProblem ? 'error' : configured ? syncStateOf(health, configured, now) : 'disabled';
-  // A health record left over from before sync was disabled must not keep
-  // rendering as the current sync state.
-  const visibleHealth = state === 'disabled' ? undefined : health;
-  const message = state === 'error' ? cleanText(remoteProblem ?? visibleHealth?.message, 160) : undefined;
-  const remotes = named.length
-    ? named.map(r => {
-      const s: YapaSyncState = remoteProblem ? 'error' : r.configured ? syncStateOf(r.health, true, now) : 'disabled';
-      const m = s === 'error' ? cleanText(remoteProblem ?? r.health?.message, 160) : undefined;
-      return { name: r.name, state: s, ...(m ? { message: m } : {}) };
-    })
-    : undefined;
+  const anyConfigured = safe(() => isAnySyncConfigured(core), false) || !!remoteProblem;
+  // The Sync row describes the remotes in `named`: every named remote until
+  // the Session's collection is known, then only the one it syncs to
+  // (vuldin-1048: a collection syncs to at most one remote).
+  const syncFor = (named: typeof allNamed, configured: boolean) => {
+    // With several remotes, the process has no record of its own: the first
+    // remote that is not healthy speaks for all, else the first one.
+    const health = core.SYNC_ROUTED
+      ? (named.find(r => r.health && r.health.status !== 'ok') ?? named[0])?.health
+      : safe(() => readSyncHealth(core.SYNC_HEALTH_FILE), undefined as SyncHealth | undefined);
+    const state: YapaSyncState = remoteProblem ? 'error' : configured ? syncStateOf(health, configured, now) : 'disabled';
+    // A health record left over from before sync was disabled must not keep
+    // rendering as the current sync state.
+    const visibleHealth = state === 'disabled' ? undefined : health;
+    const message = state === 'error' ? cleanText(remoteProblem ?? visibleHealth?.message, 160) : undefined;
+    const remotes = named.length
+      ? named.map(r => {
+        const s: YapaSyncState = remoteProblem ? 'error' : r.configured ? syncStateOf(r.health, true, now) : 'disabled';
+        const m = s === 'error' ? cleanText(remoteProblem ?? r.health?.message, 160) : undefined;
+        return { name: r.name, state: s, ...(m ? { message: m } : {}) };
+      })
+      : undefined;
+    return { state, configured, visibleHealth, message, remotes };
+  };
+  let sync = syncFor(allNamed, anyConfigured);
   const update = safe(() => readUpdateState(updateStatePath()), undefined);
   const latest = updateForDisplay(update);
 
@@ -516,10 +525,30 @@ export async function buildStatusSnapshot(
         localOnly: !isSyncableCollection(detection.collection),
         ambiguous: !!detection.ambiguous?.length,
       };
+      if (allNamed.length && !remoteProblem) {
+        const own = safe(() => collectionRemote(detection!.collection, core), undefined);
+        const mine = own ? allNamed.filter(r => r.name.toLowerCase() === own.name.toLowerCase()) : [];
+        // A local-only or unassigned collection syncs nowhere: the row says so.
+        sync = syncFor(mine, mine.some(r => r.configured));
+        // Its remote has no URL: it is not syncing, and the row says why
+        // instead of disappearing (vuldin-1048).
+        const unset = mine.find(r => !r.configured);
+        if (unset && !sync.configured) {
+          const message = `Remote ${unset.name} has no database URL: set ${unset.urlEnv} in YAPA settings.`;
+          sync = {
+            state: 'error',
+            configured: true,
+            visibleHealth: undefined,
+            message,
+            remotes: [{ name: unset.name, state: 'error', message }],
+          };
+        }
+      }
       if (tasksEnabled) {
         let tasks: TaskListResult[] = [];
         try {
-          tasks = await listTasks({ collection: detection.collection, includeComplete: false, includeUpcoming: false });
+          tasks = (await listTasks({ collection: detection.collection, includeComplete: false, includeUpcoming: false }))
+            .filter(task => sessionMayAccessTaskWorkspace(detection.collection, task.collection));
           tasksKnown = true;
         } catch {
           tasksKnown = false;
@@ -636,15 +665,15 @@ export async function buildStatusSnapshot(
     version: VERSION,
     ...(latest ? { latest } : {}),
     sync: {
-      state,
-      configured,
-      ...(visibleHealth?.at !== undefined ? { at: visibleHealth.at } : {}),
-      ...(visibleHealth?.since !== undefined ? { since: visibleHealth.since } : {}),
-      ...(visibleHealth?.last_ok_at !== undefined ? { lastOkAt: visibleHealth.last_ok_at } : {}),
-      ...(visibleHealth?.interval_ms !== undefined ? { intervalMs: visibleHealth.interval_ms } : {}),
-      ...(visibleHealth?.unpushed !== undefined ? { unpushed: visibleHealth.unpushed } : {}),
-      ...(message ? { message } : {}),
-      ...(remotes ? { remotes } : {}),
+      state: sync.state,
+      configured: sync.configured,
+      ...(sync.visibleHealth?.at !== undefined ? { at: sync.visibleHealth.at } : {}),
+      ...(sync.visibleHealth?.since !== undefined ? { since: sync.visibleHealth.since } : {}),
+      ...(sync.visibleHealth?.last_ok_at !== undefined ? { lastOkAt: sync.visibleHealth.last_ok_at } : {}),
+      ...(sync.visibleHealth?.interval_ms !== undefined ? { intervalMs: sync.visibleHealth.interval_ms } : {}),
+      ...(sync.visibleHealth?.unpushed !== undefined ? { unpushed: sync.visibleHealth.unpushed } : {}),
+      ...(sync.message ? { message: sync.message } : {}),
+      ...(sync.remotes ? { remotes: sync.remotes } : {}),
     },
     scopeKnown,
     tasksEnabled,

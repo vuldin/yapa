@@ -7,7 +7,7 @@ import { setStore, resetStore, createLocalStore, getStore } from '../store/index
 import { createTask, createTaskWithMetadata } from './create.js';
 import { getTask } from './update.js';
 import { listTasks } from './list.js';
-import { duplicateTaskInNeighbors, findReferencedTask, matchOpenTask, taskIdsInText } from './duplicates.js';
+import { duplicateTaskInNeighbors, findOpenTaskCandidates, findReferencedTask, matchOpenTask, taskIdsInText } from './duplicates.js';
 
 let dir: string;
 const C = 'private-dedupe';
@@ -85,6 +85,24 @@ describe('shared task creation dedupe', () => {
     const second = await createTaskWithMetadata('Exact target task', {}, C, { exactCollection: true });
     expect(second.created).toBe(true);
     expect(second.id).not.toBe(first.id);
+  });
+
+  it('surfaces a reworded possible duplicate as a candidate without merging it', async () => {
+    const C = 'private-candidate-reworded';
+    const existing = await createTask('Verify laptop can connect and control the dsh harness on this network', {}, C);
+    const candidates = await findOpenTaskCandidates(C, 'Enable built-in LAN HTTPS access and verify laptop control');
+    expect(candidates.map(c => c.id)).toContain(existing);
+    expect(candidates.find(c => c.id === existing)?.distance).toBeLessThan(0.65);
+    expect(await findOpenTaskCandidates(C, 'Enable built-in LAN HTTPS access and verify laptop control', { maxDistance: 0.01 })).toEqual([]);
+  });
+
+  it('always considers open tasks named in the title or notes as candidates', async () => {
+    const C = 'private-candidate-reference';
+    const existing = await createTask('Separate prerequisite for the launch', {}, C);
+    expect((await findOpenTaskCandidates(C, `Enable the feature for ${existing}`, { maxDistance: 0.01 })).map(c => c.id))
+      .toContain(existing);
+    expect((await findOpenTaskCandidates(C, 'Enable the feature', { text: `Blocked by ${existing}`, maxDistance: 0.01 })).map(c => c.id))
+      .toContain(existing);
   });
 
   it('finds an exact open title beyond the eight embedding neighbors', async () => {
