@@ -2,6 +2,7 @@ export * from './format.js';
 export * from './target.js';
 export * from './baseline.js';
 export * from './lifecycle.js';
+export * from './rules.js';
 export * from './store.js';
 export * from './provision.js';
 export * from './admission.js';

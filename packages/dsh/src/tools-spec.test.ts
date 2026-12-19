@@ -7,6 +7,8 @@ import {
   createLocalStore,
   createTaskWithMetadata,
   installBaselineProjectSpec,
+  publishProjectSpecRevision,
+  recordHumanSpecApproval,
   resetConfig,
   resetStore,
   setConfig,
@@ -72,6 +74,47 @@ describe('DSH project spec tools', () => {
     expect(result.text).toContain(`Revision: ${revision}`);
     expect(result.text).toContain('**SCOPE-2**');
     expect(result.text).toContain('**Content:**');
+  });
+
+  it('shows parsed project rules and a rules error in the project spec text', async () => {
+    const publishRules = async (name: string, rulesBlock: string) => {
+      const installed = await installBaselineProjectSpec(name);
+      const content = `${installed.revision.content}\n${rulesBlock}\n`;
+      const approval = await recordHumanSpecApproval({
+        project: name,
+        content,
+        parentRevisionId: installed.revision.id,
+        evidence: 'rules render test',
+        approvedBy: 'tester',
+        channel: 'test-human',
+      });
+      await publishProjectSpecRevision({
+        project: name,
+        parentRevisionId: installed.revision.id,
+        content,
+        origin: 'human-approved',
+        authorityBasis: `human approval ${approval.id}`,
+        evidence: 'rules render test',
+        approvalId: approval.id,
+      });
+    };
+
+    const withRules = 'private-spec-tools-rules';
+    await publishRules(withRules, '```yapa-rules\n{"rules":[{"id":"no-release-files","kind":"paths","mode":"block","forbid":["CHANGELOG.md"]}]}\n```');
+    const result = await run('yapa_project_spec', { collection: withRules });
+    expect(result.value.spec.rules).toEqual([{
+      id: 'no-release-files', kind: 'paths', mode: 'block', forbid: ['CHANGELOG.md'],
+    }]);
+    expect(result.text).toContain('**Rules:**');
+    expect(result.text).toContain('- no-release-files [block] paths: forbid CHANGELOG.md');
+
+    const malformed = 'private-spec-tools-bad-rules';
+    await publishRules(malformed, '```yapa-rules\n{not json\n```');
+    const bad = await run('yapa_project_spec', { collection: malformed });
+    expect(bad.value.spec.rules).toEqual([]);
+    expect(bad.value.spec.rulesError).toContain('not valid JSON');
+    expect(bad.text).toContain('- (none)');
+    expect(bad.text).toContain('Rules error:');
   });
 
   it('shows ready, gated, and conflicting tasks consistently in list, detail and next', async () => {

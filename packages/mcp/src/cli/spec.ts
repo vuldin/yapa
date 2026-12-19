@@ -4,6 +4,7 @@
  * revision remains an explicit approval/request operation.
  */
 import {
+  describeProjectRule,
   detectCollection,
   getActiveProjectSpec,
   projectSpecReadView,
@@ -45,6 +46,12 @@ function formatSpecText(project: string, spec: NonNullable<Awaited<ReturnType<ty
       `- ${clause.id} ${clause.title} [${clause.authority}]`,
       ...(clause.body ? [`  ${clause.body.replace(/\n/g, '\n  ')}`] : []),
     ]),
+    '',
+    'Rules:',
+    ...(view.rules.length
+      ? view.rules.map(rule => `- ${describeProjectRule(rule)}`)
+      : ['- (none)']),
+    ...(view.rulesError ? [`Rules error: ${view.rulesError}`] : []),
     '',
     'Content:',
     view.content,

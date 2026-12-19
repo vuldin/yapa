@@ -70,6 +70,7 @@ import {
   getActiveProjectSpec,
   getProjectSpecHead,
   projectSpecReadView,
+  describeProjectRule,
   recordedSpecChangeTarget,
   specChangeTargetPlainText,
   taskSpecSurfaceView,
@@ -665,7 +666,7 @@ export function registerTools(server: McpServer): void {
 
   server.tool(
     'project_spec',
-    'Read the active project spec revision for a collection: its revision identity and provenance, every clause with authority and body, and the full spec content. This is the spec task admission is checked against. Read-only.',
+    'Read the active project spec revision for a collection: its revision identity and provenance, every clause with authority and body, the parsed yapa-rules (or a rules error), and the full spec content. This is the spec task admission is checked against. Read-only.',
     {
       collection: z.string().optional().describe('Collection whose active spec to read (default: this session\'s collection)'),
     },
@@ -692,6 +693,12 @@ export function registerTools(server: McpServer): void {
             `- **${clause.id}** ${clause.title} [${clause.authority}]`,
             ...(clause.body ? [`  ${clause.body.replace(/\n/g, '\n  ')}`] : []),
           ]),
+          '',
+          '**Rules:**',
+          ...(spec.rules.length
+            ? spec.rules.map(rule => `- ${describeProjectRule(rule)}`)
+            : ['- (none)']),
+          ...(spec.rulesError ? [`Rules error: ${spec.rulesError}`] : []),
           '',
           '**Content:**',
           '```markdown',

@@ -7,6 +7,8 @@ import {
   createLocalStore,
   createTaskWithMetadata,
   installBaselineProjectSpec,
+  publishProjectSpecRevision,
+  recordHumanSpecApproval,
   resetConfig,
   resetStore,
   setConfig,
@@ -69,6 +71,49 @@ describe('yapa spec', () => {
     });
     expect(result.text).toContain(`Revision: ${revision}`);
     expect(result.text).toContain('- SCOPE-2 Spec silence is not permission [human-only]');
+  });
+
+  it('shows parsed project rules and a rules error in the readable output', async () => {
+    const publishRules = async (name: string, rulesBlock: string) => {
+      const installed = await installBaselineProjectSpec(name);
+      const content = `${installed.revision.content}\n${rulesBlock}\n`;
+      const approval = await recordHumanSpecApproval({
+        project: name,
+        content,
+        parentRevisionId: installed.revision.id,
+        evidence: 'rules CLI test',
+        approvedBy: 'tester',
+        channel: 'test-human',
+      });
+      await publishProjectSpecRevision({
+        project: name,
+        parentRevisionId: installed.revision.id,
+        content,
+        origin: 'human-approved',
+        authorityBasis: `human approval ${approval.id}`,
+        evidence: 'rules CLI test',
+        approvalId: approval.id,
+      });
+    };
+
+    const withRules = 'private-spec-cli-rules';
+    await publishRules(withRules, '```yapa-rules\n{"rules":[{"id":"no-release-files","kind":"paths","mode":"block","forbid":["CHANGELOG.md"]}]}\n```');
+    const result = await runSpec('show', ['--collection', withRules]);
+    expect(result.exit).toBe(0);
+    expect(result.json).toMatchObject({
+      spec: { rules: [{ id: 'no-release-files', kind: 'paths', mode: 'block', forbid: ['CHANGELOG.md'] }] },
+    });
+    expect(result.text).toContain('Rules:');
+    expect(result.text).toContain('- no-release-files [block] paths: forbid CHANGELOG.md');
+
+    const malformed = 'private-spec-cli-bad-rules';
+    await publishRules(malformed, '```yapa-rules\n{not json\n```');
+    const bad = await runSpec('show', ['--collection', malformed]);
+    expect(bad.exit).toBe(0);
+    expect(bad.json).toMatchObject({ spec: { rules: [] } });
+    expect((bad.json.spec as any).rulesError).toContain('not valid JSON');
+    expect(bad.text).toContain('- (none)');
+    expect(bad.text).toContain('Rules error:');
   });
 
   it('shows a gated task with the same spec facts in task show and list', async () => {
