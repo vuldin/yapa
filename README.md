@@ -226,4 +226,6 @@ Folder rules aren't options: they're in the scope file above. Everything else, i
 - `packages/dsh` (`@vuldin/yapa`): the DeepSeek Harness bundle.
 - `plugin/`: the Claude Code plugin, a prebuilt bundle of `packages/mcp` (`plugin/dist`), its manifest, hooks and skills, built by `npm run build:all`.
 
-Building, testing and releasing: [CLAUDE.md](CLAUDE.md).
+Building, testing and releasing are governed by the project's YAPA `yapa-rules`
+and release flow: see [Project rules](docs/tasks.md#project-rules-yapa-rules)
+and [Release flows and public actions](docs/tasks.md#release-flows-and-public-actions).

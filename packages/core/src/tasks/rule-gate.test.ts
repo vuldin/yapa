@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createConfig, resetConfig, setConfig } from '../config.js';
@@ -9,6 +9,7 @@ import { DEFAULT_PROJECT_SPEC } from '../specs/baseline.js';
 import { installBaselineProjectSpec, publishProjectSpecRevision, recordHumanSpecApproval } from '../specs/store.js';
 import { rulesBeforeWork } from './rule-gate.js';
 import { createTask } from './create.js';
+import { getProjectRules, projectRulesContextLines } from '../specs/rules.js';
 
 let root: string;
 let storeDir: string;
@@ -242,5 +243,24 @@ describe('project rule gate before work', () => {
     });
     expect(result).toMatchObject({ action: 'warn' });
     if (result.action === 'warn') expect(result.reason).toContain('tag-conditioned project rule');
+  });
+
+  it('shows and enforces project rules in a checkout with no CLAUDE.md or AGENTS.md', async () => {
+    const project = 'private-rule-gate-no-files';
+    await publishRules(project, [
+      { id: 'no-changelog', kind: 'paths', mode: 'block', forbid: ['CHANGELOG.md'] },
+    ]);
+    const cwd = join(root, 'checkout-without-instructions');
+    mkdirSync(cwd, { recursive: true });
+    expect(existsSync(join(cwd, 'CLAUDE.md'))).toBe(false);
+    expect(existsSync(join(cwd, 'AGENTS.md'))).toBe(false);
+    const lines = projectRulesContextLines(await getProjectRules(project));
+    expect(lines.join('\n')).toContain('no-changelog');
+    const result = await rulesBeforeWork({
+      collection: project, sessionId: 'sess', toolName: 'Write',
+      args: { file_path: join(cwd, 'CHANGELOG.md') }, cwd,
+    });
+    expect(result).toMatchObject({ action: 'deny' });
+    if (result.action === 'deny') expect(result.reason).toContain('no-changelog');
   });
 });
