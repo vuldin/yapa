@@ -1590,6 +1590,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
       has_conflicts: { type: 'boolean', description: 'Whether the branch conflicts with the base branch' },
       base_branch: { type: 'string', description: 'Base branch for the pull request (default: the remote HEAD or main)' },
       remote: { type: 'string', description: 'Git remote (default: origin)' },
+      body: { type: 'string', description: 'Pull-request body (default: "Task <id>: <title>"); include any project-rule-required sections such as a release-note entry' },
     },
     output: {
       schema: {
@@ -1614,9 +1615,15 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
         },
         ...(args.base_branch ? { baseBranch: args.base_branch } : {}),
         ...(args.remote ? { remote: args.remote } : {}),
+        ...(args.body ? { body: args.body } : {}),
       });
       const o = result.outcome;
       const status = o.status;
+      const ruleResults = 'ruleResults' in o ? o.ruleResults ?? [] : [];
+      const warnings = ruleResults.filter(rule => !rule.passed && rule.mode === 'warn');
+      const warningText = warnings.length
+        ? `\nProject rule warning${warnings.length === 1 ? '' : 's'}: ${warnings.map(rule => `${rule.id}: ${rule.reason ?? 'failed'}`).join('; ')}`
+        : '';
       const summary = o.status === 'merged'
         ? `Merged task ${args.id}: ${o.commit} -> ${o.mergeCommit} (${o.pullRequest.url})`
         : o.status === 'needs-human'
@@ -1624,7 +1631,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
           : o.status === 'blocked'
             ? `Task ${args.id} integration blocked at ${o.stage}: ${o.reason}`
             : `Task ${args.id}: no code changes to integrate`;
-      return { id: args.id, status, summary };
+      return { id: args.id, status, summary: `${summary}${warningText}` };
     },
     presentCall: args => ({ card: 'generic', title: `Integrate task ${args.id}`, kind: 'edit' }),
   }));

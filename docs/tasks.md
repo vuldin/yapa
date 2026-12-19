@@ -136,6 +136,16 @@ The rule kinds are:
 Unknown fields, malformed values, duplicate rule ids and a rules block that is
 not valid JSON are errors; YAPA does not guess at what was meant.
 
+At integration, YAPA evaluates each applicable rule: path rules against the
+branch's changed paths, pull-request rules against the body YAPA opens the PR
+with (pass `body` to `task_integrate` to supply it), and command rules in the
+session worktree using the executable and arguments directly (no shell). The
+results are stored on the task's integration state. A failing `block` rule
+fails the merge gates and leaves the task blocked with the rule id and reason;
+a failing `warn` rule is recorded and surfaced without blocking. Task tags and
+the change's lifecycle categories (including `protected_paths`) select which
+rules apply.
+
 ### Changing the baseline
 
 The baseline is YAPA product code; changing it is not a project spec revision.

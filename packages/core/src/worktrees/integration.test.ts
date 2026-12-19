@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ensureSessionWorktree } from './git.js';
 import {
+  defaultIntegrationCommandRunner,
   ghPullRequestService,
   integrateWorktree,
   matchesProtectedPath,
@@ -12,6 +13,7 @@ import {
   type PullRequestService,
 } from './integration.js';
 import { parseLifecyclePolicy } from '../specs/lifecycle.js';
+import { parseProjectRules } from '../specs/rules.js';
 import { DEFAULT_PROJECT_SPEC_CONTENT } from '../specs/default-project-spec.generated.js';
 
 let root: string;
@@ -41,6 +43,13 @@ const YAPA_POLICY = parseLifecyclePolicy(`${DEFAULT_PROJECT_SPEC_CONTENT}
 ### YAPA-LIFECYCLE-1 — YAPA test code merge policy {authority=human-only}
 \`\`\`yapa-lifecycle
 {"human":["merge:spec","merge:release","merge:protected_paths"],"agent":["merge:code"],"protected_paths":["package.json","scripts/**"]}
+\`\`\`
+`);
+
+const rulesWith = (rules: unknown[]) => parseProjectRules(`# spec
+
+\`\`\`yapa-rules
+${JSON.stringify({ rules })}
 \`\`\`
 `);
 
@@ -285,5 +294,176 @@ describe('session worktree integration', () => {
     expect(result).toEqual({ status: 'no-changes' });
     expect(pr.openCalls).toBe(0);
     expect(pr.mergeCalls).toBe(0);
+  });
+
+  it('enforces path rules with block, pass and warn results', async () => {
+    const worktree = await ensureSessionWorktree({ folder: repo, sessionId: 'integration-rule-path' });
+    writeFileSync(join(worktree!.path, 'CHANGELOG.md'), 'change\n');
+    const pr = new FakePullRequests();
+    const result = await integrateWorktree({
+      collection: 'project-test',
+      taskId: 't-rule-path',
+      taskTitle: 'Change log',
+      worktreePath: worktree!.path,
+      branch: worktree!.branch,
+      repositoryRoot: repo,
+      baseBranch: 'main',
+      policy: YAPA_POLICY,
+      rules: rulesWith([
+        { id: 'no-changelog', kind: 'paths', mode: 'block', forbid: ['CHANGELOG.md'] },
+        { id: 'changelog-required', kind: 'paths', mode: 'block', require: ['CHANGELOG.md'] },
+        { id: 'warn-changelog', kind: 'paths', mode: 'warn', forbid: ['CHANGELOG.md'] },
+      ]),
+      pullRequests: pr,
+      gates: GATES,
+    });
+    expect(result).toMatchObject({ status: 'blocked', stage: 'gates' });
+    if (result.status !== 'blocked') throw new Error('expected blocked');
+    expect(result.reason).toContain('project rule "no-changelog" failed');
+    expect(result.ruleResults).toEqual([
+      expect.objectContaining({ id: 'no-changelog', kind: 'paths', mode: 'block', passed: false }),
+      expect.objectContaining({ id: 'changelog-required', kind: 'paths', mode: 'block', passed: true }),
+      expect.objectContaining({ id: 'warn-changelog', kind: 'paths', mode: 'warn', passed: false }),
+    ]);
+    expect(pr.mergeCalls).toBe(0);
+  });
+
+  it('runs command rules in the worktree with their timeout and captures output', async () => {
+    const worktree = await ensureSessionWorktree({ folder: repo, sessionId: 'integration-rule-command' });
+    writeFileSync(join(worktree!.path, 'code.txt'), 'change\n');
+    const calls: Array<{ command: string; args: string[]; timeoutMs?: number }> = [];
+    const run: IntegrationCommandRunner = async (command, args, cwd, options) => {
+      if (command === 'check-pass') {
+        calls.push({ command, args, ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}) });
+        return { code: 0, stdout: 'ok\n', stderr: '' };
+      }
+      if (command === 'check-fail') {
+        calls.push({ command, args, ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}) });
+        return { code: 2, stdout: 'bad\n', stderr: 'boom\n' };
+      }
+      return defaultIntegrationCommandRunner(command, args, cwd, options);
+    };
+    const result = await integrateWorktree({
+      collection: 'project-test',
+      taskId: 't-rule-command',
+      taskTitle: 'Run checks',
+      worktreePath: worktree!.path,
+      branch: worktree!.branch,
+      repositoryRoot: repo,
+      baseBranch: 'main',
+      policy: YAPA_POLICY,
+      rules: rulesWith([
+        { id: 'cmd-pass', kind: 'command', mode: 'block', command: 'check-pass', args: ['--x'] },
+        { id: 'cmd-fail', kind: 'command', mode: 'block', command: 'check-fail', timeoutMs: 1234 },
+        { id: 'cmd-warn', kind: 'command', mode: 'warn', command: 'check-fail' },
+      ]),
+      pullRequests: new FakePullRequests(),
+      run,
+      gates: GATES,
+    });
+    expect(calls).toContainEqual({ command: 'check-pass', args: ['--x'], timeoutMs: 600000 });
+    expect(calls).toContainEqual({ command: 'check-fail', args: [], timeoutMs: 1234 });
+    expect(result).toMatchObject({ status: 'blocked', stage: 'gates' });
+    if (result.status !== 'blocked') throw new Error('expected blocked');
+    expect(result.reason).toContain('project rule "cmd-fail" failed');
+    expect(result.reason).not.toContain('cmd-warn');
+    expect(result.ruleResults).toEqual([
+      expect.objectContaining({ id: 'cmd-pass', kind: 'command', mode: 'block', passed: true, output: 'ok' }),
+      expect.objectContaining({ id: 'cmd-fail', kind: 'command', mode: 'block', passed: false, output: 'bad\nboom' }),
+      expect.objectContaining({ id: 'cmd-warn', kind: 'command', mode: 'warn', passed: false }),
+    ]);
+  });
+
+  it('validates pull-request body rules against the supplied PR body', async () => {
+    const worktree = await ensureSessionWorktree({ folder: repo, sessionId: 'integration-rule-pr' });
+    writeFileSync(join(worktree!.path, 'code.txt'), 'change\n');
+    const pr = new FakePullRequests();
+    const result = await integrateWorktree({
+      collection: 'project-test',
+      taskId: 't-rule-pr',
+      taskTitle: 'Body rule',
+      worktreePath: worktree!.path,
+      branch: worktree!.branch,
+      repositoryRoot: repo,
+      baseBranch: 'main',
+      policy: YAPA_POLICY,
+      rules: rulesWith([
+        { id: 'pr-body', kind: 'pull_request', mode: 'block', bodyIncludes: ['Release note:'] },
+        { id: 'pr-section', kind: 'pull_request', mode: 'block', bodySections: ['Release note'] },
+        { id: 'pr-warn', kind: 'pull_request', mode: 'warn', bodySections: ['Upgrading'] },
+      ]),
+      body: 'Release note: ships',
+      pullRequests: pr,
+      gates: GATES,
+    });
+    expect(result).toMatchObject({ status: 'blocked', stage: 'gates' });
+    if (result.status !== 'blocked') throw new Error('expected blocked');
+    expect(result.reason).toContain('project rule "pr-section" failed');
+    expect(result.ruleResults).toEqual([
+      expect.objectContaining({ id: 'pr-body', kind: 'pull_request', mode: 'block', passed: true }),
+      expect.objectContaining({ id: 'pr-section', kind: 'pull_request', mode: 'block', passed: false }),
+      expect.objectContaining({ id: 'pr-warn', kind: 'pull_request', mode: 'warn', passed: false }),
+    ]);
+    expect(pr.mergeCalls).toBe(0);
+  });
+
+  it('does not block on warn-mode failures and records them', async () => {
+    const worktree = await ensureSessionWorktree({ folder: repo, sessionId: 'integration-rule-warn' });
+    writeFileSync(join(worktree!.path, 'CHANGELOG.md'), 'change\n');
+    const pr = new FakePullRequests();
+    const result = await integrateWorktree({
+      collection: 'project-test',
+      taskId: 't-rule-warn',
+      taskTitle: 'Warn rules',
+      worktreePath: worktree!.path,
+      branch: worktree!.branch,
+      repositoryRoot: repo,
+      baseBranch: 'main',
+      policy: YAPA_POLICY,
+      rules: rulesWith([
+        { id: 'warn-path', kind: 'paths', mode: 'warn', forbid: ['CHANGELOG.md'] },
+        { id: 'warn-command', kind: 'command', mode: 'warn', command: 'check-fail' },
+        { id: 'warn-pr', kind: 'pull_request', mode: 'warn', bodySections: ['Release note'] },
+      ]),
+      pullRequests: pr,
+      run: async (command, args, cwd, options) => {
+        if (command === 'check-fail') return { code: 1, stdout: '', stderr: 'warn\n' };
+        return defaultIntegrationCommandRunner(command, args, cwd, options);
+      },
+      gates: GATES,
+    });
+    expect(result.status).toBe('merged');
+    if (result.status !== 'merged') throw new Error('expected merged');
+    expect(result.ruleResults).toEqual([
+      expect.objectContaining({ id: 'warn-path', mode: 'warn', passed: false }),
+      expect.objectContaining({ id: 'warn-command', mode: 'warn', passed: false }),
+      expect.objectContaining({ id: 'warn-pr', mode: 'warn', passed: false }),
+    ]);
+    expect(pr.mergeCalls).toBe(1);
+  });
+
+  it('applies rules by task tags and change categories', async () => {
+    const rules = rulesWith([
+      { id: 'release-only', kind: 'paths', mode: 'block', when: { tags: ['release'] }, forbid: ['CHANGELOG.md'] },
+    ]);
+    const plain = await ensureSessionWorktree({ folder: repo, sessionId: 'integration-rule-tag-plain' });
+    writeFileSync(join(plain!.path, 'plain.txt'), 'change\n');
+    const allowed = await integrateWorktree({
+      collection: 'project-test', taskId: 't-rule-plain', taskTitle: 'Plain task',
+      worktreePath: plain!.path, branch: plain!.branch, repositoryRoot: repo, baseBranch: 'main',
+      policy: YAPA_POLICY, rules, pullRequests: new FakePullRequests(), gates: GATES,
+    });
+    expect(allowed.status).toBe('merged');
+    if (allowed.status === 'merged') expect(allowed.ruleResults).toEqual([]);
+
+    const release = await ensureSessionWorktree({ folder: repo, sessionId: 'integration-rule-tag-release' });
+    writeFileSync(join(release!.path, 'CHANGELOG.md'), 'release change\n');
+    const blocked = await integrateWorktree({
+      collection: 'project-test', taskId: 't-rule-release', taskTitle: 'Release task',
+      worktreePath: release!.path, branch: release!.branch, repositoryRoot: repo, baseBranch: 'main',
+      policy: YAPA_POLICY, rules, taskTags: ['release'], pullRequests: new FakePullRequests(), gates: GATES,
+    });
+    expect(blocked).toMatchObject({ status: 'blocked', stage: 'gates' });
+    if (blocked.status === 'blocked') expect(blocked.reason).toContain('project rule "release-only" failed');
   });
 });
