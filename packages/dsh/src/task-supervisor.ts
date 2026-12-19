@@ -28,6 +28,7 @@ import {
   listTasks,
   localClaimsFor,
   matchOpenTask,
+  releaseActionBeforeWork,
   rulesBeforeWork,
   taskIdsInText,
   TaskClaimedError,
@@ -207,6 +208,8 @@ export class TaskSupervisor {
         if (decision) return decision;
         const ruleDecision = await this.ruleGate(exec as any);
         if (ruleDecision) return ruleDecision;
+        const releaseDecision = await this.releaseGate(exec as any);
+        if (releaseDecision) return releaseDecision;
       } catch (e) {
         log(`claim gate failed (non-fatal): ${e}`);
       }
@@ -314,6 +317,24 @@ export class TaskSupervisor {
       log(result.reason);
     }
     return undefined;
+  }
+
+  /** Before a public release action, require its ordered release-flow steps and checks. */
+  private async releaseGate(exec: { name?: string; agent?: any; arguments?: unknown }): Promise<{ kind: 'deny'; reason: string } | undefined> {
+    const sessionId: string | undefined = exec.agent?.id;
+    if (!sessionId) return undefined;
+    const cwd = exec.agent?.session?.header?.cwd;
+    const state = this.stateFor(sessionId, cwd);
+    if (state.disposed) return undefined;
+    const { collection } = await this.collectionFor(state);
+    const result = await releaseActionBeforeWork({
+      collection,
+      sessionId,
+      toolName: String(exec.name ?? ''),
+      args: exec.arguments,
+      ...(cwd ?? state.cwd ? { cwd: (cwd ?? state.cwd) as string } : {}),
+    });
+    return result.action === 'deny' ? { kind: 'deny', reason: result.reason } : undefined;
   }
 
   /** The primary task id for a session, if one was adopted or created. */

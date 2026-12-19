@@ -100,6 +100,7 @@ import { YAPA_VERSION } from '../version.js';
 import {
   clearSupervisorState,
   hookClaimGate,
+  hookReleaseGate,
   hookRuleGate,
   noteClosedWork,
   recordHookPrompt,
@@ -1307,6 +1308,11 @@ export async function preToolUse(input: PostToolUseInput): Promise<void> {
     const rule = await hookRuleGate(input.session_id, folder, collection, input.tool_name, input.tool_input);
     if (rule.deny) {
       emit({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: rule.deny } });
+      return;
+    }
+    const release = await hookReleaseGate(input.session_id, folder, collection, input.tool_name, input.tool_input);
+    if (release.deny) {
+      emit({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: release.deny } });
       return;
     }
   } catch (e) {

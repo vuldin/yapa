@@ -39,7 +39,7 @@ const SHELL_TOOLS = new Set(['bash', 'shell', 'exec', 'run_command', 'terminal',
  * request. Read-only commands (status, log, diff, tests, builds) are not
  * matched, so they are never gated (vuldin-872).
  */
-const STATE_CHANGING_COMMAND = /(?:^|[;&|(\s"'`])(?:git\s+(?:-[^\s]+\s+(?:[^\s-][^\s]*\s+)?)*(?:commit|push|merge|rebase|cherry-pick|tag|revert|am|apply|reset|stash\s+(?:push|pop|apply|drop))\b|gh\s+pr\s+(?:create|merge)\b)/;
+const STATE_CHANGING_COMMAND = /(?:^|[;&|(\s"'`])(?:git\s+(?:-[^\s]+\s+(?:[^\s-][^\s]*\s+)?)*(?:commit|push|merge|rebase|cherry-pick|tag|revert|am|apply|reset|stash\s+(?:push|pop|apply|drop))\b|gh\s+pr\s+(?:create|merge)\b|gh\s+release\s+create\b|npm\s+publish\b)/;
 
 /** The command a shell tool call runs, from its arguments (string or object form). */
 export function commandOf(args: unknown): string {

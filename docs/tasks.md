@@ -165,6 +165,33 @@ is a recorded deliberate difference. A bounded summary of the active rules
 into the session context; the full parsed rules are available through the
 project spec read tools and CLI.
 
+### Release flows and public actions
+
+A release is represented as one task per step, tagged `release-flow`,
+`release-version:<X.Y.Z>` and `release-step:<id>`. The ordered steps are
+`version` (six manifests and five package-lock lines), `build-test`, `assets`,
+`changelog`, `release-pr` (human merge), `tag-release` (tag and GitHub release
+with both assets), `publish` (npm publish and live verification) and `listing`
+(listing/marketplace PR). Steps reserved to a person carry `needs-human` and
+must be completed by a person: their completed task must have
+`verified_by_actor: "user"` and evidence. The template is
+`scripts/project-yapa-release-steps.json`; dependencies between the step
+tasks follow its `dependsOn` lists.
+
+Before `git tag`, `gh release create`, `npm publish`, or a listing PR
+(`gh pr create` naming `awesome-dsh-plugin` or `dsh-market`), the DSH
+`tools/pre-execute` gate and the Claude Code `PreToolUse` hook require every
+earlier step to be complete with evidence and every person-reserved step to
+have been completed by a person. They then run the action's version-dependent
+check in the worktree: `scripts/release-check.mjs assets` (which runs
+`npm run release:assets -- <version>`), `preflight` (`release-preflight
+<version>` before npm publish) or `listing` (`release-preflight <version>
+--listing` before a listing PR). The version comes from the tag/command or
+`package.json`. A missing step, an agent-completed human step, or a failed
+check denies the command with the missing precondition. Prepared project-yapa
+command rules run the same checks on the matching release-step tasks. Hosts
+without hooks rely on those task/integration gates.
+
 ### Changing the baseline
 
 The baseline is YAPA product code; changing it is not a project spec revision.

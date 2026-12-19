@@ -1,0 +1,15 @@
+{
+  "flowTag": "release-flow",
+  "versionTagPrefix": "release-version:",
+  "stepTagPrefix": "release-step:",
+  "steps": [
+    { "id": "version", "title": "Bump the six manifests and five package-lock lines", "dependsOn": [], "human": false },
+    { "id": "build-test", "title": "Run npm run build:all and npm test", "dependsOn": ["version"], "human": false },
+    { "id": "assets", "title": "Build the release assets", "dependsOn": ["build-test"], "human": false },
+    { "id": "changelog", "title": "Add the dated CHANGELOG section", "dependsOn": ["version"], "human": false },
+    { "id": "release-pr", "title": "Open and merge the release PR", "dependsOn": ["build-test", "assets", "changelog"], "human": true },
+    { "id": "tag-release", "title": "Tag and publish the GitHub release with both assets", "dependsOn": ["release-pr"], "human": true, "check": "assets" },
+    { "id": "publish", "title": "Publish npm and verify the live tarball", "dependsOn": ["tag-release"], "human": true, "check": "preflight" },
+    { "id": "listing", "title": "Open the listing/marketplace PR", "dependsOn": ["publish"], "human": true, "check": "listing" }
+  ]
+}
