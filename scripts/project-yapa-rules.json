@@ -1,0 +1,72 @@
+{
+  "rules": [
+    {
+      "id": "feature-pr-leaves-release-files",
+      "kind": "paths",
+      "mode": "block",
+      "unless": { "tags": ["release"] },
+      "forbid": ["CHANGELOG.md", "plugin/dist/**"]
+    },
+    {
+      "id": "release-version-files",
+      "kind": "paths",
+      "mode": "block",
+      "when": { "tags": ["release"] },
+      "require": [
+        "package.json",
+        "packages/core/package.json",
+        "packages/dsh/package.json",
+        "packages/mcp/package.json",
+        "plugin/package.json",
+        "plugin/.claude-plugin/plugin.json",
+        "package-lock.json"
+      ]
+    },
+    {
+      "id": "release-changelog",
+      "kind": "paths",
+      "mode": "block",
+      "when": { "tags": ["release"] },
+      "require": ["CHANGELOG.md"]
+    },
+    {
+      "id": "release-bundles",
+      "kind": "paths",
+      "mode": "block",
+      "when": { "tags": ["release"] },
+      "require": ["plugin/dist/**"]
+    },
+    {
+      "id": "release-version-consistency",
+      "kind": "command",
+      "mode": "block",
+      "when": { "tags": ["release"] },
+      "command": "node",
+      "args": ["scripts/check-release-versions.mjs"],
+      "timeoutMs": 60000
+    },
+    {
+      "id": "build-and-test",
+      "kind": "command",
+      "mode": "block",
+      "command": "npm",
+      "args": ["test"],
+      "timeoutMs": 600000
+    },
+    {
+      "id": "build-all",
+      "kind": "command",
+      "mode": "block",
+      "command": "npm",
+      "args": ["run", "build:all"],
+      "timeoutMs": 300000
+    },
+    {
+      "id": "feature-pr-release-note",
+      "kind": "pull_request",
+      "mode": "block",
+      "unless": { "tags": ["release"] },
+      "bodySections": ["Release note"]
+    }
+  ]
+}
