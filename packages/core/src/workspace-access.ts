@@ -191,6 +191,18 @@ function mentionsProjectAlias(text: string, alias: string): boolean {
   return patterns.some(re => re.test(text));
 }
 
+/** Workspaces explicitly declared as `workspace <name>` / `collection <name>`. */
+function declaredWorkspaces(text: string, aliasIndex: ReadonlyMap<string, string[]>): string[] {
+  const out = new Set<string>();
+  const re = /\b(?:workspace|collection)\s+(?:named\s+|called\s+)?["'`]?([A-Za-z0-9][A-Za-z0-9._-]*)["'`]?/gi;
+  for (const match of text.matchAll(re)) {
+    const token = match[1].replace(/[.,;:!?]+$/, '').toLowerCase();
+    if (GENERIC_PROJECT_WORDS.has(token)) continue;
+    for (const collection of aliasIndex.get(token) ?? []) out.add(collection);
+  }
+  return [...out].sort();
+}
+
 /** Existing project folders under configured roots, even before their first collection write. */
 function projectFolderCollections(settings: ScopeSettings): string[] {
   const out: string[] = [];
@@ -379,6 +391,28 @@ export async function routeTaskWorkspace(input: {
   }
   // Alias keys also serve path-segment lookup; a literal collection segment
   // (`project-yapa/docs`) is covered by the same map.
+
+  // A declaration of the workspace/collection the request is running in is
+  // the primary owner; background prose naming another project does not make
+  // that explicit declaration ambiguous.
+  const declared = declaredWorkspaces(text, aliases);
+  if (declared.length === 1) {
+    return {
+      collection: declared[0],
+      candidates: declared,
+      routed: true,
+      reason: `the request declares workspace \`${declared[0]}\``,
+    };
+  }
+  if (declared.length > 1) {
+    return {
+      collection: declared[0],
+      candidates: declared,
+      ambiguous: declared,
+      routed: true,
+      reason: `the request declares several workspaces: ${declared.map(name => `\`${name}\``).join(', ')}`,
+    };
+  }
 
   const explicit = new Map<string, string>();
   for (const name of [...known].sort()) {

@@ -705,7 +705,7 @@ A YAPA **workspace** is the unit of task permission and visibility; a project or
 - file paths and repositories (absolute paths, `~/...`, relative paths and repo slugs; paths under a project root map through the folder rules);
 - project docs or spec paths and ordinary project names (`the YAPA project`, `project yapa`, `YAPA's docs`, `in YAPA`);
 - a task or memory reference in another workspace (the referenced record's collection wins);
-- an explicitly named workspace/collection or project, which wins over incidental paths.
+- an explicitly named workspace/collection or project, which wins over incidental paths. A direct workspace/collection declaration (for example "workspace `project-yapa`") is the primary owner even when background prose mentions another project; two distinct declarations are ambiguous and ask.
 
 The chosen workspace is shown in the result (`workspace` in the structured result, "in workspace ..." in the reply). If the request points at two or more workspaces, or names a project that matches no known workspace, nothing is created: the agent asks the person which workspace to use and retries with `collection` set. A session can therefore file YAPA work in `project-yapa` from a `project-dsh` session with an explicit `collection` and full notes, value, acceptance, size_hint, source context, and likely overlaps.
 

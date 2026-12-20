@@ -190,6 +190,47 @@ describe('workspace task visibility and routing', () => {
     expect(route).toMatchObject({ collection: 'project-dsh', routed: false, unresolved: ['frobnicate'] });
   });
 
+  it('prefers an explicit workspace declaration over background project mentions', async () => {
+    const route = await routeTaskWorkspace({
+      text: 'You are working in the YAPA project (workspace project-yapa) on a fresh session. Background: a session in another project (project-dsh) uncovered work that belongs to YAPA.',
+      sessionFolder: join(projects, 'yapa'),
+      sessionCollection: 'project-yapa',
+      settings,
+      collections: ['project-dsh', 'project-yapa'],
+    });
+    expect(route).toMatchObject({ collection: 'project-yapa', routed: true });
+    expect(route.ambiguous).toBeUndefined();
+    expect(route.reason).toContain('declares workspace `project-yapa`');
+  });
+
+  it('handles collection/name declarations and ignores generic prose words', async () => {
+    const collections = ['project-dsh', 'project-yapa'];
+    const byCollection = await routeTaskWorkspace({
+      text: 'File this in collection project-yapa. Do not change the active workspace.',
+      sessionFolder: join(projects, 'dsh'),
+      settings,
+      collections,
+    });
+    expect(byCollection).toMatchObject({ collection: 'project-yapa', routed: true });
+    expect(byCollection.ambiguous).toBeUndefined();
+
+    const byNamed = await routeTaskWorkspace({
+      text: 'Use workspace named "project-yapa" for this work.',
+      sessionFolder: join(projects, 'dsh'),
+      settings,
+      collections,
+    });
+    expect(byNamed).toMatchObject({ collection: 'project-yapa', routed: true });
+
+    const twoDeclarations = await routeTaskWorkspace({
+      text: 'Work in workspace project-dsh and then collection project-yapa.',
+      sessionFolder: join(projects, 'dsh'),
+      settings,
+      collections,
+    });
+    expect(twoDeclarations.ambiguous).toEqual(['project-dsh', 'project-yapa']);
+  });
+
   it('fences task list, search and claim tools by the session workspace', async () => {
     const id = await createTask('Task in YAPA', { status: 'pending', value: 'v', acceptance: 'a', size_hint: 'small' }, 'project-yapa');
     await createTask('Task in DSH', { status: 'pending', value: 'v', acceptance: 'a', size_hint: 'small' }, 'project-dsh');

@@ -390,6 +390,24 @@ describe('DSH flow router', () => {
     expect(await listTasks({ collection: 'project-dsh', includeComplete: true })).toHaveLength(0);
   });
 
+  it('creates the session task when the prompt declares its workspace and only background mentions another project', async () => {
+    const dsh = join(dir, 'projects', 'dsh');
+    mkdirSync(dsh, { recursive: true });
+    classify.mockResolvedValueOnce({
+      kind: 'change', title: 'Handle YAPA cross-project task ownership work', value: 'v', acceptance: 'a', size_hint: 'small',
+    });
+    await routePrompt(
+      'agent-declared-workspace',
+      'You are working in the YAPA project (workspace project-yapa) on a fresh session.\n\nBackground\nA session in another project (project-dsh) uncovered work that belongs to YAPA.',
+      undefined,
+      undefined,
+      dsh,
+    );
+    const flow = router.flowForSession('agent-declared-workspace');
+    expect(flow).toMatchObject({ kind: 'change', collection: 'project-yapa' });
+    expect((await getTask(flow!.id))?.collection).toBe('project-yapa');
+  });
+
   it('creates no flow and says so when the request spans two workspaces', async () => {
     const projects = join(dir, 'projects');
     const dsh = join(projects, 'dsh');
