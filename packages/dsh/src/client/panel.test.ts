@@ -138,6 +138,8 @@ const YapaSpecViewDock = registrations
 const taskDockCall = registrations
   .find(item => item.options.name === 'conversation.input.dock' && item.options.id === 'yapa-task-card')!;
 const YapaTaskDock = taskDockCall.component;
+const YapaSpecProposalDock = registrations
+  .find(item => item.options.name === 'conversation.input.dock' && item.options.id === 'yapa-spec-proposal')!.component;
 
 const t = (key: string, params?: Record<string, string | number>): string => {
   let value = (en as Record<string, string>)[key] ?? key;
@@ -638,7 +640,7 @@ describe('task card for a spec-change request', () => {
     expect(String((post[1] as any).body)).toContain('"action":"reject"');
   });
 
-  it('keeps the human approval form when no pending proposal matches the task', async () => {
+  it('shows a diff-style propose state for an open spec-change request with no pending proposal', async () => {
     vi.stubGlobal('setInterval', () => 1);
     globalThis.fetch = vi.fn(async (url: any) => {
       if (String(url).startsWith('api/yapa.spec-proposals?')) {
@@ -650,16 +652,214 @@ describe('task card for a spec-change request', () => {
       return { ok: false, json: async () => ({}) };
     }) as any;
     const task = {
-      id: 'request-2', title: 'Revise project spec: SCOPE-1', status: 'pending',
-      acceptance: 'A new spec revision resolves SCOPE-1 and is active.',
-      specChangeRequest: { revisionId: 'spec-rev-1', clauses: ['SCOPE-1'] },
+      id: 'vuldin-1124', title: "Revise project-yapa's spec: YAPA-SCOPE-1", status: 'pending',
+      acceptance: 'A new spec revision resolves YAPA-SCOPE-1 and is active.',
+      specChangeRequest: {
+        revisionId: 'spec-rev-1', clauses: ['YAPA-SCOPE-1'],
+        targetText: "project-yapa's own spec (YAPA product contract)",
+      },
+    };
+    const baseActions = taskDockCall.options.inject().taskActions;
+    await baseActions.open({ task, collection: 'project-yapa', currentSessionId: 'session-task-no-proposal' });
+    const notify = vi.fn(async () => {});
+    const taskActions = { ...baseActions, notify };
+    const dock = new MiniRenderer(YapaTaskDock, { sessionId: 'session-task-no-proposal', t, taskActions });
+    const summary = t('tasks.spec.noProposalSummary', {
+      id: 'vuldin-1124', clauses: 'YAPA-SCOPE-1',
+      target: "project-yapa's own spec (YAPA product contract)", revision: 'spec-rev-1',
+    });
+    await until(() => textOf(dock.tree).includes(summary));
+    const text = textOf(dock.tree);
+    expect(text).toContain(t('tasks.spec.requestTitle', { collection: 'project-yapa' }));
+    expect(text).toContain('before: spec-rev-1 · after: not proposed yet');
+    expect(text).toContain(t('tasks.spec.noProposalBody'));
+    expect(text).not.toContain(t('tasks.detail.acceptance'));
+    expect(text).not.toContain(t('tasks.spec.contentLabel'));
+    expect(text).not.toContain('Spec change waiting for your approval');
+
+    const propose = findAll(dock.tree, node =>
+      node.type === 'button' && textOf(node) === t('tasks.spec.askPropose'))[0];
+    propose.props.onClick();
+    await until(() => notify.mock.calls.length === 1);
+    expect(notify.mock.calls[0][0]).toBe('session-task-no-proposal');
+    expect(notify.mock.calls[0][1]).toContain('vuldin-1124');
+    expect(notify.mock.calls[0][1]).toContain('yapa_spec_propose');
+
+    // The legacy human approval form stays reachable as a secondary path.
+    const manual = findAll(dock.tree, node =>
+      node.type === 'button' && textOf(node) === t('tasks.spec.editManually'))[0];
+    manual.props.onClick();
+    await until(() => textOf(dock.tree).includes(t('tasks.spec.contentLabel')));
+    expect(textOf(dock.tree)).toContain(t('tasks.detail.acceptance'));
+    const back = findAll(dock.tree, node =>
+      node.type === 'button' && textOf(node) === t('tasks.spec.backToDiff'))[0];
+    back.props.onClick();
+    await until(() => !textOf(dock.tree).includes(t('tasks.spec.contentLabel')));
+    expect(textOf(dock.tree)).toContain(summary);
+  });
+
+  it('shows the proposal once when the proposal dock already displays it', async () => {
+    vi.stubGlobal('setInterval', () => 1);
+    const proposal = {
+      id: 'spec-proposal-dup', requestId: 'request-dup', collection: 'project-test',
+      parentRevisionId: 'spec-rev-1', changeLine: 'Changes: SCOPE-2.',
+      before: 'BEFORE_ONLY\nbody', after: 'AFTER_ONLY\nbody',
+    };
+    globalThis.fetch = vi.fn(async (url: any, init?: any) => {
+      if (String(url).startsWith('api/yapa.spec-proposals?') && !init?.method) {
+        return { ok: true, json: async () => ({ proposals: [proposal] }) };
+      }
+      if (String(url).startsWith('api/yapa.spec?')) {
+        return { ok: true, json: async () => ({ spec: { revision: 'spec-rev-1', content: proposal.before } }) };
+      }
+      return { ok: false, json: async () => ({}) };
+    }) as any;
+    const sessionId = 'session-dock-dup';
+    const proposalDock = new MiniRenderer(YapaSpecProposalDock, { sessionId, t });
+    await until(() => proposalDock.tree !== null);
+
+    const task = {
+      id: 'request-dup', title: 'Revise project spec: SCOPE-2', status: 'pending',
+      specChangeRequest: { revisionId: 'spec-rev-1', clauses: ['SCOPE-2'] },
     };
     const taskActions = taskDockCall.options.inject().taskActions;
-    await taskActions.open({ task, collection: 'project-test', currentSessionId: 'session-task-no-proposal' });
-    const dock = new MiniRenderer(YapaTaskDock, { sessionId: 'session-task-no-proposal', t, taskActions });
-    await until(() => textOf(dock.tree).includes(t('tasks.spec.contentLabel')));
+    await taskActions.open({ task, collection: 'project-test', currentSessionId: sessionId });
+    const card = new MiniRenderer(YapaTaskDock, { sessionId, t, taskActions });
+    const shown = t('tasks.spec.shownInDock', { id: proposal.id, request: proposal.requestId });
+    await until(() => textOf(card.tree).includes(shown));
+    const text = textOf(card.tree);
+    expect(text).not.toContain('BEFORE_ONLY');
+    expect(text).not.toContain('AFTER_ONLY');
+    expect(text).not.toContain('Spec change waiting for your approval');
+  });
+
+  it('restores the task card when the proposal dock removes the proposal', async () => {
+    vi.stubGlobal('setInterval', () => 1);
+    const proposal = {
+      id: 'spec-proposal-drop', requestId: 'request-drop', collection: 'project-test',
+      parentRevisionId: 'spec-rev-1', changeLine: 'Changes: SCOPE-2.',
+      before: 'BEFORE_ONLY\nbody', after: 'AFTER_ONLY\nbody',
+    };
+    globalThis.fetch = vi.fn(async (url: any, init?: any) => {
+      if (String(url).startsWith('api/yapa.spec-proposals?') && !init?.method) {
+        return { ok: true, json: async () => ({ proposals: [proposal] }) };
+      }
+      if (String(url).startsWith('api/yapa.spec?')) {
+        return { ok: true, json: async () => ({ spec: { revision: 'spec-rev-1', content: proposal.before } }) };
+      }
+      return { ok: false, json: async () => ({}) };
+    }) as any;
+    const sessionId = 'session-dock-drop';
+    const proposalDock = new MiniRenderer(YapaSpecProposalDock, { sessionId, t });
+    await until(() => proposalDock.tree !== null);
+
+    const task = {
+      id: 'request-drop', title: 'Revise project spec: SCOPE-2', status: 'pending',
+      specChangeRequest: { revisionId: 'spec-rev-1', clauses: ['SCOPE-2'] },
+    };
+    const taskActions = taskDockCall.options.inject().taskActions;
+    await taskActions.open({ task, collection: 'project-test', currentSessionId: sessionId });
+    const card = new MiniRenderer(YapaTaskDock, { sessionId, t, taskActions });
+    const shown = t('tasks.spec.shownInDock', { id: proposal.id, request: proposal.requestId });
+    await until(() => textOf(card.tree).includes(shown));
+
+    const proposalCard = findAll(proposalDock.tree, node =>
+      typeof node.type === 'function' && typeof node.props?.onDone === 'function')[0];
+    proposalCard.props.onDone(proposal.id);
+    const summary = t('tasks.spec.noProposalSummary', {
+      id: task.id, clauses: 'SCOPE-2', target: 'this project', revision: 'spec-rev-1',
+    });
+    await until(() => textOf(card.tree).includes(summary));
+    const text = textOf(card.tree);
+    expect(text).not.toContain(shown);
+    expect(text).not.toContain('BEFORE_ONLY');
+    expect(text).toContain(t('tasks.spec.askPropose'));
+  });
+
+  it('explains when the session cannot be asked to propose a revision', async () => {
+    vi.stubGlobal('setInterval', () => 1);
+    globalThis.fetch = vi.fn(async (url: any) => {
+      if (String(url).startsWith('api/yapa.spec-proposals?')) {
+        return { ok: true, json: async () => ({ proposals: [] }) };
+      }
+      if (String(url).startsWith('api/yapa.spec?')) {
+        return { ok: true, json: async () => ({ spec: { revision: 'spec-rev-1', content: 'active spec' } }) };
+      }
+      return { ok: false, json: async () => ({}) };
+    }) as any;
+    const task = {
+      id: 'request-no-notify', title: 'Revise project spec: SCOPE-2', status: 'pending',
+      specChangeRequest: { revisionId: 'spec-rev-1', clauses: ['SCOPE-2'] },
+    };
+    const baseActions = taskDockCall.options.inject().taskActions;
+    await baseActions.open({ task, collection: 'project-test', currentSessionId: 'session-no-notify' });
+    const taskActions = { ...baseActions, notify: undefined };
+    const dock = new MiniRenderer(YapaTaskDock, { sessionId: 'session-no-notify', t, taskActions });
+    await until(() => textOf(dock.tree).includes(t('tasks.spec.askPropose')));
+    const propose = findAll(dock.tree, node =>
+      node.type === 'button' && textOf(node) === t('tasks.spec.askPropose'))[0];
+    propose.props.onClick();
+    await until(() => textOf(dock.tree).includes(t('tasks.spec.proposeUnavailable')));
+    expect(textOf(dock.tree)).toContain(t('tasks.spec.editManually'));
+  });
+
+  it('clears the manual form after a successful approval and reopens on the overview', async () => {
+    vi.stubGlobal('setInterval', () => 1);
+    globalThis.fetch = vi.fn(async (url: any) => {
+      if (String(url).startsWith('api/yapa.spec-proposals?')) {
+        return { ok: true, json: async () => ({ proposals: [] }) };
+      }
+      if (String(url).startsWith('api/yapa.spec?')) {
+        return { ok: true, json: async () => ({ spec: { revision: 'spec-rev-1', content: 'active spec' } }) };
+      }
+      return { ok: false, json: async () => ({}) };
+    }) as any;
+    const task = {
+      id: 'request-manual-approve', title: 'Revise project spec: SCOPE-2', status: 'pending',
+      specChangeRequest: { revisionId: 'spec-rev-1', clauses: ['SCOPE-2'] },
+    };
+    const baseActions = taskDockCall.options.inject().taskActions;
+    const approveSpec = vi.fn(async () => {});
+    const taskActions = { ...baseActions, approveSpec };
+    const sessionId = 'session-manual-approve';
+    await baseActions.open({ task, collection: 'project-test', currentSessionId: sessionId });
+    const dock = new MiniRenderer(YapaTaskDock, { sessionId, t, taskActions });
+    const edit = () => findAll(dock.tree, node =>
+      node.type === 'button' && textOf(node) === t('tasks.spec.editManually'))[0];
+    await until(() => !!edit());
+    edit().props.onClick();
+    await until(() => textOf(dock.tree).includes('Spec revision: spec-rev-1'));
+    const approve = findAll(dock.tree, node =>
+      node.type === 'button' && textOf(node) === t('tasks.spec.approve'))[0];
+    expect(approve.props.disabled).toBe(false);
+    approve.props.onClick();
+    await until(() => approveSpec.mock.calls.length === 1);
+    await until(() => dock.tree === null);
+
+    await baseActions.open({ task, collection: 'project-test', currentSessionId: sessionId });
+    const summary = t('tasks.spec.noProposalSummary', {
+      id: task.id, clauses: 'SCOPE-2', target: 'this project', revision: 'spec-rev-1',
+    });
+    await until(() => textOf(dock.tree).includes(summary));
+    const reopened = textOf(dock.tree);
+    expect(reopened).toContain(summary);
+    expect(reopened).toContain(t('tasks.spec.askPropose'));
+    expect(reopened).not.toContain(t('tasks.spec.contentLabel'));
+  });
+
+  it('keeps the generic task card for a non-spec task', async () => {
+    vi.stubGlobal('setInterval', () => 1);
+    globalThis.fetch = vi.fn(async () => ({ ok: true, json: async () => ({ proposals: [] }) })) as any;
+    const task = {
+      id: 'normal-task', title: 'Normal task', status: 'pending',
+      acceptance: 'Acceptance text for a normal task.',
+    };
+    const taskActions = taskDockCall.options.inject().taskActions;
+    await taskActions.open({ task, collection: 'project-test', currentSessionId: 'session-normal-task' });
+    const dock = new MiniRenderer(YapaTaskDock, { sessionId: 'session-normal-task', t, taskActions });
+    await until(() => textOf(dock.tree).includes(t('tasks.start.question')));
     const text = textOf(dock.tree);
     expect(text).toContain(t('tasks.detail.acceptance'));
-    expect(text).not.toContain('Spec change waiting for your approval');
+    expect(text).not.toContain(t('tasks.spec.requestTitle', { collection: 'project-test' }));
   });
 });
