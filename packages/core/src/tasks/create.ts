@@ -309,6 +309,7 @@ export async function ensureSpecChangeTask(
   clauses: string[],
   rationale: string,
   target?: SpecChangeTarget,
+  proposedChange?: string,
 ): Promise<string> {
   const normalized = [...new Set(clauses.map(value => value.trim()).filter(Boolean))].sort();
   if (!normalized.length) {
@@ -325,6 +326,12 @@ export async function ensureSpecChangeTask(
   const violation = projectTargetClauseViolation(resolvedTarget, normalized, baselineIds);
   if (violation) throw new Error(violation);
   const key = specClauseKey(normalized);
+  const changeText = proposedChange?.trim() || [
+    `Change goal: ${triggerTitle.trim() || 'Revise the project spec'}.`,
+    rationale.trim() ? `Details: ${rationale.trim()}` : '',
+    `Target clauses: ${normalized.join(', ')}.`,
+    `Generate the revised spec against the currently active revision; the request was opened against ${revisionId}, which may no longer be active.`,
+  ].filter(Boolean).join('\n\n');
   return withDocLock(collection, TASK_CREATE_LOCK, async () => {
     const open = (await getDocumentsByFilter(collection, { type: 'task' }, 5000))
       .filter(d => d.metadata.archived !== true && !isTaskClosed(d.metadata));
@@ -341,7 +348,7 @@ export async function ensureSpecChangeTask(
         non_goals: 'Do not implement the waiting delivery work as part of the spec change.',
         size_hint: '<= 1 day',
         notes: `Raised while checking: ${triggerTitle}\n\nSpec check: ${rationale}`,
-        spec_change_request: { revisionId, clauses: normalized, target: resolvedTarget },
+        spec_change_request: { revisionId, clauses: normalized, target: resolvedTarget, proposedChange: changeText },
         created_by_actor: 'spec-admission',
       },
       collection,

@@ -64,6 +64,8 @@ export interface CreateSpecChangeRequestInput {
   /** Human-readable trigger for the request's notes. */
   title?: string;
   reason?: string;
+  /** Change goal plus generation detail for the requesting task; defaults from title and reason. */
+  proposedChange?: string;
 }
 
 export interface SpecChangeRequestCreated {
@@ -210,7 +212,7 @@ export async function createSpecChangeRequest(input: CreateSpecChangeRequestInpu
   if (violation) throw new SpecChangeError(violation);
   const trigger = input.title?.trim() || waitingDocs[0]?.metadata.title || 'Spec change request';
   const reason = input.reason?.trim() || 'Requested spec change';
-  const requestId = await ensureSpecChangeTask(project, String(trigger), revisionId, clauses, reason, target);
+  const requestId = await ensureSpecChangeTask(project, String(trigger), revisionId, clauses, reason, target, input.proposedChange);
   if (waitingTaskIds.length) await linkSpecChangeRequest(requestId, waitingTaskIds);
   return { requestId, project, revisionId, clauses, target, waitingTaskIds };
 }

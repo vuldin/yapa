@@ -68,7 +68,7 @@ import {
   type SpecViewState,
 } from './spec-view-store.js';
 import { parseMarkdown, type MdInline } from './markdown.js';
-import { diffLines, diffStats, foldDiff, readProposalMeta, specDecisionMessage, wordSpansFor, type DiffLine, type DiffRow, type DiffSpan, type PendingSpecProposal } from './spec-diff.js';
+import { changedHunks, diffLines, diffStats, readProposalMeta, specDecisionMessage, wordSpansFor, type DiffLine, type DiffSpan, type PendingSpecProposal } from './spec-diff.js';
 import { specSectionViews, type SpecSectionView } from './spec-sections.js';
 
 // The module loader provides the baseline React through this factory require.
@@ -708,7 +708,6 @@ export function YapaTaskDock(props: any): any {
     specTask ? card?.task.id : undefined,
   );
   const dockProposalIds = useDockProposalIds(sessionId);
-  const [specDiffExpanded, setSpecDiffExpanded] = React.useState(() => new Set<number>());
   const specDecisionInFlight = React.useRef(false);
   const useSessions = typeof props.useSessions === 'function'
     ? props.useSessions
@@ -729,12 +728,36 @@ export function YapaTaskDock(props: any): any {
   const specApprovalAvailable = !!card?.task.specChangeRequest
     && card.task.status !== 'complete'
     && !card.task.specChangeRequest.publishedRevisionId;
+  const savedSpecChangeText = card?.task.specChangeRequest?.proposedChange?.trim()
+    || card?.task.notes?.trim()
+    || card?.task.title?.trim()
+    || '';
+  const [specChangeText, setSpecChangeText] = React.useState(savedSpecChangeText);
+  const [showSpecDiff, setShowSpecDiff] = React.useState(false);
+  const [awaitingSpecDiff, setAwaitingSpecDiff] = React.useState(null as string[] | null);
 
   React.useEffect(() => {
     setError(null);
     setManualSpecForm(false);
     setActiveSpec(null);
+    setShowSpecDiff(false);
+    setAwaitingSpecDiff(null);
+    setSpecChangeText(card?.task.specChangeRequest?.proposedChange?.trim()
+      || card?.task.notes?.trim()
+      || card?.task.title?.trim()
+      || '');
   }, [sessionId, card?.task.id]);
+
+  React.useEffect(() => {
+    if (!awaitingSpecDiff || !card) return;
+    const fresh = pendingProposals.find(p => p.requestId === card.task.id
+      && p.collection === card.collection
+      && !awaitingSpecDiff.includes(p.id));
+    if (fresh) {
+      setAwaitingSpecDiff(null);
+      setShowSpecDiff(true);
+    }
+  }, [pendingProposals, awaitingSpecDiff, card?.task.id, card?.collection]);
 
   React.useEffect(() => {
     if (!sessionId) return undefined;
@@ -896,17 +919,42 @@ export function YapaTaskDock(props: any): any {
       setBusy(null);
     });
   };
-  const runProposalRequest = (): void => {
-    if (busy) return;
-    const notify = props.taskActions?.notify;
-    if (typeof notify !== 'function' || !sessionId) {
-      setError(translate('tasks.spec.proposeUnavailable'));
+  const runViewDiff = (): void => {
+    if (busy || awaitingSpecDiff) return;
+    const text = specChangeText.trim();
+    if (!text) {
+      setError(translate('tasks.spec.proposedChangeRequired'));
       return;
     }
-    setBusy('propose');
+    const save = props.taskActions?.saveSpecChange;
+    if (typeof save !== 'function') {
+      setError(translate('tasks.spec.saveUnavailable'));
+      return;
+    }
+    const validProposal = !!specProposal
+      && (!activeSpec || activeSpec.revision === specProposal.parentRevisionId)
+      && text === savedSpecChangeText;
+    setBusy('view-diff');
     setError(null);
-    const prompt = `[YAPA task card] Please draft a spec revision for spec-change request ${card.task.id} (${card.task.title}) and call yapa_spec_propose with request_id "${card.task.id}"; stop after proposing so I can review the before/after diff.`;
-    Promise.resolve(notify(sessionId, prompt)).catch((actionError: unknown) => {
+    Promise.resolve(save({
+      taskId: card.task.id,
+      collection: card.collection,
+      proposedChange: text,
+    })).then(() => {
+      notifyTaskStatusChanged();
+      if (validProposal) {
+        setShowSpecDiff(true);
+        return;
+      }
+      const notify = props.taskActions?.notify;
+      if (typeof notify !== 'function' || !sessionId) {
+        throw new Error(translate('tasks.spec.proposeUnavailable'));
+      }
+      setAwaitingSpecDiff(pendingProposals.map(p => p.id));
+      const prompt = `[YAPA task card] Draft a spec revision for spec-change request ${card.task.id} (${card.task.title}) and call yapa_spec_propose with request_id "${card.task.id}"; stop after proposing so I can review the diff. Generate it against the currently active spec revision from this proposed change:\n\n${text}`;
+      return Promise.resolve(notify(sessionId, prompt));
+    }).catch((actionError: unknown) => {
+      setAwaitingSpecDiff(null);
       setError(actionError instanceof Error && actionError.message.trim()
         ? actionError.message.trim()
         : translate('tasks.spec.proposeFailed'));
@@ -936,7 +984,7 @@ export function YapaTaskDock(props: any): any {
     });
   };
   const requestedClauses = card.task.specChangeRequest?.clauses ?? [];
-  if (specProposal && !specProposalInDock) {
+  if (specProposal && !specProposalInDock && showSpecDiff) {
     const footer = h(React.Fragment, null,
       error ? h('span', { className: 'yapa-spec-diff-error yapa-spec-foot-error', role: 'alert' }, error) : null,
       h('button', {
@@ -956,17 +1004,29 @@ export function YapaTaskDock(props: any): any {
       request: specProposal.requestId,
       changeLine: specProposal.changeLine,
     }) + (staleProposal ? ` ${staleProposal}` : '');
+    const changedSections = specSectionViews({
+      requested: requestedClauses,
+      before: specProposal.before,
+      after: specProposal.after,
+    }).filter(section => section.status === 'changed' || section.status === 'added' || section.status === 'removed');
+    if (changedSections.length && !specProposal.changeLine.includes('Text outside clauses')) {
+      return specReviewStateNode({
+        title: translate('tasks.spec.waitingTitle', { collection: specProposal.collection }),
+        meta: `before: ${specProposal.parentRevisionId} · after: proposed`,
+        summary,
+        sections: changedSections.map(section => specSectionCardNode(section, translate)),
+        footer,
+      });
+    }
     return specDiffCardNode({
       title: translate('tasks.spec.waitingTitle', { collection: specProposal.collection }),
       parent: specProposal.parentRevisionId,
       summary,
-      model: buildSpecDiffModel(specProposal.before, specProposal.after, false),
-      expanded: specDiffExpanded,
-      onExpand: (id: number) => setSpecDiffExpanded((prev: Set<number>) => new Set(prev).add(id)),
+      model: buildSpecDiffModel(specProposal.before, specProposal.after),
       footer,
     });
   }
-  if (specProposal && specProposalInDock) {
+  if (specProposal && specProposalInDock && showSpecDiff) {
     return specReviewStateNode({
       title: translate('tasks.spec.requestTitle', { collection: card.collection }),
       meta: `before: ${specProposal.parentRevisionId} · after: proposed`,
@@ -989,38 +1049,38 @@ export function YapaTaskDock(props: any): any {
           ? `${request.target.slice('project:'.length)}'s own spec`
           : 'this project');
     const revision = activeSpec?.revision ?? specRevision ?? request?.revisionId ?? '—';
-    const sectionViews = activeSpec
-      ? specSectionViews({ requested: requestedClauses, before: activeSpec.content, includeAll: true })
-      : [];
     const staleRequest = request?.revisionId && activeSpec?.revision && request.revisionId !== activeSpec.revision
       ? translate('tasks.spec.staleRequest', { request: request.revisionId, active: activeSpec.revision })
       : undefined;
-    const requestNotes = card.task.notes?.trim();
-    const bodyLines = [
-      ...(requestNotes ? [translate('tasks.spec.requestedChange', { notes: requestNotes })] : []),
-      activeSpec || specLoading ? translate('tasks.spec.noProposalBody') : translate('tasks.spec.noProposalBodyUnavailable'),
-      ...(specLoading && !activeSpec ? [translate('tasks.spec.loading')] : []),
-      ...(staleRequest ? [staleRequest] : []),
-    ];
+    const awaiting = awaitingSpecDiff !== null;
     const footer = h(React.Fragment, null,
       error ? h('span', { className: 'yapa-spec-diff-error yapa-spec-foot-error', role: 'alert' }, error) : null,
       h('button', {
-        type: 'button', className: 'yapa-spec-btn yapa-spec-btn-primary', disabled: !!busy, onClick: () => setManualSpecForm(true),
+        type: 'button', className: 'yapa-spec-btn yapa-spec-btn-primary', disabled: !!busy || awaiting || !specChangeText.trim(), onClick: runViewDiff,
+      }, translate(awaiting ? 'tasks.spec.generatingDiffButton' : busy === 'view-diff' ? 'tasks.spec.viewDiffBusy' : 'tasks.spec.viewDiff')),
+      h('button', {
+        type: 'button', className: 'yapa-spec-btn', disabled: !!busy || awaiting, onClick: () => setManualSpecForm(true),
       }, translate('tasks.spec.editManually')),
       h('button', {
-        type: 'button', className: 'yapa-spec-btn', disabled: !!busy, title: translate('tasks.spec.askProposeHint'), onClick: runProposalRequest,
-      }, translate(busy === 'propose' ? 'tasks.spec.proposing' : 'tasks.spec.askPropose')),
-      h('button', {
         type: 'button', className: 'yapa-spec-btn', disabled: !!busy, onClick: () => clearTaskCard(sessionId),
-      }, translate('tasks.spec.close')));
+      }, translate('tasks.spec.dismiss')));
+    const body = h('div', { className: 'yapa-spec-change-editor' },
+      staleRequest ? h('div', { className: 'yapa-spec-warning' }, staleRequest) : null,
+      h('label', { htmlFor: `yapa-spec-change-${sessionId}` }, translate('tasks.spec.proposedChangeLabel')),
+      h('textarea', {
+        id: `yapa-spec-change-${sessionId}`,
+        value: specChangeText,
+        rows: 10,
+        disabled: !!busy || awaiting,
+        onChange: (event: any) => setSpecChangeText(String(event?.target?.value ?? '')),
+      }),
+      h('div', { className: 'yapa-spec-hint' }, translate('tasks.spec.proposedChangeHint')),
+      awaiting ? h('div', { className: 'yapa-spec-hint' }, translate('tasks.spec.generatingDiff')) : null);
     return specReviewStateNode({
       title: translate('tasks.spec.requestTitle', { collection: card.collection }),
-      meta: `before: ${revision} · after: not proposed yet`,
-      summary: translate('tasks.spec.noProposalSummary', { id: card.task.id, clauses, target, revision }),
-      body: bodyLines.map((line, index) => h('div', { key: `note-${index}` }, line)),
-      sections: sectionViews.length
-        ? sectionViews.map(section => specSectionCardNode(section, translate))
-        : undefined,
+      meta: `before: ${revision} · diff generated on View Diff`,
+      summary: translate('tasks.spec.proposedChangeSummary', { id: card.task.id, clauses, target }),
+      body,
       footer,
     });
   }
@@ -1172,8 +1232,6 @@ export function YapaTaskDock(props: any): any {
               parent: activeSpec.revision,
               summary: translate('tasks.spec.diffPreviewSummary', { revision: activeSpec.revision }),
               model: buildSpecDiffModel(activeSpec.content, specContent),
-              expanded: specDiffExpanded,
-              onExpand: (id: number) => setSpecDiffExpanded((prev: Set<number>) => new Set(prev).add(id)),
             }))
           : null,
         h('label', { key: 'evidence-label', htmlFor: `yapa-spec-evidence-${sessionId}` }, translate('tasks.spec.evidenceLabel')),
@@ -1267,23 +1325,28 @@ const SPEC_DIFF_CSS = `
 .yapa-spec-dock { margin: 0 0 8px; }
 .yapa-spec-diff-pending, .yapa-spec-diff-error { padding: 4px 0; color: var(--dsw-alias-label-secondary); font: var(--dsw-font-xs-13); }
 .yapa-spec-diff-error { color: var(--dsw-alias-state-error-primary); }
+.yapa-spec-change-editor { display: flex; flex-direction: column; gap: 6px; }
+.yapa-spec-change-editor label { color: var(--dsw-alias-label-primary); font-weight: 600; }
+.yapa-spec-change-editor textarea { width: 100%; box-sizing: border-box; min-height: 120px; resize: vertical; padding: 6px 8px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font: inherit; white-space: pre-wrap; }
+.yapa-spec-change-editor textarea:disabled { opacity: .7; }
+.yapa-spec-hint { color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 18px; }
+.yapa-spec-warning { color: var(--dsw-alias-state-warning-primary, var(--dsw-alias-label-secondary)); }
 `;
 
 interface SpecDiffModel {
   lines: DiffLine[];
-  rows: DiffRow[];
   spans: Map<number, DiffSpan[]>;
   stats: { added: number; removed: number };
 }
 
-/** The diff lines, folded rows, word spans and counts of one before/after pair. */
-function buildSpecDiffModel(before: string, after: string, fold = true): SpecDiffModel {
-  const lines = diffLines(before, after);
+/** The changed hunks, word spans and overall counts of one before/after pair. */
+function buildSpecDiffModel(before: string, after: string): SpecDiffModel {
+  const all = diffLines(before, after);
+  const lines = changedHunks(all, 2);
   return {
     lines,
-    rows: fold ? foldDiff(lines, 2) : lines.map(line => ({ type: 'line' as const, line })),
     spans: wordSpansFor(lines),
-    stats: diffStats(lines),
+    stats: diffStats(all),
   };
 }
 
@@ -1294,7 +1357,7 @@ function buildSpecDiffModel(before: string, after: string, fold = true): SpecDif
  */
 function specDiffCardNode(props: {
   title: string; parent: string; summary?: string; footer?: any;
-  model: SpecDiffModel; expanded: ReadonlySet<number>; onExpand: (id: number) => void;
+  model: SpecDiffModel;
 }): any {
   const model = props.model;
   const renderText = (index: number, text: string) => {
@@ -1307,26 +1370,7 @@ function specDiffCardNode(props: {
     h('span', { className: 'yapa-spec-diff-no' }, line.newNo ?? ''),
     h('span', { className: 'yapa-spec-diff-sign' }, line.kind === 'add' ? '+' : line.kind === 'del' ? '−' : ''),
     h('span', { className: 'yapa-spec-diff-text' }, renderText(i, line.text)));
-  const body: any[] = [];
-  let next = 0; // index of the next diff line to render
-  let foldNo = 0;
-  for (const row of model.rows) {
-    if (row.type === 'line') {
-      body.push(lineRow(next, row.line));
-      next++;
-      continue;
-    }
-    const id = foldNo++;
-    if (props.expanded.has(id)) {
-      for (let i = next; i < next + row.count; i++) body.push(lineRow(i, model.lines[i]));
-    } else {
-      body.push(h('button', {
-        key: `f${id}`, type: 'button', className: 'yapa-spec-diff-fold',
-        onClick: () => props.onExpand(id),
-      }, `⋯ ${row.count} unchanged line${row.count === 1 ? '' : 's'} (show)`));
-    }
-    next += row.count;
-  }
+  const body = model.lines.map((line, index) => lineRow(index, line));
   return h('div', { className: 'yapa-spec-diff' },
     h('style', { key: 'style' }, SPEC_DIFF_CSS),
     h('div', { className: 'yapa-spec-diff-head' },
@@ -1394,14 +1438,12 @@ function specSectionCardNode(section: SpecSectionView, translate: Translate): an
     body);
 }
 
-/** The before/after diff of one proposed spec revision, with folds for unchanged lines. */
+/** The changed hunks of one proposed spec revision. */
 function SpecDiffCard(props: { title: string; collection: string; parent: string; before: string; after: string; summary?: string; footer?: any }): any {
-  const [expanded, setExpanded] = React.useState(() => new Set<number>());
   const model = React.useMemo(() => buildSpecDiffModel(props.before, props.after), [props.before, props.after]);
   return specDiffCardNode({
     title: props.title, parent: props.parent, summary: props.summary, footer: props.footer,
-    model, expanded,
-    onExpand: (id: number) => setExpanded((prev: Set<number>) => new Set(prev).add(id)),
+    model,
   });
 }
 

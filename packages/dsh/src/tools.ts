@@ -324,6 +324,7 @@ const specChangeRequestSchema = {
   properties: {
     revisionId: { type: 'string' },
     clauses: { type: 'array', items: { type: 'string' } },
+    proposedChange: { type: 'string' },
     target: { type: 'string' },
     publishedRevisionId: { type: 'string' },
     publishedAt: { type: 'number' },

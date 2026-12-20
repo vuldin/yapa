@@ -60,6 +60,8 @@ export interface YapaTaskSpecAdmission {
 export interface YapaTaskSpecChangeRequest {
   revisionId: string;
   clauses: string[];
+  /** Goal plus generation detail for the requested change; editable in the task pop-up. */
+  proposedChange?: string;
   /** project:<collection> or baseline. */
   target?: string;
   /** The target in plain words, as shown on the task card. */
