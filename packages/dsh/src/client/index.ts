@@ -945,14 +945,6 @@ export function YapaTaskDock(props: any): any {
       h('button', {
         type: 'button', className: 'yapa-spec-btn yapa-spec-btn-primary', disabled: !!busy, onClick: () => runSpecProposalDecision('approve'),
       }, busy === 'approve' ? 'Publishing…' : 'Approve'));
-    const sectionViews = specSectionViews({
-      requested: requestedClauses,
-      before: specProposal.before,
-      after: specProposal.after,
-    });
-    const changedSections = sectionViews.filter(section =>
-      section.status === 'changed' || section.status === 'added' || section.status === 'removed');
-    const unchangedRequested = sectionViews.filter(section => section.status === 'unchanged');
     const staleProposal = activeSpec?.revision && specProposal.parentRevisionId !== activeSpec.revision
       ? translate('tasks.spec.staleProposal', {
         proposal: specProposal.parentRevisionId,
@@ -964,26 +956,11 @@ export function YapaTaskDock(props: any): any {
       request: specProposal.requestId,
       changeLine: specProposal.changeLine,
     }) + (staleProposal ? ` ${staleProposal}` : '');
-    if (changedSections.length && !specProposal.changeLine.includes('Text outside clauses')) {
-      return specReviewStateNode({
-        title: translate('tasks.spec.waitingTitle', { collection: specProposal.collection }),
-        meta: `before: ${specProposal.parentRevisionId} · after: proposed`,
-        summary,
-        sections: [
-          ...changedSections.map(section => specSectionCardNode(section, translate)),
-          ...(unchangedRequested.length
-            ? [h('div', { key: 'unchanged-sections', className: 'yapa-spec-section-note' },
-              translate('tasks.spec.unchangedNamed', { clauses: unchangedRequested.map(section => section.id).join(', ') }))]
-            : []),
-        ],
-        footer,
-      });
-    }
     return specDiffCardNode({
       title: translate('tasks.spec.waitingTitle', { collection: specProposal.collection }),
       parent: specProposal.parentRevisionId,
       summary,
-      model: buildSpecDiffModel(specProposal.before, specProposal.after),
+      model: buildSpecDiffModel(specProposal.before, specProposal.after, false),
       expanded: specDiffExpanded,
       onExpand: (id: number) => setSpecDiffExpanded((prev: Set<number>) => new Set(prev).add(id)),
       footer,
@@ -1013,12 +990,14 @@ export function YapaTaskDock(props: any): any {
           : 'this project');
     const revision = activeSpec?.revision ?? specRevision ?? request?.revisionId ?? '—';
     const sectionViews = activeSpec
-      ? specSectionViews({ requested: requestedClauses, before: activeSpec.content })
+      ? specSectionViews({ requested: requestedClauses, before: activeSpec.content, includeAll: true })
       : [];
     const staleRequest = request?.revisionId && activeSpec?.revision && request.revisionId !== activeSpec.revision
       ? translate('tasks.spec.staleRequest', { request: request.revisionId, active: activeSpec.revision })
       : undefined;
+    const requestNotes = card.task.notes?.trim();
     const bodyLines = [
+      ...(requestNotes ? [translate('tasks.spec.requestedChange', { notes: requestNotes })] : []),
       activeSpec || specLoading ? translate('tasks.spec.noProposalBody') : translate('tasks.spec.noProposalBodyUnavailable'),
       ...(specLoading && !activeSpec ? [translate('tasks.spec.loading')] : []),
       ...(staleRequest ? [staleRequest] : []),
@@ -1244,24 +1223,24 @@ export function YapaTaskDock(props: any): any {
 }
 
 const SPEC_DIFF_CSS = `
-.yapa-spec-diff { margin: 4px 0 8px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm); overflow: hidden; font: var(--dsw-font-xs-13); }
+.yapa-spec-diff { margin: 4px 0 8px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm); overflow-x: hidden; overflow-y: auto; max-height: min(70vh, 680px); overscroll-behavior: contain; font: var(--dsw-font-xs-13); }
 .yapa-spec-diff-head { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; padding: 6px 10px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }
 .yapa-spec-diff-title { font-weight: 600; }
 .yapa-spec-diff-stat-add { color: var(--dsw-alias-state-success-primary); }
 .yapa-spec-diff-stat-del { color: var(--dsw-alias-state-error-primary); }
 .yapa-spec-diff-summary { padding: 4px 10px 6px; color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-bg-layer-2); border-bottom: 1px solid var(--dsw-alias-border-l2); }
-.yapa-spec-diff-note { padding: 8px 10px; color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-bg-layer-1); font-size: 12px; line-height: 18px; }
+.yapa-spec-diff-note { padding: 8px 10px; color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-bg-layer-1); font-size: 12px; line-height: 18px; white-space: pre-wrap; }
 .yapa-spec-sections { display: flex; flex-direction: column; gap: 8px; padding: 8px 10px; background: var(--dsw-alias-bg-layer-1); }
 .yapa-spec-section { border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm); overflow: hidden; background: var(--dsw-alias-bg-layer-1); }
+.yapa-spec-section-targeted { border-color: var(--dsw-alias-brand-primary); }
 .yapa-spec-section-head { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; padding: 6px 8px; background: var(--dsw-alias-bg-layer-2); border-bottom: 1px solid var(--dsw-alias-border-l2); }
 .yapa-spec-section-id { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; font-weight: 600; color: var(--dsw-alias-label-primary); }
 .yapa-spec-section-title { font-size: 12px; color: var(--dsw-alias-label-primary); }
 .yapa-spec-section-state { margin-left: auto; color: var(--dsw-alias-label-secondary); font-size: 11px; }
-.yapa-spec-section-body { max-height: 220px; overflow: auto; padding: 6px 8px; }
+.yapa-spec-section-body { padding: 6px 8px; }
 .yapa-spec-section-text { margin: 0; color: var(--dsw-alias-label-primary); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 18px; white-space: pre-wrap; word-break: break-word; }
-.yapa-spec-section .yapa-spec-diff-body { max-height: 260px; }
 .yapa-spec-section-note { padding: 0 10px 8px; color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-bg-layer-1); font-size: 12px; line-height: 18px; }
-.yapa-spec-diff-body { max-height: 520px; overflow: auto; background: var(--dsw-alias-bg-layer-1); }
+.yapa-spec-diff-body { background: var(--dsw-alias-bg-layer-1); }
 .yapa-spec-diff-row { display: grid; grid-template-columns: 3.2em 3.2em 1.4em 1fr; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 18px; }
 .yapa-spec-diff-no { color: var(--dsw-alias-label-secondary); text-align: right; padding-right: 6px; user-select: none; opacity: .7; }
 .yapa-spec-diff-sign { text-align: center; user-select: none; color: var(--dsw-alias-label-secondary); }
@@ -1286,7 +1265,6 @@ const SPEC_DIFF_CSS = `
 .yapa-spec-foot-error { margin-right: auto; }
 .yapa-spec-done { display: flex; gap: 10px; align-items: center; justify-content: space-between; padding: 8px 10px; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-2); }
 .yapa-spec-dock { margin: 0 0 8px; }
-.yapa-spec-dock .yapa-spec-diff-body { max-height: min(420px, 45vh); }
 .yapa-spec-diff-pending, .yapa-spec-diff-error { padding: 4px 0; color: var(--dsw-alias-label-secondary); font: var(--dsw-font-xs-13); }
 .yapa-spec-diff-error { color: var(--dsw-alias-state-error-primary); }
 `;
@@ -1299,9 +1277,14 @@ interface SpecDiffModel {
 }
 
 /** The diff lines, folded rows, word spans and counts of one before/after pair. */
-function buildSpecDiffModel(before: string, after: string): SpecDiffModel {
+function buildSpecDiffModel(before: string, after: string, fold = true): SpecDiffModel {
   const lines = diffLines(before, after);
-  return { lines, rows: foldDiff(lines, 2), spans: wordSpansFor(lines), stats: diffStats(lines) };
+  return {
+    lines,
+    rows: fold ? foldDiff(lines, 2) : lines.map(line => ({ type: 'line' as const, line })),
+    spans: wordSpansFor(lines),
+    stats: diffStats(lines),
+  };
 }
 
 /**
@@ -1390,7 +1373,11 @@ function specSectionDiffBody(before: string, after: string): any {
 
 /** One affected clause: current wording, or its clause-local before/after diff. */
 function specSectionCardNode(section: SpecSectionView, translate: Translate): any {
-  const status = translate(`tasks.spec.sectionStatus.${section.status}`);
+  const status = translate(
+    section.targeted && section.status === 'current'
+      ? 'tasks.spec.sectionStatus.requested'
+      : `tasks.spec.sectionStatus.${section.status}`,
+  );
   const changed = section.status === 'changed' || section.status === 'added' || section.status === 'removed';
   const body = changed
     ? specSectionDiffBody(section.before ?? '', section.after ?? '')
@@ -1399,7 +1386,7 @@ function specSectionCardNode(section: SpecSectionView, translate: Translate): an
         h('pre', { className: 'yapa-spec-section-text' }, section.before))
       : h('div', { className: 'yapa-spec-section-body yapa-spec-muted' },
         translate('tasks.spec.sectionNotInSpec'));
-  return h('div', { key: section.id, className: 'yapa-spec-section' },
+  return h('div', { key: section.id, className: `yapa-spec-section${section.targeted ? ' yapa-spec-section-targeted' : ''}` },
     h('div', { className: 'yapa-spec-section-head' },
       h('span', { className: 'yapa-spec-section-id' }, section.id),
       h('span', { className: 'yapa-spec-section-title' }, section.title),

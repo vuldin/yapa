@@ -50,10 +50,11 @@ need no database: memories and tasks live in `~/.local/share/yapa/store`.
   `yapa_janitor_status`, `yapa_impact_digest`, and `yapa_janitor_now`.
 - Project specs: each project-scoped collection gets a copy of the generic
   baseline, task admission is checked against its active revision, and the
-  task card shows spec checks and gates and, for spec-change requests, the
-  affected clause sections: their current wording without a proposal, and their
-  before/after diffs when a proposal exists (from any session). The manual
-  approval form shows a live edit diff. Read it with `yapa_project_spec`; agent
+  task card shows spec checks and gates and, for spec-change requests, a
+  scrollable spec review: the complete active spec with requested clauses
+  marked without a proposal, and the complete before/after spec diff when a
+  proposal exists (from any session). The manual approval form shows a live
+  full-spec edit diff. Read it with `yapa_project_spec`; agent
   tools never approve a
   human-approved revision.
 - Per-session git worktrees: a session in a git repository works in its own
@@ -116,14 +117,14 @@ need no database: memories and tasks live in `~/.local/share/yapa/store`.
   Start when its gate is agent-side; the start attempt runs a fresh check and
   refuses it when the task cannot be admitted. A pending task behind a
   human-next spec gate does not offer a start action. A spec-change request task
-  opens on the spec review view and shows the specific clauses it names. With a
-  pending proposal it shows the changed clauses' before/after diffs (also for a
-  proposal made in another session), with Approve and Reject. Without one it
-  shows the current wording of each named clause from the active spec, warns
-  when the request targets an older revision, and offers **Edit spec manually**
-  with a live edit diff leading to the human-only approval form (expected
-  revision and evidence required); **Ask this session to propose revision**
-  remains a secondary agent-assist action. The card has no ordinary start
+  opens on a scrollable spec review view. With a pending proposal it shows the
+  complete before/after spec diff (also for a proposal made in another session),
+  with Approve and Reject and a stale-proposal warning. Without one it shows the
+  complete active spec with the requested clauses marked for revision and the
+  request's notes, warns when the request targets an older revision, and offers
+  **Edit spec manually** with a live full-spec edit diff leading to the
+  human-only approval form (expected revision and evidence required); **Ask this
+  session to propose revision** remains a secondary agent-assist action. The card has no ordinary start
   action. When the composer proposal dock already shows the same proposal, the
   task card suppresses its duplicate diff. A new Session
   is opened in the same workspace only when one of the new-session actions is

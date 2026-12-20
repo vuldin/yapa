@@ -46,8 +46,17 @@ describe('spec sections for task-card review', () => {
   it('shows named clauses as current, and names missing ones when there is no proposal', () => {
     const views = specSectionViews({ requested: ['SCOPE-2', 'MISSING-1'], before: BEFORE });
     expect(views).toEqual([
-      { id: 'SCOPE-2', title: 'Silence', authority: 'human-only', before: 'Silence is not permission.', status: 'current' },
-      { id: 'MISSING-1', title: 'MISSING-1', status: 'missing' },
+      { id: 'SCOPE-2', title: 'Silence', authority: 'human-only', before: 'Silence is not permission.', status: 'current', targeted: true },
+      { id: 'MISSING-1', title: 'MISSING-1', status: 'missing', targeted: true },
+    ]);
+  });
+
+  it('can include every clause in document order and mark the requested ones', () => {
+    const views = specSectionViews({ requested: ['YAPA-SCOPE-1'], before: BEFORE, includeAll: true });
+    expect(views.map(view => [view.id, view.status, view.targeted])).toEqual([
+      ['SCOPE-1', 'current', undefined],
+      ['SCOPE-2', 'current', undefined],
+      ['YAPA-SCOPE-1', 'current', true],
     ]);
   });
 

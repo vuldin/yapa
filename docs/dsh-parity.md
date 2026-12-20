@@ -12,7 +12,7 @@ a documentation preference.
 |---|---|---|---|
 | Tools | MCP server (`mcp__yapa__*`) | `ctx.tools.register`, `yapa_*` names | Parity (names differ by prefix only) |
 | Project specs and task admission | Auto-provisioned baseline; `project_spec` tool, spec check/gate fields in task tools, `yapa spec show` CLI | Auto-provisioned baseline; `yapa_project_spec` tool, spec check/gate fields in task tools, status and task cards; a Session panel **Spec → Open** action that opens the active spec with a rendered view and a Markdown editor whose save publishes a human-approved revision (editing is DSH-only by design; other frontends use spec-change requests); human approval card | Read/admission parity; DSH adds the human-only approval surface |
-| Human spec approval | No approval path yet (tracked: vuldin-765) | `yapa_spec_propose`, then Approve/Reject on its diff card above the message box (or `yapa_spec_publish` through the DSH approval prompt); a spec-change request task card shows the affected clauses' current wording without a proposal, per-clause before/after diffs for a pending proposal from any session, and the authenticated Web manual-approval form with a live edit diff as a secondary path | Gap: approving is DSH-only today; Claude Code's permission prompt can serve the same role |
+| Human spec approval | No approval path yet (tracked: vuldin-765) | `yapa_spec_propose`, then Approve/Reject on its diff card above the message box (or `yapa_spec_publish` through the DSH approval prompt); a spec-change request task card shows the complete active spec scrollably with requested clauses marked when no proposal exists, the complete before/after spec diff for a pending proposal from any session, and the authenticated Web manual-approval form with a live full-spec edit diff as a secondary path | Gap: approving is DSH-only today; Claude Code's permission prompt can serve the same role |
 | Always-on rules | MCP server instructions + `CLAUDE.md` block | `systemPrompt.section` order 190 | Parity |
 | Prompt recall | `UserPromptSubmit` hook | `agent/pre-step` injector, `source: {kind:'yapa', form:'recall'}` | Parity |
 | Session start | `SessionStart` hook | first `agent/pre-step` per scope | Parity |
@@ -155,19 +155,18 @@ a documentation preference.
   still offers Start when its gate is agent-side; the claim attempt runs a
   fresh check and refuses the start when the task cannot be admitted. A pending
   task behind a human-next spec gate is not offered a start action. A spec-change
-  request task shows the specific clause sections the request names. With a
-  pending spec proposal (from this or another session) it shows the changed
-  clauses with their before/after diffs, and names requested clauses the
-  proposal leaves unchanged, with Approve and Reject, in place of the generic
-  task details; a non-clause change or a proposal with no clause sections falls
-  back to the full spec diff. Without a pending proposal it shows each named
-  clause's current wording from the active spec (or that it is not present),
+  request task opens on a scrollable spec review view. With a pending spec
+  proposal (from this or another session) it shows the complete before/after
+  spec diff with additions and removals marked, with Approve and Reject and a
+  stale-proposal warning when the active revision moved, in place of the
+  generic task details. Without a pending proposal it shows the complete active
+  spec with the requested clauses marked for revision and the request's notes,
   warns when the request targets an older revision, and offers **Edit spec
-  manually** with a live edit diff and the human-only approval form that loads
-  the active spec and requires the expected revision and evidence; **Ask this
-  session to propose revision** remains a secondary agent-assist action. When
-  the composer proposal dock already shows the same proposal, the task card
-  suppresses its duplicate diff. The card does
+  manually** with a live full-spec edit diff and the human-only approval form
+  that loads the active spec and requires the expected revision and evidence;
+  **Ask this session to propose revision** remains a secondary agent-assist
+  action. When the composer proposal dock already shows the same proposal, the
+  task card suppresses its duplicate diff. The card does
   not offer an ordinary start action. An agent can instead propose the revision with `yapa_spec_propose`: the
   session shows its before/after diff in a card above the message box, with
   Approve and Reject buttons (or the agent calls `yapa_spec_publish`, which

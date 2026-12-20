@@ -22,6 +22,8 @@ export interface SpecSectionView {
   before?: string;
   after?: string;
   status: SpecSectionStatus;
+  /** Named by the request; marked in the full current-spec view. */
+  targeted?: boolean;
 }
 
 const CLAUSE_HEADING = /^#{2,6}\s+([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+)\s+[—–-]\s+(.+?)\s*\{authority=([a-z][a-z-]*)\}(?:\s+\{overrides=([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+)\})?\s*$/;
@@ -67,13 +69,20 @@ export function specSectionViews(input: {
   requested: readonly string[];
   before?: string;
   after?: string;
+  /** Return every clause in the document (for the full current-spec view). */
+  includeAll?: boolean;
 }): SpecSectionView[] {
   const before = parseSpecSections(input.before);
   const after = input.after !== undefined ? parseSpecSections(input.after) : undefined;
+  const requested = new Set(input.requested);
   const ids: string[] = [];
   const add = (id: string): void => {
     if (id && !ids.includes(id)) ids.push(id);
   };
+  if (input.includeAll) {
+    for (const id of before.keys()) add(id);
+    if (after) for (const id of after.keys()) add(id);
+  }
   for (const id of input.requested) add(id);
   if (after) {
     for (const id of before.keys()) if (!after.has(id)) add(id);
@@ -90,16 +99,26 @@ export function specSectionViews(input: {
   return ids.map(id => {
     const previous = before.get(id);
     const next = after?.get(id);
+    const targeted = requested.has(id) ? true : undefined;
     if (!after) {
-      if (!previous) return { id, title: id, status: 'missing' };
-      return { id, title: previous.title, authority: previous.authority, before: previous.body, status: 'current' };
+      if (!previous) return { id, title: id, status: 'missing', ...(targeted ? { targeted } : {}) };
+      return {
+        id, title: previous.title, authority: previous.authority, before: previous.body, status: 'current',
+        ...(targeted ? { targeted } : {}),
+      };
     }
-    if (!previous && !next) return { id, title: id, status: 'missing' };
+    if (!previous && !next) return { id, title: id, status: 'missing', ...(targeted ? { targeted } : {}) };
     if (!previous && next) {
-      return { id, title: next.title, authority: next.authority, after: next.body, status: 'added' };
+      return {
+        id, title: next.title, authority: next.authority, after: next.body, status: 'added',
+        ...(targeted ? { targeted } : {}),
+      };
     }
     if (previous && !next) {
-      return { id, title: previous.title, authority: previous.authority, before: previous.body, status: 'removed' };
+      return {
+        id, title: previous.title, authority: previous.authority, before: previous.body, status: 'removed',
+        ...(targeted ? { targeted } : {}),
+      };
     }
     const changed = previous!.title !== next!.title
       || previous!.authority !== next!.authority
@@ -111,6 +130,7 @@ export function specSectionViews(input: {
       before: previous!.body,
       after: next!.body,
       status: changed ? 'changed' : 'unchanged',
+      ...(targeted ? { targeted } : {}),
     };
   });
 }
