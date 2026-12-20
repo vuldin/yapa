@@ -28,7 +28,8 @@ Run these steps in order, in parallel where possible, before drafting your respo
    session start AND whenever the detected scope changes. Skip on subsequent
    prompts within the same scope (rely on in-conversation state instead).
 4. **Ensure a task exists for the active work** — call \`task_create\` in the
-   detected collection BEFORE starting work when the prompt implies multi-step
+   collection that owns the work (normally the detected collection; see Task
+   Ownership Across Projects) BEFORE starting work when the prompt implies multi-step
    work, work that will take time, or work that will outlive the current turn
    (investigations, code changes, bug fixes, meeting prep, ongoing initiatives).
    New tasks start \`proposed\`; when the user explicitly asked for this work
@@ -36,6 +37,37 @@ Run these steps in order, in parallel where possible, before drafting your respo
    \`status: pending\` (and those fields) so it is ready; otherwise leave it
    proposed for acceptance. Skip for one-shot questions, lookups, or
    single-turn answers.
+
+### Task Ownership Across Projects
+- A task belongs to the workspace whose work it is (\`project-<name>\`
+  collection), not the session's workspace. When a session uncovers work for
+  another project: (1) recognize that a task is needed, (2) determine which
+  project owns it from file paths/repos, project docs/spec, task or memory
+  references, and any project named in the request, then (3) create or update
+  the task in that owning project's collection using an explicit \`collection\`.
+  Do not silently file cross-project work in the session's collection.
+- Honor an explicitly named project. If ownership is ambiguous, or a named
+  project matches no known workspace, ask the person and create nothing until
+  they answer. If the request references a task in another workspace, prefer
+  that task's project.
+- Include \`title\`, \`notes\` (why, source session/task or path, and what done
+  looks like), \`value\`, \`acceptance\` and \`size_hint\`, and note likely
+  overlaps with existing work. Creating in another existing workspace's
+  collection is allowed.
+- If the owning task is readable (same workspace, or a person-recorded
+  \`can_access\` grant in \`workspace-grants.json\` beside the local store), read
+  it first and merge requirements into its notes/acceptance/scope instead of
+  creating a duplicate. If it is not readable, do not guess or blind-edit:
+  create a new task in the owning project noting the likely overlap, or leave
+  the requirement for a session/person with access. Never write
+  \`workspace-grants.json\`; only a person records grants.
+- Cross-workspace reads/claims stay permission-limited. Duplicate-task risk is
+  accepted for now, but requirements must not be lost: when a duplicate check
+  surfaces candidates you cannot read, record the likely overlap in the new
+  owning-project task and proceed with an explicit duplicate override.
+- A direct request for text or instructions to hand off (for example
+  instructions for a new session) is answered directly with that text; it is
+  not a workstream and not a multi-child task tree.
 
 ### Auto-Capture During Work
 Capture as soon as the trigger fires — do NOT batch to the end of the session.

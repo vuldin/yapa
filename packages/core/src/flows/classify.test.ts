@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { setHostLLMCaller } from '../curation/provider.js';
 import {
   buildFlowRouterPrompt, classifyFlowRequest, FLOW_ROUTER_PROMPT_VERSION, FLOW_ROUTER_SYSTEM_PROMPT,
-  isWorkflowInstruction, parseFlowRoute,
+  isDirectTextRequest, isWorkflowInstruction, parseFlowRoute,
 } from './classify.js';
 import { createConfig, resetConfig, setConfig } from '../config.js';
 import { createLocalStore, resetStore, setStore } from '../store/index.js';
@@ -76,6 +76,21 @@ describe('flow classification', () => {
     expect(called).toBe(false);
   });
 
+  it('treats a direct text/instructions handoff request as an answer, not a workstream', async () => {
+    let called = false;
+    setHostLLMCaller(async () => { called = true; return '{"kind":"workstream","title":"Bogus"}'; });
+    const incident = "let's put together text/instructions for a new yapa project session to follow to ensure tasks are updated appropriately. "
+      + 'i want to make sure the behavior I\'ve described is not just followed for updating these specific tasks, but I want the default behavior of yapa to work this way for new tasks and session as well. '
+      + 'we need to clearly define the paths and use cases for when tasks for one project are uncovered in sessions from other projects.';
+    expect(isDirectTextRequest(incident)).toBe(true);
+    expect(await classifyFlowRequest({ prompt: incident, collection: 'project-dsh' })).toEqual({ kind: 'answer' });
+    expect(called).toBe(false);
+    expect(isDirectTextRequest('please simplify YAPA')).toBe(false);
+    expect(isDirectTextRequest('write instructions in docs/handoff.md and add tests')).toBe(false);
+    expect(FLOW_ROUTER_SYSTEM_PROMPT).toContain('text, instructions');
+    expect(FLOW_ROUTER_SYSTEM_PROMPT).toContain('adds an idea, candidate or scope detail');
+  });
+
   it('sends active-goal context and workflow-rule guidance to the classifier for real requests', async () => {
     let seen: any;
     setHostLLMCaller(async options => { seen = options; return '{"kind":"answer"}'; });
@@ -85,8 +100,8 @@ describe('flow classification', () => {
     expect(messages).toContain('workflow rules');
   });
 
-  it('builds the ACTIVE GOAL line with clipping and keeps the v2 workflow-rule clause', () => {
-    expect(FLOW_ROUTER_PROMPT_VERSION).toBe('v2');
+  it('builds the ACTIVE GOAL line with clipping and keeps the v3 workflow-rule clause', () => {
+    expect(FLOW_ROUTER_PROMPT_VERSION).toBe('v3');
     expect(FLOW_ROUTER_SYSTEM_PROMPT).toContain('If an ACTIVE GOAL is given');
     expect(FLOW_ROUTER_SYSTEM_PROMPT).toContain('workflow rules');
 

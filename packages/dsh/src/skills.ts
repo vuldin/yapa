@@ -67,6 +67,7 @@ One pass over a collection's ready queue, alongside other sessions and teammates
 
 Set once:
 - **Collection:** the one the user named, else the \`**Scope:**\` line in the injected YAPA context. Pass it on every call.
+- **Task ownership:** a task belongs to the workspace whose work it is (\`project-<name>\`), not the session's workspace. Inference from paths/repos, docs/spec, task or memory references, and an explicitly named project; ask if ambiguous. Follow-ups for another project are filed with \`yapa_task_create\` and an explicit \`collection\`; if an owning task is readable, read and merge into it first, and if it is not readable, create a new task in that owning project noting the likely overlap rather than blind-editing it or losing the requirement. Reads/claims in other workspaces stay permission-limited.
 - **Unattended?** If no person is watching (a goal or loop run, or the user said so), pass \`auto_only: true\` to \`yapa_task_next\`: only tasks tagged \`auto\` are offered.
 - **Parent scope:** a parent task (program or flow parent) is never claimed. When the session selected one (or the user named one to work), \`yapa_task_next\` offers only its children that no other session holds; claim them one at a time. Each completion names the next child or says which children other sessions hold. The parent completes by itself when its last child closes, with its children's evidence, so record evidence on every child you complete.
 
@@ -143,7 +144,7 @@ A task is ready when it has:
 - \`non_goals\` — recommended, and required when refusing scope is part of the
   specification.
 
-The task's collection or project gives it an owner. A task created or captured
+The task's collection or project gives it an owner: a task belongs to the workspace whose work it is (\`project-<name>\`), not the session's workspace, so cross-project work is filed in its owning collection (ask when the owner is ambiguous). A task created or captured
 starts \`proposed\`; do not claim or complete a proposed task. Accept it with
 \`yapa_task_update\` to \`pending\` with the fields above, or refuse it by closing
 as \`cancelled\` with a reason. If the scope needs a person's choice, record a

@@ -8,7 +8,7 @@ describe('the server instructions', () => {
   });
 
   it('cover when to recall, store, track tasks and respect scope', () => {
-    for (const s of ['memory_recall', 'memory_store', 'kind', 'task_create', 'in_progress', 'task_complete', 'decision_needed', 'collection_merge', 'private-', 'AMBIGUOUS', 'potential_conflicts', 'waiting']) {
+    for (const s of ['memory_recall', 'memory_store', 'kind', 'task_create', 'in_progress', 'task_complete', 'decision_needed', 'collection_merge', 'private-', 'AMBIGUOUS', 'potential_conflicts', 'waiting', 'Ownership:', 'project-<name>', 'workspace-grants.json', 'not as a workstream']) {
       expect(SERVER_INSTRUCTIONS).toContain(s);
     }
   });

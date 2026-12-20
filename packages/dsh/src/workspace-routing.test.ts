@@ -9,6 +9,7 @@ import {
   getStore,
   getTask,
   listTasks,
+  recordWorkspaceGrant,
   resetConfig,
   resetStore,
   setConfig,
@@ -71,6 +72,17 @@ describe('DSH task workspace routing and visibility', () => {
     expect((await getTask(created.value.id))?.collection).toBe('project-yapa');
   });
 
+  it('routes a task from an ordinary project name in the request', async () => {
+    const created = await run('yapa_task_create', {
+      title: 'Prepare the YAPA project handoff instructions',
+      notes: 'The work belongs to the YAPA project, not this dsh session.',
+      status: 'proposed',
+    }, execIn(dsh));
+    expect(created.value).toMatchObject({ created: true, workspace: 'project-yapa', workspace_routed: true });
+    expect(created.text).toContain('in workspace project-yapa (routed from the request)');
+    expect((await getTask(created.value.id))?.collection).toBe('project-yapa');
+  });
+
   it('defaults to the session workspace when the request names no other workspace', async () => {
     const created = await run('yapa_task_create', {
       title: 'Fix the local parser',
@@ -105,5 +117,77 @@ describe('DSH task workspace routing and visibility', () => {
       status: 'proposed',
     }, execIn(dsh))).rejects.toThrow(/ambiguous/i);
     expect((await listTasks({ collection: 'project-yapa', includeComplete: true })).length).toBe(before);
+  });
+
+  it('asks instead of defaulting when the named project matches no known workspace', async () => {
+    const before = (await listTasks({ collection: 'project-dsh', includeComplete: true })).length;
+    await expect(run('yapa_task_create', {
+      title: 'Fix the frobnicate project uploader',
+      status: 'proposed',
+    }, execIn(dsh))).rejects.toThrow(/matches no known workspace/i);
+    expect((await listTasks({ collection: 'project-dsh', includeComplete: true })).length).toBe(before);
+  });
+
+  it('creates in an unreadable owning project with an overlap note after an explicit duplicate override', async () => {
+    const existing = await createTask('Fix YAPA handoff ownership instructions', {
+      status: 'pending', value: 'v', acceptance: 'a', size_hint: 'small',
+    }, 'project-yapa');
+    const first = await run('yapa_task_create', {
+      title: 'Capture YAPA handoff ownership follow-up for another session',
+      notes: `Follow-up to ${existing}; the work belongs to the YAPA project handoff.`,
+      status: 'proposed',
+    }, execIn(dsh));
+    expect(first.value).toMatchObject({
+      created: false,
+      workspace: 'project-yapa',
+      workspace_unreadable: true,
+    });
+    expect(first.value.candidates.map((candidate: any) => candidate.id)).toContain(existing);
+    expect(first.text).toMatch(/not readable from this session/i);
+    expect(first.text).toMatch(/allow_duplicate: true/);
+
+    const second = await run('yapa_task_create', {
+      title: 'Capture YAPA handoff ownership follow-up for another session',
+      notes: `Follow-up to ${existing}; the work belongs to the YAPA project handoff.`,
+      status: 'proposed',
+      allow_duplicate: true,
+    }, execIn(dsh));
+    expect(second.value).toMatchObject({ created: true, workspace: 'project-yapa' });
+    const made = await getTask(second.value.id);
+    expect(made?.collection).toBe('project-yapa');
+    expect(String(made?.metadata.notes)).toContain('Likely overlap');
+    expect(String(made?.metadata.notes)).toContain(existing);
+    expect(second.text).toContain('Likely overlap');
+  });
+
+  it('lets a person-recorded standing grant open read and update access to the owning project', async () => {
+    const existing = await createTask('Merge ownership requirement into readable task', {
+      status: 'pending', value: 'v', acceptance: 'a', size_hint: 'small',
+    }, 'project-yapa');
+    recordWorkspaceGrant({
+      workspace: 'project-dsh',
+      can_access: ['project-yapa'],
+      approved_by: 'tester',
+    });
+    const listed = await run('yapa_task_list', { collection: 'project-yapa' }, execIn(dsh));
+    expect(listed.text).toContain(existing);
+    await run('yapa_task_update', {
+      id: existing,
+      notes: 'Merged requirement from a project-dsh session with a standing grant.',
+    }, execIn(dsh));
+    expect(String((await getTask(existing))?.metadata.notes)).toContain('Merged requirement from a project-dsh session');
+  });
+
+  it('creates cleanly in an unreadable owning project when no duplicate candidate is surfaced', async () => {
+    const created = await run('yapa_task_create', {
+      title: 'Write a fresh ownership handoff note',
+      notes: 'The work belongs to the YAPA project handoff; no existing task covers this.',
+      status: 'proposed',
+      allow_duplicate: true,
+    }, execIn(dsh));
+    expect(created.value).toMatchObject({ created: true, workspace: 'project-yapa' });
+    const made = await getTask(created.value.id);
+    expect(made?.collection).toBe('project-yapa');
+    expect(String(made?.metadata.notes)).not.toContain('Likely overlap');
   });
 });

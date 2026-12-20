@@ -16,12 +16,13 @@
  * Grants are explicit workspace-pair allowances a person records (the
  * access-approval flow supplies them); none exist by default.
  */
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { detectCollection } from './scope.js';
 import { allProjectRoots, readScopeSettings, type ScopeSettings } from './scope-file.js';
-import { listCollections } from './store/index.js';
+import { getDocumentsByIds, listCollections } from './store/index.js';
+import { taskIdsInText } from './tasks/duplicates.js';
 import { getTask } from './tasks/update.js';
 import { workspaceAccessTargets } from './workspace-grants.js';
 
@@ -61,6 +62,8 @@ export interface TaskWorkspaceRoute {
   candidates: string[];
   /** Set when the request points at more than one workspace; ask the person then. */
   ambiguous?: string[];
+  /** Project/workspace names the request mentions that match no known workspace. */
+  unresolved?: string[];
   /** True when the request, not the session's folder, chose the workspace. */
   routed: boolean;
   reason: string;
@@ -155,41 +158,198 @@ function mentionsCollection(text: string, collection: string): boolean {
   return pattern.test(text);
 }
 
+/**
+ * Ordinary names a request can use for a workspace: the project/customer
+ * suffix (`project-yapa` → `yapa`) and the basename of a folder mapped to the
+ * collection. The literal collection name is matched separately.
+ */
+function workspaceAliases(collection: string, settings: ScopeSettings): string[] {
+  if (!collection || collection === 'global') return [];
+  const aliases = new Set<string>();
+  const suffix = /^(?:project|customer|private|local)-(.+)$/.exec(collection);
+  if (suffix?.[1]) aliases.add(suffix[1].toLowerCase());
+  for (const [folder, mapped] of Object.entries(settings.collection_map)) {
+    if (mapped === collection) aliases.add(basename(folder).toLowerCase());
+  }
+  aliases.delete(collection.toLowerCase());
+  return [...aliases].filter(alias => alias.length >= 2);
+}
+
+/**
+ * A project named in ordinary language, not just as a collection name:
+ * "the YAPA project", "project yapa", "project named YAPA", "YAPA's docs", "yapa repo".
+ * Generic folder names still need one of these contexts, so an incidental
+ * word in prose is not mistaken for a workspace.
+ */
+function mentionsProjectAlias(text: string, alias: string): boolean {
+  const a = escapeRegExp(alias);
+  const boundary = '(?=$|[^A-Za-z0-9_-])';
+  const patterns = [
+    new RegExp(`(?:^|[^A-Za-z0-9_-])(?:project|workspace|repo|repository|codebase|collection)\\s+(?:named\\s+|called\\s+)?["'\`]?${a}["'\`]?${boundary}`, 'i'),
+    new RegExp(`(?:^|[^A-Za-z0-9_-])${a}(?:['’]s)?\\s+(?:project|workspace|repo|repository|codebase|collection|docs?|documentation|spec|tasks?|issues?|code)\\b`, 'i'),
+  ];
+  return patterns.some(re => re.test(text));
+}
+
+/** Existing project folders under configured roots, even before their first collection write. */
+function projectFolderCollections(settings: ScopeSettings): string[] {
+  const out: string[] = [];
+  for (const root of allProjectRoots(settings)) {
+    try {
+      for (const entry of readdirSync(root, { withFileTypes: true })) {
+        if (!entry.isDirectory() || entry.name.startsWith('.') || /[^A-Za-z0-9._-]/.test(entry.name)) continue;
+        out.push(settings.customers.includes(entry.name) ? `customer-${entry.name}` : `project-${entry.name}`);
+      }
+    } catch {
+      // A missing or unreadable root contributes no aliases; path detection still works.
+    }
+  }
+  return out;
+}
+
 function pathTokens(text: string): string[] {
   const out: string[] = [];
-  const re = /(?:^|[\s`'"(])((?:~\/|\/)[^\s`'"<>|()[\]{}]+)/g;
+  // Absolute paths, `~/...`, and path-like relative tokens (including repo
+  // slugs such as `github.com/org/yapa`). Words without a separator are not
+  // treated as paths here.
+  const re = /(?:^|[\s`'"(=])((?:~\/|\/|\.{1,2}\/|[A-Za-z0-9._-]+\/)[^\s`'"<>|()[\]{}]+)/g;
   let match: RegExpExecArray | null;
   while ((match = re.exec(text)) !== null) {
     let token = match[1].trim().replace(/[.,;:!?]+$/, '');
     if (!token || token.startsWith('//') || token.includes('://')) continue;
-    if (token.startsWith('~/')) token = join(homedir(), token.slice(2));
     out.push(token);
   }
   return out;
 }
 
-async function referencesFromPaths(text: string, sessionFolder: string | undefined): Promise<Map<string, string>> {
+function memoryIdsInText(text: string): string[] {
+  const ids = new Set<string>();
+  const re = /(?<![A-Za-z0-9_-])(mem-[A-Za-z0-9_-]+)(?![A-Za-z0-9_-])/g;
+  for (const match of text.matchAll(re)) ids.add(match[1]);
+  return [...ids];
+}
+
+async function referencesFromPaths(
+  text: string,
+  sessionFolder: string | undefined,
+  aliasIndex: ReadonlyMap<string, string[]>,
+): Promise<Map<string, string>> {
   const found = new Map<string, string>();
-  for (const raw of pathTokens(text)) {
-    let candidate = raw;
-    if (!isAbsolute(candidate)) candidate = resolve(sessionFolder ?? process.cwd(), candidate);
-    try {
-      if (existsSync(candidate) && !isDirectory(candidate)) candidate = dirname(candidate);
-    } catch {
-      // Keep the path as written; detectCollection works from path shape.
+  const add = (collection: string, raw: string): void => {
+    if (!collection || collection === 'global') return;
+    if (!found.has(collection)) found.set(collection, raw);
+  };
+  const bySegments = (raw: string): void => {
+    for (const segment of raw.split(/[\\/]+/).filter(Boolean)) {
+      for (const collection of aliasIndex.get(segment.toLowerCase()) ?? []) add(collection, raw);
     }
-    const detection = await detectCollection(candidate).catch(() => undefined);
-    if (!detection || detection.collection === 'global') continue;
-    if (!found.has(detection.collection)) found.set(detection.collection, raw);
+  };
+  for (const raw of pathTokens(text)) {
+    const expanded = raw.startsWith('~/') ? join(homedir(), raw.slice(2)) : raw;
+    const candidate = isAbsolute(expanded) ? expanded : resolve(sessionFolder ?? process.cwd(), expanded);
+    const absolute = isAbsolute(expanded);
+    let existing = false;
+    try {
+      existing = existsSync(candidate);
+    } catch {
+      existing = false;
+    }
+    if (absolute || existing) {
+      const target = existing && !isDirectory(candidate) ? dirname(candidate) : candidate;
+      const detection = await detectCollection(target).catch(() => undefined);
+      if (detection && detection.collection !== 'global') {
+        add(detection.collection, raw);
+        continue;
+      }
+    }
+    // A relative or repo-slug path can still name its workspace by a segment:
+    // `yapa/docs/tasks.md`, `github.com/vuldin/yapa`.
+    bySegments(raw);
   }
   return found;
+}
+
+async function referencesFromDocuments(text: string, known: ReadonlySet<string>): Promise<Map<string, string>> {
+  const found = new Map<string, string>();
+  for (const id of taskIdsInText(text)) {
+    const task = await getTask(id).catch(() => null);
+    if (task && task.collection !== 'global') found.set(task.collection, `task ${id}`);
+  }
+  const memoryIds = memoryIdsInText(text);
+  if (memoryIds.length) {
+    for (const collection of known) {
+      if (collection === 'global') continue;
+      const docs = await getDocumentsByIds(collection, memoryIds).catch(() => []);
+      for (const doc of docs) {
+        if (!found.has(collection)) found.set(collection, `memory ${doc.id}`);
+      }
+    }
+  }
+  return found;
+}
+
+const GENERIC_PROJECT_WORDS = new Set([
+  'this', 'that', 'the', 'a', 'an', 'new', 'current', 'same', 'other', 'another',
+  'my', 'your', 'our', 'their', 'its', 'each', 'every', 'any', 'some', 'one',
+  'local', 'remote', 'separate', 'target', 'owning', 'active', 'latest', 'whole',
+  'entire', 'main', 'next', 'previous', 'old', 'given', 'named', 'own', 'code',
+  'source', 'destination', 'work', 'task', 'tasks', 'session', 'branch', 'feature',
+  'bug', 'issue', 'repo', 'repository', 'project', 'workspace', 'folder', 'file',
+  'owner', 'spec', 'specs', 'documentation', 'docs', 'rules', 'readme', 'plan',
+  'management', 'setup', 'config', 'configuration', 'structure', 'files', 'directory',
+  'collection', 'record', 'records', 'history', 'codebase', 'guidance', 'requirements',
+  'constraints', 'context', 'state', 'status', 'name', 'names', 'decision', 'decisions',
+  'workstream', 'board', 'flow', 'list', 'notes', 'details', 'summary', 'overview',
+  'is', 'are', 'was', 'were', 'be', 'been', 'being', 'has', 'have', 'had', 'do', 'does',
+  'did', 'can', 'could', 'should', 'would', 'will', 'may', 'might', 'must', 'not', 'no',
+  'only', 'also', 'just', 'then', 'than', 'when', 'where', 'which', 'who', 'whom', 'whose',
+  'what', 'how', 'why', 'or', 'and', 'but', 'if', 'so', 'as', 'at', 'by', 'for', 'from',
+  'in', 'into', 'of', 'off', 'on', 'onto', 'out', 'over', 'per', 'to', 'up', 'via', 'with',
+  'within', 'without', 'needs', 'need', 'uses', 'use', 'make', 'goes', 'go', 'about',
+]);
+
+/** Project-like names in the request that match no known workspace. */
+function unknownProjectMentions(
+  text: string,
+  known: ReadonlySet<string>,
+  aliases: ReadonlyMap<string, string[]>,
+): string[] {
+  const out = new Set<string>();
+  const consider = (raw: string): void => {
+    const name = raw.trim().replace(/[.,;:!?]+$/, '');
+    const lower = name.toLowerCase();
+    if (!lower || lower.length < 2 || GENERIC_PROJECT_WORDS.has(lower)) return;
+    // A two-letter lowercase word after "project"/"workspace" is prose, not a name.
+    if (lower.length < 3 && raw === raw.toLowerCase()) return;
+    if (known.has(lower) || aliases.has(lower)) return;
+    if (known.has(`project-${lower}`) || known.has(`customer-${lower}`)) return;
+    out.add(name);
+  };
+  for (const m of text.matchAll(/\b(?:in|for|to|of|from|within|under|about|into)\s+(?:the\s+)?(?:project|workspace|repo|repository)\s+(?:named\s+|called\s+)?["'`]?([A-Za-z0-9][A-Za-z0-9._-]{1,})["'`]?/gi)) {
+    consider(m[1]);
+  }
+  for (const m of text.matchAll(/\b(?:project|workspace|repo|repository)\s+(?:named|called)\s+["'`]?([A-Za-z0-9][A-Za-z0-9._-]{1,})["'`]?/gi)) {
+    consider(m[1]);
+  }
+  for (const m of text.matchAll(/\b([A-Za-z0-9][A-Za-z0-9._-]{1,})(?:['’]s)?\s+(?:project|workspace|repo|repository)\b/gi)) {
+    consider(m[1]);
+  }
+  for (const m of text.matchAll(/\b((?:project|customer|private|local)-[A-Za-z0-9._-]+)\b/gi)) {
+    const name = m[1];
+    if (!known.has(name) && !aliases.has(name.toLowerCase())) out.add(name);
+  }
+  return [...out];
 }
 
 /**
  * Choose the workspace for a new task from the request and its referenced
  * paths/repos, never just the session's cwd. An explicit workspace/collection
- * name in the request wins over incidental paths; two or more workspaces are
- * reported as ambiguous so the caller asks the person.
+ * or project name in the request wins over incidental paths. A task or memory
+ * reference in another workspace selects that workspace; otherwise referenced
+ * paths, repos, docs/spec paths and project names select it. Two or more
+ * workspaces are reported as ambiguous, and a named project with no known
+ * workspace is reported as unresolved, so the caller asks the person instead
+ * of defaulting to the session workspace.
  */
 export async function routeTaskWorkspace(input: {
   text: string;
@@ -206,30 +366,78 @@ export async function routeTaskWorkspace(input: {
   const known = new Set<string>(input.collections ?? []);
   for (const name of await listCollections().catch(() => [])) known.add(name.name);
   for (const name of Object.values(settings.collection_map)) known.add(name);
+  for (const name of projectFolderCollections(settings)) known.add(name);
   known.delete('global');
 
-  const explicit = [...known]
-    .filter(name => mentionsCollection(text, name))
-    .sort();
-  if (explicit.length === 1) {
+  const aliases = new Map<string, string[]>();
+  for (const collection of known) {
+    for (const alias of [collection.toLowerCase(), ...workspaceAliases(collection, settings)]) {
+      const list = aliases.get(alias) ?? [];
+      if (!list.includes(collection)) list.push(collection);
+      aliases.set(alias, list);
+    }
+  }
+  // Alias keys also serve path-segment lookup; a literal collection segment
+  // (`project-yapa/docs`) is covered by the same map.
+
+  const explicit = new Map<string, string>();
+  for (const name of [...known].sort()) {
+    if (mentionsCollection(text, name)) {
+      if (!explicit.has(name)) explicit.set(name, `the request names workspace \`${name}\``);
+    }
+  }
+  for (const [alias, collections] of [...aliases].sort(([a], [b]) => b.length - a.length)) {
+    if (collections.length === 1 && collections[0] === alias) continue; // literal collection already matched above
+    if (!mentionsProjectAlias(text, alias)) continue;
+    for (const collection of collections) {
+      if (!explicit.has(collection)) {
+        explicit.set(collection, `the request names project \`${alias}\` (workspace \`${collection}\`)`);
+      }
+    }
+  }
+  const explicitNames = [...explicit.keys()].sort();
+  if (explicitNames.length === 1) {
     return {
-      collection: explicit[0],
-      candidates: explicit,
+      collection: explicitNames[0],
+      candidates: explicitNames,
       routed: true,
-      reason: `the request names workspace \`${explicit[0]}\``,
+      reason: explicit.get(explicitNames[0])!,
     };
   }
-  if (explicit.length > 1) {
+  if (explicitNames.length > 1) {
     return {
-      collection: explicit[0],
-      candidates: explicit,
-      ambiguous: explicit,
+      collection: explicitNames[0],
+      candidates: explicitNames,
+      ambiguous: explicitNames,
       routed: true,
-      reason: `the request names several workspaces: ${explicit.map(name => `\`${name}\``).join(', ')}`,
+      reason: `the request names several workspaces: ${explicitNames.map(name => `\`${name}\``).join(', ')}`,
     };
   }
 
-  const referenced = await referencesFromPaths(text, input.sessionFolder);
+  const referencedDocuments = await referencesFromDocuments(text, known);
+  const documentCollections = [...referencedDocuments.keys()].sort();
+  // A reference to work in the session's own workspace is not a cross-workspace
+  // signal; a reference to another workspace selects that workspace even when
+  // incidental paths mention the session's.
+  if (documentCollections.some(name => name !== sessionCollection)) {
+    if (documentCollections.length === 1) {
+      return {
+        collection: documentCollections[0],
+        candidates: documentCollections,
+        routed: true,
+        reason: `the request references ${referencedDocuments.get(documentCollections[0])}, which belongs to workspace \`${documentCollections[0]}\``,
+      };
+    }
+    return {
+      collection: documentCollections[0],
+      candidates: documentCollections,
+      ambiguous: documentCollections,
+      routed: true,
+      reason: `the request references work in several workspaces: ${documentCollections.map(name => `\`${name}\``).join(', ')}`,
+    };
+  }
+
+  const referenced = await referencesFromPaths(text, input.sessionFolder, aliases);
   const pathCandidates = [...referenced.keys()].sort();
   if (pathCandidates.length === 1) {
     return {
@@ -246,6 +454,17 @@ export async function routeTaskWorkspace(input: {
       ambiguous: pathCandidates,
       routed: true,
       reason: `referenced paths belong to several workspaces: ${pathCandidates.map(name => `\`${name}\``).join(', ')}`,
+    };
+  }
+
+  const unresolved = unknownProjectMentions(text, known, aliases);
+  if (unresolved.length) {
+    return {
+      collection: fallback,
+      candidates: [],
+      unresolved,
+      routed: false,
+      reason: `the request names ${unresolved.map(name => `\`${name}\``).join(', ')}, which matches no known workspace`,
     };
   }
 

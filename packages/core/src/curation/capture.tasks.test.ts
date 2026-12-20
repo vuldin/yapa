@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createConfig, resetConfig, setConfig } from '../config.js';
@@ -14,7 +14,11 @@ let dir: string;
 
 beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), 'yapa-capture-tasks-'));
-  setConfig(createConfig({ YAPA_USERNAME: 'tester' }));
+  mkdirSync(join(dir, 'projects', 'dsh'), { recursive: true });
+  mkdirSync(join(dir, 'projects', 'yapa'), { recursive: true });
+  const scopeFile = join(dir, 'scope.json');
+  writeFileSync(scopeFile, JSON.stringify({ project_roots: [join(dir, 'projects')] }));
+  setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SCOPE_FILE: scopeFile }));
   setStore(createLocalStore(join(dir, 'store')));
 });
 afterEach(() => {
@@ -183,6 +187,99 @@ describe('capture creates tasks from a multi-task turn', () => {
     const parent = await getTask(flow.parentId);
     expect(parent?.metadata.depends_on).toContain(required.id);
     expect(parent?.metadata.depends_on).not.toContain(optional.id);
+  });
+
+  it('routes a captured follow-up to the project workspace that owns its work', async () => {
+    await createTask('Seed YAPA project', { status: 'pending', value: 'v', acceptance: 'a', size_hint: 'small' }, 'project-yapa');
+    const d = deps([{
+      title: 'Add ownership instructions to the YAPA project handoff',
+      notes: 'Follow-up for the YAPA project docs; update yapa/docs/tasks.md and record the default.',
+      requested: true,
+    }]);
+    const r = await captureTurn({ ...input, collection: 'project-dsh' }, options, d as CaptureDeps);
+    expect(r.tasks).toHaveLength(1);
+    expect(r.tasks![0]).toMatchObject({ collection: 'project-yapa' });
+    expect(r.notice).toContain('project-yapa');
+    const made = await getTask(r.tasks![0].id);
+    expect(made?.collection).toBe('project-yapa');
+    expect(String(made?.metadata.notes)).toContain('Session workspace: project-dsh');
+    expect(String(made?.metadata.notes)).toContain('Owning workspace: project-yapa');
+    expect(String(made?.metadata.notes)).not.toContain('Likely overlap');
+    expect(await getDocumentsByFilter('project-dsh', { type: 'task' }, 50)).toHaveLength(0);
+  });
+
+  it('keeps an ambiguous capture out of the session workspace and records a backlog note', async () => {
+    const d = deps([{
+      title: 'Coordinate the cross-project handoff',
+      notes: `Touch ${join(dir, 'projects', 'dsh', 'a.ts')} and ${join(dir, 'projects', 'yapa', 'b.ts')}.`,
+      requested: true,
+    }]);
+    const r = await captureTurn({ ...input, collection: 'project-dsh' }, options, d as CaptureDeps);
+    expect(r.tasks).toBeUndefined();
+    expect(r.unrouted).toHaveLength(1);
+    expect(r.notice).toMatch(/Could not route captured task/);
+    expect(r.notice).toMatch(/Ask the user which workspace/);
+    expect(await getDocumentsByFilter('project-dsh', { type: 'task' }, 50)).toHaveLength(0);
+    expect(await getDocumentsByFilter('project-yapa', { type: 'task' }, 50)).toHaveLength(0);
+    const backlog = await getDocumentsByFilter('project-dsh', { type: 'memory' }, 50);
+    expect(backlog.some(doc => String(doc.metadata.tags).includes('unresolved-owner'))).toBe(true);
+    expect(String(backlog.find(doc => String(doc.metadata.tags).includes('unresolved-owner'))?.content)).toContain('Coordinate the cross-project handoff');
+  });
+
+  it('creates in the owning project and notes likely overlap when the session cannot read it', async () => {
+    const existing = await createTask('Fix the YAPA handoff ownership instructions', {
+      status: 'pending', value: 'v', acceptance: 'a', size_hint: 'small',
+    }, 'project-yapa');
+    const d = deps([{
+      title: 'Fix YAPA handoff ownership instructions in a new captured task',
+      notes: `Follow-up to ${existing}; update the YAPA project handoff instructions.`,
+      requested: true,
+    }]);
+    const r = await captureTurn({ ...input, collection: 'project-dsh' }, options, d as CaptureDeps);
+    expect(r.tasks).toHaveLength(1);
+    expect(r.tasks![0]).toMatchObject({ collection: 'project-yapa' });
+    const made = await getTask(r.tasks![0].id);
+    expect(made?.collection).toBe('project-yapa');
+    expect(String(made?.metadata.notes)).toContain('Likely overlap');
+    expect(String(made?.metadata.notes)).toContain(existing);
+    expect(await getDocumentsByFilter('project-yapa', { type: 'task' }, 50)).toHaveLength(2);
+  });
+
+  it('carries the owning collection on deferred capture tasks for the parent', async () => {
+    const d = deps([{
+      title: 'Write YAPA ownership instructions',
+      notes: 'Follow-up for the YAPA project handoff.',
+      requested: true,
+    }]);
+    const r = await captureTurn({ ...input, collection: 'project-dsh' }, { ...options, deferTaskCreation: true }, d as CaptureDeps);
+    expect(r.deferredTasks?.[0]).toMatchObject({ collection: 'project-yapa' });
+  });
+
+  it('uses the project named in the turn request when the candidate itself names none', async () => {
+    const d = deps([{
+      title: 'Update the handoff instructions',
+      notes: 'Keep the instructions current.',
+      requested: true,
+    }]);
+    const r = await captureTurn({
+      ...input,
+      collection: 'project-dsh',
+      userText: 'Please make the follow-up explicit for the YAPA project.',
+    }, options, d as CaptureDeps);
+    expect(r.tasks).toHaveLength(1);
+    expect(r.tasks![0]).toMatchObject({ collection: 'project-yapa' });
+    expect((await getTask(r.tasks![0].id))?.collection).toBe('project-yapa');
+  });
+
+  it('files each captured task for two projects in its own owning collection', async () => {
+    const d = deps([
+      { title: 'Update the dsh parser', notes: `Work in ${join(dir, 'projects', 'dsh', 'parser.ts')}.`, requested: true },
+      { title: 'Update the YAPA handoff instructions', notes: 'Work in the YAPA project handoff docs.', requested: true },
+    ]);
+    const r = await captureTurn({ ...input, collection: 'project-dsh' }, options, d as CaptureDeps);
+    expect(r.tasks).toHaveLength(2);
+    const made = await Promise.all(r.tasks!.map(task => getTask(task.id)));
+    expect(made.map(task => task?.collection).sort()).toEqual(['project-dsh', 'project-yapa']);
   });
 
   it('skips a follow-up whose text says an existing task tracks it', async () => {

@@ -22,7 +22,7 @@ import type {} from '@deepseek-ai/dsh-tools';
 import {
   briefQuestionsFor, classifyFlowRequest, ensureChangeFlow, ensureWorkstreamFlow,
   extractFlowBriefAnswers, FLOW_BRIEF_FIELDS, describeParentCoverage, getTask, getWorkstreamFlow, isTaskClosed, isTaskDone, parentCoverage,
-  isWorkflowInstruction, isWorkstreamFlowParent, listCollections, listTasks, routeTaskWorkspace, taskIdsInText, updateWorkstreamBrief, workstreamParentsOfTask,
+  isDirectTextRequest, isWorkflowInstruction, isWorkstreamFlowParent, listCollections, listTasks, routeTaskWorkspace, taskIdsInText, updateWorkstreamBrief, workstreamParentsOfTask,
   ensureProjectSpec,
 } from '@yapa/core';
 import type { FlowBrief, FlowBriefField } from '@yapa/core';
@@ -784,6 +784,9 @@ export class FlowRouter implements FlowStateViewer {
     // Even a rule that mentions a task id is not new work unless it selected
     // an existing flow above: keep the active flow and do not create a task.
     if (workflowRule) return;
+    // A direct text/instructions handoff request is an answer: the assistant
+    // produces the requested text, not a task or workstream.
+    if (isDirectTextRequest(text)) return;
     const route = await classifyFlowRequest({
       prompt: text,
       collection,
@@ -805,6 +808,10 @@ export class FlowRouter implements FlowStateViewer {
     });
     if (workspaceRoute.ambiguous?.length) {
       this.notices.set(agent.id, `The request could belong to more than one workspace (${workspaceRoute.ambiguous.map(c => `\`${c}\``).join(', ')}). Ask the user which workspace it belongs to, then continue with a message that names it; no task was created.`);
+      return;
+    }
+    if (workspaceRoute.unresolved?.length) {
+      this.notices.set(agent.id, `The project named in the request (${workspaceRoute.unresolved.map(c => `\`${c}\``).join(', ')}) matches no known workspace. Ask the user which workspace it belongs to (or confirm the project name), then continue with a message that names it; no task was created.`);
       return;
     }
     const targetCollection = workspaceRoute.collection;

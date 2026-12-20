@@ -42,7 +42,7 @@ vi.mock('./scope.js', async importOriginal => {
 });
 
 import {
-  briefQuestionsFor, createConfig, createLocalStore, ensureWorkstreamFlow, getTask, listTasks, resetConfig, resetStore,
+  briefQuestionsFor, createConfig, createLocalStore, createTask, ensureWorkstreamFlow, getTask, listTasks, resetConfig, resetStore,
   completeTask, getStore, setConfig, setStore, updateTask,
 } from '@yapa/core';
 import { FlowRouter } from './flow-router.js';
@@ -208,6 +208,18 @@ describe('DSH flow router', () => {
     expect(router.flowForSession('agent-answer')).toBeUndefined();
   });
 
+  it('keeps a direct instructions/text request an answer instead of creating a workstream', async () => {
+    classify.mockResolvedValue({ kind: 'workstream', title: 'Bogus workstream' });
+    const incident = "let's put together text/instructions for a new yapa project session to follow to ensure tasks are updated appropriately. "
+      + 'i want to make sure the behavior I\'ve described is not just followed for updating these specific tasks, but I want the default behavior of yapa to work this way for new tasks and session as well. '
+      + 'we need to clearly define the paths and use cases for when tasks for one project are uncovered in sessions from other projects.';
+    await routePrompt('agent-text-request', incident);
+    expect(classify).not.toHaveBeenCalled();
+    expect(router.flowForSession('agent-text-request')).toBeUndefined();
+    expect(await listTasks({ collection: 'project-acme', includeComplete: true })).toHaveLength(0);
+    expect(await listTasks({ collection: 'project-yapa', includeComplete: true })).toHaveLength(0);
+  });
+
   it('does not create a task or replace the active flow for a workflow instruction', async () => {
     const cwd = join(dir, 'projects', 'rule-guard');
     mkdirSync(cwd, { recursive: true });
@@ -349,6 +361,33 @@ describe('DSH flow router', () => {
     expect(flow).toMatchObject({ kind: 'workstream', collection: 'project-yapa' });
     const parent = await getTask(flow!.id);
     expect(parent?.collection).toBe('project-yapa');
+  });
+
+  it('routes a flow from a task reference in another workspace to that task\'s project', async () => {
+    const dsh = join(dir, 'projects', 'dsh');
+    mkdirSync(dsh, { recursive: true });
+    const yapaTask = await createTask('Expand ownership instructions', {
+      status: 'pending', value: 'v', acceptance: 'a', size_hint: 'small',
+    }, 'project-yapa');
+    classify.mockResolvedValueOnce({
+      kind: 'change', title: 'Update ownership instructions', value: 'v', acceptance: 'a', size_hint: 'small',
+    });
+    await routePrompt('agent-task-ref-workspace', `Update ${yapaTask} with the ownership requirement`, undefined, undefined, dsh);
+    const flow = router.flowForSession('agent-task-ref-workspace');
+    expect(flow).toMatchObject({ kind: 'change', collection: 'project-yapa' });
+    expect((await getTask(flow!.id))?.collection).toBe('project-yapa');
+  });
+
+  it('creates no flow and leaves a notice when the named project matches no known workspace', async () => {
+    const dsh = join(dir, 'projects', 'dsh');
+    mkdirSync(dsh, { recursive: true });
+    classify.mockResolvedValueOnce({
+      kind: 'change', title: 'Frobnicate upload', value: 'v', acceptance: 'a', size_hint: 'small',
+    });
+    await routePrompt('agent-unknown-workspace', 'Fix the frobnicate project uploader', undefined, undefined, dsh);
+    expect(router.flowForSession('agent-unknown-workspace')).toBeUndefined();
+    expect(router.takeNotice('agent-unknown-workspace')).toMatch(/matches no known workspace/i);
+    expect(await listTasks({ collection: 'project-dsh', includeComplete: true })).toHaveLength(0);
   });
 
   it('creates no flow and says so when the request spans two workspaces', async () => {

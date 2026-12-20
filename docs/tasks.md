@@ -692,11 +692,40 @@ Creation dedupe is only the first line of defence: it catches the same work stat
 
 Creation also surfaces close candidates before creating: when no strict duplicate matched, `task_create`/`yapa_task_create` looks for other open tasks whose embedding is within the loose create-time distance (default `0.65`) and that share at least two meaningful title tokens, or that are named by task id in the request, and returns them with `created: false` while creating nothing. Reuse one of them (for a flow, attach it with `task_add_dependency` from the parent) or pass `allow_duplicate: true` only for genuinely separate work. A flow can adopt an existing open task from another flow as its implementation child instead of creating a duplicate: the same task keeps its id and moves into the workstream, with its old flow identity cleared. A workflow or goal-policy instruction is never treated as a new work item.
 
+When creation targets another workspace that this session cannot read, the duplicate check may still surface candidate titles, but the candidate cannot be read to reuse or merge. In that case pass `allow_duplicate: true`; the new task is created in the owning workspace's collection and its notes record the surfaced candidate titles as likely overlaps. Duplicate-task risk is accepted for now; losing a requirement is not. If the check itself cannot read the target, creation proceeds in the owning workspace without dropping the request.
+
 ## Workspaces, routing and access
 
 A YAPA **workspace** is the unit of task permission and visibility; a project or repository inside it remains the unit of task definition. A workspace's collection is the one its session folder maps to (see [Configuration](configuration.md)), and a workspace may contain more than one repository: a multi-repository workspace gets per-repo worktrees inside a per-session view, and work spanning projects is represented by a workspace-level parent with per-project children.
 
-**Create in the owning workspace.** Without an explicit `collection`, task creation (`task_create`/`yapa_task_create`, and DSH's prompt-created change/workstream flows) routes the new task from the request and its referenced repositories/files, not merely from the session's current folder. An explicit workspace/collection name in the request wins over incidental paths; otherwise referenced paths map through the folder rules. The chosen workspace is shown in the result (`workspace` in the structured result, "in workspace ..." in the reply). If the request points at two or more workspaces, nothing is created and the agent asks the person which workspace to use; pass `collection` to choose. A session can therefore file YAPA work in `project-yapa` from a `project-dsh` session.
+**Ownership default and new-session instructions.** A task belongs to the workspace whose work it is (its `project-<name>` collection), not to the session's workspace. This is YAPA's default for every new session: the DSH standing rules and injected `# YAPA Context` block, the MCP server instructions and installed `CLAUDE.md`/`AGENTS.md` block, and the work skill all tell a fresh session to (1) recognize that a task is needed, (2) determine which project owns the work, and (3) create or update the task in that owning project's collection. A session does this without ad-hoc correction; cross-project reads and claims remain permission-limited.
+
+**Create in the owning workspace.** Without an explicit `collection`, task creation (`task_create`/`yapa_task_create`), auto-capture task creation, and DSH's prompt-created change/workstream flows route the new task from the work and its references, not merely from the session's current folder:
+
+- file paths and repositories (absolute paths, `~/...`, relative paths and repo slugs; paths under a project root map through the folder rules);
+- project docs or spec paths and ordinary project names (`the YAPA project`, `project yapa`, `YAPA's docs`, `in YAPA`);
+- a task or memory reference in another workspace (the referenced record's collection wins);
+- an explicitly named workspace/collection or project, which wins over incidental paths.
+
+The chosen workspace is shown in the result (`workspace` in the structured result, "in workspace ..." in the reply). If the request points at two or more workspaces, or names a project that matches no known workspace, nothing is created: the agent asks the person which workspace to use and retries with `collection` set. A session can therefore file YAPA work in `project-yapa` from a `project-dsh` session with an explicit `collection` and full notes, value, acceptance, size_hint, source context, and likely overlaps.
+
+**Updating an existing task.** If the owning task is readable (the same workspace, or a person-recorded `can_access` grant in `workspace-grants.json` beside the local store), read it first and merge the new requirements into its notes, acceptance and scope (or update/close/claim it normally) instead of creating a duplicate. If it is not readable, do not guess or blind-edit it: create a new task in the owning project recording the likely overlap, or leave the requirement for a session or person with access. Agents never write `workspace-grants.json`; only a person records a grant.
+
+**Use cases and paths.** The default covers these cases explicitly:
+
+| Case | What the session does |
+|---|---|
+| Session workspace owns the work | Normal create, update and claim in the session's collection. |
+| Different workspace, new task | Calls `yapa_task_create` with the owning `collection`; reading that project's tasks may fail, a duplicate check may surface candidate titles only. Pass `allow_duplicate: true` when needed, record the likely overlap in the new task's notes, and proceed in the owning collection. |
+| Different workspace, existing task to update/close/claim | Needs access: a session in that workspace or a standing `can_access` grant. Without it, do not blind-edit; file a new task in the owning project noting the overlap, or leave a handoff for a session/person with access. |
+| Same session uncovers work for more than one project | File each task in its own project's collection; keep the current work going. |
+| Owner is ambiguous | Ask the person; create nothing until answered. |
+| Request explicitly names another project | Use that project's collection even though the session is elsewhere. |
+| Request references a task in another workspace | Prefer that task's project (and its collection). |
+| Auto-capture or flow-router creates a task/change flow | Route it to the owning project. Honor an explicit project name or task reference; if the owner cannot be determined, ask or show a notice rather than defaulting to the session workspace. Direct text/instructions requests are answers, not workstreams. |
+| New session start | The injected YAPA context and standing instructions state this default; the session can file cross-project tasks without ad-hoc correction while reads/claims in other workspaces stay permissioned. |
+
+Worked example: a session rooted in `~/projects/dsh` (workspace `project-dsh`) uncovers work on the YAPA project in `~/projects/yapa`, or a prompt names "the YAPA project", references `yapa/docs/tasks.md`, or points at a task in `project-yapa`. The session determines `project-yapa` owns the work and calls `yapa_task_create` with `collection: "project-yapa"`, a clear title, notes explaining why and what done looks like, `value`, `acceptance`, `size_hint`, and the source session/task path. Trying to list `project-yapa` from that session is refused unless a person has recorded a `can_access` grant. If the create-time duplicate check surfaces a `project-yapa` candidate title that the session cannot read, it passes `allow_duplicate: true`; the new task stays in `project-yapa` and its notes name the likely overlap. If an existing `project-yapa` task must be updated and cannot be read, the session files the requirement as a new task there (with the overlap noted) or leaves a handoff for a session/person with access instead of editing blindly or filing it in `project-dsh`. A direct request to write instructions for a new YAPA session is answered with that text, not turned into a workstream.
 
 **See and claim only your workspace.** Task listing, search, update, audit and claiming tools, and the DSH Session panel, apply the same workspace rule: a session lists and claims tasks only in its own workspace, and naming or resolving a task in another workspace is refused. `global` is the personal collection, not a workspace. A person can record a standing access grant connecting two workspaces in the local-only `workspace-grants.json` file beside the local store; no cross-workspace grant exists by default.
 
@@ -898,7 +927,10 @@ and returns `answer`, `change` or `workstream`, with a title, value,
 acceptance, size hint and optional non-goals for the two work kinds. An
 answer creates nothing; a change is one durable ready task
 (`ensureChangeFlow`, `flow_kind: "change"`); a workstream goes through
-`ensureWorkstreamFlow`. The DSH flow router calls this before the model step,
+`ensureWorkstreamFlow`. A new flow is routed to the workspace that owns the
+work — from paths/repos, project docs/spec, task or memory references and an
+explicitly named project, not the session folder — and an ambiguous or unknown
+owner creates nothing and leaves a notice. The DSH flow router calls this before the model step,
 before the YAPA context is assembled: the direct prompt is classified, the
 flow is created or reused by a key tied to the session and prompt message, and
 the session records the active flow (`## Active flow` in the next injected
@@ -906,6 +938,13 @@ context). Classification failure fails open (the step proceeds with no flow),
 surfaces a visible flow notice, and a flow is never duplicated when the same
 prompt is processed again. After a restart the session's active flow is
 restored from its durable flow key, and the classifier receives it as context.
+Direct requests for text or instructions to hand off (for example instructions
+for a new session) are answers: the assistant produces that text directly, and
+a deterministic guard (`isDirectTextRequest`) plus the classifier prompt keep
+them from becoming a change or a workstream parent with documentation, tests
+and verification children. The classifier prompt also treats an idea, candidate
+or scope detail added to an active flow as a continuation of that flow, not a
+new task.
 Workflow and goal-policy instructions — rules for how to prioritize, pick,
 skip, claim, release or update tasks — are answers, not new deliverables. A
 conservative deterministic guard (`isWorkflowInstruction`) leaves them out of

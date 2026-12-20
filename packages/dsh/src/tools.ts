@@ -15,6 +15,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools';
 import { detectCollection, ensureSessionScope } from './scope.js';
 import { sessionParent } from './parent-scope.js';
 import { withSyncOnWrite } from './sync-on-write.js';
+import { liveWorkspaceGrants } from './workspace-access-gate.js';
 import { runTaskIntegration } from '@yapa/core';
 import {
   addDependency,
@@ -110,6 +111,7 @@ import {
   type TaskResolution,
   assertSessionMayRead,
   sessionReadable,
+  sessionMayAccessTaskWorkspace,
   routeTaskWorkspace,
   TaskWorkspaceRoutingError,
 } from '@yapa/core';
@@ -1101,7 +1103,9 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
       + 'When a reworded title may match existing open work, returns candidates with created: false and creates nothing; '
       + 'reuse one of those tasks or pass allow_duplicate only if this is genuinely separate work. '
       + 'Without an explicit collection, the target workspace is routed from the title/notes and referenced projects or repos, '
-      + 'not the session folder; the chosen workspace is shown in the result, and an ambiguous request asks the user which workspace to use.',
+      + 'project names, task/memory references and project docs/spec paths — not the session folder; the chosen workspace is shown in the result, '
+      + 'and an ambiguous or unknown-owner request asks the user which workspace to use. Cross-workspace creation is allowed; '
+      + 'if the target workspace is not readable from this session and allow_duplicate is set, any surfaced likely overlap is recorded in the notes.',
     parameters: {
       title: { type: 'string', required: true, description: 'Task title' },
       status: { type: 'string', enum: ['proposed', 'pending'], description: 'proposed (default) is intake awaiting acceptance; pending is ready and requires value, acceptance and size_hint' },
@@ -1140,6 +1144,8 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
           created: { type: 'boolean' },
           workspace: { type: 'string' },
           workspace_routed: { type: 'boolean' },
+          workspace_unreadable: { type: 'boolean' },
+          overlap_note: { type: 'string' },
           existing: {
             type: 'object',
             additionalProperties: false,
@@ -1165,13 +1171,17 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
       },
       render: (_args, v) => {
         const workspace = v.workspace ? ` in workspace ${v.workspace}${v.workspace_routed ? ' (routed from the request)' : ''}` : '';
+        const unreadable = v.workspace_unreadable
+          ? ` Tasks in ${v.workspace} are not readable from this session (cross-workspace reads/claims stay permission-limited). If you cannot read that task and the requirement must not be lost, call yapa_task_create again with allow_duplicate: true to file a new task there noting the likely overlap.`
+          : '';
         if (v.created === false && v.existing) {
-          return text(`Task ${v.existing.id} already exists: "${v.existing.title}" (${v.existing.match} match)${workspace}. Use it instead of creating a duplicate; pass allow_duplicate: true only if this is genuinely separate work.`);
+          return text(`Task ${v.existing.id} already exists: "${v.existing.title}" (${v.existing.match} match)${workspace}. Use it instead of creating a duplicate; pass allow_duplicate: true only if this is genuinely separate work.${unreadable}`);
         }
         if (v.created === false && v.candidates?.length) {
-          return text(`No task was created: possible existing task(s) already cover this work${workspace}:\n${v.candidates.map(c => `- ${c.id}: ${c.title}`).join('\n')}\nReuse one of them (for a flow, attach it with yapa_task_add_dependency) or call yapa_task_create again with allow_duplicate: true only if this is genuinely separate work.`);
+          return text(`No task was created: possible existing task(s) already cover this work${workspace}:\n${v.candidates.map(c => `- ${c.id}: ${c.title}`).join('\n')}\nReuse one of them (for a flow, attach it with yapa_task_add_dependency) or call yapa_task_create again with allow_duplicate: true only if this is genuinely separate work.${unreadable}`);
         }
         return text(`Created task ${v.id}: "${v.title}"${v.status ? ` [${v.status}]` : ''}${workspace}${v.due_date ? ` (due: ${formatTaskDate(v.due_date)})` : ''}${v.recurrence ? `\n${v.recurrence}` : ''}${v.redirect ? `\n${v.redirect}` : ''}`
+          + (v.overlap_note ? `\n${v.overlap_note}` : '')
           + (v.status === 'proposed' ? '\nProposed intake: review the suggested value, acceptance and size_hint, then accept it into ready (status pending) before working it.' : ''));
       },
     },
@@ -1179,8 +1189,8 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
       const due_date = args.due ? parseRelativeDate(args.due) ?? undefined : undefined;
       let route: Awaited<ReturnType<typeof routeTaskWorkspace>> | undefined;
       let chosen = args.collection as string | undefined;
+      const sessionColl = await sessionCollection(exec);
       if (!chosen) {
-        const sessionColl = await sessionCollection(exec);
         route = await routeTaskWorkspace({
           text: [args.title, args.notes, args.value, args.acceptance, args.non_goals, ...(args.tags ?? [])]
             .filter((part): part is string => typeof part === 'string' && part.trim().length > 0)
@@ -1189,28 +1199,49 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
           sessionCollection: sessionColl,
         });
         if (route.ambiguous?.length) throw new TaskWorkspaceRoutingError(route.ambiguous);
+        if (route.unresolved?.length) {
+          throw new TaskWorkspaceRoutingError(route.unresolved, (
+            `The project named in the request (${route.unresolved.map(name => `\`${name}\``).join(', ')}) matches no known workspace. `
+            + 'Ask the user which workspace this task belongs to (or confirm the project name), then create it again with `collection` set to that workspace.'
+          ));
+        }
         chosen = route.collection;
       }
       const target = await writeTarget(chosen, exec);
       const allowDuplicate = args.allow_duplicate === true;
-      if (!allowDuplicate) {
-        const strict = await findDuplicateTask(target.collection, args.title).catch(() => undefined);
-        if (!strict) {
-          const candidates = await findOpenTaskCandidates(target.collection, args.title, { text: args.notes }).catch(() => []);
-          if (candidates.length) {
-            return {
-              id: candidates[0]!.id,
-              title: args.title,
-              created: false,
-              workspace: target.collection,
-              ...(route?.routed ? { workspace_routed: true } : {}),
-              candidates: candidates.map(c => ({
-                id: c.id,
-                title: c.title,
-                ...(typeof c.distance === 'number' ? { distance: c.distance } : {}),
-              })),
-            };
-          }
+      const liveGrants = liveWorkspaceGrants(exec?.agent?.id, sessionColl);
+      const workspaceUnreadable = target.collection !== sessionColl
+        && !sessionMayAccessTaskWorkspace(sessionColl, target.collection, liveGrants.length ? { grants: liveGrants } : {});
+      const checkDuplicates = !allowDuplicate || workspaceUnreadable;
+      const strict = checkDuplicates
+        ? await findDuplicateTask(target.collection, args.title).catch(() => undefined)
+        : undefined;
+      const candidates = checkDuplicates && !strict
+        ? await findOpenTaskCandidates(target.collection, args.title, { text: args.notes }).catch(() => [])
+        : [];
+      if (!allowDuplicate && !strict && candidates.length) {
+        return {
+          id: candidates[0]!.id,
+          title: args.title,
+          created: false,
+          workspace: target.collection,
+          ...(route?.routed ? { workspace_routed: true } : {}),
+          ...(workspaceUnreadable ? { workspace_unreadable: true } : {}),
+          candidates: candidates.map(c => ({
+            id: c.id,
+            title: c.title,
+            ...(typeof c.distance === 'number' ? { distance: c.distance } : {}),
+          })),
+        };
+      }
+      let overlapNote: string | undefined;
+      if (allowDuplicate && workspaceUnreadable) {
+        const overlap = strict
+          ? [{ id: strict.id, title: strict.title }]
+          : candidates.map(c => ({ id: c.id, title: c.title }));
+        if (overlap.length) {
+          overlapNote = `Likely overlap with existing task(s) in ${target.collection} (not readable/reused from this session; duplicate risk accepted for now): `
+            + overlap.map(c => `${c.id} "${c.title}"`).join('; ') + '.';
         }
       }
       const { id, metadata: m, created, existing } = await createTaskWithMetadata(args.title, {
@@ -1218,7 +1249,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
         priority: args.priority,
         due_date,
         tags: args.tags,
-        notes: args.notes,
+        notes: [args.notes, overlapNote].filter(Boolean).join('\n\n') || undefined,
         value: args.value,
         acceptance: args.acceptance,
         non_goals: args.non_goals,
@@ -1241,6 +1272,8 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
         id, title: existing?.title ?? args.title, created, status: m.status,
         workspace: target.collection,
         ...(route?.routed ? { workspace_routed: true } : {}),
+        ...(workspaceUnreadable ? { workspace_unreadable: true } : {}),
+        ...(overlapNote ? { overlap_note: overlapNote } : {}),
         ...(existing && { existing: { id: existing.id, title: existing.title, match: existing.match } }),
         ...(due !== undefined && { due_date: due }), ...(isRecurring(m) && { recurrence: recurrenceLine(m) }),
         ...(target.redirectedFrom ? { redirect: redirectNote(target) } : {}),
