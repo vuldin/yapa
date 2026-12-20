@@ -72,7 +72,9 @@ export function taskParentReference(
   const parent = allTasks.get(task.parentId);
   const linked = task.linkedTasks?.find(link => link.id === task.parentId);
   const title = parent?.title ?? linked?.title;
-  return title ? `${title} (${task.parentId})` : task.parentId;
+  // The parent id leads so truncation of a long title never hides which
+  // parent task the child belongs to.
+  return title ? `${task.parentId}: ${title}` : task.parentId;
 }
 
 function label(t: Translate, key: string, fallback: string): string {

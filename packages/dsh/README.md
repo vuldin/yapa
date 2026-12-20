@@ -138,7 +138,7 @@ need no database: memories and tasks live in `~/.local/share/yapa/store`.
   A parent (program) task is one entry in Other open tasks, ranked by its own
   priority, while one of its children can be claimed, with its children that
   don't need a person indented under it; a child shown without its parent
-  carries an **Under …** reference. Parent and child rows each have their own
+  carries an **Under …** reference labeled `<parent-id>: <parent-title>`. Parent and child rows each have their own
   clickable task ID and card. A parent without a claimable child is left out
   (its children stand on their own), except that a parent that itself needs
   a person is listed alone under Needs a person.
