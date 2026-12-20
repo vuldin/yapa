@@ -606,18 +606,22 @@ describe('spec-change requests and publication', () => {
     });
   });
 
-  it('does not finalize one request with another request\'s published revision', async () => {
+  it('keeps one open batch for different needs and does not finalize it with a different published revision', async () => {
     const project = 'private-spec-change-cross-request';
     const active = await installLanes(project);
     const first = await createSpecChangeRequest({ project, clauses: ['AGENT-RELEASE-1'] });
     const second = await createSpecChangeRequest({ project, clauses: ['GENERATED-INVENTORY-1'] });
+    // One open batch per project target: both needs are change items in it.
+    expect(second.requestId).toBe(first.requestId);
+    expect((await getTask(first.requestId))?.metadata.spec_change_batch.items).toHaveLength(2);
     const content = setClauseBody(active.content, 'AGENT-RELEASE-1', 'Agents may tighten release-note wording within the recorded facts.');
     await publishProjectSpecRevision({
       project, parentRevisionId: active.id, content, origin: 'agent-delegated',
       authorityBasis: 'agent-delegated clause(s): AGENT-RELEASE-1', evidence: 'First request published.', requestId: first.requestId,
     });
+    const otherContent = setClauseBody(active.content, 'GENERATED-INVENTORY-1', 'Generated inventory is refreshed weekly.');
     await expect(publishAgentSpecChange(second.requestId, {
-      content, lane: 'agent-delegated', evidence: 'Trying to finalize another request.',
+      content: otherContent, lane: 'editorial', evidence: 'Trying to finalize a different revision.',
     })).rejects.toMatchObject({ code: 'spec_change' });
     expect((await getTask(second.requestId))?.metadata.status).toBe('pending');
   });
@@ -723,7 +727,7 @@ describe('spec-change requests and publication', () => {
     }, project);
     const requestId = waiting.metadata.spec_gate.target as string;
     const request = await getTask(requestId);
-    expect(request?.title).toBe(`Revise ${project}'s spec: DEMO-PROJECT-1`);
+    expect(request?.title).toBe(`Spec-change batch: ${project}'s own spec`);
     expect(String(waiting.metadata.spec_gate.reason)).toContain(`target: ${project}'s own spec`);
     expect(request?.metadata.spec_change_request).toMatchObject({
       revisionId: seeded.id,

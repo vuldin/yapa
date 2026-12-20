@@ -206,7 +206,7 @@ async function preparePendingTaskForClaim(task: TaskResult, updates: TaskUpdates
     ...(admission.ready && !specChanged ? { spec_check: metadata.spec_check } : {}),
   };
 
-  const admitted = await resolveTaskAdmission(updates.title ?? task.title, options, task.collection, 'pending');
+  const admitted = await resolveTaskAdmission(updates.title ?? task.title, options, task.collection, 'pending', undefined, task.id);
   // A claim-time check that is unavailable or does not admit the task must not
   // demote an already accepted task. It stays pending with its gate, and the
   // admission check below still refuses the claim; only an admitting check
@@ -434,7 +434,7 @@ async function updateTaskHere(
   }
 
   // Structural fields that should trigger re-sync (not salience/accessed_at)
-  const structuralKeys = ['status', 'priority', 'title', 'notes', 'value', 'acceptance', 'non_goals', 'size_hint', 'task_type', 'program', 'flow_kind', 'flow_key', 'flow_role', 'flow_phase', 'flow_brief', 'hypothesis', 'discard_criteria', 'tags', 'due_date', 'reviewed_at', 'verified_commit', 'customer', 'project', 'depends_on', 'blocks', ...SERIES_PARAMS, 'completed_at', 'duration_minutes', 'claim_scope', 'blockedReason', 'waits_on', 'memory_ids', 'started_at', 'blocked_at', 'evidence', 'verifying_at', 'verified_at', 'verified_by_actor', 'verified_by_session', 'spec_check', 'spec_gate', 'spec_change_request', 'integration', ...CLOSURE_FIELDS];
+  const structuralKeys = ['status', 'priority', 'title', 'notes', 'value', 'acceptance', 'non_goals', 'size_hint', 'task_type', 'program', 'flow_kind', 'flow_key', 'flow_role', 'flow_phase', 'flow_brief', 'hypothesis', 'discard_criteria', 'tags', 'due_date', 'reviewed_at', 'verified_commit', 'customer', 'project', 'depends_on', 'blocks', ...SERIES_PARAMS, 'completed_at', 'duration_minutes', 'claim_scope', 'blockedReason', 'waits_on', 'memory_ids', 'started_at', 'blocked_at', 'evidence', 'verifying_at', 'verified_at', 'verified_by_actor', 'verified_by_session', 'spec_check', 'spec_gate', 'spec_change_request', 'spec_change_batch', 'integration', ...CLOSURE_FIELDS];
   const hasStructuralChange = getConfig().SYNC_ENABLED && Object.keys(updates).some(k => structuralKeys.includes(k));
 
   // The write itself, under the task's lock and over the task as it is now:

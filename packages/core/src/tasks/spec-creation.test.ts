@@ -180,7 +180,7 @@ describe('task creation spec admission', () => {
     const gateId = made?.metadata.spec_gate?.target as string;
     expect(gateId).toBeTruthy();
     const gate = await getTask(gateId);
-    expect(gate?.title).toBe(`Revise ${project}'s spec: DEMO-CATEGORY-1`);
+    expect(gate?.title).toBe(`Spec-change batch: ${project}'s own spec`);
     expect(gate?.metadata.spec_change_request).toMatchObject({
       clauses: ['DEMO-CATEGORY-1'],
       target: `project:${project}`,

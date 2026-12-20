@@ -630,7 +630,15 @@ async function assertAgentRequestCoversChange(
       'request-stale',
     );
   }
-  const scope = new Set((request.clauses as string[]).map(id => id.trim()).filter(Boolean));
+  const batch = doc.metadata.spec_change_batch;
+  const batchClauses = batch && typeof batch === 'object' && Array.isArray(batch.items)
+    ? (batch.items as Array<{ clauses?: unknown }>).flatMap(item =>
+      Array.isArray(item.clauses) ? item.clauses.filter((id): id is string => typeof id === 'string') : [])
+    : [];
+  const scope = new Set([
+    ...(request.clauses as string[]).map(id => id.trim()).filter(Boolean),
+    ...batchClauses.map(id => id.trim()).filter(Boolean),
+  ]);
   const uncovered = changedClauseIds.filter(id => !scope.has(id));
   if (uncovered.length) {
     throw new ProjectSpecAuthorizationError(

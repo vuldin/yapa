@@ -40,6 +40,13 @@ import { createBaselineChangeDecision, ensureSpecChangeTask, revisedBaselineClau
 import { addDependency } from '../tasks/dependencies.js';
 import { closeTask, completeTask, getTask, updateTask, type TaskUpdateContext } from '../tasks/update.js';
 import { isTaskClosed, missingDefinitionOfReady } from '../tasks/status.js';
+import {
+  addSpecChangeItem,
+  attachWaitingTaskToBatch,
+  isSpecChangeBatchTask,
+  type SpecChangeBatch,
+  type SpecChangeItem,
+} from './batch.js';
 
 export class SpecChangeError extends Error {
   readonly code: string = 'spec_change';
@@ -64,12 +71,16 @@ export interface CreateSpecChangeRequestInput {
   /** Human-readable trigger for the request's notes. */
   title?: string;
   reason?: string;
+  /** Dedupe key of the trigger that raised the need (per-trigger dedupe). */
+  source?: string;
   /** Change goal plus generation detail for the requesting task; defaults from title and reason. */
   proposedChange?: string;
 }
 
 export interface SpecChangeRequestCreated {
   requestId: string;
+  /** The single open spec-change batch task (same id as `requestId`). */
+  batchId: string;
   project: string;
   revisionId: string;
   clauses: string[];
@@ -196,10 +207,6 @@ export async function createSpecChangeRequest(input: CreateSpecChangeRequestInpu
     throw new SpecChangeError('a spec-change request needs at least one clause id (or a waiting task check with a revise list)');
   }
   const known = new Set(active.clauses.map(clause => clause.id));
-  const unknown = clauses.filter(id => !known.has(id));
-  if (unknown.length) {
-    throw new SpecChangeError(`spec-change request cites unknown clause(s) ${unknown.join(', ')} for revision ${revisionId}`);
-  }
   if (input.target !== undefined && !isSpecChangeTarget(input.target)) {
     throw new SpecChangeError(`unknown spec-change target: ${String(input.target)}`);
   }
@@ -212,9 +219,39 @@ export async function createSpecChangeRequest(input: CreateSpecChangeRequestInpu
   if (violation) throw new SpecChangeError(violation);
   const trigger = input.title?.trim() || waitingDocs[0]?.metadata.title || 'Spec change request';
   const reason = input.reason?.trim() || 'Requested spec change';
-  const requestId = await ensureSpecChangeTask(project, String(trigger), revisionId, clauses, reason, target, input.proposedChange);
-  if (waitingTaskIds.length) await linkSpecChangeRequest(requestId, waitingTaskIds);
-  return { requestId, project, revisionId, clauses, target, waitingTaskIds };
+  if (target === 'baseline') {
+    const unknown = clauses.filter(id => !known.has(id));
+    if (unknown.length) {
+      throw new SpecChangeError(`spec-change request cites unknown clause(s) ${unknown.join(', ')} for revision ${revisionId}`);
+    }
+    const requestId = await ensureSpecChangeTask(project, String(trigger), revisionId, clauses, reason, target, input.proposedChange);
+    if (waitingTaskIds.length) await linkSpecChangeRequest(requestId, waitingTaskIds);
+    return { requestId, batchId: requestId, project, revisionId, clauses, target, waitingTaskIds };
+  }
+  // A project target keeps one open batch: the need becomes a change item in
+  // that batch (deduplicated per trigger) instead of a new request task.
+  const added = await addSpecChangeItem({
+    project,
+    target,
+    source: input.source?.trim() || `request:${String(trigger)}:${clauses.join(',')}`,
+    sourceTaskIds: waitingTaskIds,
+    waitingTaskIds,
+    clauses,
+    goal: String(trigger),
+    details: reason,
+    originalRevisionId: revisionId,
+    ...(input.proposedChange?.trim() ? { briefText: input.proposedChange.trim() } : {}),
+    addedBy: 'agent',
+  });
+  return {
+    requestId: added.batchId,
+    batchId: added.batchId,
+    project,
+    revisionId,
+    clauses: added.clauses,
+    target,
+    waitingTaskIds,
+  };
 }
 
 /** Link existing waiting tasks to an open spec-change request (idempotent both ways). */
@@ -233,6 +270,7 @@ export async function linkSpecChangeRequest(requestId: string, taskIds: string[]
     throw new SpecChangeError(`spec-change request ${requestId} is stale: it targets revision ${request.metadata.spec_change_request.revisionId}, not the active revision ${active.id}`);
   }
   const ids = [...new Set(taskIds.map(id => id.trim()).filter(Boolean))];
+  const isBatch = isSpecChangeBatchTask(request.metadata);
   for (const id of ids) {
     if (id === requestId) throw new SpecChangeError('a spec-change request cannot wait on itself');
     const task = await getTask(id);
@@ -243,6 +281,7 @@ export async function linkSpecChangeRequest(requestId: string, taskIds: string[]
       throw new SpecChangeError(`waiting task ${id} is already ${String(task.metadata.status ?? 'in an unknown state')}, not waiting for a spec change`);
     }
     await addDependency(id, requestId);
+    if (isBatch) await attachWaitingTaskToBatch(request.collection, requestId, id).catch(() => undefined);
   }
   return ids;
 }
@@ -273,9 +312,22 @@ export async function rebaseSpecChangeRequest(
   if (request.revisionId === active.id) {
     return { rebased: false, revisionId: active.id, previousRevisionId: request.revisionId };
   }
-  await updateTask(requestId, {
-    spec_change_request: { ...request, revisionId: active.id },
-  }, { actor: 'agent' });
+  const patch: Record<string, any> = { spec_change_request: { ...request, revisionId: active.id } };
+  if (isSpecChangeBatchTask(task.metadata)) {
+    const current = task.metadata.spec_change_batch as SpecChangeBatch;
+    const next: SpecChangeBatch = { ...current, revisionId: active.id };
+    if (current.state === 'frozen') {
+      // A proposal was bound to the old parent revision; moving the spec
+      // forward invalidates it so the frozen change set is regenerated.
+      if (current.proposal) {
+        next.invalidatedProposalIds = [...new Set([...(current.invalidatedProposalIds ?? []), current.proposal.id])];
+      }
+      next.state = 'collecting';
+      delete next.proposal;
+    }
+    patch.spec_change_batch = next;
+  }
+  await updateTask(requestId, patch, { actor: 'agent' });
   return { rebased: true, revisionId: active.id, previousRevisionId: request.revisionId };
 }
 
@@ -315,12 +367,20 @@ async function recheckWaitingTasks(
   // In-flight work is not demoted or retagged by a spec publication. The
   // public request API links only proposed/pending tasks; an in-flight task
   // has already been admitted and will be checked at its next transition.
+  const batchTask = await getTask(requestId);
+  const recordedWaiting = new Set<string>(
+    isSpecChangeBatchTask(batchTask?.metadata)
+      ? ((batchTask!.metadata.spec_change_batch as SpecChangeBatch).items ?? []).flatMap(item => item.waitingTaskIds ?? [])
+      : [],
+  );
   const docs = (await getDocumentsByFilter(project, { type: 'task' }, 5000))
     .filter(doc => doc.id !== requestId
       && doc.metadata.archived !== true
       && !isTaskClosed(doc.metadata)
       && (doc.metadata.status === 'proposed' || doc.metadata.status === 'pending')
-      && (doc.metadata.spec_gate?.target === requestId || metadataList(doc.metadata.depends_on).includes(requestId)));
+      && (doc.metadata.spec_gate?.target === requestId
+        || metadataList(doc.metadata.depends_on).includes(requestId)
+        || recordedWaiting.has(doc.id)));
   const out: RecheckedTask[] = [];
   for (const doc of docs) {
     const title = String(doc.metadata.title ?? doc.content ?? '');
@@ -443,6 +503,8 @@ async function completeRequestAfterPublish(
     throw new SpecChangeError(`spec-change request ${requestId} is linked to a different published revision`);
   }
   const evidence = `Spec revision ${revision.id} published for request ${requestId}.`;
+  const isBatch = isSpecChangeBatchTask(task.metadata);
+  const batch = isBatch ? (task.metadata.spec_change_batch as SpecChangeBatch) : undefined;
   await updateTask(requestId, {
     status: 'verifying',
     evidence,
@@ -451,6 +513,21 @@ async function completeRequestAfterPublish(
       publishedRevisionId: revision.id,
       publishedAt: revision.createdAt,
     },
+    ...(batch
+      ? {
+        spec_change_batch: {
+          ...batch,
+          state: 'published' as const,
+          publishedRevisionId: revision.id,
+          publishedAt: revision.createdAt,
+          proposal: undefined,
+          items: batch.items.map(item => ({
+            ...item,
+            disposition: item.disposition === 'open' || item.disposition === 'pending' ? 'published' : item.disposition,
+          })) as SpecChangeItem[],
+        },
+      }
+      : {}),
   }, ctx);
   await completeTask(requestId, undefined, ctx, {}, { evidence });
 }
@@ -695,6 +772,7 @@ export async function withdrawSpecChangeRequest(
     throw new SpecChangeError(`spec-change request ${requestId} already has a published revision and cannot be withdrawn`);
   }
   if (!reason.trim()) throw new SpecChangeError('withdrawing a spec-change request needs a reason');
+  await closeBatchItems(task, 'withdrawn');
   await closeTask(requestId, { resolution: 'cancelled', reason: `withdrawn: ${reason.trim()}` }, ctx);
   await regateClosedRequestTasks(task.collection, requestId, 'withdrawn', reason.trim(), ctx);
 }
@@ -711,6 +789,28 @@ export async function rejectSpecChangeRequest(
     throw new SpecChangeError(`spec-change request ${requestId} already has a published revision and cannot be rejected`);
   }
   if (!reason.trim()) throw new SpecChangeError('rejecting a spec-change request needs a reason');
+  await closeBatchItems(task, 'rejected');
   await closeTask(requestId, { resolution: 'cancelled', reason: `rejected: ${reason.trim()}` }, ctx);
   await regateClosedRequestTasks(task.collection, requestId, 'rejected', reason.trim(), ctx);
+}
+
+/** Close open change items with a disposition when the batch is withdrawn or rejected. */
+async function closeBatchItems(
+  task: { id: string; metadata: Record<string, any> },
+  disposition: 'withdrawn' | 'rejected',
+): Promise<void> {
+  if (!isSpecChangeBatchTask(task.metadata)) return;
+  const batch = task.metadata.spec_change_batch as SpecChangeBatch;
+  if (batch.state === 'published') return;
+  await updateTask(task.id, {
+    spec_change_batch: {
+      ...batch,
+      state: 'collecting',
+      proposal: undefined,
+      items: batch.items.map(item => ({
+        ...item,
+        disposition: item.disposition === 'open' || item.disposition === 'pending' ? disposition : item.disposition,
+      })) as SpecChangeItem[],
+    },
+  }, { actor: 'agent' }).catch(() => undefined);
 }
