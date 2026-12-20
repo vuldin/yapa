@@ -229,6 +229,75 @@ describe('claim-time workspace access', () => {
     }
   });
 
+  it('denies the claim and records the failure when the host approval request rejects', async () => {
+    const session = worktreeSession('session-approval-throws', yapaFolder);
+    const { ctx, registrations } = fakeCtx({
+      mode: 'workspace-write',
+      workspaceRoot: join(root, 'other-workspace'),
+      additionalWritableRoots: [],
+    }, 'allowed-once');
+    const request = vi.fn(async () => { throw new Error('answerer crashed'); });
+    ctx.approval = { request };
+    const result = await ensureClaimAccess(ctx, session.agent, {
+      toolName: 'yapa_task_update',
+      taskId: 'tester-approval-throws',
+      collection: 'project-yapa',
+    });
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ ok: false, requestedApproval: true, workspace: 'project-yapa' });
+    expect(result.reason).toContain('could not ask for workspace access');
+    expect(result.reason).toContain('answerer crashed');
+    expect(registrations).toEqual([]);
+    expect(readWorkspaceAccessDecisions().at(-1)).toMatchObject({
+      outcome: 'denied',
+      note: expect.stringContaining('approval request failed: answerer crashed'),
+    });
+  });
+
+  it('denies the claim when an approved writable root cannot be registered', async () => {
+    const session = worktreeSession('session-register-fails', yapaFolder);
+    const request = vi.fn(async () => 'allowed-once');
+    const ctx = {
+      get: (name: string) => name === 'sandboxPolicy' ? {
+        resolve: () => ({ mode: 'workspace-write', workspaceRoot: join(root, 'other-workspace'), additionalWritableRoots: [] }),
+        registerWritableRoot: () => { throw new Error('host refused the root'); },
+      } : undefined,
+      approval: { request },
+      on: () => () => undefined,
+    } as any;
+    const result = await ensureClaimAccess(ctx, session.agent, {
+      toolName: 'yapa_task_update',
+      taskId: 'tester-register-fails',
+      collection: 'project-yapa',
+    });
+    expect(result).toMatchObject({ ok: false, requestedApproval: true, outcome: 'allowed-once', workspace: 'project-yapa' });
+    expect(result.reason).toContain('could not register every writable root');
+    expect(result.reason).toContain('host refused the root');
+    expect(readWorkspaceAccessDecisions().at(-1)).toMatchObject({
+      outcome: 'denied',
+      note: expect.stringContaining('writable-root registration failed'),
+    });
+  });
+
+  it('returns ok without an approval check when the session has no folder or the target workspace is unknown', async () => {
+    const { ctx, request } = fakeCtx({
+      mode: 'workspace-write',
+      workspaceRoot: join(root, 'other-workspace'),
+      additionalWritableRoots: [],
+    }, 'allowed-once');
+    const noFolder = await ensureClaimAccess(ctx, { id: 'session-no-folder', session: { header: {} } }, {
+      toolName: 'yapa_task_update',
+      taskId: 'tester-no-folder',
+      collection: 'project-yapa',
+    });
+    expect(noFolder).toEqual({ ok: true });
+    const noTarget = await ensureClaimAccess(ctx, worktreeSession('session-no-target', yapaFolder).agent, {
+      toolName: 'yapa_task_next',
+    });
+    expect(noTarget).toEqual({ ok: true });
+    expect(request).not.toHaveBeenCalled();
+  });
+
   it('registers the claim gate and only checks claim transitions', async () => {
     const session = worktreeSession('session-gate', yapaFolder);
     const taskId = await createTask(
@@ -281,5 +350,30 @@ describe('claim-time workspace access', () => {
     }, async () => ({ kind: 'allow' }));
     expect(result).toMatchObject({ kind: 'deny' });
     expect(String((result as any).reason)).toContain('could not verify workspace access');
+  });
+
+  it('checks yapa_task_next claims through the gate and clears live grants on session disposal', async () => {
+    const { ctx, request, handlers } = fakeCtx({
+      mode: 'workspace-write',
+      workspaceRoot: join(root, 'other-workspace'),
+      additionalWritableRoots: [],
+    }, 'allowed-once');
+    registerWorkspaceAccessGate(ctx, () => ({ tasksEnabled: true } as any));
+    const next = async () => ({ kind: 'allow' });
+    const agent = { id: 'session-next-claim', session: { header: { cwd: dshFolder } } };
+    const result = await handlers['tools/pre-execute']({
+      name: 'yapa_task_next',
+      args: { collection: 'project-yapa', claim: true },
+      agent,
+    }, next);
+    expect(result).toEqual({ kind: 'allow' });
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0][0]).toMatchObject({ toolName: 'yapa_task_next' });
+    expect(liveWorkspaceGrants(agent.id, 'project-dsh')).toEqual([{ from: 'project-dsh', to: 'project-yapa' }]);
+    expect(typeof handlers['session/disposed']).toBe('function');
+    handlers['session/disposed']({ id: agent.id });
+    expect(liveWorkspaceGrants(agent.id, 'project-dsh')).toEqual([]);
+    expect(liveWorkspaceGrants(undefined, 'project-dsh')).toEqual([]);
+    expect(liveWorkspaceGrants(agent.id, undefined)).toEqual([]);
   });
 });
