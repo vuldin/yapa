@@ -42,6 +42,8 @@ import {
   makeRecallReuseHit,
   listTasks,
   getTask,
+  ensureRequiredSteps,
+  describeCompletionSteps,
   taskStatusText,
   ensureProjectSpec,
   getProjectRules,
@@ -387,6 +389,9 @@ export function registerInjector(
         const prio = active.metadata.priority ? `, ${active.metadata.priority}` : '';
         const claim = claimNote(active, claims, [agent.id, claimSession()]);
         lines.push('', '## Active task', `- **${active.id}** [${status}${prio}${claim ? `; ${claim}` : ''}] ${active.title}`);
+        const steps = await ensureRequiredSteps(active.collection, active.metadata).catch(() => []);
+        const stepLine = describeCompletionSteps(steps);
+        if (stepLine) lines.push(`- ${stepLine}`);
       }
 
       if (flow) {

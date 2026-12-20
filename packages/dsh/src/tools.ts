@@ -379,6 +379,23 @@ const taskItem = {
     spec_gate: specGateSchema,
     spec_admission: specAdmissionSchema,
     spec_change_request: specChangeRequestSchema,
+    required_steps: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          id: { type: 'string', required: true },
+          label: { type: 'string', required: true },
+          required: { type: 'boolean', required: true },
+          status: { type: 'string', required: true },
+          source: { type: 'string' },
+          evidence: { type: 'string' },
+          completed_at: { type: 'number' },
+          completed_by: { type: 'string' },
+        },
+      },
+    },
   },
 } as const;
 
@@ -444,6 +461,9 @@ function toTaskItem(t: { id: string; title: string; collection: string; metadata
     } : {}),
     ...(t.metadata.spec_change_request && typeof t.metadata.spec_change_request === 'object'
       ? { spec_change_request: t.metadata.spec_change_request }
+      : {}),
+    ...(Array.isArray(t.metadata.required_steps) && t.metadata.required_steps.length
+      ? { required_steps: t.metadata.required_steps }
       : {}),
   };
 }
@@ -1373,6 +1393,12 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
           if (t.tags?.length) lines.push(`Tags: ${t.tags.join(', ')}`);
           if (t.depends_on?.length) lines.push(`Depends on: ${t.depends_on.join(', ')}`);
           if (t.blocks?.length) lines.push(`Blocks: ${t.blocks.join(', ')}`);
+          if (Array.isArray(t.required_steps) && t.required_steps.length) {
+            lines.push('Completion steps:');
+            for (const s of t.required_steps as Array<Record<string, any>>) {
+              lines.push(`- [${s.status}] ${s.id}: ${s.label}${s.evidence ? ` — ${s.evidence}` : ''}`);
+            }
+          }
           return text(lines.join('\n'));
         }
         const hidden = hiddenUpcomingLine(v.upcoming_hidden ?? 0);

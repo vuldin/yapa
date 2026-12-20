@@ -153,6 +153,41 @@ describe('DSH flow enforcement', () => {
     expect(steer).not.toHaveBeenCalled();
   });
 
+  it('steers a session whose active change-flow task still has required completion steps', async () => {
+    const C = 'private-enforce-change-steps';
+    const taskId = await createTask('Finish the active change', DOR, C);
+    flows.set('sess-change-steps', { kind: 'change', id: taskId, title: 'Finish the active change' });
+    const steer = vi.fn();
+    await turnStopping({ agent: { id: 'sess-change-steps', steer }, turn: 1, signal: new AbortController().signal });
+    expect(steer).toHaveBeenCalledTimes(1);
+    const text = steer.mock.calls[0][0].content[0].text;
+    expect(text).toContain(taskId);
+    expect(text).toMatch(/required completion steps pending/);
+    expect(text).toContain('verification');
+  });
+
+  it('steers a session with a primary claimed task and no flow-router flow', async () => {
+    const C = 'private-enforce-primary-steps';
+    const taskId = await createTask('Finish the primary task', DOR, C);
+    let listener: (event: any) => Promise<void>;
+    const ctx = {
+      on: (name: string, fn: any) => {
+        if (name === 'agent/turn-stopping') listener = fn;
+      },
+    };
+    const enforcer = new FlowEnforcer(
+      ctx as any,
+      () => resolveConfig({ tasksEnabled: true }),
+      { flowForSession: () => undefined } as any,
+      id => id === 'sess-primary-task' ? taskId : undefined,
+    );
+    enforcer.register();
+    const steer = vi.fn();
+    await listener!({ agent: { id: 'sess-primary-task', steer }, turn: 1, signal: new AbortController().signal });
+    expect(steer).toHaveBeenCalledTimes(1);
+    expect(steer.mock.calls[0][0].content[0].text).toContain(taskId);
+  });
+
   it('does not steer once the workstream parent is complete', async () => {
     const C = 'private-enforce-complete';
     const flow = await ensureWorkstreamFlow({ brief: BRIEF, collection: C, title: 'Completed flow', key: 'enforce-4' });

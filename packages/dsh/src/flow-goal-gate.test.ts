@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  createConfig, createLocalStore, ensureWorkstreamFlow, getStore, getTask, resetConfig, resetStore, setConfig, setStore, updateTask,
+  createConfig, createLocalStore, createTask, ensureWorkstreamFlow, getStore, getTask, resetConfig, resetStore, setConfig, setStore, updateTask,
 } from '@yapa/core';
 import { registerFlowGoalGate } from './flow-goal-gate.js';
 import { resolveConfig } from './config.js';
@@ -97,6 +97,25 @@ describe('flow goal completion gate', () => {
     const agent = { id: 's-cross', session: { id: 's-cross', header: { cwd: join(dir, 'projects', 'acme') } } };
     expect(await preExecute({ name: 'update_goal', arguments: { action: 'complete' }, agent }, next))
       .toEqual({ kind: 'allow' });
+  });
+
+  it('denies goal completion while an ordinary task named in the goal is open or has pending completion steps', async () => {
+    const id = await createTask('Finish the ordinary goal task', DOR, 'private-goal-task');
+    goals.set('s-task', { objective: `Complete ${id}` });
+    const next = vi.fn(async () => ({ kind: 'allow' }));
+    const denied = await preExecute({
+      name: 'update_goal', arguments: { action: 'complete' }, agent: { id: 's-task' },
+    }, next);
+    expect(denied).toMatchObject({ kind: 'deny' });
+    expect(denied.reason).toContain(id);
+    expect(denied.reason).toMatch(/required completion steps|Complete the task/);
+    expect(next).not.toHaveBeenCalled();
+
+    await updateTask(id, { status: 'verifying', evidence: 'acceptance verified' });
+    await updateTask(id, { status: 'complete' });
+    expect(await preExecute({
+      name: 'update_goal', arguments: { action: 'complete' }, agent: { id: 's-task' },
+    }, next)).toEqual({ kind: 'allow' });
   });
 
   it('denies a stable flow pointer whose parent cannot be resolved', async () => {

@@ -616,6 +616,39 @@ Evidence can be supplied with `task_update` / `task_complete` (`evidence`) or
 `yapa task release --status complete --evidence "..."`; the CLI accepts
 `--status verifying` to move a task into the lane.
 
+## Required completion steps
+
+Every ordinary delivery task carries a machine-checkable `required_steps`
+checklist, derived when the task is created (and for legacy tasks when it is
+first started or completed) from the active project spec:
+
+- the project's lifecycle policy steps (`worktree`, `commit`, `push`,
+  `pull_request`, `gates`, `merge`, `verify_merged`);
+- an independent-review step (`review`, from `YAPA-LIFECYCLE-1`);
+- every applicable block-mode project `yapa-rules` entry (`rule:<id>`);
+- the universal verification step (acceptance evidence recorded in the
+  verifying lane), plus the experiment `outcome` step for spikes.
+
+Collections without an active project spec still require verification (and
+an outcome for experiments). Program parents and spec-change requests keep
+their existing dedicated child/spec gates.
+
+Step status is reconciled from recorded facts, not agent prose: verification
+becomes done from the verifying lane and evidence; lifecycle and rule steps
+become done from the task's merged `integration` state and its recorded rule
+results; an independent review result observed by the task supervisor marks
+the review step. Completion in strict mode is refused with the pending steps
+when `task_complete` / `task_update status: complete` runs while any required
+step is still pending.
+
+The checklist is not just displayed: the DSH flow enforcer steers at turn end
+for active change-flow tasks and the session's primary claimed task as well
+as workstreams, naming the missing step and next action; goal completion is
+denied while a goal names an open task or its required steps are pending; and
+the injected `# YAPA Context` and task detail output show the remaining
+steps. The existing workstream final-child gate remains the required-step
+mechanism for program parents.
+
 ## Experiments and spikes
 
 A timeboxed spike uses `task_type: "experiment"` with:

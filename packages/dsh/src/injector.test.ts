@@ -220,6 +220,8 @@ describe('the DSH injector', () => {
       expect(body).toContain('## Active task');
       expect(body).toContain(`**${id}**`);
       expect(body).toContain('claimed by you (this session)');
+      expect(body).toContain('Completion steps still required');
+      expect(body).toContain('verification');
     } finally {
       activeTaskId = undefined;
       injectTasks = false;

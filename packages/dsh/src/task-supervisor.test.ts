@@ -11,7 +11,7 @@ vi.mock('@yapa/core', async importOriginal => {
 });
 import {
   captureTurn, claimsFor, closeTask, createConfig, createLocalStore, createTaskWithMetadata as createTaskWithMetadataRaw, getTask, listTasks,
-  editScopeSettings, ensureWorkstreamFlow, getConfig, installBaselineProjectSpec, resetConfig, resetStore, setConfig, setStore, updateTask,
+  editScopeSettings, ensureWorkstreamFlow, getActiveProjectSpec, getConfig, installBaselineProjectSpec, resetConfig, resetStore, setConfig, setStore, updateTask,
   publishProjectSpecRevision, recordHumanSpecApproval,
 } from '@yapa/core';
 import { TaskSupervisor, looksLikeRequest } from './task-supervisor.js';
@@ -593,6 +593,65 @@ ${JSON.stringify({ rules })}
     const claimed = await getTask(flowTask.id);
     expect(claimed?.metadata.status).toBe('in_progress');
     expect((claimed?.metadata.claim as any)?.session).toBe(sid);
+  });
+
+  it('records an observed independent review result on the active task checklist', async () => {
+    const cwdName = 'observed-review-step';
+    const sid = 'sess-observed-review';
+    const task = await createTaskWithMetadata('Review the change', {
+      required_steps: [{
+        id: 'review', label: 'Independent review passed', required: true, status: 'pending',
+      }],
+    }, `project-${cwdName}`);
+    const { supervisor, send, session, toolResult, cwdOf } = setup();
+    const cwd = cwdOf(cwdName);
+    const s = session(sid, cwd);
+    send(s, 'turn/start', { turn: 1 });
+    send(s, 'user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: `Complete ${task.id}` }] });
+    toolResult(sid, cwd, 'create_goal', { objective: `Complete ${task.id}` }, {});
+    await supervisor.whenIdle();
+    expect(supervisor.activeTaskId(sid)).toBe(task.id);
+    toolResult(sid, cwd, 'local_review', {}, {});
+    await supervisor.whenIdle();
+    const reviewed = (await getTask(task.id))?.metadata.required_steps as Array<{ id: string; status: string; evidence?: string }>;
+    expect(reviewed.find(step => step.id === 'review')).toMatchObject({
+      status: 'done',
+      evidence: expect.stringContaining('local_review'),
+    });
+  });
+
+  it('records an observed successful project command on the active task checklist', async () => {
+    const project = 'project-observed-command';
+    await publishRules(project, [{
+      id: 'test-rule', kind: 'command', mode: 'block', trigger: 'integration',
+      command: 'npm', args: ['test'], timeoutMs: 1000,
+    }]);
+    const spec = await getActiveProjectSpec(project);
+    const task = await createTaskWithMetadata('Run the project tests', {
+      spec_check: {
+        revision: spec!.id, outcome: 'conforms', clauses: ['SCOPE-2'],
+        rationale: 'test fixture', assessor: 'agent:test', assessed_at: 1_800_000_000,
+      },
+      required_steps: [{
+        id: 'rule:test-rule', label: 'Project rule test-rule passed', required: true, status: 'pending',
+      }],
+    }, project);
+    const cwdName = 'observed-command';
+    const sid = 'sess-observed-command';
+    const { supervisor, send, session, toolResult, cwdOf } = setup();
+    const cwd = cwdOf(cwdName);
+    const s = session(sid, cwd);
+    send(s, 'turn/start', { turn: 1 });
+    send(s, 'user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: `Complete ${task.id}` }] });
+    toolResult(sid, cwd, 'create_goal', { objective: `Complete ${task.id}` }, {});
+    await supervisor.whenIdle();
+    toolResult(sid, cwd, 'bash', { command: 'npm test' }, {});
+    await supervisor.whenIdle();
+    const steps = (await getTask(task.id))?.metadata.required_steps as Array<{ id: string; status: string; evidence?: string }>;
+    expect(steps.find(step => step.id === 'rule:test-rule')).toMatchObject({
+      status: 'done',
+      evidence: expect.stringContaining('npm test'),
+    });
   });
 
   it('keeps an agent-created task as primary instead of adopting an active flow parent on a later signal', async () => {

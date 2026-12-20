@@ -13,7 +13,10 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type {} from '@deepseek-ai/dsh-tools';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
-import { completeParentIfFinished, describeParentCompletion, getTask, getWorkstreamFlow, isTaskClosed, nextTasks } from '@yapa/core';
+import {
+  completeParentIfFinished, describeParentCompletion, ensureRequiredSteps, getTask, getWorkstreamFlow,
+  incompleteRequiredSteps, isTaskClosed, nextTasks,
+} from '@yapa/core';
 import type { ResolvedConfig } from './config.js';
 import type { FlowStateViewer } from './flow-router.js';
 
@@ -46,6 +49,7 @@ export class FlowEnforcer {
     private ctx: Context,
     private getResolved: () => ResolvedConfig,
     private flowRouter: FlowStateViewer,
+    private getPrimaryTaskId?: (sessionId: string) => string | undefined,
   ) {}
 
   register(): void {
@@ -87,12 +91,21 @@ export class FlowEnforcer {
 
   private async maybeSteer(agent: Agent, turn: number): Promise<void> {
     const flow = this.flowRouter.flowForSession(agent.id);
-    if (!flow || flow.kind !== 'workstream') return;
     const state = this.steers.get(agent.id);
     if (!state || state.turn !== turn) this.steers.set(agent.id, { turn, count: 0 });
     const counts = this.steers.get(agent.id)!;
     if (counts.count >= MAX_FLOW_STEERS_PER_TURN) return;
-    const reason = await this.steeringReason(flow.id, flow.title, agent.id);
+    let reason: string | undefined;
+    if (flow?.kind === 'workstream') {
+      reason = await this.steeringReason(flow.id, flow.title, agent.id);
+    } else {
+      // Change flows and the session's primary task have completion steps
+      // too; the workstream parent is not the only thing that must not be
+      // abandoned at the end of a turn.
+      const taskId = flow?.id ?? this.getPrimaryTaskId?.(agent.id);
+      if (!taskId) return;
+      reason = await this.taskSteeringReason(taskId);
+    }
     if (!reason) return;
     if (typeof agent.steer !== 'function') return;
     try {
@@ -105,6 +118,25 @@ export class FlowEnforcer {
       return;
     }
     counts.count += 1;
+  }
+
+  private async taskSteeringReason(taskId: string): Promise<string | undefined> {
+    const task = await getTask(taskId).catch(() => null);
+    if (!task || isTaskClosed(task.metadata)) return undefined;
+    const steps = await ensureRequiredSteps(task.collection, task.metadata).catch(() => []);
+    const missing = incompleteRequiredSteps(steps);
+    if (!missing.length) return undefined;
+    const listed = missing.slice(0, 5).map(step => `${step.label} (${step.id})`).join('; ');
+    const more = missing.length > 5 ? `; and ${missing.length - 5} more` : '';
+    const next = missing[0];
+    const action = next.id === 'verification'
+      ? 'record the acceptance evidence with yapa_task_update (status verifying), then complete the task with yapa_task_complete'
+      : next.id === 'outcome'
+        ? 'record the experiment outcome with yapa_task_complete'
+        : next.id === 'review'
+          ? 'run the independent review and record its evidence, then complete the task'
+          : 'satisfy it through the change lifecycle (yapa_task_integrate records the gates, review, PR and merge), then complete the task';
+    return `YAPA task ${task.id} (${task.title}) still has required completion steps pending: ${listed}${more}. Next: ${action}. Do not end the turn while the task is open unless you have explicitly blocked it with the missing step as the reason.`;
   }
 
   private async steeringReason(flowId: string, title: string, sessionId?: string): Promise<string | undefined> {
