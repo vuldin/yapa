@@ -847,6 +847,89 @@ describe('task card for a spec-change request', () => {
     expect(reopened).not.toContain(t('tasks.spec.contentLabel'));
   });
 
+  it('keeps the diff-style state when the active spec cannot load and keeps the manual path', async () => {
+    vi.stubGlobal('setInterval', () => 1);
+    globalThis.fetch = vi.fn(async (url: any) => {
+      if (String(url).startsWith('api/yapa.spec-proposals?')) {
+        return { ok: true, json: async () => ({ proposals: [] }) };
+      }
+      if (String(url).startsWith('api/yapa.spec?')) {
+        return { ok: false, json: async () => ({ error: 'spec store unavailable' }) };
+      }
+      return { ok: false, json: async () => ({}) };
+    }) as any;
+    const task = {
+      id: 'request-load-failure', title: 'Revise project spec: SCOPE-2', status: 'pending',
+      specChangeRequest: { revisionId: 'spec-rev-1', clauses: ['SCOPE-2'], target: 'baseline' },
+    };
+    const taskActions = taskDockCall.options.inject().taskActions;
+    const sessionId = 'session-load-failure';
+    await taskActions.open({ task, collection: 'project-test', currentSessionId: sessionId });
+    const dock = new MiniRenderer(YapaTaskDock, { sessionId, t, taskActions });
+    const summary = t('tasks.spec.noProposalSummary', {
+      id: task.id, clauses: 'SCOPE-2', target: 'the default spec every new project copies', revision: 'spec-rev-1',
+    });
+    await until(() => textOf(dock.tree).includes(summary));
+    await until(() => textOf(dock.tree).includes(t('tasks.spec.loadFailed')));
+    expect(textOf(dock.tree)).toContain(t('tasks.spec.askPropose'));
+
+    const edit = findAll(dock.tree, node =>
+      node.type === 'button' && textOf(node) === t('tasks.spec.editManually'))[0];
+    edit.props.onClick();
+    await until(() => textOf(dock.tree).includes(t('tasks.spec.contentLabel')));
+    expect(textOf(dock.tree)).toContain(t('tasks.spec.loadFailed'));
+    const approve = findAll(dock.tree, node =>
+      node.type === 'button' && textOf(node) === t('tasks.spec.approve'))[0];
+    expect(approve.props.disabled).toBe(true);
+    const back = findAll(dock.tree, node =>
+      node.type === 'button' && textOf(node) === t('tasks.spec.backToDiff'))[0];
+    back.props.onClick();
+    await until(() => !textOf(dock.tree).includes(t('tasks.spec.contentLabel')));
+    expect(textOf(dock.tree)).toContain(summary);
+  });
+
+  it('keeps the manual form on approval failure and returns to the overview', async () => {
+    vi.stubGlobal('setInterval', () => 1);
+    globalThis.fetch = vi.fn(async (url: any) => {
+      if (String(url).startsWith('api/yapa.spec-proposals?')) {
+        return { ok: true, json: async () => ({ proposals: [] }) };
+      }
+      if (String(url).startsWith('api/yapa.spec?')) {
+        return { ok: true, json: async () => ({ spec: { revision: 'spec-rev-1', content: 'active spec' } }) };
+      }
+      return { ok: false, json: async () => ({}) };
+    }) as any;
+    const task = {
+      id: 'request-approval-failure', title: 'Revise project spec: SCOPE-2', status: 'pending',
+      specChangeRequest: { revisionId: 'spec-rev-1', clauses: ['SCOPE-2'] },
+    };
+    const baseActions = taskDockCall.options.inject().taskActions;
+    const approveSpec = vi.fn(async () => { throw new Error('Spec store rejected the revision'); });
+    const taskActions = { ...baseActions, approveSpec };
+    const sessionId = 'session-approval-failure';
+    await baseActions.open({ task, collection: 'project-test', currentSessionId: sessionId });
+    const dock = new MiniRenderer(YapaTaskDock, { sessionId, t, taskActions });
+    const edit = () => findAll(dock.tree, node =>
+      node.type === 'button' && textOf(node) === t('tasks.spec.editManually'))[0];
+    await until(() => !!edit());
+    edit().props.onClick();
+    await until(() => textOf(dock.tree).includes('Spec revision: spec-rev-1'));
+    const approve = findAll(dock.tree, node =>
+      node.type === 'button' && textOf(node) === t('tasks.spec.approve'))[0];
+    expect(approve.props.disabled).toBe(false);
+    approve.props.onClick();
+    await until(() => textOf(dock.tree).includes('Spec store rejected the revision'));
+    expect(textOf(dock.tree)).toContain(t('tasks.spec.contentLabel'));
+    const back = findAll(dock.tree, node =>
+      node.type === 'button' && textOf(node) === t('tasks.spec.backToDiff'))[0];
+    back.props.onClick();
+    await until(() => !textOf(dock.tree).includes(t('tasks.spec.contentLabel')));
+    const summary = t('tasks.spec.noProposalSummary', {
+      id: task.id, clauses: 'SCOPE-2', target: 'this project', revision: 'spec-rev-1',
+    });
+    await until(() => textOf(dock.tree).includes(summary));
+  });
+
   it('keeps the generic task card for a non-spec task', async () => {
     vi.stubGlobal('setInterval', () => 1);
     globalThis.fetch = vi.fn(async () => ({ ok: true, json: async () => ({ proposals: [] }) })) as any;
