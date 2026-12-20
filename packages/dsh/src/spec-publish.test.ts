@@ -17,7 +17,7 @@ import {
   setStore,
   type TaskSpecCheck,
 } from '@yapa/core';
-import { SPEC_PROPOSE_TOOL, SPEC_PUBLISH_CHANNEL, SPEC_PUBLISH_TOOL, decideSpecProposal, proposalsForSession, registerSpecPublish, type SpecProposalDecisions, type SpecProposals } from './spec-publish.js';
+import { SPEC_PROPOSE_TOOL, SPEC_PUBLISH_CHANNEL, SPEC_PUBLISH_TOOL, decideSpecProposal, proposalsForQuery, proposalsForRequest, proposalsForSession, registerSpecPublish, type SpecProposalDecisions, type SpecProposals } from './spec-publish.js';
 import { SPEC_APPROVAL_CHANNEL } from './spec-route.js';
 
 let dir: string;
@@ -186,13 +186,21 @@ describe('spec publication through the harness approval prompt', () => {
   });
 
   it('lists a pending proposal for its own session only, and drops it when the person rejects it', async () => {
-    const { args } = await openRequest();
+    const { args, requestId } = await openRequest();
     const h = harness();
     const { proposal, publish } = await proposed(h, args);
     const listed = proposalsForSession(h.proposals, 'session-1');
     expect(listed).toEqual([expect.objectContaining({ id: proposal.proposal_id, collection: 'project-demo', after: args.content })]);
     expect(listed[0].before).not.toBe(listed[0].after);
     expect(proposalsForSession(h.proposals, 'session-2')).toEqual([]);
+    expect(proposalsForRequest(h.proposals, requestId)).toEqual([expect.objectContaining({
+      id: proposal.proposal_id, requestId, sessionId: 'session-1',
+    })]);
+    expect(proposalsForRequest(h.proposals, 'no-such-request')).toEqual([]);
+    expect(proposalsForQuery(h.proposals, { request: requestId })).toHaveLength(1);
+    expect(proposalsForQuery(h.proposals, { request: requestId, session: 'session-1' })).toHaveLength(1);
+    expect(proposalsForQuery(h.proposals, { request: requestId, session: 'session-2' })).toEqual([]);
+    expect(proposalsForQuery(h.proposals, { session: 'session-1' })).toHaveLength(1);
     expect((await h.preExecute(publish, 'call-r')).kind).toBe('ask');
     await h.answer('call-r', 'rejected');
     expect(proposalsForSession(h.proposals, 'session-1')).toEqual([]);
