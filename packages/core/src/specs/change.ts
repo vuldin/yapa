@@ -43,6 +43,7 @@ import { isTaskClosed, missingDefinitionOfReady } from '../tasks/status.js';
 import {
   addSpecChangeItem,
   attachWaitingTaskToBatch,
+  isLiveSpecChangeItem,
   isSpecChangeBatchTask,
   type SpecChangeBatch,
   type SpecChangeItem,
@@ -218,7 +219,10 @@ export async function createSpecChangeRequest(input: CreateSpecChangeRequestInpu
   const violation = projectTargetClauseViolation(target, clauses, baselineIds);
   if (violation) throw new SpecChangeError(violation);
   const trigger = input.title?.trim() || waitingDocs[0]?.metadata.title || 'Spec change request';
-  const reason = input.reason?.trim() || 'Requested spec change';
+  const reason = input.reason?.trim() || '';
+  if (!reason || reason === 'Requested spec change') {
+    throw new SpecChangeError('a spec-change request needs a reason: why the change is needed and enough detail for an agent to generate it');
+  }
   if (target === 'baseline') {
     const unknown = clauses.filter(id => !known.has(id));
     if (unknown.length) {
@@ -370,7 +374,9 @@ async function recheckWaitingTasks(
   const batchTask = await getTask(requestId);
   const recordedWaiting = new Set<string>(
     isSpecChangeBatchTask(batchTask?.metadata)
-      ? ((batchTask!.metadata.spec_change_batch as SpecChangeBatch).items ?? []).flatMap(item => item.waitingTaskIds ?? [])
+      ? ((batchTask!.metadata.spec_change_batch as SpecChangeBatch).items ?? [])
+        .filter(isLiveSpecChangeItem)
+        .flatMap(item => item.waitingTaskIds ?? [])
       : [],
   );
   const docs = (await getDocumentsByFilter(project, { type: 'task' }, 5000))
@@ -772,7 +778,7 @@ export async function withdrawSpecChangeRequest(
     throw new SpecChangeError(`spec-change request ${requestId} already has a published revision and cannot be withdrawn`);
   }
   if (!reason.trim()) throw new SpecChangeError('withdrawing a spec-change request needs a reason');
-  await closeBatchItems(task, 'withdrawn');
+  await closeBatchItems(task, 'withdrawn', reason.trim());
   await closeTask(requestId, { resolution: 'cancelled', reason: `withdrawn: ${reason.trim()}` }, ctx);
   await regateClosedRequestTasks(task.collection, requestId, 'withdrawn', reason.trim(), ctx);
 }
@@ -789,7 +795,7 @@ export async function rejectSpecChangeRequest(
     throw new SpecChangeError(`spec-change request ${requestId} already has a published revision and cannot be rejected`);
   }
   if (!reason.trim()) throw new SpecChangeError('rejecting a spec-change request needs a reason');
-  await closeBatchItems(task, 'rejected');
+  await closeBatchItems(task, 'rejected', reason.trim());
   await closeTask(requestId, { resolution: 'cancelled', reason: `rejected: ${reason.trim()}` }, ctx);
   await regateClosedRequestTasks(task.collection, requestId, 'rejected', reason.trim(), ctx);
 }
@@ -798,6 +804,7 @@ export async function rejectSpecChangeRequest(
 async function closeBatchItems(
   task: { id: string; metadata: Record<string, any> },
   disposition: 'withdrawn' | 'rejected',
+  reason: string,
 ): Promise<void> {
   if (!isSpecChangeBatchTask(task.metadata)) return;
   const batch = task.metadata.spec_change_batch as SpecChangeBatch;
@@ -809,8 +816,10 @@ async function closeBatchItems(
       proposal: undefined,
       items: batch.items.map(item => ({
         ...item,
-        disposition: item.disposition === 'open' || item.disposition === 'pending' ? disposition : item.disposition,
+        ...(isLiveSpecChangeItem(item)
+          ? { disposition, closedReason: reason }
+          : {}),
       })) as SpecChangeItem[],
     },
-  }, { actor: 'agent' }).catch(() => undefined);
+  }, { actor: 'agent' });
 }

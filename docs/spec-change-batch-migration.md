@@ -145,6 +145,14 @@ out of scope for this workstream and waits for:
   source request id, source waiting task id, normalized clause set and change
   item id. A rerun reuses an existing batch, skips contributions that already
   exist, and does not create a second batch for the target.
+- A rerun also repairs already-migrated items from their closed source request
+  task. Each item's goal and generation detail come from the structured
+  proposed-change text (its `Change goal:` and `Details:` parts, never the
+  whole formatted brief) and fall back to the task notes (`Raised while
+  checking:` and `Spec check:`). This restores items migrated from older
+  requests that had no proposed-change text; it never rewrites an item that
+  already matches its source, and an unedited generated brief is regenerated
+  from the repaired live items.
 - A failure before the first closure or supersession stops the run; no ticket
   is closed until its waiting tasks have been re-pointed and the batch exists.
 - No task or request is deleted. Supersession, duplicate and cancellation
@@ -165,7 +173,8 @@ out of scope for this workstream and waits for:
 - Every waiting task that was attached to a folded request now points at the
   batch, with its original status/definition-of-ready intact.
 - Every closed ticket has a reason and, where replaced, a successor link.
-- Re-running the migration tool changes nothing and reports the same state.
+- Re-running the migration tool after the one-time fold and any repair changes
+  nothing and reports the same state (`repair=0`).
 
 ## Post-approval closure pass
 

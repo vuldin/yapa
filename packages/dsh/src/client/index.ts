@@ -1047,8 +1047,10 @@ export function YapaTaskDock(props: any): any {
   if (action === 'spec' && !manualSpecForm) {
     const request = card.task.specChangeRequest;
     const batch = card.task.specChangeBatch;
-    const batchClauses = batch?.items?.length
-      ? [...new Set(batch.items.flatMap(item => item.clauses ?? []))]
+    const liveBatchItems = (batch?.items ?? []).filter(item =>
+      item.disposition === 'open' || item.disposition === 'pending');
+    const batchClauses = liveBatchItems.length
+      ? [...new Set(liveBatchItems.flatMap(item => item.clauses ?? []))]
       : requestedClauses;
     const clauses = batchClauses.length ? batchClauses.join(', ') : '—';
     const target = request?.targetText
@@ -1062,10 +1064,10 @@ export function YapaTaskDock(props: any): any {
       ? translate('tasks.spec.staleRequest', { request: request.revisionId, active: activeSpec.revision })
       : undefined;
     const awaiting = awaitingSpecDiff !== null;
-    const batchItems = batch && batch.items.length
+    const batchItems = batch && liveBatchItems.length
       ? h('div', { className: 'yapa-spec-batch-items' },
         h('div', { className: 'yapa-spec-batch-heading' }, translate('tasks.spec.batchItemsHeading')),
-        ...batch.items.map(item => h('div', { key: item.id, className: 'yapa-spec-batch-item' },
+        ...liveBatchItems.map(item => h('div', { key: item.id, className: 'yapa-spec-batch-item' },
           h('div', { className: 'yapa-spec-batch-meta' },
             `${item.id} · ${(item.clauses ?? []).join(', ') || '—'}${item.disposition && item.disposition !== 'open' ? ` · ${item.disposition}` : ''}`),
           h('div', { className: 'yapa-spec-batch-goal' }, item.goal),
@@ -1103,7 +1105,7 @@ export function YapaTaskDock(props: any): any {
       title: translate('tasks.spec.requestTitle', { collection: card.collection }),
       meta: `before: ${revision} · diff generated on View Diff`,
       summary: batch
-        ? translate('tasks.spec.batchSummary', { id: card.task.id, clauses, target, count: String(batch.items.length) })
+        ? translate('tasks.spec.batchSummary', { id: card.task.id, clauses, target, count: String(liveBatchItems.length) })
         : translate('tasks.spec.proposedChangeSummary', { id: card.task.id, clauses, target }),
       body,
       footer,

@@ -450,7 +450,7 @@ export function registerSpecPublish(
       collection: { type: 'string', required: true, description: 'The collection (project) whose own spec should change' },
       clauses: { type: 'array', items: { type: 'string' }, required: true, description: 'Target clause ids incl. proposed new clause ids' },
       title: { type: 'string', required: true, description: 'The change goal (short)' },
-      reason: { type: 'string', description: 'Why the change is needed and enough detail for an agent to generate it' },
+      reason: { type: 'string', required: true, description: 'Why the change is needed and enough detail for an agent to generate it (required)' },
       proposed_change: { type: 'string', description: 'Optional review text for the batch review brief' },
       waiting_task_ids: { type: 'array', items: { type: 'string' }, description: 'Existing proposed/pending tasks that wait on this change' },
       source: { type: 'string', description: 'Dedupe key of the trigger (defaults to the goal and clauses)' },
@@ -473,13 +473,14 @@ export function registerSpecPublish(
       const clauses = Array.isArray(args.clauses) ? args.clauses.map(String) : [];
       if (!args.collection?.trim()) throw new Error('YAPA spec request refused: collection is required');
       if (!args.title?.trim()) throw new Error('YAPA spec request refused: title (the change goal) is required');
+      if (!args.reason?.trim()) throw new Error('YAPA spec request refused: reason (why the change is needed and enough detail for an agent to generate it) is required');
       if (!clauses.length) throw new Error('YAPA spec request refused: at least one target clause id is required');
       try {
         const created = await createSpecChangeRequest({
           project: args.collection.trim(),
           clauses,
           title: args.title.trim(),
-          ...(args.reason?.trim() ? { reason: args.reason.trim() } : {}),
+          reason: args.reason.trim(),
           ...(args.proposed_change?.trim() ? { proposedChange: args.proposed_change.trim() } : {}),
           ...(Array.isArray(args.waiting_task_ids) && args.waiting_task_ids.length ? { waitingTaskIds: args.waiting_task_ids.map(String) } : {}),
           source: args.source?.trim() || `${sessionId ? `session:${sessionId}:` : ''}${args.title.trim()}:${clauses.join(',')}`,
