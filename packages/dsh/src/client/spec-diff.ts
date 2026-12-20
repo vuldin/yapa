@@ -178,6 +178,8 @@ export function wordSpansFor(lines: readonly DiffLine[]): Map<number, DiffSpan[]
 /** A proposal waiting for the person's decision, as the composer card lists it. */
 export interface PendingSpecProposal {
   id: string; requestId: string; collection: string; parentRevisionId: string; changeLine: string; before: string; after: string;
+  /** Session that proposed it, when known; a request task card can act on it from another session. */
+  sessionId?: string;
 }
 
 /** The message the card sends to the session's agent after the person decides, so it continues without being told. */
@@ -190,4 +192,3 @@ export function specDecisionMessage(p: PendingSpecProposal, action: 'approve' | 
   return `[YAPA spec card] I approved spec proposal ${p.id}: published revision ${body?.revision ?? '?'}`
     + `${body?.sequence ? ` (sequence ${body.sequence})` : ''} of ${p.collection}'s own spec${completed}${rechecked}.`;
 }
-

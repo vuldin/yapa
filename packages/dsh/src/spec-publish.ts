@@ -100,14 +100,40 @@ export interface SpecProposalView {
   changeLine: string;
   before: string;
   after: string;
+  /** The session that made the proposal; a task card can show and act on it from any session. */
+  sessionId?: string;
+}
+
+function proposalView(p: SpecProposal): SpecProposalView {
+  return {
+    id: p.id, requestId: p.requestId, collection: p.collection, parentRevisionId: p.parentRevisionId,
+    changeLine: p.changeLine, before: p.before, after: p.content,
+    ...(p.sessionId ? { sessionId: p.sessionId } : {}),
+  };
 }
 
 /** Pending proposals for one session, newest first. */
 export function proposalsForSession(proposals: SpecProposals, sessionId: string): SpecProposalView[] {
-  return [...proposals.values()].filter(p => p.sessionId === sessionId).reverse().map(p => ({
-    id: p.id, requestId: p.requestId, collection: p.collection, parentRevisionId: p.parentRevisionId,
-    changeLine: p.changeLine, before: p.before, after: p.content,
-  }));
+  return [...proposals.values()].filter(p => p.sessionId === sessionId).reverse().map(proposalView);
+}
+
+/** Pending proposals for one spec-change request, whichever session made them, newest first. */
+export function proposalsForRequest(proposals: SpecProposals, requestId: string): SpecProposalView[] {
+  return [...proposals.values()].filter(p => p.requestId === requestId).reverse().map(proposalView);
+}
+
+/** Resolve a proposals listing query: request-scoped, session-scoped, or both narrowed to their intersection. */
+export function proposalsForQuery(
+  proposals: SpecProposals,
+  query: { session?: string; request?: string },
+): SpecProposalView[] {
+  const session = query.session?.trim();
+  const requestId = query.request?.trim();
+  if (requestId && session) {
+    return proposalsForRequest(proposals, requestId).filter(p => p.sessionId === session);
+  }
+  if (requestId) return proposalsForRequest(proposals, requestId);
+  return session ? proposalsForSession(proposals, session) : [];
 }
 
 export type SpecProposals = Map<string, SpecProposal>;
@@ -432,8 +458,12 @@ function registerProposalsRoute(ctx: Context, proposals: SpecProposals, decision
           const decided = await decideSpecProposal(proposals, decisions, body);
           return Response.json(decided.body, { status: decided.status, headers });
         }
-        const session = new URL(request.url, 'http://localhost').searchParams.get('session')?.trim().slice(0, 256);
-        return Response.json({ proposals: session ? proposalsForSession(proposals, session) : [] }, { headers });
+        const params = new URL(request.url, 'http://localhost').searchParams;
+        const session = params.get('session')?.trim().slice(0, 256);
+        const requestId = params.get('request')?.trim().slice(0, 256);
+        return Response.json({
+          proposals: proposalsForQuery(proposals, { ...(session ? { session } : {}), ...(requestId ? { request: requestId } : {}) }),
+        }, { headers });
       },
     });
   });
