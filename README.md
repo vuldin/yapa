@@ -208,6 +208,7 @@ Folder rules aren't options: they're in the scope file above. Everything else, i
 - [Collections and folder rules](docs/collections.md): folder rules, private collections, the recall fence, merging and redirects
 - [Memory](docs/memory.md): salience, chunking, contradictions, journals, compaction, embeddings
 - [Tasks, claims, and what waits on people](docs/tasks.md): claims, ready-queue and spec admission, project specs, recurring tasks, local coordination, typed memories
+- [Functionality use cases](docs/use-cases.md): the canonical catalogue of YAPA use cases and the tests covering each one
 - [Sync](docs/sync.md): connecting, the status line, how a cycle works, deletes and purges, a direct database, testing
 - [Connecting to a remote database](docs/connecting-to-a-remote.md)
 - [Tools and hooks](docs/tools.md): every tool and hook
