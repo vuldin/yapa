@@ -70,6 +70,28 @@ export interface YapaTaskSpecChangeRequest {
   publishedAt?: number;
 }
 
+/** One change item collected in a single-batch spec-change task. */
+export interface YapaTaskSpecChangeItem {
+  id: string;
+  clauses: string[];
+  goal: string;
+  details?: string;
+  sourceRequestId?: string;
+  waitingTaskIds?: string[];
+  disposition?: string;
+}
+
+/** The single-batch spec-change state shown in the task card. */
+export interface YapaTaskSpecChangeBatch {
+  target: string;
+  state: string;
+  briefVersion: number;
+  briefText: string;
+  items: YapaTaskSpecChangeItem[];
+  proposalId?: string;
+  invalidatedProposalIds?: string[];
+}
+
 export interface YapaTaskView {
   id: string;
   title: string;
@@ -98,6 +120,8 @@ export interface YapaTaskView {
   specAdmission?: YapaTaskSpecAdmission;
   /** Internal gate request metadata, for the human approval card. */
   specChangeRequest?: YapaTaskSpecChangeRequest;
+  /** Single-batch spec-change metadata (change items and the versioned review brief). */
+  specChangeBatch?: YapaTaskSpecChangeBatch;
   notes?: string;
   tags?: string[];
   dependsOn?: string[];

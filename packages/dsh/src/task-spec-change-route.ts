@@ -5,7 +5,17 @@
  * so no spec body or diff is stored here.
  */
 import type { Context } from '@deepseek-ai/cordis';
-import { getTask, isSpecChangeRequestTask, isTaskClosed, updateTask } from '@yapa/core';
+import {
+  getConfig,
+  getTask,
+  isSpecChangeBatchTask,
+  isSpecChangeRequestTask,
+  isTaskClosed,
+  SpecChangeBatchOwnerError,
+  SpecChangeBriefStaleError,
+  updateSpecChangeBrief,
+  updateTask,
+} from '@yapa/core';
 
 export const TASK_SPEC_CHANGE_PATH = '/api/yapa.task-spec-change';
 const MAX_PROPOSED_CHANGE_CHARS = 8000;
@@ -46,6 +56,8 @@ export function registerTaskSpecChangeRoute(ctx: Context): void {
         const taskId = boundedText(body.taskId, 128);
         const collection = boundedText(body.collection, 64);
         const proposedChange = boundedText(body.proposedChange, MAX_PROPOSED_CHANGE_CHARS);
+        const expectedVersion = typeof body.expectedVersion === 'number' && Number.isInteger(body.expectedVersion)
+          ? body.expectedVersion : undefined;
         if (!taskId || !collection || !proposedChange) {
           return Response.json({
             error: `taskId, collection and proposedChange (at most ${MAX_PROPOSED_CHANGE_CHARS} characters) are required`,
@@ -61,6 +73,36 @@ export function registerTaskSpecChangeRoute(ctx: Context): void {
               message: 'This spec-change request is no longer open; refresh the task list.',
             }, { status: 409, headers: headers() });
           }
+          if (isSpecChangeBatchTask(task.metadata)) {
+            if (expectedVersion === undefined) {
+              return Response.json({
+                code: 'spec_brief_version_required',
+                error: 'This review-brief write needs expectedVersion: the brief version it started from',
+                message: 'Reload the batch task and save the review brief again.',
+              }, { status: 409, headers: headers() });
+            }
+            const username = getConfig().USERNAME.trim();
+            if (!username) {
+              return Response.json({
+                code: 'spec_user_required',
+                error: 'A YAPA user identity is required to edit a spec-change batch brief',
+              }, { status: 409, headers: headers() });
+            }
+            const saved = await updateSpecChangeBrief(taskId, {
+              text: proposedChange,
+              expectedVersion,
+              owner: `user:${username}`,
+              updatedBy: username,
+            });
+            return Response.json({
+              id: taskId,
+              collection,
+              proposedChange: saved.text,
+              briefVersion: saved.version,
+              changed: saved.changed,
+              ...(saved.invalidatedProposal ? { invalidatedProposal: saved.invalidatedProposal } : {}),
+            }, { headers: headers() });
+          }
           const request = task.metadata.spec_change_request;
           await updateTask(taskId, {
             spec_change_request: { ...request, proposedChange },
@@ -71,6 +113,23 @@ export function registerTaskSpecChangeRoute(ctx: Context): void {
             proposedChange,
           }, { headers: headers() });
         } catch (error) {
+          if (error instanceof SpecChangeBriefStaleError) {
+            return Response.json({
+              code: 'spec_brief_stale',
+              error: 'The review brief changed',
+              message: 'The review brief was changed by someone else after you started editing. Your edit is kept; reload the brief to merge it.',
+              currentVersion: error.currentVersion,
+              currentText: error.currentText,
+            }, { status: 409, headers: headers() });
+          }
+          if (error instanceof SpecChangeBatchOwnerError) {
+            return Response.json({
+              code: 'spec_batch_owner',
+              error: 'Another session is drafting this spec-change batch',
+              message: error.message,
+              holder: error.holder,
+            }, { status: 409, headers: headers() });
+          }
           const message = error instanceof Error && error.message ? error.message : 'Could not update this spec-change request';
           return Response.json({
             code: 'task_spec_change_failed',

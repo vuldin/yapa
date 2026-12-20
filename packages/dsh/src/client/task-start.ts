@@ -57,6 +57,8 @@ export interface TaskSpecChangeTextRequest {
   taskId: string;
   collection: string;
   proposedChange: string;
+  /** Batch review-brief version the edit started from (refused when stale). */
+  expectedVersion?: number;
 }
 
 export type TaskSpecChangeSave = (input: TaskSpecChangeTextRequest) => Promise<unknown>;
@@ -194,6 +196,7 @@ async function saveSpecChangeText(input: TaskSpecChangeTextRequest): Promise<voi
       taskId: input.taskId,
       collection: input.collection,
       proposedChange: input.proposedChange,
+      ...(input.expectedVersion !== undefined ? { expectedVersion: input.expectedVersion } : {}),
     }),
   });
   if (response.ok) return;

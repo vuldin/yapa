@@ -22,9 +22,13 @@ import { withDocLock } from '../doc-lock.js';
 import { metadataList } from '../metadata-adapter.js';
 import { isTaskClosed } from '../tasks/status.js';
 import { createHash } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { getActiveProjectSpec, baselineDerivedClauseIds } from './store.js';
 import { analyzeSpecRevision } from './change-policy.js';
 import { isSpecChangeRequestTask, type SpecChangeRequest } from './admission.js';
+import { claimMetadataOf } from '../tasks/claim-meta.js';
+import { isCoordinationUnavailable, requireCoordination } from '../sync/coordination.js';
 import {
   isPrefixedProjectClauseId,
   isSpecChangeTarget,
@@ -39,12 +43,78 @@ import {
 const taskCreate = () => import('../tasks/create.js');
 const taskUpdate = () => import('../tasks/update.js');
 const taskDeps = () => import('../tasks/dependencies.js');
+const taskClaim = () => import('../tasks/claim.js');
 
 export class SpecChangeBatchError extends Error {
   readonly code: string = 'spec_change';
   constructor(message: string) {
     super(message);
     this.name = 'SpecChangeBatchError';
+  }
+}
+
+/** The review brief changed since the writer's version: the edit is refused and must be reloaded or merged. */
+export class SpecChangeBriefStaleError extends SpecChangeBatchError {
+  override readonly code: string = 'spec_brief_stale';
+  constructor(readonly currentVersion: number, readonly currentText: string) {
+    super(`the review brief was changed to version ${currentVersion}; the edit was not saved — reload the brief or merge the edit`);
+    this.name = 'SpecChangeBriefStaleError';
+  }
+}
+
+/** Another drafting owner (session) holds the batch; only that owner may edit the brief or submit a proposal. */
+export class SpecChangeBatchOwnerError extends SpecChangeBatchError {
+  override readonly code: string = 'spec_batch_owner';
+  constructor(readonly holder: { user: string; session: string }, readonly owner: string) {
+    super(`spec-change batch is being drafted by ${holder.user} (session ${holder.session}); ${owner} cannot edit its review brief or submit a proposal`);
+    this.name = 'SpecChangeBatchOwnerError';
+  }
+}
+
+const batchLockHeld = new AsyncLocalStorage<Set<string>>();
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+/**
+ * Serialize a batch's read-modify-write across processes and machines: a
+ * coordination-service lease (or this machine's local coordination for
+ * local-only collections) plus the local document lock. Offline, the local
+ * lock still serializes this machine's writers.
+ */
+async function withSpecChangeBatchLock<T>(collection: string, fn: () => Promise<T>): Promise<T> {
+  const key = '__spec_change_batch__';
+  const held = batchLockHeld.getStore();
+  if (held?.has(collection)) return withDocLock(collection, key, fn);
+  const { claimSession } = await taskClaim();
+  const session = `${claimSession()}:${randomUUID().slice(0, 8)}`.slice(0, 128);
+  const run = async () => {
+    const next = new Set(held ?? []);
+    next.add(collection);
+    return batchLockHeld.run(next, () => withDocLock(collection, key, fn));
+  };
+  let coord: Awaited<ReturnType<typeof requireCoordination>> | undefined;
+  let acquired = false;
+  try {
+    coord = await requireCoordination();
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const granted = await coord.leaseAcquire({
+        collection, key, session, ttlSeconds: 120, title: 'spec-change batch update',
+      });
+      if (granted.granted) { acquired = true; break; }
+      await sleep(Math.min(25 * (attempt + 1), 200));
+    }
+    if (!acquired) {
+      throw new SpecChangeBatchError('another writer is updating this collection\'s spec-change batch; retry');
+    }
+  } catch (error) {
+    if (!isCoordinationUnavailable(error)) {
+      throw error;
+    }
+    // Offline/unavailable: the local document lock still serializes this machine.
+  }
+  try {
+    return await run();
+  } finally {
+    if (acquired && coord) await coord.leaseRelease(collection, key, session, 'done').catch(() => undefined);
   }
 }
 
@@ -323,7 +393,7 @@ export async function addSpecChangeItem(input: AddSpecChangeItemInput): Promise<
   const waitingTaskIds = mergeUnique([], input.waitingTaskIds);
   const addedBy = input.addedBy?.trim() || undefined;
 
-  return withDocLock(project, SPEC_CHANGE_BATCH_LOCK, async () => {
+  return withSpecChangeBatchLock(project, async () => {
     const existing = await findOpenSpecChangeBatch(project, target);
     const now = Math.floor(Date.now() / 1000);
 
@@ -550,7 +620,7 @@ export async function attachWaitingTaskToBatch(
   taskId: string,
   sourceKey?: string,
 ): Promise<void> {
-  await withDocLock(collection, batchId, async () => {
+  await withSpecChangeBatchLock(collection, async () => {
     const task = await (await taskUpdate()).getTask(batchId);
     if (!task || !isSpecChangeBatchTask(task.metadata)) return;
     const batch = task.metadata.spec_change_batch as SpecChangeBatch;
@@ -605,6 +675,8 @@ export interface PrepareSpecChangeProposalInput {
   parentRevisionId: string;
   proposedBy?: string;
   sessionId?: string;
+  /** The drafting owner (session) submitting the proposal; defaults to the session id or this process's session. */
+  owner?: string;
 }
 
 export interface PrepareSpecChangeProposalResult {
@@ -649,8 +721,10 @@ export async function prepareSpecChangeProposal(
     return { ok: false, reason: `the active revision is ${active.id}, not ${input.parentRevisionId}; re-read the spec and propose again` };
   }
   if (!input.content.trim()) return { ok: false, reason: 'the proposed spec content is empty' };
+  const { claimSession } = await taskClaim();
+  const owner = input.owner?.trim() || input.sessionId?.trim() || claimSession();
 
-  return withDocLock(collection, batchId, async () => {
+  return withSpecChangeBatchLock(collection, async () => {
     const task = await (await taskUpdate()).getTask(batchId);
     if (!task || !isSpecChangeBatchTask(task.metadata)) return { ok: false, reason: `spec-change batch ${batchId} disappeared` };
     if (isTaskClosed(task.metadata) || task.metadata.resolution || task.metadata.closed_at) {
@@ -658,13 +732,25 @@ export async function prepareSpecChangeProposal(
     }
     const batch = task.metadata.spec_change_batch as SpecChangeBatch;
     const request = task.metadata.spec_change_request as SpecChangeRequest;
-    if ((batch.invalidatedProposalIds ?? []).includes(proposalId)) {
+    try {
+      await ensureDraftingOwner(batchId, owner);
+    } catch (error) {
+      if (error instanceof SpecChangeBatchOwnerError) return { ok: false, reason: error.message };
+      throw error;
+    }
+    // Claiming may have written the batch task's metadata; re-read before freezing.
+    const ownedTask = await (await taskUpdate()).getTask(batchId);
+    if (!ownedTask || !isSpecChangeBatchTask(ownedTask.metadata)) return { ok: false, reason: `spec-change batch ${batchId} disappeared` };
+    const ownedBatch = ownedTask.metadata.spec_change_batch as SpecChangeBatch;
+    const ownedRequest = ownedTask.metadata.spec_change_request as SpecChangeRequest;
+    const currentBatch = ownedBatch;
+    if ((currentBatch.invalidatedProposalIds ?? []).includes(proposalId)) {
       return {
         ok: false,
         reason: `proposal ${proposalId} was invalidated because the batch's change set changed after it was shown; generate a fresh proposal from the updated review brief`,
       };
     }
-    const openItems = batch.items.filter(item => item.disposition === 'open' || item.disposition === 'pending');
+    const openItems = currentBatch.items.filter(item => item.disposition === 'open' || item.disposition === 'pending');
     if (!openItems.length) return { ok: false, reason: 'the batch has no open change items to propose a revision for' };
     const change = analyzeSpecRevision(active.content, input.content);
     const touched = new Set([
@@ -675,7 +761,7 @@ export async function prepareSpecChangeProposal(
     if (!touched.size && !change.nonClauseChanged) {
       return { ok: false, reason: 'the proposed content is the same as the active revision' };
     }
-    const listed = new Set(batch.items.flatMap(item => item.clauses));
+    const listed = new Set(currentBatch.items.flatMap(item => item.clauses));
     const outOfScope = [...touched].filter(id => !listed.has(id));
     if (outOfScope.length) {
       return {
@@ -692,42 +778,42 @@ export async function prepareSpecChangeProposal(
     }
     const contentHash = createHash('sha256').update(input.content).digest('hex');
     const now = Math.floor(Date.now() / 1000);
-    const current = batch.proposal;
-    if (batch.state === 'frozen' && current
+    const current = currentBatch.proposal;
+    if (currentBatch.state === 'frozen' && current
       && current.id === proposalId && current.contentHash === contentHash
-      && current.briefVersion === batch.brief.version && current.parentRevisionId === active.id) {
-      return { ok: true, collection, target: batch.target, batch, changed: false };
+      && current.briefVersion === currentBatch.brief.version && current.parentRevisionId === active.id) {
+      return { ok: true, collection, target: currentBatch.target, batch: currentBatch, changed: false };
     }
-    const invalidatedPrevious = current && current.id !== proposalId ? current.id : undefined;
+    const invalidatedPrevious = current && (current.id !== proposalId || currentBatch.state !== 'frozen') ? current.id : undefined;
     const proposal: SpecChangeProposalRecord = {
       id: proposalId,
       contentHash,
       ...(input.evidence?.trim() ? { evidence: input.evidence.trim() } : {}),
       parentRevisionId: active.id,
-      briefVersion: batch.brief.version,
+      briefVersion: currentBatch.brief.version,
       proposedAt: now,
       ...(input.proposedBy?.trim() ? { proposedBy: input.proposedBy.trim() } : {}),
       ...(input.sessionId?.trim() ? { sessionId: input.sessionId.trim() } : {}),
     };
     const nextBatch: SpecChangeBatch = {
-      ...batch,
+      ...currentBatch,
       revisionId: active.id,
       state: 'frozen',
       proposal,
       ...(invalidatedPrevious
         ? {
-          invalidatedProposalIds: [...new Set([...(batch.invalidatedProposalIds ?? []), invalidatedPrevious])],
+          invalidatedProposalIds: [...new Set([...(currentBatch.invalidatedProposalIds ?? []), invalidatedPrevious])],
         }
         : {}),
     };
     await (await taskUpdate()).updateTask(batchId, {
       spec_change_batch: nextBatch,
-      spec_change_request: { ...request, revisionId: active.id },
+      spec_change_request: { ...ownedRequest, revisionId: active.id },
     }, { actor: 'agent' });
     return {
       ok: true,
       collection,
-      target: batch.target,
+      target: currentBatch.target,
       batch: nextBatch,
       changed: true,
       ...(invalidatedPrevious ? { invalidatedPrevious } : {}),
@@ -765,4 +851,166 @@ export async function isSpecChangeProposalCurrent(
     return { current: false, reason: `proposal ${proposal.id} was bound to revision ${proposal.parentRevisionId}`, batch, collection: task.collection };
   }
   return { current: true, batch, collection: task.collection };
+}
+
+/** The live drafting owner of a batch task, from its carried claim metadata. */
+export function draftingOwnerOf(
+  task: { metadata: Record<string, any> },
+  now = Math.floor(Date.now() / 1000),
+): { user: string; session: string; expiresAt: number } | undefined {
+  const claim = claimMetadataOf(task.metadata);
+  if (!claim || claim.expires_at <= now) return undefined;
+  return { user: claim.user, session: claim.session, expiresAt: claim.expires_at };
+}
+
+/**
+ * Ensure `owner` holds the batch's drafting claim. One drafting owner at a
+ * time: a live claim held by another session refuses the write; an unowned
+ * batch takes the claim for this writer through the task's lease (shared
+ * coordination on a shared collection, local coordination otherwise).
+ */
+async function ensureDraftingOwner(batchId: string, owner: string): Promise<void> {
+  const task = await (await taskUpdate()).getTask(batchId);
+  if (!task) throw new SpecChangeBatchError(`spec-change batch ${batchId} was not found`);
+  if (!isSpecChangeBatchTask(task.metadata)) throw new SpecChangeBatchError(`${batchId} is not a spec-change batch`);
+  const live = draftingOwnerOf(task);
+  if (live && live.session === owner) return;
+  if (live) throw new SpecChangeBatchOwnerError(live, owner);
+  try {
+    await (await taskUpdate()).updateTask(batchId, { status: 'in_progress' }, {
+      session: owner, actor: 'agent', claimDependencies: false,
+    });
+  } catch (error) {
+    const again = await (await taskUpdate()).getTask(batchId);
+    const holder = again ? draftingOwnerOf(again) : undefined;
+    if (holder && holder.session !== owner) throw new SpecChangeBatchOwnerError(holder, owner);
+    const conflict = (error as { result?: { conflicts?: Array<{ lease?: { holder?: { user?: string; session?: string } } }> } })?.result?.conflicts?.[0]?.lease?.holder;
+    if (conflict?.session) throw new SpecChangeBatchOwnerError({ user: String(conflict.user ?? 'someone'), session: String(conflict.session) }, owner);
+    throw error;
+  }
+}
+
+/** Take the batch's drafting claim for a session (explicit owner option, else the current session). */
+export async function claimSpecChangeBatchDrafting(
+  batchId: string,
+  options: { session?: string } = {},
+): Promise<{ owner: string; batch: SpecChangeBatch }> {
+  const { claimSession } = await taskClaim();
+  const owner = options.session?.trim() || claimSession();
+  await ensureDraftingOwner(batchId, owner);
+  const task = await (await taskUpdate()).getTask(batchId);
+  if (!task || !isSpecChangeBatchTask(task.metadata)) throw new SpecChangeBatchError(`${batchId} is not a spec-change batch`);
+  return { owner, batch: task.metadata.spec_change_batch as SpecChangeBatch };
+}
+
+/** Release the drafting claim, leaving the batch open for another owner (it returns to pending). */
+export async function releaseSpecChangeBatchDrafting(
+  batchId: string,
+  options: { session?: string } = {},
+): Promise<void> {
+  const task = await (await taskUpdate()).getTask(batchId);
+  if (!task || !isSpecChangeBatchTask(task.metadata)) throw new SpecChangeBatchError(`${batchId} is not a spec-change batch`);
+  if (isTaskClosed(task.metadata)) return;
+  const { claimSession } = await taskClaim();
+  const owner = options.session?.trim() || claimSession();
+  const live = draftingOwnerOf(task);
+  if (live && live.session !== owner) throw new SpecChangeBatchOwnerError(live, owner);
+  await (await taskUpdate()).updateTask(batchId, { status: 'pending' }, { session: owner, actor: 'agent', claimDependencies: false });
+}
+
+export interface UpdateSpecChangeBriefInput {
+  /** The complete review text (the batch's proposed-change text). */
+  text: string;
+  /** The brief version the write started from; a stale value is refused with SpecChangeBriefStaleError. */
+  expectedVersion: number;
+  /** Drafting owner (session); defaults to session or this process's session. */
+  owner?: string;
+  session?: string;
+  updatedBy?: string;
+}
+
+export interface UpdateSpecChangeBriefResult {
+  version: number;
+  text: string;
+  changed: boolean;
+  owner: string;
+  /** A pending proposal invalidated because the brief changed. */
+  invalidatedProposal?: string;
+}
+
+/**
+ * Versioned write of the batch's review brief (its proposed-change text).
+ * A write must carry the version it started from: a stale write is refused
+ * with SpecChangeBriefStaleError carrying the current version and text, so
+ * the caller keeps its edit for reload or merge. Only the drafting owner may
+ * write the brief; an unowned batch takes the claim for this writer. Editing
+ * the brief while a proposal is pending invalidates that proposal.
+ */
+export async function updateSpecChangeBrief(
+  batchId: string,
+  input: UpdateSpecChangeBriefInput,
+): Promise<UpdateSpecChangeBriefResult> {
+  if (!Number.isInteger(input.expectedVersion) || input.expectedVersion < 1) {
+    throw new SpecChangeBatchError('a review-brief write needs expectedVersion: the brief version it started from');
+  }
+  const first = await (await taskUpdate()).getTask(batchId);
+  if (!first || !isSpecChangeBatchTask(first.metadata)) throw new SpecChangeBatchError(`${batchId} is not a spec-change batch`);
+  const collection = first.collection;
+  const { claimSession } = await taskClaim();
+  const owner = input.owner?.trim() || input.session?.trim() || claimSession();
+  return withSpecChangeBatchLock(collection, async () => {
+    const task = await (await taskUpdate()).getTask(batchId);
+    if (!task || !isSpecChangeBatchTask(task.metadata)) throw new SpecChangeBatchError(`${batchId} is not a spec-change batch`);
+    if (isTaskClosed(task.metadata) || task.metadata.resolution || task.metadata.closed_at) {
+      throw new SpecChangeBatchError(`spec-change batch ${batchId} is already closed`);
+    }
+    const batch = task.metadata.spec_change_batch as SpecChangeBatch;
+    const currentText = specChangeBriefText(batch);
+    if (batch.brief.version !== input.expectedVersion) {
+      throw new SpecChangeBriefStaleError(batch.brief.version, currentText);
+    }
+    if (input.text === currentText) {
+      return { version: batch.brief.version, text: currentText, changed: false, owner };
+    }
+    await ensureDraftingOwner(batchId, owner);
+    const freshTask = await (await taskUpdate()).getTask(batchId);
+    if (!freshTask || !isSpecChangeBatchTask(freshTask.metadata)) throw new SpecChangeBatchError(`spec-change batch ${batchId} disappeared`);
+    if (isTaskClosed(freshTask.metadata) || freshTask.metadata.resolution || freshTask.metadata.closed_at) {
+      throw new SpecChangeBatchError(`spec-change batch ${batchId} is already closed`);
+    }
+    const freshBatch = freshTask.metadata.spec_change_batch as SpecChangeBatch;
+    const request = freshTask.metadata.spec_change_request as SpecChangeRequest;
+    if (freshBatch.brief.version !== input.expectedVersion) {
+      throw new SpecChangeBriefStaleError(freshBatch.brief.version, specChangeBriefText(freshBatch));
+    }
+    const now = Math.floor(Date.now() / 1000);
+    const next: SpecChangeBatch = {
+      ...freshBatch,
+      brief: {
+        text: input.text,
+        version: freshBatch.brief.version + 1,
+        edited: true,
+        updatedAt: now,
+        updatedBy: input.updatedBy?.trim() || owner,
+      },
+    };
+    let invalidatedProposal: string | undefined;
+    if (next.proposal) {
+      invalidatedProposal = next.proposal.id;
+      next.invalidatedProposalIds = [...new Set([...(next.invalidatedProposalIds ?? []), next.proposal.id])];
+      next.state = 'collecting';
+      delete next.proposal;
+    }
+    await (await taskUpdate()).updateTask(batchId, {
+      spec_change_batch: next,
+      spec_change_request: { ...request, proposedChange: input.text },
+    }, { actor: 'agent' });
+    return {
+      version: next.brief.version,
+      text: input.text,
+      changed: true,
+      owner,
+      ...(invalidatedProposal ? { invalidatedProposal } : {}),
+    };
+  });
 }

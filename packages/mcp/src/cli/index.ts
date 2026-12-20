@@ -17,6 +17,8 @@ const USAGE =
   '       yapa coord <command> [options]            leases and counters on the remote database (yapa coord help)\n' +
   '       yapa task <command> [options]             list, pick, claim and release tasks (yapa task help)\n' +
   '       yapa spec show [--collection C]           read the active project spec revision, clauses and content\n' +
+  '       yapa spec request --clauses A,B --title "goal" [--collection C] [--reason "..."]  add a change item to the open spec-change batch\n' +
+  '       yapa spec migrate-batches [--collection C] [--apply]  plan or apply the single-batch spec-change migration (idempotent)\n' +
   '       yapa memory <command> [options]           list, put and update typed memories (yapa memory help)\n' +
   '       yapa waiting [--for U | --everyone]       decisions, questions and steps waiting on a person\n' +
   '       yapa capture status [--days N]            whether the per-turn capture is working (counts, failures, last error,\n' +

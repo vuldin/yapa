@@ -80,7 +80,7 @@ Repeat until step 1 finds nothing to do.
    - A refusal names the holder: it already tried the next task; never retry in a loop.
    - To verify rather than start, call \`yapa_task_next\` with \`queue: "verification"\` and \`claim: true\`; it offers unclaimed verifying tasks and claims one without leaving \`verifying\`.
 2. **Understand.** Read the task (\`yapa_task_list\` with its \`id\`) and any memories it links (\`memory_ids\`, recall by id). If the records don't settle how to do it and the choice is a person's, don't guess: call \`yapa_task_update\` with \`decision_needed\` (\`question\`, at least two \`options\`, your \`recommendation\`, the \`owner\` if one person decides). The task waits on that decision and comes back by itself once it is recorded. Tell the user if one is present, then go to step 1.
-   - If the task's spec check does not conform to the active project spec or its gate is unresolved, don't proceed: report the gate and do not bypass it. A \`human-decision\` gate waits on its named decision; a spec-change gate waits on its spec-change request; a \`spec-check\` gate is retried by accepting a proposed task (\`status: pending\`) or claiming a pending one, and a \`spec-clarity\` gate by refining the task's content in that call (a check that cannot admit the task leaves it proposed with its gate). Do not mark a spec-change request done to clear it; a human-approved revision is published only after a person approves it, which an agent cannot do for them.
+   - If the task's spec check does not conform to the active project spec or its gate is unresolved, don't proceed: report the gate and do not bypass it. A \`human-decision\` gate waits on its named decision; a spec-change gate waits on its spec-change batch (or legacy spec-change request); open a proactive need with \`yapa_spec_request\`, which adds a change item to the project's one open batch with one drafting owner at a time and a versioned review brief; a \`spec-check\` gate is retried by accepting a proposed task (\`status: pending\`) or claiming a pending one, and a \`spec-clarity\` gate by refining the task's content in that call (a check that cannot admit the task leaves it proposed with its gate). Do not mark a spec-change batch or request done to clear it; a human-approved revision is published only after a person approves it, which an agent cannot do for them. While a proposal is pending the batch's change set is frozen, so a new need must wait for the next batch or a regenerated proposal.
 3. **Do it**, following the project's own rules for code, tests, commits and pushes. A step only a person can take (sending a message to people, deleting, spending money, pushing where the project says only people push): create a task tagged \`needs-human\` (and \`needs:<user>\` when one person must) with the exact command or draft in its notes, and continue with what you can do.
 4. **Close and record**, in one call: \`yapa_task_complete\` with
    - \`learned\`: what the task produced, each with a \`kind\`: findings (results, root causes, traps), decisions made (\`status: accepted\`), limitations (with \`exit_criteria\`), questions for others (with \`owner\`), ideas;
@@ -161,8 +161,9 @@ shows the check, gate and any spec-change request. A \`spec-check\` or
 task, accepting it (\`status: pending\`) re-runs a missing or stale check, and
 refining the task's content in that call re-runs an unclear one. A
 \`human-decision\` gate waits on its named decision; a spec-change gate waits on
-its spec-change request. Do not bypass a gate by moving its task to ready. Do
-not mark a spec-change request done to clear it; a human-approved revision
+its spec-change batch (or legacy spec-change request; add a proactive need with
+\`yapa_spec_request\`). Do not bypass a gate by moving its task to ready. Do
+not mark a spec-change batch or request done to clear it; a human-approved revision
 must be approved and published by a person, which agent tools cannot submit.
 
 ## Definition of done

@@ -12,7 +12,7 @@ a documentation preference.
 |---|---|---|---|
 | Tools | MCP server (`mcp__yapa__*`) | `ctx.tools.register`, `yapa_*` names | Parity (names differ by prefix only) |
 | Project specs and task admission | Auto-provisioned baseline; `project_spec` tool, spec check/gate fields in task tools, `yapa spec show` CLI | Auto-provisioned baseline; `yapa_project_spec` tool, spec check/gate fields in task tools, status and task cards; a Session panel **Spec → Open** action that opens the active spec with a rendered view and a Markdown editor whose save publishes a human-approved revision (editing is DSH-only by design; other frontends use spec-change requests); human approval card | Read/admission parity; DSH adds the human-only approval surface |
-| Human spec approval | No approval path yet (tracked: vuldin-765) | `yapa_spec_propose`, then Approve/Reject on its diff card above the message box (showing only the changed hunks) (or `yapa_spec_publish` through the DSH approval prompt); a spec-change request task card shows the request's editable proposed-change text with View Diff and Cancel, View Diff saves it and shows the changed-section/hunk diff against the active spec for a proposal (from any session), and the authenticated Web manual-approval form with a live changed-hunk edit diff remains a secondary path | Gap: approving is DSH-only today; Claude Code's permission prompt can serve the same role |
+| Human spec approval | No in-app approval path (recorded deliberate difference: frontends without a YAPA user interface change the spec through spec-change requests; a person still approves) | `yapa_spec_request` opens proactive needs as change items on the project's single open spec-change batch; a batch/request task card lists the change items and its versioned review brief (stale saves refused with the current version/text, one drafting owner at a time) with View Diff / Cancel; `yapa_spec_propose` freezes the batch's change set and shows the diff, then Approve/Reject on the diff card (Approve publishes one revision for the batch and re-checks its waiting tasks) or `yapa_spec_publish` through the DSH approval prompt; the authenticated Web manual-approval form with a live changed-hunk edit diff remains a secondary path | Differences: DSH has the approval UI and interactive proposal tools; Claude Code/other MCP hosts create requests with `spec_request` and read specs, approval stays with a person |
 | Always-on rules | MCP server instructions + `CLAUDE.md` block | `systemPrompt.section` order 190 | Parity |
 | Prompt recall | `UserPromptSubmit` hook | `agent/pre-step` injector, `source: {kind:'yapa', form:'recall'}` | Parity |
 | Session start | `SessionStart` hook | first `agent/pre-step` per scope | Parity |
@@ -154,10 +154,16 @@ a documentation preference.
   start work). A pending task whose check is missing, stale or non-conforming
   still offers Start when its gate is agent-side; the claim attempt runs a
   fresh check and refuses the start when the task cannot be admitted. A pending
-  task behind a human-next spec gate is not offered a start action. A spec-change
-  request task opens on a scrollable pop-up showing its proposed-change text
-  (goal plus generation detail) in an editable field, with **View Diff** and
-  **Cancel**. Editing the text saves it on the task. View Diff generates the
+  task behind a human-next spec gate is not offered a start action. A
+  spec-change batch or legacy request task opens on a scrollable pop-up: a
+  batch lists its change items (clauses, goal, detail, waiting tasks), and the
+  review brief (goal plus generation detail) is editable in a field saved with
+  the brief version it started from — a stale save is refused with the current
+  version and text and the edit kept, and another drafting owner is named —
+  with **View Diff** and **Cancel**. Editing the text saves it on the task
+  (a versioned write for a batch). Agents open proactive needs with
+  `yapa_spec_request`, which appends a change item to the one open batch for
+  the project target. View Diff generates the
   revision against the currently active spec from that text (asking this
   session's agent, or showing a current pending proposal when the text is
   unchanged), then shows only the changed sections with their clause diffs and
@@ -239,7 +245,7 @@ a documentation preference.
 - **Aux-LLM routing is the harness's.** Claude Code falls back to
   `claude -p --model haiku`; DSH routes through `ctx.llm` (or the configured
   default model). This is the intended platform difference.
-- **Human spec approval is DSH-only for now.** In DSH a person approves through
+- **Human spec approval is DSH-only for the approval surface (recorded deliberate difference).** In DSH a person approves through
   the proposal card (`yapa_spec_propose` shows the diff with Approve/Reject) or
   the approval prompt (`yapa_spec_publish`); an agent proposes but cannot approve or the authenticated task-card route. MCP tools can read specs and
   task checks but have no approval path; spec revision 3 (YAPA-SCOPE-1) makes

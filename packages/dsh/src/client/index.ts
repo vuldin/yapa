@@ -729,6 +729,7 @@ export function YapaTaskDock(props: any): any {
     && card.task.status !== 'complete'
     && !card.task.specChangeRequest.publishedRevisionId;
   const savedSpecChangeText = card?.task.specChangeRequest?.proposedChange?.trim()
+    || card?.task.specChangeBatch?.briefText?.trim()
     || card?.task.notes?.trim()
     || card?.task.title?.trim()
     || '';
@@ -743,6 +744,7 @@ export function YapaTaskDock(props: any): any {
     setShowSpecDiff(false);
     setAwaitingSpecDiff(null);
     setSpecChangeText(card?.task.specChangeRequest?.proposedChange?.trim()
+      || card?.task.specChangeBatch?.briefText?.trim()
       || card?.task.notes?.trim()
       || card?.task.title?.trim()
       || '');
@@ -940,6 +942,7 @@ export function YapaTaskDock(props: any): any {
       taskId: card.task.id,
       collection: card.collection,
       proposedChange: text,
+      ...(card.task.specChangeBatch ? { expectedVersion: card.task.specChangeBatch.briefVersion } : {}),
     })).then(() => {
       notifyTaskStatusChanged();
       if (validProposal) {
@@ -951,7 +954,9 @@ export function YapaTaskDock(props: any): any {
         throw new Error(translate('tasks.spec.proposeUnavailable'));
       }
       setAwaitingSpecDiff(pendingProposals.map(p => p.id));
-      const prompt = `[YAPA task card] Draft a spec revision for spec-change request ${card.task.id} (${card.task.title}) and call yapa_spec_propose with request_id "${card.task.id}"; stop after proposing so I can review the diff. Generate it against the currently active spec revision from this proposed change:\n\n${text}`;
+      const prompt = card.task.specChangeBatch
+        ? `[YAPA task card] Draft a spec revision for spec-change batch ${card.task.id} (${card.task.title}) and call yapa_spec_propose with request_id "${card.task.id}"; stop after proposing so I can review the diff. Generate it against the currently active spec revision from this review brief, changing only the clauses listed in the batch's change items:\n\n${text}`
+        : `[YAPA task card] Draft a spec revision for spec-change request ${card.task.id} (${card.task.title}) and call yapa_spec_propose with request_id "${card.task.id}"; stop after proposing so I can review the diff. Generate it against the currently active spec revision from this proposed change:\n\n${text}`;
       return Promise.resolve(notify(sessionId, prompt));
     }).catch((actionError: unknown) => {
       setAwaitingSpecDiff(null);
@@ -1041,7 +1046,11 @@ export function YapaTaskDock(props: any): any {
   }
   if (action === 'spec' && !manualSpecForm) {
     const request = card.task.specChangeRequest;
-    const clauses = requestedClauses.length ? requestedClauses.join(', ') : '—';
+    const batch = card.task.specChangeBatch;
+    const batchClauses = batch?.items?.length
+      ? [...new Set(batch.items.flatMap(item => item.clauses ?? []))]
+      : requestedClauses;
+    const clauses = batchClauses.length ? batchClauses.join(', ') : '—';
     const target = request?.targetText
       ?? (request?.target === 'baseline'
         ? 'the default spec every new project copies'
@@ -1053,6 +1062,19 @@ export function YapaTaskDock(props: any): any {
       ? translate('tasks.spec.staleRequest', { request: request.revisionId, active: activeSpec.revision })
       : undefined;
     const awaiting = awaitingSpecDiff !== null;
+    const batchItems = batch && batch.items.length
+      ? h('div', { className: 'yapa-spec-batch-items' },
+        h('div', { className: 'yapa-spec-batch-heading' }, translate('tasks.spec.batchItemsHeading')),
+        ...batch.items.map(item => h('div', { key: item.id, className: 'yapa-spec-batch-item' },
+          h('div', { className: 'yapa-spec-batch-meta' },
+            `${item.id} · ${(item.clauses ?? []).join(', ') || '—'}${item.disposition && item.disposition !== 'open' ? ` · ${item.disposition}` : ''}`),
+          h('div', { className: 'yapa-spec-batch-goal' }, item.goal),
+          item.details ? h('div', { className: 'yapa-spec-batch-details' }, item.details) : null,
+          item.waitingTaskIds?.length
+            ? h('div', { className: 'yapa-spec-batch-waiting' },
+              `${translate('tasks.spec.batchWaiting')}: ${item.waitingTaskIds.join(', ')}`)
+            : null)))
+      : null;
     const footer = h(React.Fragment, null,
       error ? h('span', { className: 'yapa-spec-diff-error yapa-spec-foot-error', role: 'alert' }, error) : null,
       h('button', {
@@ -1065,8 +1087,9 @@ export function YapaTaskDock(props: any): any {
         type: 'button', className: 'yapa-spec-btn', disabled: !!busy, onClick: () => clearTaskCard(sessionId),
       }, translate('tasks.spec.dismiss')));
     const body = h('div', { className: 'yapa-spec-change-editor' },
+      batchItems,
       staleRequest ? h('div', { className: 'yapa-spec-warning' }, staleRequest) : null,
-      h('label', { htmlFor: `yapa-spec-change-${sessionId}` }, translate('tasks.spec.proposedChangeLabel')),
+      h('label', { htmlFor: `yapa-spec-change-${sessionId}` }, translate(batch ? 'tasks.spec.briefLabel' : 'tasks.spec.proposedChangeLabel')),
       h('textarea', {
         id: `yapa-spec-change-${sessionId}`,
         value: specChangeText,
@@ -1079,7 +1102,9 @@ export function YapaTaskDock(props: any): any {
     return specReviewStateNode({
       title: translate('tasks.spec.requestTitle', { collection: card.collection }),
       meta: `before: ${revision} · diff generated on View Diff`,
-      summary: translate('tasks.spec.proposedChangeSummary', { id: card.task.id, clauses, target }),
+      summary: batch
+        ? translate('tasks.spec.batchSummary', { id: card.task.id, clauses, target, count: String(batch.items.length) })
+        : translate('tasks.spec.proposedChangeSummary', { id: card.task.id, clauses, target }),
       body,
       footer,
     });

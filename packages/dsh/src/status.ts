@@ -252,6 +252,33 @@ export function classifyTasks(
         ...(typeof specRequestRaw.publishedAt === 'number' ? { publishedAt: specRequestRaw.publishedAt } : {}),
       }
       : undefined;
+    const batchRaw = meta.spec_change_batch;
+    const specChangeBatch = batchRaw && typeof batchRaw === 'object' && !Array.isArray(batchRaw) && Array.isArray(batchRaw.items)
+      ? {
+        target: typeof batchRaw.target === 'string' ? batchRaw.target : '',
+        state: typeof batchRaw.state === 'string' ? batchRaw.state : 'collecting',
+        briefVersion: typeof batchRaw.brief?.version === 'number' ? batchRaw.brief.version : 1,
+        briefText: typeof batchRaw.brief?.text === 'string'
+          ? batchRaw.brief.text
+          : specChangeRequest?.proposedChange ?? '',
+        items: (batchRaw.items as unknown[]).map(item => {
+          const value = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+          return {
+            id: typeof value.id === 'string' ? value.id : '',
+            clauses: Array.isArray(value.clauses) ? value.clauses.filter((id): id is string => typeof id === 'string') : [],
+            goal: typeof value.goal === 'string' ? value.goal : '',
+            ...(typeof value.details === 'string' ? { details: value.details } : {}),
+            ...(typeof value.sourceRequestId === 'string' ? { sourceRequestId: value.sourceRequestId } : {}),
+            waitingTaskIds: Array.isArray(value.waitingTaskIds) ? value.waitingTaskIds.filter((id): id is string => typeof id === 'string') : [],
+            disposition: typeof value.disposition === 'string' ? value.disposition : 'open',
+          };
+        }),
+        ...(typeof batchRaw.proposal?.id === 'string' ? { proposalId: batchRaw.proposal.id } : {}),
+        ...(Array.isArray(batchRaw.invalidatedProposalIds)
+          ? { invalidatedProposalIds: (batchRaw.invalidatedProposalIds as unknown[]).filter((id: unknown): id is string => typeof id === 'string') }
+          : {}),
+      }
+      : undefined;
     const linkedTasks = opts.taskLinks
       ? [
         ...(stringList(meta.depends_on) ?? []).map(id => ({ id, relation: 'dependsOn' as const })),
@@ -308,6 +335,7 @@ export function classifyTasks(
         } }
         : {}),
       ...(specChangeRequest ? { specChangeRequest } : {}),
+      ...(specChangeBatch ? { specChangeBatch } : {}),
       ...(taskNotes(meta.notes) ? { notes: taskNotes(meta.notes) } : {}),
       ...(stringList(meta.tags) ? { tags: stringList(meta.tags) } : {}),
       ...(stringList(meta.depends_on) ? { dependsOn: stringList(meta.depends_on) } : {}),

@@ -4,19 +4,28 @@
  * revision remains an explicit approval/request operation.
  */
 import {
+  applySpecChangeBatchMigration,
+  createSpecChangeRequest,
   describeProjectRule,
   detectCollection,
   getActiveProjectSpec,
   projectSpecReadView,
   sessionFolder,
+  specChangeTargetPlainText,
 } from '@yapa/core';
 import { EXIT } from '../coord.js';
 
 export const SPEC_USAGE =
   'Usage: yapa spec show [--collection C] [--text]\n' +
-  'Read the active project spec revision for a collection (default: the folder\'s collection):\n' +
+  '       yapa spec request --clauses A,B --title "goal" [--collection C] [--reason "..."] [--proposed-change "..."] [--waiting id1,id2] [--source S] [--text]\n' +
+  '       yapa spec migrate-batches [--collection C] [--apply] [--text]\n' +
+  'show: read the active project spec revision for a collection (default: the folder\'s collection):\n' +
   'revision identity and provenance, clause ids/titles/authorities/bodies, and the full spec content.\n' +
-  'Prints one JSON object (--text: a readable summary).\n';
+  'request: append a change item to the collection\'s single open spec-change batch task (creating it if none is open).\n' +
+  'Clauses may include proposed new clause ids a revision would add (they must carry the project prefix, e.g. YAPA-NEW-1).\n' +
+  'migrate-batches: plan (dry run) or apply the one-time migration of open legacy spec-change requests into the single\n' +
+  'open batch for the collection\'s own spec; baseline requests are left for the baseline path; nothing is deleted; idempotent.\n' +
+  'Prints one JSON object (--text: a readable summary). Approval stays with a person.\n';
 
 export interface SpecCliResult {
   exit: number;
@@ -59,6 +68,67 @@ function formatSpecText(project: string, spec: NonNullable<Awaited<ReturnType<ty
 }
 
 export async function runSpec(sub: string | undefined, args: string[]): Promise<SpecCliResult> {
+  if (sub === 'migrate-batches') {
+    try {
+      const collection = flag(args, '--collection')
+        ?? (await detectCollection(sessionFolder())).collection;
+      const report = await applySpecChangeBatchMigration(collection, { apply: args.includes('--apply') });
+      const lines = [
+        `Spec-change batch migration for ${collection} (${report.dryRun ? 'dry run' : 'applied'})`,
+        `Target: ${report.target}`,
+        `Open batch: ${report.batchId ?? '(none yet)'}${report.createdBatch ? ' (created)' : ''}`,
+        `Counts: fold=${report.counts.fold}, closable=${report.counts.closable}, baseline-decision=${report.counts.baselineDecision}, already-folded=${report.counts.alreadyFolded}, leave=${report.counts.leave}`,
+        ...report.actions,
+        ...(report.dryRun ? ['Dry run only: nothing was changed. Re-run with --apply to apply the migration.'] : [`Changed: ${report.changed ? 'yes' : 'no'}`]),
+      ];
+      return { exit: EXIT.ok, json: { ok: true, ...report }, text: lines.join('\n') };
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      return { exit: EXIT.error, json: { ok: false, error: message }, text: `yapa spec migrate-batches: ${message}` };
+    }
+  }
+  if (sub === 'request') {
+    try {
+      const collection = flag(args, '--collection')
+        ?? (await detectCollection(sessionFolder())).collection;
+      const clauses = (flag(args, '--clauses') ?? '').split(',').map(value => value.trim()).filter(Boolean);
+      const title = flag(args, '--title') ?? flag(args, '--goal') ?? 'Spec change request';
+      if (!clauses.length) {
+        return { exit: EXIT.usage, json: { ok: false, error: 'usage' }, text: SPEC_USAGE };
+      }
+      const reason = flag(args, '--reason');
+      const proposedChange = flag(args, '--proposed-change');
+      const waitingTaskIds = (flag(args, '--waiting') ?? '').split(',').map(value => value.trim()).filter(Boolean);
+      const source = flag(args, '--source');
+      const created = await createSpecChangeRequest({
+        project: collection,
+        clauses,
+        title,
+        ...(reason ? { reason } : {}),
+        ...(proposedChange ? { proposedChange } : {}),
+        ...(waitingTaskIds.length ? { waitingTaskIds } : {}),
+        ...(source ? { source } : {}),
+      });
+      return {
+        exit: EXIT.ok,
+        json: {
+          ok: true,
+          collection,
+          batch: {
+            id: created.batchId,
+            target: created.target,
+            targetText: specChangeTargetPlainText(collection, created.target),
+            clauses: created.clauses,
+          },
+        },
+        text: `Added a change item for clause(s) ${created.clauses.join(', ')} to spec-change batch ${created.batchId} `
+          + `(target: ${specChangeTargetPlainText(collection, created.target)}). A person approves the batch revision.`,
+      };
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      return { exit: EXIT.error, json: { ok: false, error: message }, text: `yapa spec request: ${message}` };
+    }
+  }
   if (sub !== 'show') {
     return { exit: EXIT.usage, json: { ok: false, error: 'usage' }, text: SPEC_USAGE };
   }
