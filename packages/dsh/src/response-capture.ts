@@ -95,13 +95,15 @@ function parentTaskNotification(
   tasks: readonly DeferredCaptureTask[],
 ): string {
   const lines = [
-    `YAPA capture: subagent ${childSessionId} found ${tasks.length} follow-up task candidate${tasks.length === 1 ? '' : 's'} in ${collection} that were not created automatically.`,
+    `YAPA capture: subagent ${childSessionId} found ${tasks.length} follow-up task candidate${tasks.length === 1 ? '' : 's'} that were not created automatically (session workspace ${collection}).`,
     'Create any that are not already tracked with yapa_task_create, without claiming or starting them:',
     '- For standard, clearly acceptable work where the required fields below are present, pass status: pending (ready) with the suggested value, acceptance and size_hint; if any required field is missing, use status: proposed instead.',
     '- Use status: proposed only when the task genuinely needs review or a decision. Add needs-human only when a person must act (for example an external merge, restart, approval, spend or delete); otherwise keep it off.',
+    '- A task belongs to the workspace whose work it is, not automatically this parent session\'s workspace. If a candidate names a different collection below, pass that collection explicitly; if its tasks are not readable from this session, record the likely overlap in the new task\'s notes. Ask the user when ownership is ambiguous.',
     '',
     ...tasks.flatMap((task, index) => [
       `${index + 1}. ${task.title}`,
+      ...(task.collection ? [`   Collection: ${task.collection}`] : []),
       ...(task.priority ? [`   Priority: ${task.priority}`] : []),
       `   Tags: ${task.tags.join(', ')}`,
       ...(task.value ? [`   Value: ${task.value}`] : []),
@@ -247,7 +249,11 @@ async function captureTurn(
   // The pipeline lives in core (shared with the Claude Code Stop hook); pass
   // this module's bindings so the plugin's collaborators stay swappable.
   const result = await coreCaptureTurn(
-    { collection, sessionId, turn, userText, assistantText: assistantTextJoined, ...(workContext ? { workContext } : {}) },
+    {
+      collection, sessionId, turn, userText, assistantText: assistantTextJoined,
+      ...(cwd ? { sessionFolder: cwd } : {}),
+      ...(workContext ? { workContext } : {}),
+    },
     {
       maxMemories: resolved.captureMaxMemories,
       maxSalience: resolved.core.CAPTURE_MAX_SALIENCE,

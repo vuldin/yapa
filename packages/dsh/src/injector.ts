@@ -283,6 +283,16 @@ export function registerInjector(
       } else {
         lines.push(`**Scope:** \`${collection}\`${scopeNotes(detection)}`);
       }
+      if (tasksEnabled && doTasks) {
+        lines.push(
+          '',
+          '**Task ownership:** A task belongs to the workspace whose work it is (`project-<name>`), not this session\'s workspace. '
+          + 'File cross-project work in its owning collection with `yapa_task_create` (pass `collection`); '
+          + 'determine the owner from paths/repos, project docs/spec, task or memory references, and any project named in the request. '
+          + 'Ask if the owner is ambiguous, and when the owning task is not readable record the likely overlap in a new task there rather than blind-editing or dropping the requirement. '
+          + 'Reads and claims in other workspaces stay permission-limited. A direct request for text or instructions to hand off is produced directly, not as a workstream.',
+        );
+      }
 
       if (captureNotice) lines.push('', `## Auto-capture\n${captureNotice}`);
       if (flowNotice) lines.push('', `**YAPA flow:** ${flowNotice}`);

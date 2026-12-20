@@ -18,7 +18,7 @@ A task is ready when it has:
 - `non_goals` — recommended, and required when refusing scope is part of the
   specification.
 
-The task's collection or project gives it an owner. A task created or captured
+The task's collection or project gives it an owner: a task belongs to the workspace whose work it is (`project-<name>`), not the session's workspace, so cross-project work is filed in its owning collection (ask when the owner is ambiguous). A task created or captured
 starts `proposed`; do not claim or complete a proposed task. Accept it with
 `task_update` to `pending` with the fields above, or refuse it by closing as
 `cancelled` with a reason. If the scope needs a person's choice, record a

@@ -1229,10 +1229,15 @@ export async function stop(input: StopInput): Promise<void> {
   useSubscriptionModelIfNoKey();
 
   try {
-    const { collection } = await detectCollection(hookFolder(input));
+    const folder = hookFolder(input);
+    const { collection } = await detectCollection(folder);
     const workContext = await supervisorWorkContext(input.session_id, collection, turn?.turn).catch(() => undefined);
     const result = await captureTurn(
-      { collection, sessionId: input.session_id, turn: turn?.turn ?? 0, userText, assistantText, ...(workContext ? { workContext } : {}) },
+      {
+        collection, sessionId: input.session_id, turn: turn?.turn ?? 0, userText, assistantText,
+        ...(folder ? { sessionFolder: folder } : {}),
+        ...(workContext ? { workContext } : {}),
+      },
       {
         maxMemories: config.CAPTURE_MAX_MEMORIES, maxSalience: config.CAPTURE_MAX_SALIENCE, dedupeDistance: config.CAPTURE_DEDUPE_DISTANCE,
         tasksEnabled: config.CAPTURE_TASKS_ENABLED, maxTasks: config.CAPTURE_MAX_TASKS,

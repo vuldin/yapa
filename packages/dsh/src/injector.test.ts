@@ -93,6 +93,31 @@ describe('the DSH injector', () => {
     expect(body).toContain('no-changelog');
   });
 
+  it('tells a new session the cross-project task ownership default', async () => {
+    injectTasks = true;
+    try {
+      const cwd = join(dir, 'projects', 'ownership-default');
+      const agent = { id: 'agent-ownership-default', session: { id: 's-ownership-default', header: { cwd } } };
+      const prompt = createUserMessage({ content: [{ type: 'text', text: 'start the new session' }], source: { kind: 'user' } as any });
+      const decision = await preStep(
+        { agent, messages: [prompt], signal: new AbortController().signal },
+        async () => ({ kind: 'enter', messages: [prompt] }),
+      );
+      const body = decision.messages
+        .filter((m: any) => m.source?.kind === 'yapa')
+        .map((m: any) => m.content.map((c: any) => c.text).join(''))
+        .join('\n');
+      expect(body).toContain('**Task ownership:**');
+      expect(body).toContain('A task belongs to the workspace whose work it is');
+      expect(body).toContain('not this session\'s workspace');
+      expect(body).toContain('pass `collection`');
+      expect(body).toContain('Ask if the owner is ambiguous');
+      expect(body).toContain('not as a workstream');
+    } finally {
+      injectTasks = false;
+    }
+  });
+
   it('re-detects the session\'s collection when the folder rules change mid-session', async () => {
     const cwd = join(dir, 'projects', 'acme');
     const agent = { id: 'agent-1', session: { id: 's1', header: { cwd } } };

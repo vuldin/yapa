@@ -73,6 +73,14 @@ Give a memory a \`kind\` when it is one of these, so it can be listed and waited
 ### Memory compaction (not context compaction)
 When injected context flags a "compaction candidate" collection, call \`yapa_compaction_suggest\`, write a rolling summary per group, and submit via \`yapa_compaction_apply\`. This consolidates LONG-TERM memories — unrelated to harness context-window compaction.
 
+### Task ownership across projects
+- A task belongs to the workspace whose work it is (\`project-<name>\` collection), not the session's workspace. When a session uncovers work for another project: (1) recognize that a task is needed, (2) determine which project owns the work from file paths/repos, project docs/spec, task or memory references, and the project named in the request, then (3) create or update the task in the owning project's collection. Never silently file cross-project work in the session's collection.
+- Honor an explicitly named project. If ownership is ambiguous (several projects, or a named project that matches no known workspace), ask the person and create nothing until they answer. If the request references a task in another workspace, prefer that task's project.
+- Create with \`yapa_task_create\` and pass \`collection: "project-<name>"\`. Include title, notes (why, source session/task path, and what done looks like), value, acceptance and size_hint, and note likely overlaps with existing work. Creating in another existing workspace's collection is allowed.
+- If the owning task is readable (same workspace, or a person-recorded \`can_access\` grant in \`workspace-grants.json\`), read it first and merge requirements into its notes/acceptance/scope instead of creating a duplicate. If it is not readable, do not guess or blind-edit: create a new task in the owning project noting the likely overlap, or leave the requirement for a session/person with access. Never write \`workspace-grants.json\`; only a person records grants.
+- Cross-project reads and claims remain permission-limited. Duplicate-task risk is accepted for now, but requirements must not be lost: when a duplicate check surfaces candidates you cannot read, record the likely overlap in the new owning-project task and proceed with an explicit duplicate override rather than dropping the work.
+- A direct request for text or instructions to hand off (for example instructions for a new session) is not a workstream or a task: produce that text directly.
+
 ### Collections
 - Folders under a project root get a shared \`project-{folder}\` scope. A Claude Code session's project folder or a DSH session's workspace outside every project root gets an automatic local-only \`private-{folder}\` scope when no folder rule covers it; only the user's own mapping makes such a folder shared. The scope line names the collection. DSH's default workspace maps to \`global\`. Use \`customer-{name}\` only for folders that are customer names (the folder rules' customers list, an existing \`customer-{name}\` collection, or the user saying so). Cross-cutting → \`global\`; private/personal → \`private-{name}\` or \`local-{name}\` (these do NOT sync to the shared remote database).
 - If you are ever unsure which collection (or prefix) applies, ask the user rather than guessing.
@@ -91,6 +99,7 @@ export function rulesText(tasksEnabled: boolean): string {
   const taskOnlySections = new Set([
     '### Choosing the right tracking tool',
     '### Task lifecycle',
+    '### Task ownership across projects',
   ]);
   const out: string[] = [];
   let skipping = false;

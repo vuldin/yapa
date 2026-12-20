@@ -33,12 +33,15 @@ import { getTask } from '../tasks/update.js';
 import { duplicateTaskInNeighbors, findReferencedTask, normalizeTaskTitle } from '../tasks/duplicates.js';
 import { applyWorkItems, type WorkApplyResult } from '../tasks/supervise.js';
 import { attachImplementationChild } from '../flows/workstream.js';
+import { routeTaskWorkspace, sessionMayAccessTaskWorkspace, type TaskWorkspaceRoute } from '../workspace-access.js';
 
 /** Bound the extractor input so a monster turn can't blow up aux cost. */
 export const MAX_EXTRACT_CHARS = 12_000;
 
 export interface CaptureTurnInput {
   collection: string;
+  /** The session's workspace folder, for resolving relative paths while routing captured tasks. */
+  sessionFolder?: string;
   sessionId: string;
   turn: number;
   userText: string;
@@ -72,6 +75,8 @@ export interface DeferredCaptureTask {
   title: string;
   notes: string;
   tags: string[];
+  /** Owning workspace when it differs from the session's collection; the parent must pass it as collection. */
+  collection?: string;
   priority?: ExtractedTask['priority'];
   value?: string;
   acceptance?: string;
@@ -92,6 +97,10 @@ export interface CaptureDeps {
   createTask?: typeof createTask;
   /** Finds an open task already referenced by the candidate text (e.g. "Tracked as vuldin-318"). */
   findTaskReference?: (collection: string, task: { title: string; notes?: string }) => Promise<{ id: string; title: string } | undefined>;
+  /** Routes one captured candidate to the workspace that owns its work. */
+  routeTask?: typeof routeTaskWorkspace;
+  /** Whether this session may read tasks in the target workspace (grants included). */
+  mayAccessWorkspace?: typeof sessionMayAccessTaskWorkspace;
   /** Applies extracted work items to tasks (tasks/supervise.ts). */
   applyWork?: typeof applyWorkItems;
   queryDocuments: typeof queryDocuments;
@@ -115,9 +124,11 @@ export interface CaptureTurnResult {
   /** Documents this turn wrote (stored chunks, archived ones, settled items), for an immediate push. */
   written?: Array<{ collection: string; id: string }>;
   /** Tasks created from the turn's actionable items. */
-  tasks?: Array<{ id: string; title: string }>;
+  tasks?: Array<{ id: string; title: string; collection?: string }>;
   /** Task candidates left for the parent when deferTaskCreation is set. */
   deferredTasks?: DeferredCaptureTask[];
+  /** Captured task candidates whose owning workspace could not be determined; details are in the capture backlog. */
+  unrouted?: Array<{ title: string; reason: string }>;
   /** Task-ledger effects of the turn's work items. */
   work?: WorkApplyResult;
 }
@@ -128,6 +139,8 @@ const defaultDeps: CaptureDeps = {
   extractTurn,
   createTask,
   findTaskReference: findReferencedTask,
+  routeTask: routeTaskWorkspace,
+  mayAccessWorkspace: sessionMayAccessTaskWorkspace,
   applyWork: applyWorkItems,
   queryDocuments,
   resolveConflict,
@@ -147,19 +160,24 @@ const defaultDeps: CaptureDeps = {
 async function createCapturedTasks(
   collection: string,
   tasks: ExtractedTask[],
-  opts: { sessionId: string; turn: number; maxTasks: number; dedupeDistance: number; sourceMemoryIds: string[]; flowParentId?: string; create?: boolean },
+  opts: {
+    sessionId: string; turn: number; maxTasks: number; dedupeDistance: number; sourceMemoryIds: string[];
+    flowParentId?: string; create?: boolean; sessionFolder?: string; requestText?: string;
+  },
   d: CaptureDeps,
 ): Promise<{
-  created: Array<{ id: string; title: string }>;
+  created: Array<{ id: string; title: string; collection?: string }>;
   deferred: DeferredCaptureTask[];
+  unrouted: Array<{ title: string; reason: string }>;
   overflow: number;
   written: Array<{ collection: string; id: string }>;
 }> {
-  const created: Array<{ id: string; title: string }> = [];
+  const created: Array<{ id: string; title: string; collection?: string }> = [];
   const deferred: DeferredCaptureTask[] = [];
+  const unrouted: Array<{ title: string; reason: string }> = [];
   const written: Array<{ collection: string; id: string }> = [];
   const createTask = opts.create === false ? undefined : d.createTask;
-  if (!tasks.length || (opts.create !== false && !createTask)) return { created, deferred, overflow: 0, written };
+  if (!tasks.length || (opts.create !== false && !createTask)) return { created, deferred, unrouted, overflow: 0, written };
 
   const max = Math.max(0, opts.maxTasks);
   const seen = new Set<string>();
@@ -168,50 +186,144 @@ async function createCapturedTasks(
     const norm = normalizeTaskTitle(task.title);
     if (!norm || seen.has(norm)) continue;
     seen.add(norm);
-    const reference = await (d.findTaskReference ?? findReferencedTask)(collection, { title: task.title, notes: task.notes });
-    if (reference) continue;
-    const near = await d.queryDocuments(collection, task.title, 6, { type: 'task' }).catch(() => []);
-    if (duplicateTaskInNeighbors(near, task.title, { distance: opts.dedupeDistance })) continue;
+
+    // Route each follow-up to the workspace that owns its work. A candidate
+    // whose workspace is ambiguous or unknown is kept for the person instead
+    // of being silently filed in the session's collection.
+    const routeText = [task.title, task.notes, task.value, task.acceptance, task.non_goals]
+      .filter((part): part is string => typeof part === 'string' && part.trim().length > 0)
+      .join('\n');
+    let route: TaskWorkspaceRoute | undefined;
+    let routeFailure: string | undefined;
+    try {
+      route = await (d.routeTask ?? routeTaskWorkspace)({
+        text: routeText,
+        sessionFolder: opts.sessionFolder,
+        sessionCollection: collection,
+      });
+      // If the candidate itself names no workspace, the person's request for
+      // this turn is the next-best source for an explicitly named project or
+      // path. Never let it override a workspace named by the captured work.
+      if (route && !route.routed && !route.ambiguous?.length && !route.unresolved?.length && opts.requestText?.trim()) {
+        try {
+          const requestRoute = await (d.routeTask ?? routeTaskWorkspace)({
+            text: opts.requestText,
+            sessionFolder: opts.sessionFolder,
+            sessionCollection: collection,
+          });
+          if (requestRoute.routed || requestRoute.ambiguous?.length || requestRoute.unresolved?.length) route = requestRoute;
+        } catch {
+          // Keep the candidate's own route when the request text cannot be routed.
+        }
+      }
+    } catch (e) {
+      routeFailure = e instanceof Error ? e.message : String(e);
+    }
+    const blockedReason = routeFailure
+      ? `routing failed: ${routeFailure}`
+      : route?.ambiguous?.length
+        ? `more than one workspace (${route.ambiguous.join(', ')})`
+        : route?.unresolved?.length
+          ? `no known workspace for ${route.unresolved.join(', ')}`
+          : undefined;
+    const target = blockedReason ? collection : (route?.collection ?? collection);
+    const crossWorkspace = !blockedReason && target !== collection;
+
+    const buildCandidate = (extraNotes: string[] = []) => {
+      // A deferred candidate belongs to a parent session that will decide its
+      // state and triage tags. Do not mark every subagent finding needs-human.
+      const roleTags = opts.create === false
+        ? (task.requested ? ['auto'] : [])
+        : (task.requested ? ['auto'] : ['needs-human']);
+      const tags = [...new Set(['capture', ...roleTags, ...(task.tags ?? [])])];
+      const notes = [
+        task.notes?.trim(),
+        `Discovered by capture from session ${opts.sessionId}, turn ${opts.turn}.`,
+        ...(crossWorkspace ? [`Session workspace: ${collection}.`, `Owning workspace: ${target}.`] : []),
+        opts.sourceMemoryIds.length ? `Source memory: ${opts.sourceMemoryIds[0]}.` : undefined,
+        ...extraNotes,
+      ].filter(Boolean).join('\n\n');
+      const ready = fillReadyFieldsDeterministic({
+        title: task.title,
+        notes,
+        value: task.value,
+        acceptance: task.acceptance,
+        size_hint: task.size_hint,
+        non_goals: task.non_goals,
+        task_type: task.task_type,
+        hypothesis: task.hypothesis,
+        discard_criteria: task.discard_criteria,
+      });
+      const readyFields = {
+        value: ready.value,
+        acceptance: ready.acceptance,
+        size_hint: ready.size_hint,
+        ...(ready.non_goals ? { non_goals: ready.non_goals } : {}),
+        ...(task.task_type ? { task_type: task.task_type } : {}),
+        ...(ready.hypothesis ? { hypothesis: ready.hypothesis } : {}),
+        ...(ready.discard_criteria ? { discard_criteria: ready.discard_criteria } : {}),
+      };
+      return { tags, notes, readyFields };
+    };
+
+    if (blockedReason) {
+      const message = `Owning workspace not determined: ${blockedReason}. Ask the user which workspace owns this work before creating it.`;
+      const { tags, notes, readyFields } = buildCandidate([message]);
+      if (opts.create === false) {
+        deferred.push({
+          title: task.title,
+          notes,
+          tags,
+          ...(task.priority ? { priority: task.priority } : {}),
+          ...readyFields,
+        });
+        continue;
+      }
+      unrouted.push({ title: task.title, reason: blockedReason });
+      try {
+        const r = await d.storeMemory(
+          `Capture backlog — owning workspace not determined for task "${task.title}" from session ${opts.sessionId}, turn ${opts.turn}: ${blockedReason}. Ask the user which workspace owns it, then create the task there.\n\n${notes}`,
+          {
+            collection,
+            tags: ['auto-capture', 'capture-backlog', 'unresolved-owner'],
+            salience: 1,
+            sector: 'episodic',
+            metadata: { source: 'auto-capture', session_id: opts.sessionId, turn: opts.turn, reason: blockedReason },
+          },
+        );
+        for (const id of r?.ids ?? []) written.push({ collection, id });
+      } catch (e) {
+        d.log(`Storing the unresolved capture task failed in ${collection}: ${e}`);
+      }
+      continue;
+    }
+
+    const readable = (d.mayAccessWorkspace ?? sessionMayAccessTaskWorkspace)(collection, target);
+    const unreadable = crossWorkspace && !readable;
+    const reference = await (d.findTaskReference ?? findReferencedTask)(target, { title: task.title, notes: task.notes });
+    const near = await d.queryDocuments(target, task.title, 6, { type: 'task' }).catch(() => []);
+    const nearMatch = duplicateTaskInNeighbors(near, task.title, { distance: opts.dedupeDistance });
+    if (!unreadable && (reference || nearMatch)) continue;
+    const overlap = new Map<string, string>();
+    if (unreadable) {
+      if (reference) overlap.set(reference.id, reference.title);
+      if (nearMatch) overlap.set(nearMatch.id, nearMatch.title);
+    }
     if ((opts.create === false ? deferred.length : created.length) >= max) {
       overflow++;
       continue;
     }
-    // A deferred candidate belongs to a parent session that will decide its
-    // state and triage tags. Do not mark every subagent finding needs-human.
-    const roleTags = opts.create === false
-      ? (task.requested ? ['auto'] : [])
-      : (task.requested ? ['auto'] : ['needs-human']);
-    const tags = [...new Set(['capture', ...roleTags, ...(task.tags ?? [])])];
-    const notes = [
-      task.notes?.trim(),
-      `Discovered by capture from session ${opts.sessionId}, turn ${opts.turn}.`,
-      opts.sourceMemoryIds.length ? `Source memory: ${opts.sourceMemoryIds[0]}.` : undefined,
-    ].filter(Boolean).join('\n\n');
-    const ready = fillReadyFieldsDeterministic({
-      title: task.title,
-      notes,
-      value: task.value,
-      acceptance: task.acceptance,
-      size_hint: task.size_hint,
-      non_goals: task.non_goals,
-      task_type: task.task_type,
-      hypothesis: task.hypothesis,
-      discard_criteria: task.discard_criteria,
-    });
-    const readyFields = {
-      value: ready.value,
-      acceptance: ready.acceptance,
-      size_hint: ready.size_hint,
-      ...(ready.non_goals ? { non_goals: ready.non_goals } : {}),
-      ...(task.task_type ? { task_type: task.task_type } : {}),
-      ...(ready.hypothesis ? { hypothesis: ready.hypothesis } : {}),
-      ...(ready.discard_criteria ? { discard_criteria: ready.discard_criteria } : {}),
-    };
+    const overlapNote = overlap.size
+      ? `Likely overlap with existing task(s) in ${target} (not readable/reused from this session; duplicate risk accepted for now): `
+        + [...overlap].map(([id, title]) => `${id} "${title}"`).join('; ') + '.'
+      : undefined;
+    const { tags, notes, readyFields } = buildCandidate(overlapNote ? [overlapNote] : []);
     if (opts.create === false) {
       deferred.push({
         title: task.title,
         notes,
         tags,
+        ...(crossWorkspace ? { collection: target } : {}),
         ...(task.priority ? { priority: task.priority } : {}),
         ...readyFields,
       });
@@ -228,18 +340,23 @@ async function createCapturedTasks(
         ...(opts.sourceMemoryIds.length ? { memory_ids: opts.sourceMemoryIds } : {}),
         created_by_session: opts.sessionId,
         created_by_actor: 'capture',
-      }, collection);
-      created.push({ id, title: task.title });
-      written.push({ collection, id });
+      }, target, unreadable ? { allowDuplicate: true } : undefined);
+      created.push({ id, title: task.title, ...(crossWorkspace ? { collection: target } : {}) });
+      written.push({ collection: target, id });
       if (task.flow_required && opts.flowParentId) {
         try {
-          await attachImplementationChild(opts.flowParentId, id);
+          const parent = await getTask(opts.flowParentId).catch(() => null);
+          if (parent && parent.collection !== target) {
+            d.log(`Captured task ${id} is in ${target}, not the flow parent's collection ${parent.collection}; not attaching it to ${opts.flowParentId}`);
+          } else {
+            await attachImplementationChild(opts.flowParentId, id);
+          }
         } catch (e) {
           d.log(`Could not attach captured task ${id} to flow ${opts.flowParentId}: ${e}`);
         }
       }
     } catch (e) {
-      d.log(`Creating a captured task failed in ${collection}: ${e}`);
+      d.log(`Creating a captured task failed in ${target}: ${e}`);
     }
   }
 
@@ -260,7 +377,7 @@ async function createCapturedTasks(
       d.log(`Storing the capture task backlog failed in ${collection}: ${e}`);
     }
   }
-  return { created, deferred, overflow, written };
+  return { created, deferred, unrouted, overflow, written };
 }
 
 export async function captureTurn(
@@ -427,11 +544,14 @@ async function runCapture(
       dedupeDistance: options.taskDedupeDistance ?? 0.20,
       sourceMemoryIds: storedMemoryIds,
       create: options.deferTaskCreation !== true,
+      ...(input.sessionFolder ? { sessionFolder: input.sessionFolder } : {}),
+      requestText: input.userText,
       ...(input.workContext?.flow?.id ? { flowParentId: input.workContext.flow.id } : {}),
     }, d)
     : {
-      created: [] as Array<{ id: string; title: string }>,
+      created: [] as Array<{ id: string; title: string; collection?: string }>,
       deferred: [] as DeferredCaptureTask[],
+      unrouted: [] as Array<{ title: string; reason: string }>,
       overflow: 0,
       written: [] as Array<{ collection: string; id: string }>,
     };
@@ -445,12 +565,22 @@ async function runCapture(
       + (skipped ? ` (${skipped} skipped as already known)` : '')
       + ` → \`${collection}\``
     : undefined;
-  const taskNotice = taskResult.created.length
+  const createdWorkspaces = [...new Set(taskResult.created
+    .map(task => task.collection)
+    .filter((name): name is string => !!name && name !== collection))].sort();
+  const createdNotice = taskResult.created.length
     ? `Created ${taskResult.created.length} ${taskResult.created.length === 1 ? 'task' : 'tasks'} from last turn`
+      + (createdWorkspaces.length ? ` in workspace ${createdWorkspaces.map(name => `\`${name}\``).join(', ')}` : '')
       + (taskResult.overflow ? ` (${taskResult.overflow} more in the capture backlog)` : '')
-    : taskResult.deferred.length
-      ? `Deferred ${taskResult.deferred.length} ${taskResult.deferred.length === 1 ? 'task candidate' : 'task candidates'} to the parent`
-      : undefined;
+    : undefined;
+  const deferredNotice = taskResult.deferred.length
+    ? `Deferred ${taskResult.deferred.length} ${taskResult.deferred.length === 1 ? 'task candidate' : 'task candidates'} to the parent`
+    : undefined;
+  const unroutedNotice = taskResult.unrouted.length
+    ? `Could not route captured task(s) to an owning workspace: ${taskResult.unrouted.map(task => `"${task.title}" (${task.reason})`).join('; ')}. `
+      + `Ask the user which workspace owns them; the details are saved in the capture backlog in \`${collection}\`.`
+    : undefined;
+  const taskNotice = [createdNotice, deferredNotice, unroutedNotice].filter(Boolean).join('. ') || undefined;
   const workBits = workResult
     ? [
       workResult.created.length ? `${workResult.created.length} created` : '',
@@ -467,6 +597,7 @@ async function runCapture(
     ...(settled.length ? { settled } : {}),
     ...(taskResult.created.length ? { tasks: taskResult.created } : {}),
     ...(taskResult.deferred.length ? { deferredTasks: taskResult.deferred } : {}),
+    ...(taskResult.unrouted.length ? { unrouted: taskResult.unrouted } : {}),
     ...(workResult ? { work: workResult } : {}),
     notice,
     ...(written.length ? { written } : {}),

@@ -6,6 +6,7 @@ import {
   createConfig,
   createLocalStore,
   createTask,
+  getStore,
   listTasks,
   resetConfig,
   resetStore,
@@ -128,6 +129,65 @@ describe('workspace task visibility and routing', () => {
       collections,
     });
     expect(byPath.ambiguous).toEqual(['project-dsh', 'project-yapa']);
+  });
+
+  it('routes from an ordinary project name, task or memory reference, and project docs path', async () => {
+    const taskId = await createTask('Update YAPA docs', { status: 'pending', value: 'v', acceptance: 'a', size_hint: 'small' }, 'project-yapa');
+    await getStore().addDocument('project-yapa', 'mem-cross-project-1', 'YAPA project ownership rule', { type: 'memory' });
+    const collections = ['project-dsh', 'project-yapa'];
+
+    const byProject = await routeTaskWorkspace({
+      text: 'Prepare instructions for the YAPA project session',
+      sessionFolder: join(projects, 'dsh'),
+      settings,
+      collections,
+    });
+    expect(byProject).toMatchObject({ collection: 'project-yapa', routed: true });
+    expect(byProject.reason).toContain('project `yapa`');
+
+    const byTask = await routeTaskWorkspace({
+      text: `Merge the new requirement into ${taskId}`,
+      sessionFolder: join(projects, 'dsh'),
+      settings,
+      collections,
+    });
+    expect(byTask).toMatchObject({ collection: 'project-yapa', routed: true });
+    expect(byTask.reason).toContain(taskId);
+
+    const byMemory = await routeTaskWorkspace({
+      text: 'Follow up on mem-cross-project-1',
+      sessionFolder: join(projects, 'dsh'),
+      settings,
+      collections,
+    });
+    expect(byMemory).toMatchObject({ collection: 'project-yapa', routed: true });
+    expect(byMemory.reason).toContain('mem-cross-project-1');
+
+    const byDocs = await routeTaskWorkspace({
+      text: 'Update yapa/docs/tasks.md for the handoff',
+      sessionFolder: join(projects, 'dsh'),
+      settings,
+      collections,
+    });
+    expect(byDocs).toMatchObject({ collection: 'project-yapa', routed: true });
+
+    const byTildePath = await routeTaskWorkspace({
+      text: 'Update ~/projects/yapa/docs/tasks.md for the handoff',
+      sessionFolder: join(projects, 'dsh'),
+      settings,
+      collections,
+    });
+    expect(byTildePath).toMatchObject({ collection: 'project-yapa', routed: true });
+  });
+
+  it('reports an unknown named project instead of defaulting to the session workspace', async () => {
+    const route = await routeTaskWorkspace({
+      text: 'File this in the frobnicate project',
+      sessionFolder: join(projects, 'dsh'),
+      settings,
+      collections: ['project-dsh', 'project-yapa'],
+    });
+    expect(route).toMatchObject({ collection: 'project-dsh', routed: false, unresolved: ['frobnicate'] });
   });
 
   it('fences task list, search and claim tools by the session workspace', async () => {

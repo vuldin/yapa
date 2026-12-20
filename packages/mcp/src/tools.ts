@@ -149,6 +149,7 @@ import {
   assertSessionMayRead,
   assertToolMayTouch,
   assertTaskToolWorkspaceAccess,
+  sessionMayAccessTaskWorkspace,
   routeTaskWorkspace,
   TaskWorkspaceRoutingError,
   WorkspaceAccessError,
@@ -769,7 +770,7 @@ export function registerTools(server: McpServer): void {
   // --- Tasks ---
   server.tool(
     'task_create',
-    'Create a task with title, priority, due date, tags, and collection. New tasks start proposed (intake) with suggested value, acceptance and size_hint filled when omitted; review them in the task card and accept the task before working it. If an open task already covers the same work (normalized title or very close wording), returns that task instead of making a duplicate; pass allow_duplicate for genuinely separate work. When a reworded title may match existing open work, returns candidates and creates nothing; reuse one of those tasks or pass allow_duplicate only if this is genuinely separate work.',
+    'Create a task with title, priority, due date, tags, and collection. New tasks start proposed (intake) with suggested value, acceptance and size_hint filled when omitted; review them in the task card and accept the task before working it. If an open task already covers the same work (normalized title or very close wording), returns that task instead of making a duplicate; pass allow_duplicate for genuinely separate work. When a reworded title may match existing open work, returns candidates and creates nothing; reuse one of those tasks or pass allow_duplicate only if this is genuinely separate work. Without an explicit collection, routes to the workspace owning the work from project names, paths/repos, docs/spec and task/memory references, not just the session folder; cross-workspace creation is allowed, and an unreadable target keeps surfaced likely overlaps in the new task notes when allow_duplicate is used.',
     {
       title: z.string().describe('Task title'),
       status: z.enum(['proposed', 'pending']).optional().describe('proposed (default) is intake awaiting acceptance; pending is ready and requires value, acceptance and size_hint'),
@@ -799,8 +800,8 @@ export function registerTools(server: McpServer): void {
       const due_date = due ? parseRelativeDate(due) ?? undefined : undefined;
       let route: Awaited<ReturnType<typeof routeTaskWorkspace>> | undefined;
       let chosen = collection;
+      const sessionColl = await sessionCollection();
       if (!chosen) {
-        const sessionColl = await sessionCollection();
         route = await routeTaskWorkspace({
           text: [title, notes, value, acceptance, non_goals, ...(tags ?? [])]
             .filter((part): part is string => typeof part === 'string' && part.trim().length > 0)
@@ -811,27 +812,50 @@ export function registerTools(server: McpServer): void {
         if (route.ambiguous?.length) {
           return { content: [{ type: 'text' as const, text: new TaskWorkspaceRoutingError(route.ambiguous).message }], isError: true };
         }
+        if (route.unresolved?.length) {
+          const message = new TaskWorkspaceRoutingError(route.unresolved, (
+            `The project named in the request (${route.unresolved.map(name => `\`${name}\``).join(', ')}) matches no known workspace. `
+            + 'Ask the user which workspace this task belongs to (or confirm the project name), then create it again with `collection` set to that workspace.'
+          )).message;
+          return { content: [{ type: 'text' as const, text: message }], isError: true };
+        }
         chosen = route.collection;
       }
       const target = await writeTarget(chosen);
       const session = currentSession();
-      if (allow_duplicate !== true) {
-        const strict = await findDuplicateTask(target.collection, title).catch(() => undefined);
-        if (!strict) {
-          const candidates = await findOpenTaskCandidates(target.collection, title, { text: notes }).catch(() => []);
-          if (candidates.length) {
-            const lines = [`No task was created: possible existing task(s) already cover this work in workspace ${target.collection}:`];
-            for (const c of candidates) lines.push(`- ${c.id}: ${c.title}`);
-            lines.push('Reuse one of them (for a flow, attach it) or pass allow_duplicate: true only if this is genuinely separate work.');
-            return { content: [{ type: 'text' as const, text: lines.join('\n') }] };
-          }
+      const workspaceUnreadable = target.collection !== sessionColl
+        && !sessionMayAccessTaskWorkspace(sessionColl, target.collection);
+      const checkDuplicates = allow_duplicate !== true || workspaceUnreadable;
+      const strict = checkDuplicates
+        ? await findDuplicateTask(target.collection, title).catch(() => undefined)
+        : undefined;
+      const candidates = checkDuplicates && !strict
+        ? await findOpenTaskCandidates(target.collection, title, { text: notes }).catch(() => [])
+        : [];
+      if (allow_duplicate !== true && !strict && candidates.length) {
+        const lines = [`No task was created: possible existing task(s) already cover this work in workspace ${target.collection}:`];
+        for (const c of candidates) lines.push(`- ${c.id}: ${c.title}`);
+        lines.push('Reuse one of them (for a flow, attach it) or pass allow_duplicate: true only if this is genuinely separate work.');
+        if (workspaceUnreadable) {
+          lines.push(`Tasks in ${target.collection} are not readable from this session (cross-workspace reads/claims stay permission-limited). If you cannot read that task and the requirement must not be lost, call task_create again with allow_duplicate: true to file a new task there noting the likely overlap.`);
+        }
+        return { content: [{ type: 'text' as const, text: lines.join('\n') }] };
+      }
+      let overlapNote: string | undefined;
+      if (allow_duplicate === true && workspaceUnreadable) {
+        const overlap = strict
+          ? [{ id: strict.id, title: strict.title }]
+          : candidates.map(c => ({ id: c.id, title: c.title }));
+        if (overlap.length) {
+          overlapNote = `Likely overlap with existing task(s) in ${target.collection} (not readable/reused from this session; duplicate risk accepted for now): `
+            + overlap.map(c => `${c.id} "${c.title}"`).join('; ') + '.';
         }
       }
       let made;
       try {
         made = await createTaskWithMetadata(title, {
           status: status ?? 'proposed',
-          priority, due_date, tags, notes, value, acceptance, non_goals, size_hint, task_type, program, hypothesis, discard_criteria,
+          priority, due_date, tags, notes: [notes, overlapNote].filter(Boolean).join('\n\n') || undefined, value, acceptance, non_goals, size_hint, task_type, program, hypothesis, discard_criteria,
           customer, project, is_recurring, recurrence_pattern, recurrence_interval, lead_days, claim_scope,
           ...(session ? { created_by_session: session } : {}),
           created_by_actor: 'agent',
@@ -843,12 +867,16 @@ export function registerTools(server: McpServer): void {
       const { id, metadata: m, created, existing } = made;
 
       if (!created && existing) {
-        return { content: [{ type: 'text' as const, text: `Task ${existing.id} already exists: "${existing.title}" (${existing.match} match) in workspace ${target.collection}. Use it instead of creating a duplicate; pass allow_duplicate: true only if this is genuinely separate work.` }] };
+        const unreadable = workspaceUnreadable
+          ? ` Tasks in ${target.collection} are not readable from this session (cross-workspace reads/claims stay permission-limited). If you cannot read that task and the requirement must not be lost, call task_create again with allow_duplicate: true to file a new task there noting the likely overlap.`
+          : '';
+        return { content: [{ type: 'text' as const, text: `Task ${existing.id} already exists: "${existing.title}" (${existing.match} match) in workspace ${target.collection}. Use it instead of creating a duplicate; pass allow_duplicate: true only if this is genuinely separate work.${unreadable}` }] };
       }
       let text = `Created task ${id}: "${title}" [${m.status}] in workspace ${target.collection}${route?.routed ? ' (routed from the request)' : ''}`;
       if (m.due_date) text += ` (due: ${formatTaskDate(m.due_date)})`;
       if (recurrenceNote(m)) text += `\n${recurrenceLine(m)}`;
       if (target.redirectedFrom) text += `\n${redirectNote(target)}`;
+      if (overlapNote) text += `\n${overlapNote}`;
       if (m.status === 'proposed') text += '\nProposed intake: review the suggested value, acceptance and size_hint, then accept it into ready (status pending) before working it.';
       return { content: [{ type: 'text' as const, text }] };
     },

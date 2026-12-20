@@ -9,6 +9,7 @@ One pass over a collection's ready queue, alongside other sessions and teammates
 
 Set once:
 - **Collection:** the one the user named, else the `**Scope:**` line in the injected YAPA context. Pass it on every call.
+- **Task ownership:** a task belongs to the workspace whose work it is (`project-<name>`), not the session's workspace. Infer it from paths/repos, docs/spec, task or memory references, and an explicitly named project; ask if ambiguous. Follow-ups for another project are filed with `task_create` and an explicit `collection`; if an owning task is readable, read and merge into it first, and if it is not readable, create a new task in that owning project noting the likely overlap rather than blind-editing it or losing the requirement. Reads/claims in other workspaces stay permission-limited.
 - **Unattended?** If no person is watching (a `/loop` run, or the user said so), pass `auto_only: true` to `task_next`: only tasks tagged `auto` are offered.
 - **Parent scope:** a parent task (program or flow parent) is never claimed. To work one, pass its id as `parent` to `task_next`: it offers only the parent's children that no other session holds; claim them one at a time. Each completion names the next child or says which children other sessions hold. The parent completes by itself when its last child closes, with its children's evidence, so record evidence on every child you complete.
 

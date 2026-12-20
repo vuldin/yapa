@@ -103,6 +103,8 @@ describe('registered tools over the local store', () => {
   beforeAll(async () => {
     dir = await mkdtemp(join(tmpdir(), 'yapa-mcp-tools-test-'));
     // This session works in a project folder: it may create shared collections.
+    await mkdir(join(dir, 'projects', 'acme'), { recursive: true });
+    await mkdir(join(dir, 'projects', 'yapa'), { recursive: true });
     await writeFile(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
     savedProjectDir = process.env.CLAUDE_PROJECT_DIR;
     process.env.CLAUDE_PROJECT_DIR = join(dir, 'projects', 'acme');
@@ -654,6 +656,59 @@ describe('registered tools over the local store', () => {
 
     const forced = await createReady({ title: 'Enable built-in LAN HTTPS access and verify laptop control', collection: C, allow_duplicate: true });
     expect(forced.content[0].text).toMatch(/^Created task tester-\d+/);
+  });
+
+  it('task_create routes to an unreadable owning project and notes overlap on allow_duplicate', async () => {
+    const existing = await createTask('Fix handoff ownership instructions', {}, 'project-yapa');
+    const first = await call('task_create', {
+      title: 'Capture handoff ownership follow-up for another session',
+      notes: `Follow-up to ${existing}; record the ownership default.`,
+    });
+    expect(first.isError).not.toBe(true);
+    expect(first.content[0].text).toContain('No task was created');
+    expect(first.content[0].text).toContain('not readable from this session');
+    expect(first.content[0].text).toContain(existing);
+    expect(first.content[0].text).toContain('allow_duplicate: true');
+
+    const second = await call('task_create', {
+      title: 'Capture handoff ownership follow-up for another session',
+      notes: `Follow-up to ${existing}; record the ownership default.`,
+      allow_duplicate: true,
+    });
+    expect(second.content[0].text).toMatch(/^Created task tester-\d+.*in workspace project-yapa/);
+    expect(second.content[0].text).toContain('Likely overlap');
+    const idMatch = second.content[0].text.match(/(tester-\d+)/);
+    expect(idMatch).toBeTruthy();
+    const id = idMatch![1];
+    const made = await getTask(id);
+    expect(made?.collection).toBe('project-yapa');
+    expect(String(made?.metadata.notes)).toContain('Likely overlap');
+    expect(String(made?.metadata.notes)).toContain(existing);
+  });
+
+  it('routes an unreadable owning project from an explicit collection or project name', async () => {
+    const routedByCollection = await call('task_create', {
+      title: 'Write a collection-routed ownership follow-up',
+      notes: 'The work belongs to the project-yapa handoff.',
+      allow_duplicate: true,
+    });
+    expect(routedByCollection.content[0].text).toContain('in workspace project-yapa');
+
+    const foundByPath = await call('task_create', {
+      title: 'Write a path-routed ownership follow-up',
+      notes: `The work belongs to ${join(dir, 'projects', 'yapa', 'docs', 'tasks.md')}.`,
+      allow_duplicate: true,
+    });
+    expect(foundByPath.content[0].text).toContain('in workspace project-yapa');
+  });
+
+  it('asks instead of creating when the named project matches no known workspace', async () => {
+    const result = await call('task_create', {
+      title: 'Fix the frobnicate project uploader',
+      notes: 'No known workspace owns this.',
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toMatch(/matches no known workspace/i);
   });
 
   it('task_create starts proposed with filled ready fields and legacy proposals still need them', async () => {

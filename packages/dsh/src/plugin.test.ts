@@ -229,10 +229,21 @@ describe('rules prompt section', () => {
     expect(RULES_TEXT).toMatch(/not context compaction/i);
   });
 
+  it('teaches the cross-project task ownership default and direct-text rule', () => {
+    expect(RULES_TEXT).toContain('### Task ownership across projects');
+    expect(RULES_TEXT).toContain('project-<name>');
+    expect(RULES_TEXT).toContain('collection: "project-<name>"');
+    expect(RULES_TEXT).toMatch(/ambiguous/i);
+    expect(RULES_TEXT).toContain('workspace-grants.json');
+    expect(RULES_TEXT).toMatch(/must not be lost/i);
+    expect(RULES_TEXT).toMatch(/not a workstream/i);
+  });
+
   it('omits task sections and task tools when tasks are disabled', () => {
     const memoryOnly = rulesText(false);
     expect(memoryOnly).not.toContain('yapa_task');
     expect(memoryOnly).not.toContain('### Task lifecycle');
+    expect(memoryOnly).not.toContain('### Task ownership across projects');
     expect(memoryOnly).not.toContain('### Choosing the right tracking tool');
     expect(memoryOnly).not.toContain('3. **Task check**');
     expect(memoryOnly).not.toContain('4. **Ensure a task exists**');
