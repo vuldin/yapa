@@ -352,6 +352,18 @@ check supplied by the caller is validated, not re-run.
 
 ### Spec-change requests
 
+The active spec (`YAPA-SPECS-1`) defines the single-batch model for a project
+target: YAPA keeps at most one open spec-change batch task, new needs add
+change items to it, the batch has one drafting owner at a time with versioned
+review-brief writes, the change set is frozen while a proposal is pending, and
+approving publishes one revision and re-checks the batch's waiting tasks.
+Baseline changes stay separate. The implementation and the migration of the
+existing open requests to this model are tracked by workstream `vuldin-1218`;
+the inventory of open requests, the closure pass and the migration plan are in
+[spec-change-batch-migration.md](spec-change-batch-migration.md). Until that
+migration lands, the per-request mechanics described below describe the
+current implementation.
+
 A request is an ordinary durable task with the internal spec-change-request
 role. YAPA creates or reuses one for the clause set and base revision when a
 task needs a spec change; a caller can create or link one explicitly. An open
