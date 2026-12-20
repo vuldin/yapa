@@ -43,6 +43,12 @@ export interface SpecChangeRequest {
   clauses: string[];
   /** Where the change applies: project:<collection> or the baseline. */
   target?: SpecChangeTarget;
+  /**
+   * The requested change expressed as a goal plus enough detail for an agent to
+   * generate the revision against the currently active spec. Never a spec body
+   * or a precomputed diff.
+   */
+  proposedChange?: string;
   /** The active spec revision that resolved this request; set only by publication. */
   publishedRevisionId?: string;
   /** When that revision was published. */

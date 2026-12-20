@@ -101,6 +101,19 @@ export function foldDiff(lines: readonly DiffLine[], context = 2): DiffRow[] {
   return rows;
 }
 
+/**
+ * Only the changed lines and their immediate context, so a diff view shows
+ * the hunks that changed instead of the whole document around them.
+ */
+export function changedHunks(lines: readonly DiffLine[], context = 2): DiffLine[] {
+  const keep = new Set<number>();
+  lines.forEach((line, index) => {
+    if (line.kind === 'same') return;
+    for (let i = Math.max(0, index - context); i <= Math.min(lines.length - 1, index + context); i++) keep.add(i);
+  });
+  return [...keep].sort((a, b) => a - b).map(index => lines[index]);
+}
+
 /** Word-level spans of a replaced line pair: what each side changed. */
 export function diffWords(before: string, after: string): { before: DiffSpan[]; after: DiffSpan[] } {
   const tok = (s: string) => s.match(/\s+|[^\s]+/g) ?? [];

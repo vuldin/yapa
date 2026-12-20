@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { diffLines, diffStats, diffWords, foldDiff, readProposalMeta, wordSpansFor } from './spec-diff.js';
+import { changedHunks, diffLines, diffStats, diffWords, foldDiff, readProposalMeta, wordSpansFor } from './spec-diff.js';
 
 describe('spec proposal diff', () => {
   const before = ['# Spec', '', '### A-1 — One', 'Alpha text.', '', '### A-2 — Two', 'Beta text.', '', '### A-3 — Three', 'Gamma.'].join('\n');
@@ -28,6 +28,13 @@ describe('spec proposal diff', () => {
     const rows = foldDiff(diffLines(before, after), 2);
     expect(rows[0]).toEqual({ type: 'fold', count: 7 });
     expect(rows.filter(r => r.type === 'line')).toHaveLength(4);
+  });
+
+  it('keeps only changed hunks and their immediate context', () => {
+    const lines = diffLines('a\nb\nc\nd\ne\nf\ng', 'a\nb\nc\nD\ne\nf\ng');
+    expect(changedHunks(lines, 1).map(line => `${line.kind}:${line.text}`)).toEqual([
+      'same:c', 'del:d', 'add:D', 'same:e',
+    ]);
   });
 
   it('diffs words without losing whitespace', () => {

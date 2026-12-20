@@ -51,10 +51,10 @@ need no database: memories and tasks live in `~/.local/share/yapa/store`.
 - Project specs: each project-scoped collection gets a copy of the generic
   baseline, task admission is checked against its active revision, and the
   task card shows spec checks and gates and, for spec-change requests, a
-  scrollable spec review: the complete active spec with requested clauses
-  marked without a proposal, and the complete before/after spec diff when a
-  proposal exists (from any session). The manual approval form shows a live
-  full-spec edit diff. Read it with `yapa_project_spec`; agent
+  scrollable pop-up with the request's editable proposed-change text and
+  View Diff / Cancel; View Diff shows only the changed sections/hunks as a diff
+  when a proposal exists (from any session). The manual approval form shows a
+  live changed-hunk edit diff. Read it with `yapa_project_spec`; agent
   tools never approve a
   human-approved revision.
 - Per-session git worktrees: a session in a git repository works in its own
@@ -117,14 +117,15 @@ need no database: memories and tasks live in `~/.local/share/yapa/store`.
   Start when its gate is agent-side; the start attempt runs a fresh check and
   refuses it when the task cannot be admitted. A pending task behind a
   human-next spec gate does not offer a start action. A spec-change request task
-  opens on a scrollable spec review view. With a pending proposal it shows the
-  complete before/after spec diff (also for a proposal made in another session),
-  with Approve and Reject and a stale-proposal warning. Without one it shows the
-  complete active spec with the requested clauses marked for revision and the
-  request's notes, warns when the request targets an older revision, and offers
-  **Edit spec manually** with a live full-spec edit diff leading to the
-  human-only approval form (expected revision and evidence required); **Ask this
-  session to propose revision** remains a secondary agent-assist action. The card has no ordinary start
+  opens on a scrollable pop-up with the request's editable proposed-change
+  text and **View Diff** / **Cancel** actions. View Diff saves the text and
+  generates the diff against the currently active spec (asking this session's
+  agent, or showing a current pending proposal when the text is unchanged),
+  then shows only the changed sections/hunks (also for a proposal made in
+  another session), with Approve and Reject and a stale-proposal warning.
+  Cancel closes the pop-up without generating a diff. **Edit spec manually**
+  remains a secondary path with a live changed-hunk edit diff leading to the
+  human-only approval form (expected revision and evidence required). The card has no ordinary start
   action. When the composer proposal dock already shows the same proposal, the
   task card suppresses its duplicate diff. A new Session
   is opened in the same workspace only when one of the new-session actions is

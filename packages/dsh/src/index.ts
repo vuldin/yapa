@@ -51,6 +51,7 @@ import { registerSettingsRoute } from './settings-route.js';
 import { credentialsOf, migratePlaintextSyncUrl, resolveSyncUrl, SYNC_URL_REF, type CredentialsLike } from './sync-secret.js';
 import { registerTaskStartRoute } from './task-start-route.js';
 import { registerTaskReviewRoute } from './task-review-route.js';
+import { registerTaskSpecChangeRoute } from './task-spec-change-route.js';
 import { registerSpecRoute } from './spec-route.js';
 import { registerSpecPublish } from './spec-publish.js';
 import { registerImpact } from './impact.js';
@@ -145,6 +146,7 @@ export function apply(ctx: Context, config: Config): void {
   if (resolved.tasksEnabled) {
     registerTaskStartRoute(ctx);
     registerTaskReviewRoute(ctx);
+    registerTaskSpecChangeRoute(ctx);
     registerSpecRoute(ctx);
     registerSpecPublish(ctx, name => toolNames.add(name));
   }

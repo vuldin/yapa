@@ -53,6 +53,14 @@ export interface TaskSpecApprovalRequest {
   evidence: string;
 }
 
+export interface TaskSpecChangeTextRequest {
+  taskId: string;
+  collection: string;
+  proposedChange: string;
+}
+
+export type TaskSpecChangeSave = (input: TaskSpecChangeTextRequest) => Promise<unknown>;
+
 export interface TaskReviewDecisionRequest {
   taskId: string;
   collection: string;
@@ -75,6 +83,8 @@ export interface TaskStartActions {
   loadSpec?(collection: string): Promise<ActiveSpecView | null>;
   /** Publish a human-approved spec revision for a spec-change request task. */
   approveSpec?(request: TaskSpecApprovalRequest): Promise<void>;
+  /** Save the spec-change request's edited proposed-change text (goal + generation detail). */
+  saveSpecChange?(request: TaskSpecChangeTextRequest): Promise<void>;
   /** Tell the session's agent what the person just decided (queued as their message, so an idle agent continues). */
   notify?(sessionId: string, text: string): Promise<void>;
 }
@@ -86,6 +96,7 @@ export interface TaskStartServices {
   decide?: TaskDecision;
   loadSpec?: (collection: string) => Promise<ActiveSpecView | null>;
   approveSpec?: (request: TaskSpecApprovalRequest) => Promise<void>;
+  saveSpecChange?: TaskSpecChangeSave;
 }
 
 export interface SessionWorkspace {
@@ -175,6 +186,31 @@ async function decideTask(input: TaskReviewDecisionRequest): Promise<void> {
   throw new TaskStartError(message, typeof body?.code === 'string' ? body.code : undefined);
 }
 
+async function saveSpecChangeText(input: TaskSpecChangeTextRequest): Promise<void> {
+  const response = await fetch('api/yapa.task-spec-change', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({
+      taskId: input.taskId,
+      collection: input.collection,
+      proposedChange: input.proposedChange,
+    }),
+  });
+  if (response.ok) return;
+  let body: any;
+  try {
+    body = await response.json();
+  } catch {
+    // A proxy or transport error may not have a JSON body.
+  }
+  const message = typeof body?.message === 'string' && body.message
+    ? body.message
+    : typeof body?.error === 'string' && body.error
+      ? body.error
+      : 'Could not update this spec-change request';
+  throw new TaskStartError(message, typeof body?.code === 'string' ? body.code : undefined);
+}
+
 export async function loadActiveSpec(collection: string): Promise<ActiveSpecView | null> {
   const response = await fetch(`api/yapa.spec?collection=${encodeURIComponent(collection)}`, {
     headers: { accept: 'application/json' },
@@ -260,6 +296,7 @@ export function createTaskStartActions(services: TaskStartServices): TaskStartAc
   const applyDecision = services.decide ?? decideTask;
   const readSpec = services.loadSpec ?? loadActiveSpec;
   const applySpecApproval = services.approveSpec ?? approveSpecRequest;
+  const applySpecChange = services.saveSpecChange ?? saveSpecChangeText;
   return {
     async open(request: TaskOpenRequest): Promise<void> {
       const collection = request.collection.trim();
@@ -328,6 +365,15 @@ export function createTaskStartActions(services: TaskStartServices): TaskStartAc
       if (!content) throw new Error('The spec content is empty');
       if (!evidence) throw new Error('Evidence is required to approve a spec change');
       await applySpecApproval({ ...request, collection, expectedRevision, content, evidence });
+    },
+
+    async saveSpecChange(request: TaskSpecChangeTextRequest): Promise<void> {
+      const collection = request.collection.trim();
+      const proposedChange = request.proposedChange.trim();
+      if (!collection) throw new Error('The task collection is unavailable');
+      if (!request.taskId) throw new Error('The spec-change request is unavailable');
+      if (!proposedChange) throw new Error('The proposed change text is empty');
+      await applySpecChange({ ...request, collection, proposedChange });
     },
   };
 }

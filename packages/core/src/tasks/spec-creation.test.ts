@@ -185,6 +185,9 @@ describe('task creation spec admission', () => {
       clauses: ['DEMO-CATEGORY-1'],
       target: `project:${project}`,
     });
+    expect(gate?.metadata.spec_change_request.proposedChange).toContain('Change goal: Change an existing rule');
+    expect(gate?.metadata.spec_change_request.proposedChange).toContain('Needs a category revision.');
+    expect(gate?.metadata.spec_change_request.proposedChange).toContain('currently active revision');
   });
 
   it('routes a baseline-content spec check to a human decision owned by the user', async () => {

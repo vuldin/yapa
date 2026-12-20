@@ -450,17 +450,20 @@ approval. In DSH a person approves a revision in one of two ways:
   never asks for approvals it refuses instead of running. An agent can propose
   a revision but cannot approve it.
 - **In the task card.** A spec-change request task opens on a scrollable spec
-  review view rather than the generic task details. Without a pending proposal
-  it shows the complete active spec (every clause in order), highlights the
-  clauses named by the request as requested for revision, shows the request's
-  notes, and warns when the request was opened against an older revision than
-  the active one; **Edit spec manually** is primary and shows a live full-spec
-  diff preview while the Markdown is edited; **Ask this session to propose
-  revision** remains a secondary agent-assist action. With a pending spec
-  proposal, from this or another session, the card shows the complete before/after
-  spec diff with additions and removals marked and the request summary, plus
-  Approve and Reject, and warns when the proposal was made against an older
-  revision than the active one. **Edit spec manually** opens
+  pop-up rather than the generic task details. It shows the task's
+  proposed-change text (the goal of the change plus enough detail for an agent
+  to generate the revision, recorded when the request was created and falling
+  back to the task notes for older requests) in an editable field, with
+  **View Diff** and **Cancel** actions. Changing the text saves it on the task.
+  View Diff generates the revision against the currently active spec from that
+  text (asking this session's agent to propose it, or showing a still-current
+  pending proposal directly when the text is unchanged), and displays only the
+  changed sections with their before/after clause diffs and additions and
+  removals marked, or only the changed hunks with surrounding context when text
+  outside clauses also changes. It warns when the request or proposal is older
+  than the active revision, and offers Approve and Reject on a pending
+  proposal. **Cancel** closes the pop-up without generating a diff. **Edit spec
+  manually** remains a secondary path and opens
   the human-only approval form: it loads the active spec, requires the revision
   the form was loaded against and evidence, and submits through an authenticated
   Web route that records the local YAPA user and the `dsh-web` channel, not
@@ -848,7 +851,7 @@ A task title names the work; its notes must tell a future reader why the work ex
 
 The Session panel's task card shows those notes, the definition-of-ready fields (value, acceptance, size_hint, non_goals), experiment fields (hypothesis, discard criteria), any fields still missing for a proposed task (normally none for newly created proposals), the origin session's title, readable titles and statuses for linked tasks/blockers, and the readable content of memories the task links to or waits on, not just ids, so a task can be understood and decided without the conversation that created it.
 
-Each task row's task ID is a button that opens the task card, and the card carries the actions. It shows the active spec revision, the task's spec check, its gate and next actor, and any spec-change request. A proposed task can be moved directly from the card: **Move to ready** accepts it into `pending` in one decision when its current spec check admits and its definition of ready is complete (missing fields are listed; when a spec gate blocks admission, the gate and reason are shown and this action is not offered), **Reject** closes it as cancelled with the reason "Rejected at task review", and **Close** dismisses the card without changing it. **Edit in session** and **Edit in new session** send a refinement prompt: the agent helps edit the task's details and fills missing or unclear definition-of-ready answers in one pass with a recommended answer for each, writes confirmed changes while keeping the task proposed, shows the updated details, and stops. It does not ask for acceptance or rejection, move the task to pending, or start work; the user makes that single decision from the card once the details are ready. A pending task whose check is missing, stale or non-admitting can still be started: the start attempt runs a fresh check and refuses it if the task cannot be admitted. A pending task behind a human-next spec gate is shown with that gate and is not offered a start action. A spec-change request task instead opens on a scrollable spec review view. With a pending spec proposal (from any session) it shows the complete before/after spec diff with additions and removals marked, plus Approve and Reject and a stale-proposal warning when the active revision moved. Without a proposal it shows the complete active spec with the clauses named by the request marked as requested for revision, the request's notes, and a stale-request warning when the request targets an older revision, and offers **Edit spec manually**, which shows a live full-spec diff preview while editing and submits to the human-only approval form (which loads the active spec and requires the expected revision and evidence), plus a secondary **Ask this session to propose revision** agent-assist action. When the composer proposal dock already shows the same proposal, the task card suppresses its duplicate diff. The card does not offer an ordinary start action, and no agent tool can submit that approval.
+Each task row's task ID is a button that opens the task card, and the card carries the actions. It shows the active spec revision, the task's spec check, its gate and next actor, and any spec-change request. A proposed task can be moved directly from the card: **Move to ready** accepts it into `pending` in one decision when its current spec check admits and its definition of ready is complete (missing fields are listed; when a spec gate blocks admission, the gate and reason are shown and this action is not offered), **Reject** closes it as cancelled with the reason "Rejected at task review", and **Close** dismisses the card without changing it. **Edit in session** and **Edit in new session** send a refinement prompt: the agent helps edit the task's details and fills missing or unclear definition-of-ready answers in one pass with a recommended answer for each, writes confirmed changes while keeping the task proposed, shows the updated details, and stops. It does not ask for acceptance or rejection, move the task to pending, or start work; the user makes that single decision from the card once the details are ready. A pending task whose check is missing, stale or non-admitting can still be started: the start attempt runs a fresh check and refuses it if the task cannot be admitted. A pending task behind a human-next spec gate is shown with that gate and is not offered a start action. A spec-change request task instead opens on a scrollable pop-up showing its proposed-change text (goal plus generation detail) in an editable field, with **View Diff** and **Cancel**. Editing the text saves it on the task. View Diff generates the revision against the currently active spec from that text (asking this session's agent to propose it, or showing a current pending proposal directly when the text is unchanged), then displays only the changed sections with their before/after clause diffs and additions and removals marked (or only the changed hunks with surrounding context when the proposal changes text outside clauses), with Approve and Reject and a stale-proposal warning when the active revision moved. Cancel closes the pop-up without generating a diff. **Edit spec manually** remains a secondary path; it shows a live changed-hunk diff preview while editing and submits to the human-only approval form (which loads the active spec and requires the expected revision and evidence). When the composer proposal dock already shows the same proposal, the task card suppresses its duplicate diff. The card does not offer an ordinary start action, and no agent tool can submit that approval.
 
 The Session panel's task area shows, in order:
 
