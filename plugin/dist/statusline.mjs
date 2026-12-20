@@ -49,9 +49,6 @@ function remoteName(health, explicit) {
   const legacy = cleanLabel(health?.label);
   return cleanLabel(explicit) ?? cleanLabel(health?.remote) ?? (legacy && legacy !== "yapa" ? legacy : void 0);
 }
-function redactSyncMessage(text) {
-  return text.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/\s@]+)@/g, "$1***@").replace(/(^|[\s("'=:,;[{])([^\s/@:]+):([^\s/@]+)@/g, "$1***@").replace(/([?&](?:password|pass|pwd)=)[^&\s]*/gi, "$1***").replace(/(\b(?:password|passwd|pwd)['"]?\s*[:=]\s*)(['"]?)([^\s,;'"&]+)\2/gi, "$1***").replace(/(\b(?:password|passwd|pwd)\s+)(?!(?:authentication|required|must|should|failed|missing|invalid|expired|for|is|was|policy|check|reset|rotation|changed|error|too|short|long)\b)(['"]?)([^\s,;'"&]+)\2/gi, "$1***");
-}
 function renderSegment(health, now, opts = {}) {
   const paint = (tone, text) => opts.color ? `${ANSI[tone]}${text}${ANSI.reset}` : text;
   const installed = opts.version ?? SCRIPT_VERSION ?? opts.update?.current;
@@ -72,11 +69,11 @@ function renderSegment(health, now, opts = {}) {
     case "disabled":
       return state("dim", "\u25CB local only");
     case "signed_out":
-      return state("yellow", `\u25CF sync error${since}${push}`);
+      return state("red", `\u25CF signed out${since}${push} \xB7 ${cleanLabel(health.sign_in) ?? "run: gcloud auth login"}`);
     case "unreachable":
       return state("yellow", `\u25CF offline${since}${push}`);
     case "error": {
-      const why = health.message ? `: ${redactSyncMessage(health.message).replace(/\s+/g, " ").slice(0, 60)}` : "";
+      const why = health.message ? `: ${health.message.replace(/\s+/g, " ").slice(0, 60)}` : "";
       return state("yellow", `\u25CF sync error${since}${why}`);
     }
     case "ok": {
@@ -212,14 +209,6 @@ function captureFailingAt(path, now) {
   const bad = n("failed") + (n("turns") - clean) + n("compactions_failed");
   const good = clean + n("compactions") - n("compactions_failed");
   return bad >= 2 && bad > good;
-}
-function readRemoteNames(path) {
-  try {
-    const v = JSON.parse(readFileSync(path, "utf-8"));
-    return Array.isArray(v?.remotes) ? v.remotes.filter((n) => typeof n === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(n)) : [];
-  } catch {
-    return [];
-  }
 }
 function readHealth(path) {
   try {
@@ -374,12 +363,9 @@ async function main(args, self2) {
   const session = sessionInfo(readSessionRecord(sessionsDir, ids), info.ageMs, readSessionStarting(sessionsDir, ids));
   const collection = last?.collection ?? readSessionScope(sessionsDir, ids);
   const color = !process.env.NO_COLOR;
-  const named = readRemoteNames(join(dirname(healthPath), "sync-remotes.json"));
-  const records = named.map((name) => ({ name, health: readHealth(join(dirname(healthPath), `sync-health-${name.toLowerCase()}.json`)) }));
-  const shown = records.find((r) => r.health?.status !== "ok") ?? records[0];
-  process.stdout.write(renderSegment(shown ? shown.health : readHealth(healthPath), Date.now(), {
+  process.stdout.write(renderSegment(readHealth(healthPath), Date.now(), {
     color,
-    remote: records.length ? named.join(", ") : argValue(args, "--remote") ?? argValue(args, "--label"),
+    remote: argValue(args, "--remote") ?? argValue(args, "--label"),
     update,
     collection,
     session,
@@ -419,7 +405,6 @@ export {
   newer,
   readHealth,
   readLastWrite,
-  readRemoteNames,
   readSessionRecord,
   readSessionScope,
   readSessionStarting,
