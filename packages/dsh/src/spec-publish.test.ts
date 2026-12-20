@@ -8,6 +8,7 @@ import {
   createTaskWithMetadata,
   getActiveProjectSpec,
   getProjectSpecApproval,
+  getTask,
   installBaselineProjectSpec,
   publishHumanSpecEdit,
   resetConfig,
@@ -15,6 +16,7 @@ import {
   setConfig,
   setHostLLMCaller,
   setStore,
+  updateTask,
   type TaskSpecCheck,
 } from '@yapa/core';
 import { SPEC_PROPOSE_TOOL, SPEC_PUBLISH_CHANNEL, SPEC_PUBLISH_TOOL, decideSpecProposal, proposalsForQuery, proposalsForRequest, proposalsForSession, registerSpecPublish, type SpecProposalDecisions, type SpecProposals } from './spec-publish.js';
@@ -183,6 +185,25 @@ describe('spec publication through the harness approval prompt', () => {
     const unprefixed = `${installed.revision.content}\n### NEW-1 — Unprefixed rule {authority=human-only}\nA new rule.\n`;
     await expect(h.propose({ ...args, content: unprefixed })).rejects.toThrow(/project prefix/);
     expect((await getActiveProjectSpec(project))?.id).toBe(installed.revision.id);
+  });
+
+  it('re-bases a stale spec-change request onto the active revision when proposing', async () => {
+    const { args, project, installed, requestId } = await openRequest();
+    const request = await getTask(requestId);
+    await updateTask(requestId, {
+      spec_change_request: { ...request!.metadata.spec_change_request, revisionId: 'spec-rev-older' },
+    }, { actor: 'user' });
+    setHostLLMCaller(async () => JSON.stringify({ outcome: 'conforms', clauses: ['SCOPE-2'], rationale: 'Fits now.' }));
+    const h = harness();
+    const { proposal } = await proposed(h, args);
+    expect(proposal.parent_revision).toBe(installed.revision.id);
+    const rebased = await getTask(requestId);
+    expect(rebased?.metadata.spec_change_request.revisionId).toBe(installed.revision.id);
+    const decided = await decideSpecProposal(h.proposals, h.decisions, {
+      session: 'session-1', id: proposal.proposal_id, action: 'approve',
+    });
+    expect(decided.status).toBe(200);
+    expect((await getTask(requestId))?.metadata.status).toBe('complete');
   });
 
   it('lists a pending proposal for its own session only, and drops it when the person rejects it', async () => {

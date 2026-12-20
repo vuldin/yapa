@@ -247,6 +247,38 @@ export async function linkSpecChangeRequest(requestId: string, taskIds: string[]
   return ids;
 }
 
+/**
+ * Re-base an open spec-change request onto the active revision when the spec
+ * moved since the request was opened. Spec-change tasks carry instructions,
+ * not a spec snapshot; a proposal is always generated against the currently
+ * active revision, so approval must not be blocked by revision drift.
+ */
+export async function rebaseSpecChangeRequest(
+  requestId: string,
+): Promise<{ rebased: boolean; revisionId: string; previousRevisionId: string }> {
+  const task = await getTask(requestId);
+  if (!task) throw new SpecChangeError(`spec-change request ${requestId} not found`);
+  if (!isSpecChangeRequestTask(task.metadata)) {
+    throw new SpecChangeError(`task ${requestId} is not a spec-change request`);
+  }
+  if (isTaskClosed(task.metadata) || task.metadata.resolution || task.metadata.closed_at) {
+    throw new SpecChangeError(`spec-change request ${requestId} is closed and cannot be re-based`);
+  }
+  const request = task.metadata.spec_change_request as SpecChangeRequest;
+  if (request.publishedRevisionId) {
+    throw new SpecChangeError(`spec-change request ${requestId} already has a published revision`);
+  }
+  const active = await getActiveProjectSpec(task.collection);
+  if (!active) throw new SpecChangeError(`project ${task.collection} has no active project spec`);
+  if (request.revisionId === active.id) {
+    return { rebased: false, revisionId: active.id, previousRevisionId: request.revisionId };
+  }
+  await updateTask(requestId, {
+    spec_change_request: { ...request, revisionId: active.id },
+  }, { actor: 'agent' });
+  return { rebased: true, revisionId: active.id, previousRevisionId: request.revisionId };
+}
+
 function gateFromAssessment(
   check: TaskSpecCheck | undefined,
   active: ProjectSpecRevision,

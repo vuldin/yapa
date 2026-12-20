@@ -354,8 +354,11 @@ check supplied by the caller is validated, not re-run.
 
 A request is an ordinary durable task with the internal spec-change-request
 role. YAPA creates or reuses one for the clause set and base revision when a
-task needs a spec change; a caller can create or link one explicitly. A
-request records its `target`: `project:<collection>` for a change to that
+task needs a spec change; a caller can create or link one explicitly. An open
+request whose recorded base revision is older than the active revision is
+re-based onto the active revision when a proposal for it is generated; a
+proposal is always diffed against the active revision, so revision drift does
+not block approval. A request records its `target`: `project:<collection>` for a change to that
 project's own spec, or `baseline` for a change to the built-in template. The
 target is set when the request is created and never inferred later. A
 request's clause list comes from the waiting tasks' checks' `revise` lists,

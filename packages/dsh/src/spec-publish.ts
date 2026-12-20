@@ -46,6 +46,7 @@ import {
   parseSpecClauses,
   projectRevisionIssueMessage,
   publishHumanSpecChange,
+  rebaseSpecChangeRequest,
   recordedSpecChangeTarget,
   specChangeApprovalHeading,
   specChangeTargetPlainText,
@@ -185,6 +186,10 @@ export async function buildSpecProposal(raw: unknown): Promise<{ ok: true; propo
   const baselineIds = await baselineDerivedClauseIds(task.collection);
   const issues = checkProjectRevisionContent(active.content, content, baselineIds);
   if (issues.length) return { ok: false, reason: projectRevisionIssueMessage(issues[0]) };
+  // The request may predate the active revision. Spec-change tasks carry
+  // generation instructions, so re-base the request rather than refusing a
+  // proposal that was generated against the current spec.
+  await rebaseSpecChangeRequest(requestId);
   const target = recordedSpecChangeTarget(task.metadata.spec_change_request, task.collection);
   const titles = new Map([...parseSpecClauses(active.content), ...parseSpecClauses(content)].map(c => [c.id, c.title]));
   const list = (ids: string[]) => ids.map(id => (titles.get(id) ? `${id} (${titles.get(id)})` : id)).join(', ') || 'none';
