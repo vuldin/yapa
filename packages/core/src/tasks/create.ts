@@ -31,6 +31,7 @@ import {
   projectTargetClauseViolation,
   type SpecChangeTarget,
 } from '../specs/target.js';
+import { addSpecChangeItem, attachWaitingTaskToBatch, type SpecChangeBatch } from '../specs/batch.js';
 import { storeMemory } from '../memory/store.js';
 
 /** Who is creating the task, for the impact ledger (never used for behavior). */
@@ -129,6 +130,8 @@ export interface TaskOptions {
   spec_gate?: TaskAdmissionGate;
   /** Internal marker: this task asks for a project-spec revision rather than delivery work. */
   spec_change_request?: SpecChangeRequest;
+  /** Single-batch spec-change metadata: change items, versioned review brief and freeze state. */
+  spec_change_batch?: SpecChangeBatch;
   /** Integration lifecycle state: whether the task's change is merged, blocked, or waiting on a person. */
   integration?: TaskIntegrationState;
   /** Who created it, for the audit trail (the DSH agent session, supervisor, capture, ...). */
@@ -310,6 +313,7 @@ export async function ensureSpecChangeTask(
   rationale: string,
   target?: SpecChangeTarget,
   proposedChange?: string,
+  opts: { source?: string; triggerTaskId?: string; waitingTaskIds?: string[]; addedBy?: string } = {},
 ): Promise<string> {
   const normalized = [...new Set(clauses.map(value => value.trim()).filter(Boolean))].sort();
   if (!normalized.length) {
@@ -325,6 +329,32 @@ export async function ensureSpecChangeTask(
   }
   const violation = projectTargetClauseViolation(resolvedTarget, normalized, baselineIds);
   if (violation) throw new Error(violation);
+  // A project target keeps one open batch: needs become change items there
+  // instead of separate spec-change request tasks. Baseline changes stay on
+  // the per-request path because they are not part of a project batch.
+  if (resolvedTarget !== 'baseline') {
+    const goal = triggerTitle.trim() || 'Revise the project spec';
+    const details = rationale.trim() ? rationale.trim() : undefined;
+    const source = opts.source?.trim()
+      || (opts.triggerTaskId ? `task:${opts.triggerTaskId}` : `trigger:${goal}`);
+    const result = await addSpecChangeItem({
+      project: collection,
+      target: resolvedTarget,
+      source,
+      sourceTaskIds: opts.triggerTaskId ? [opts.triggerTaskId] : [],
+      clauses: normalized,
+      goal,
+      ...(details ? { details } : {}),
+      waitingTaskIds: [...new Set([
+        ...(opts.waitingTaskIds ?? []),
+        ...(opts.triggerTaskId ? [opts.triggerTaskId] : []),
+      ])],
+      ...(proposedChange?.trim() ? { briefText: proposedChange.trim() } : {}),
+      originalRevisionId: revisionId,
+      ...(opts.addedBy ? { addedBy: opts.addedBy } : {}),
+    });
+    return result.batchId;
+  }
   const key = specClauseKey(normalized);
   const changeText = proposedChange?.trim() || [
     `Change goal: ${triggerTitle.trim() || 'Revise the project spec'}.`,
@@ -442,6 +472,7 @@ async function admitNewTask(
   collection: string,
   requestedStatus: TaskStatus,
   call: SpecAssessmentOptions['call'] | undefined,
+  triggerTaskId?: string,
 ): Promise<TaskOptions> {
   if (isSpecExemptTask(options) || requestedStatus === 'blocked' || requestedStatus === 'complete') return options;
 
@@ -553,7 +584,10 @@ async function admitNewTask(
     }
     try {
       const requestTarget = inferSpecChangeTarget(collection, reviseClauses, baselineIds);
-      const gateId = await ensureSpecChangeTask(collection, title, check.revision, reviseClauses, check.rationale, requestTarget);
+      const gateId = await ensureSpecChangeTask(
+        collection, title, check.revision, reviseClauses, check.rationale, requestTarget, undefined,
+        { ...(triggerTaskId ? { triggerTaskId } : {}) },
+      );
       const reason = `${gateReason ?? check.rationale} — target: ${specChangeTargetPlainText(collection, requestTarget)}`;
       return {
         ...base,
@@ -626,8 +660,9 @@ export async function resolveTaskAdmission(
   collection: string,
   requestedStatus: TaskStatus,
   call?: SpecAssessmentOptions['call'],
+  triggerTaskId?: string,
 ): Promise<TaskOptions> {
-  return admitNewTask(title, options, collection, requestedStatus, call);
+  return admitNewTask(title, options, collection, requestedStatus, call, triggerTaskId);
 }
 
 /** Create a new task. Returns the task ID. */
@@ -785,7 +820,7 @@ async function createTaskWithMetadataHere(
     }
   }
   if (!earlyDuplicate) {
-    options = await admitNewTask(title, options, collection, requestedStatus, opts.specAssessmentCall);
+    options = await admitNewTask(title, options, collection, requestedStatus, opts.specAssessmentCall, opts.id ?? (options as Record<string, any>).id);
   }
 
   const create = async (): Promise<CreatedTaskResult> => {
@@ -822,6 +857,13 @@ async function createTaskWithMetadataHere(
   // Duplicate check and creation are one step: two sessions creating the same
   // work cannot both pass the check. (Forced/successor creates skip this lock.)
   const result = earlyDuplicate ?? (dedupe ? await withDocLock(collection, TASK_CREATE_LOCK, create) : await create());
+  // A waiting task created with a spec-change gate is recorded on the batch
+  // item whose trigger raised the need. (Re-assessment of an existing task
+  // records its id directly in ensureSpecChangeTask.)
+  const gate = result.metadata?.spec_gate;
+  if (result.created && gate && typeof gate === 'object' && gate.kind === 'spec-change' && typeof gate.target === 'string') {
+    await attachWaitingTaskToBatch(collection, gate.target, result.id, `trigger:${title}`).catch(() => undefined);
+  }
   if (!result.created) {
     recordImpact({ kind: 'task.deduped', collection, source: taskSource(options, opts) });
   } else {
@@ -919,6 +961,7 @@ async function writeTask(collection: string, id: string, title: string, options:
     ...(options.spec_check ? { spec_check: options.spec_check } : {}),
     ...(options.spec_gate ? { spec_gate: options.spec_gate } : {}),
     ...(options.spec_change_request ? { spec_change_request: options.spec_change_request } : {}),
+    ...(options.spec_change_batch ? { spec_change_batch: options.spec_change_batch } : {}),
     ...(options.integration ? { integration: options.integration } : {}),
     ...(options.claim_scope?.length ? { claim_scope: options.claim_scope } : {}),
     is_recurring: recurring,
