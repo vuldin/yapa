@@ -36,8 +36,9 @@ shows the check, gate and any spec-change request. A `spec-check` or
 task, accepting it (`status: pending`) re-runs a missing or stale check, and
 refining the task's content in that call re-runs an unclear one. A
 `human-decision` gate waits on its named decision; a spec-change gate waits on
-its spec-change request. Do not bypass a gate by moving its task to ready. Do
-not mark a spec-change request done to clear it; a human-approved revision
+its spec-change batch (or legacy spec-change request; add a proactive need with
+`spec_request`). Do not bypass a gate by moving its task to ready. Do
+not mark a spec-change batch or request done to clear it; a human-approved revision
 must be approved and published by a person, which agent tools cannot submit.
 
 ## Definition of done
