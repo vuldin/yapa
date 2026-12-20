@@ -44,19 +44,34 @@ export interface TaskListPaging {
 }
 
 /** Whether a task's next step belongs to a person. */
-export function needsHuman(task: YapaTaskView, openWaitIds: ReadonlySet<string>): boolean {
+export function needsHuman(
+  task: YapaTaskView,
+  openWaitIds: ReadonlySet<string>,
+  tasksById?: ReadonlyMap<string, YapaTaskView>,
+  seen: Set<string> = new Set(),
+): boolean {
+  if (seen.has(task.id)) return false;
+  seen.add(task.id);
   if (task.status === 'blocked') return true;
   const tags = task.tags ?? [];
   if (tags.includes('needs-human') || tags.some(tag => tag.startsWith('needs:'))) return true;
   if (task.specGate?.nextActor === 'human') return true;
   if (task.specChangeRequest && !task.specChangeRequest.publishedRevisionId) return true;
-  return (task.waitsOn ?? []).some(id => openWaitIds.has(id));
+  if ((task.waitsOn ?? []).some(id => openWaitIds.has(id))) return true;
+  const target = task.specGate?.kind === 'spec-change' && task.specGate.target
+    ? tasksById?.get(task.specGate.target)
+    : undefined;
+  return !!target && needsHuman(target, openWaitIds, tasksById, seen);
 }
 
 /** Whether an agent could claim the task now (the ready queue's own checks run again at claim). */
-export function claimable(task: YapaTaskView, inputs: Pick<TaskListInputs, 'openTaskIds' | 'openWaitIds'>): boolean {
+export function claimable(
+  task: YapaTaskView,
+  inputs: Pick<TaskListInputs, 'openTaskIds' | 'openWaitIds'>,
+  byId?: ReadonlyMap<string, YapaTaskView>,
+): boolean {
   if (task.program || task.status !== 'pending' || task.claim?.kind === 'mine') return false;
-  if (needsHuman(task, inputs.openWaitIds)) return false;
+  if (needsHuman(task, inputs.openWaitIds, byId)) return false;
   return !(task.dependsOn ?? []).some(id => inputs.openTaskIds.has(id));
 }
 
@@ -93,9 +108,9 @@ export function buildTaskEntries(inputs: TaskListInputs): { needsHuman: YapaTask
   for (const parent of inputs.tasks) {
     if (!parent.program) continue;
     const children = childrenOf.get(parent.id) ?? [];
-    const parentNeedsHuman = needsHuman(parent, inputs.openWaitIds);
-    if (children.some(child => claimable(child, inputs))) {
-      const agentChildren = children.filter(child => !needsHuman(child, inputs.openWaitIds)).sort(compareTasks);
+    const parentNeedsHuman = needsHuman(parent, inputs.openWaitIds, byId);
+    if (children.some(child => claimable(child, inputs, byId))) {
+      const agentChildren = children.filter(child => !needsHuman(child, inputs.openWaitIds, byId)).sort(compareTasks);
       for (const child of agentChildren) grouped.add(child.id);
       (parentNeedsHuman ? human : others).push({ task: parent, children: agentChildren });
     } else if (parentNeedsHuman) {
@@ -108,7 +123,7 @@ export function buildTaskEntries(inputs: TaskListInputs): { needsHuman: YapaTask
   // Pass 2: every other task stands alone.
   for (const task of inputs.tasks) {
     if (task.program || grouped.has(task.id)) continue;
-    (needsHuman(task, inputs.openWaitIds) ? human : others).push({ task });
+    (needsHuman(task, inputs.openWaitIds, byId) ? human : others).push({ task });
   }
   const byPriority = (a: YapaTaskEntry, b: YapaTaskEntry) => compareTasks(a.task, b.task);
   return { needsHuman: human.sort(byPriority), others: others.sort(byPriority) };

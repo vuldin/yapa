@@ -142,6 +142,26 @@ describe('task spec surface view', () => {
     expect(view.check?.outcome).toBe('needs-spec-change');
   });
 
+  it('keeps a stored spec-change gate target while the spec check is stale', () => {
+    const view = taskSpecSurfaceView({
+      spec_check: check('needs-spec-change', { revision: 'spec-rev-old', assessed_at: 1_700_000_000 }),
+      spec_gate: {
+        kind: 'spec-change',
+        reason: 'Revise the scope clause first.',
+        next_actor: 'agent',
+        target: 'spec-change-batch-1',
+      },
+    }, spec);
+    expect(view.ready).toBe(false);
+    expect(view.gate).toEqual({
+      kind: 'spec-change',
+      reason: 'Revise the scope clause first.',
+      next_actor: 'agent',
+      target: 'spec-change-batch-1',
+    });
+    expect(view.gate?.reason).not.toContain(spec.id);
+  });
+
   it('marks pre-spec pending tasks as legacy but no longer admits them without a check', () => {
     expect(taskSpecSurfaceView({ status: 'pending', created_at: 50 }, spec, { headCreatedAt: 100 })).toMatchObject({
       applicable: true,

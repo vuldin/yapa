@@ -45,6 +45,32 @@ describe('session panel task lists', () => {
     expect(human.map(e => e.task.id)).toEqual(['c3']);
   });
 
+  it('puts a task waiting on a human-gated spec-change batch under Needs Human even when its agent gate is stale', () => {
+    const tasks = [
+      t('batch', { status: 'pending', specChangeRequest: { revisionId: 'spec-rev-1', clauses: ['SCOPE-2'] } }),
+      t('waiting', {
+        status: 'proposed',
+        specGate: { kind: 'spec-change', reason: 'spec change required', nextActor: 'agent', target: 'batch' },
+        dependsOn: ['batch'],
+      }),
+      t('published-batch', {
+        status: 'pending',
+        specChangeRequest: { revisionId: 'spec-rev-1', clauses: ['SCOPE-2'], publishedRevisionId: 'spec-rev-2' },
+      }),
+      t('waiting-published', {
+        status: 'proposed',
+        specGate: { kind: 'spec-change', reason: 'spec change required', nextActor: 'agent', target: 'published-batch' },
+      }),
+      t('stale', {
+        status: 'proposed',
+        specGate: { kind: 'spec-check', reason: 'stale check', nextActor: 'agent' },
+      }),
+    ];
+    const { needsHuman: human, others } = buildTaskEntries(inputs(tasks));
+    expect(human.map(e => e.task.id).sort()).toEqual(['batch', 'waiting']);
+    expect(others.map(e => e.task.id).sort()).toEqual(['published-batch', 'stale', 'waiting-published']);
+  });
+
   it('lets children stand alone when none is claimable, and leaves out a parent with no visible or claimable child', () => {
     const tasks = [
       t('parent', { program: true }),
