@@ -709,6 +709,9 @@ describe('task card for a spec-change request', () => {
       '',
       '### SCOPE-2 — Silence {authority=human-only}',
       'Silence is not permission.',
+      '',
+      '### YAPA-OTHER-1 — Other clause {authority=human-only}',
+      'This clause is not named by the request.',
     ].join('\n');
     globalThis.fetch = vi.fn(async (url: any) => {
       if (String(url).startsWith('api/yapa.spec-proposals?')) {
@@ -721,6 +724,7 @@ describe('task card for a spec-change request', () => {
     }) as any;
     const task = {
       id: 'vuldin-789', title: 'Revise project spec: YAPA-SCOPE-1, SCOPE-2', status: 'pending',
+      notes: 'Raised while checking: let agents open spec-change requests directly.',
       specChangeRequest: { revisionId: 'spec-rev-old', clauses: ['YAPA-SCOPE-1', 'SCOPE-2'] },
     };
     const taskActions = taskDockCall.options.inject().taskActions;
@@ -734,13 +738,18 @@ describe('task card for a spec-change request', () => {
     expect(text).toContain('YAPA provides durable tasks.');
     expect(text).toContain('SCOPE-2');
     expect(text).toContain('Silence is not permission.');
-    expect(text).toContain(t('tasks.spec.sectionStatus.current'));
+    expect(text).toContain('YAPA-OTHER-1');
+    expect(text).toContain('This clause is not named by the request.');
+    expect(text).toContain(t('tasks.spec.sectionStatus.requested'));
+    expect(text).toContain(t('tasks.spec.requestedChange', {
+      notes: 'Raised while checking: let agents open spec-change requests directly.',
+    }));
     expect(text).toContain(t('tasks.spec.staleRequest', { request: 'spec-rev-old', active: 'spec-rev-active' }));
     expect(text).toContain('before: spec-rev-active · after: not proposed yet');
     expect(text).not.toContain('there is no before/after diff to show');
   });
 
-  it('shows affected spec sections before and after for a pending proposal', async () => {
+  it('shows the full spec diff for a pending proposal, including unchanged sections', async () => {
     vi.stubGlobal('setInterval', () => 1);
     const before = [
       '# Spec',
@@ -787,8 +796,10 @@ describe('task card for a spec-change request', () => {
     expect(text).toContain('YAPA-SCOPE-1');
     expect(text).toContain('YAPA provides tasks.');
     expect(text).toContain('YAPA provides tasks and specs.');
-    expect(text).toContain(t('tasks.spec.sectionStatus.changed'));
-    expect(text).toContain(t('tasks.spec.unchangedNamed', { clauses: 'SCOPE-2' }));
+    expect(text).toContain('SCOPE-2');
+    expect(text).toContain('Silence is not permission.');
+    expect(text).toContain('+1');
+    expect(text).toContain('−1');
     expect(findAll(dock.tree, node => node.type === 'button' && textOf(node) === 'Approve')).toHaveLength(1);
   });
 
