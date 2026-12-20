@@ -138,7 +138,18 @@ describe('session git worktrees', () => {
     ]);
     expect(first!.path).toBe(second!.path);
     expect(first!.branch).toBe(second!.branch);
+    expect([first!.created, second!.created].sort()).toEqual([false, true]);
     expect(git(['worktree', 'list', '--porcelain']).split('\n').filter(l => l.startsWith('worktree '))).toHaveLength(2);
+  });
+
+  it('rejects with the git error instead of falling back when the checkout path is occupied', async () => {
+    const name = sessionWorktreeName('session-occupied');
+    const target = join(repo, '.agents', 'worktrees', name);
+    mkdirSync(target, { recursive: true });
+    writeFileSync(join(target, 'occupied.txt'), 'not a git worktree\n');
+    await expect(ensureSessionWorktree({ folder: repo, sessionId: 'session-occupied' })).rejects.toThrow(/already exists/);
+    expect(git(['worktree', 'list', '--porcelain']).split('\n').filter(l => l.startsWith('worktree '))).toHaveLength(1);
+    expect(await inspectGitCheckout(repo)).toMatchObject({ linked: false, topLevel: repo });
   });
 
   it('cleaning one session worktree leaves the other session worktree intact', async () => {
@@ -231,5 +242,30 @@ describe('session git worktrees', () => {
     expect(result).toMatchObject({ removed: false, reason: 'dirty' });
     expect(existsSync(view!.repositories[0].path)).toBe(true);
     expect(existsSync(view!.path)).toBe(true);
+  });
+
+  it('converges when two callers ensure the same multi-repository view at once', async () => {
+    const workspace = join(root, 'drasil-race');
+    const repoA = join(workspace, 'repo-a');
+    const repoB = join(workspace, 'repo-b');
+    initRepo(repoA);
+    initRepo(repoB);
+    const [first, second] = await Promise.all([
+      ensureWorkspaceSessionView({ folder: workspace, sessionId: 'same-view' }),
+      ensureWorkspaceSessionView({ folder: workspace, sessionId: 'same-view' }),
+    ]);
+    expect(first!.path).toBe(second!.path);
+    expect(first!.repositories.map(repository => repository.path)).toEqual(second!.repositories.map(repository => repository.path));
+    expect(first!.repositories.map(repository => repository.branch)).toEqual(second!.repositories.map(repository => repository.branch));
+    for (const repository of [repoA, repoB]) {
+      expect(git(['worktree', 'list', '--porcelain'], repository).split('\n').filter(l => l.startsWith('worktree '))).toHaveLength(2);
+    }
+    expect(await cleanupWorkspaceSessionView({
+      path: first!.path,
+      repositories: first!.repositories.map(repository => ({
+        path: repository.path,
+        repositoryRoot: repository.repositoryRoot,
+      })),
+    })).toEqual({ removed: true });
   });
 });

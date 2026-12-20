@@ -14,6 +14,7 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, rmdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { withFileLock } from '../fs-lock.js';
 
 const GIT_TIMEOUT_MS = 60_000;
 const GIT_MAX_BUFFER = 1024 * 1024;
@@ -182,6 +183,73 @@ async function registeredWorktrees(repositoryRoot: string): Promise<Array<{ path
   return out;
 }
 
+interface EnsuredWorktree {
+  path: string;
+  branch: string;
+  baseCommit: string;
+  created: boolean;
+}
+
+/**
+ * Create or reuse the worktree at `target` for `branchName`.
+ *
+ * Creation is serialized with a per-target file lock shared by every YAPA
+ * process, so two callers cannot race on `git worktree add -b`: the loser
+ * waits, re-checks, and reuses the winner's registered worktree. A failure
+ * that leaves no registered worktree at the target is rethrown rather than
+ * turned into a fallback to the shared checkout; a lock timeout is an error
+ * for the same reason.
+ */
+async function ensureWorktreeAt(input: {
+  repositoryRoot: string;
+  commonDir: string;
+  target: string;
+  branchName: string;
+  baseRevision: string;
+  /** Runs before creating anything when no registered worktree exists yet. */
+  prepare?: () => void;
+}): Promise<EnsuredWorktree> {
+  const target = resolve(input.target);
+  const reuse = async (existing: { branch?: string }, fallbackBranch: string): Promise<EnsuredWorktree> => ({
+    path: target,
+    branch: existing.branch?.replace(/^refs\/heads\//, '') ?? (await currentBranch(target)) ?? fallbackBranch,
+    baseCommit: await gitText(['rev-parse', 'HEAD'], target),
+    created: false,
+  });
+  const existing = (await registeredWorktrees(input.repositoryRoot)).find(w => samePath(w.path, target));
+  if (existing && existsSync(target)) return reuse(existing, '');
+  input.prepare?.();
+  mkdirSync(dirname(target), { recursive: true });
+  const lock = join(input.commonDir, 'yapa-worktree-locks', `${input.branchName}.lock`);
+  return withFileLock(lock, async () => {
+    const again = (await registeredWorktrees(input.repositoryRoot)).find(w => samePath(w.path, target));
+    if (again && existsSync(target)) return reuse(again, input.branchName);
+    // A session resumed after its clean worktree was reclaimed still has its
+    // branch; check that branch out again instead of failing on "-b".
+    const branchExists = await runGit(['show-ref', '--verify', '--quiet', `refs/heads/${input.branchName}`], input.repositoryRoot)
+      .then(() => true, () => false);
+    try {
+      if (branchExists) {
+        await runGit(['worktree', 'add', target, input.branchName], input.repositoryRoot);
+      } else {
+        await runGit(['worktree', 'add', '-b', input.branchName, target, input.baseRevision], input.repositoryRoot);
+      }
+    } catch (e) {
+      // A creator outside the lock (an older process, or a person) may have
+      // made the checkout; reuse it only when its registration is really there.
+      const raced = (await registeredWorktrees(input.repositoryRoot)).find(w => samePath(w.path, target));
+      if (!raced || !existsSync(target)) throw e;
+      return reuse(raced, input.branchName);
+    }
+    return {
+      path: target,
+      branch: input.branchName,
+      baseCommit: await gitText(['rev-parse', 'HEAD'], target),
+      created: true,
+    };
+  }, { waitMs: 90_000 });
+}
+
 /**
  * Ensure the session has a git worktree in `folder`'s repository.
  *
@@ -215,47 +283,24 @@ export async function ensureSessionWorktree(options: {
   const name = sessionWorktreeName(options.sessionId);
   const pool = options.poolDir ? resolve(options.poolDir) : sessionWorktreePool(info.repositoryRoot);
   const target = resolve(pool, name);
-  const existing = (await registeredWorktrees(info.repositoryRoot)).find(w => samePath(w.path, target));
-  if (existing && existsSync(target)) {
-    return {
-      path: target,
-      branch: existing.branch?.replace(/^refs\/heads\//, '') ?? (await currentBranch(target)) ?? '',
-      baseCommit: await baseCommitOf(target),
-      repositoryRoot: info.repositoryRoot,
-      created: false,
-    };
-  }
-  mkdirSync(pool, { recursive: true });
   const ignore = join(pool, '.gitignore');
-  if (!existsSync(ignore)) writeFileSync(ignore, '*\n');
-  // A session resumed after its clean worktree was reclaimed still has its
-  // branch; check that branch out again instead of failing on "-b".
-  const branchExists = await runGit(['show-ref', '--verify', '--quiet', `refs/heads/${name}`], info.repositoryRoot)
-    .then(() => true, () => false);
-  try {
-    if (branchExists) {
-      await runGit(['worktree', 'add', target, name], info.repositoryRoot);
-    } else {
-      await runGit(['worktree', 'add', '-b', name, target, options.baseRevision ?? 'HEAD'], info.repositoryRoot);
-    }
-  } catch (e) {
-    // Another process for the same session may have just created it.
-    const raced = (await registeredWorktrees(info.repositoryRoot)).find(w => samePath(w.path, target));
-    if (!raced || !existsSync(target)) throw e;
-    return {
-      path: target,
-      branch: raced.branch?.replace(/^refs\/heads\//, '') ?? (await currentBranch(target)) ?? name,
-      baseCommit: await baseCommitOf(target),
-      repositoryRoot: info.repositoryRoot,
-      created: false,
-    };
-  }
-  return {
-    path: target,
-    branch: name,
-    baseCommit: await baseCommitOf(target),
+  const made = await ensureWorktreeAt({
     repositoryRoot: info.repositoryRoot,
-    created: true,
+    commonDir: info.commonDir,
+    target,
+    branchName: name,
+    baseRevision: options.baseRevision ?? 'HEAD',
+    prepare: () => {
+      mkdirSync(pool, { recursive: true });
+      if (!existsSync(ignore)) writeFileSync(ignore, '*\n');
+    },
+  });
+  return {
+    path: made.path,
+    branch: made.branch,
+    baseCommit: made.baseCommit,
+    repositoryRoot: info.repositoryRoot,
+    created: made.created,
   };
 }
 
@@ -329,46 +374,17 @@ export function sessionWorkspaceViewRoot(folder: string, sessionId: string): str
 
 async function ensureWorktreeCheckout(
   repositoryRoot: string,
+  commonDir: string,
   targetPath: string,
   branchName: string,
-): Promise<{ path: string; branch: string; baseCommit: string; created: boolean }> {
-  const target = resolve(targetPath);
-  const existing = (await registeredWorktrees(repositoryRoot)).find(w => samePath(w.path, target));
-  if (existing && existsSync(target)) {
-    return {
-      path: target,
-      branch: existing.branch?.replace(/^refs\/heads\//, '') ?? (await currentBranch(target)) ?? '',
-      baseCommit: await gitText(['rev-parse', 'HEAD'], target),
-      created: false,
-    };
-  }
-  mkdirSync(dirname(target), { recursive: true });
-  const branchExists = await runGit(
-    ['show-ref', '--verify', '--quiet', `refs/heads/${branchName}`],
+): Promise<EnsuredWorktree> {
+  return ensureWorktreeAt({
     repositoryRoot,
-  ).then(() => true, () => false);
-  try {
-    if (branchExists) {
-      await runGit(['worktree', 'add', target, branchName], repositoryRoot);
-    } else {
-      await runGit(['worktree', 'add', '-b', branchName, target, 'HEAD'], repositoryRoot);
-    }
-  } catch (e) {
-    const raced = (await registeredWorktrees(repositoryRoot)).find(w => samePath(w.path, target));
-    if (!raced || !existsSync(target)) throw e;
-    return {
-      path: target,
-      branch: raced.branch?.replace(/^refs\/heads\//, '') ?? (await currentBranch(target)) ?? branchName,
-      baseCommit: await gitText(['rev-parse', 'HEAD'], target),
-      created: false,
-    };
-  }
-  return {
-    path: target,
-    branch: branchName,
-    baseCommit: await gitText(['rev-parse', 'HEAD'], target),
-    created: true,
-  };
+    commonDir,
+    target: targetPath,
+    branchName,
+    baseRevision: 'HEAD',
+  });
 }
 
 /**
@@ -393,6 +409,7 @@ export async function ensureWorkspaceSessionView(options: {
   for (const repository of repositories) {
     const made = await ensureWorktreeCheckout(
       repository.repositoryRoot,
+      repository.commonDir,
       join(viewRoot, repository.name),
       branchName,
     );
