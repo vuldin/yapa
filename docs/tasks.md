@@ -291,7 +291,7 @@ outcomes name different gates and next actors:
 
 - a missing, malformed or stale check gets a `spec-check` gate;
 - `auto-amendable` and `needs-spec-change` get a `spec-change` gate and point
-  at a spec-change request task;
+  at a spec-change batch (or a legacy spec-change request task);
 - `conflict` gets a `human-decision` gate and waits on a named decision. While
   the decision is open, accepting or claiming the task is refused without
   re-running the check. Once a person settles it (accepted, rejected or
@@ -312,7 +312,7 @@ superseded), for example because the owner reshaped the task. A task that
 changed in neither way keeps its recorded check, and the model is not asked
 again.
 
-Program parents and spec-change request tasks are internal gates, so they are
+Program parents and spec-change batch/request tasks are internal gates, so they are
 exempt from spec admission. Creation as a ready task goes through the same
 check: if the check does not admit, the task is stored as proposed with its
 gate. Moving a proposed task to ready requires a current admitting check.
@@ -357,50 +357,99 @@ target: YAPA keeps at most one open spec-change batch task, new needs add
 change items to it, the batch has one drafting owner at a time with versioned
 review-brief writes, the change set is frozen while a proposal is pending, and
 approving publishes one revision and re-checks the batch's waiting tasks.
-Baseline changes stay separate. The implementation and the migration of the
-existing open requests to this model are tracked by workstream `vuldin-1218`;
-the inventory of open requests, the closure pass and the migration plan are in
-[spec-change-batch-migration.md](spec-change-batch-migration.md). Until that
-migration lands, the per-request mechanics described below describe the
-current implementation.
+Baseline changes stay separate. This model is implemented (workstream
+`vuldin-1231`); the inventory of legacy open requests, the closure pass, the
+migration plan and the migration dry-run report are in
+[spec-change-batch-migration.md](spec-change-batch-migration.md) and
+[spec-change-batch-migration-dry-run.md](spec-change-batch-migration-dry-run.md).
 
-A request is an ordinary durable task with the internal spec-change-request
-role. YAPA creates or reuses one for the clause set and base revision when a
-task needs a spec change; a caller can create or link one explicitly. An open
-request whose recorded base revision is older than the active revision is
-re-based onto the active revision when a proposal for it is generated; a
-proposal is always diffed against the active revision, so revision drift does
-not block approval. A request records its `target`: `project:<collection>` for a change to that
+A **spec-change batch** is an ordinary durable task with the internal
+spec-change-request role plus batch metadata. For a project target there is
+at most one open batch task; when more than one exists YAPA stops and reports
+instead of choosing one. A need for a change — from a task's spec check, an
+agent-opened request through the `yapa_spec_request` tool or the `yapa spec
+request` CLI/MCP tool, or an explicit caller — adds a **change item** to that
+batch instead of creating another open spec-change request task, creating the
+batch when none is open. A change item records its source (the trigger key
+used for dedupe), target clauses (including proposed new clause ids a
+revision would add), the change goal and generation detail, the tasks waiting
+on it and its disposition (`open`, `pending`, `published`, `withdrawn`,
+`rejected`). Duplicate needs from the same source merge into one item
+(clause sets and links are unioned); an item closed by a publication or a
+withdrawal/rejection is never resurrected by a later need, which opens a new
+batch instead. Contribution appends are serialized across processes and
+machines (a coordination lease plus the local document lock), and a
+per-collection lock prevents two concurrent writers from creating two open
+batches.
+
+The batch's **proposed-change text is the review brief** for everything it
+collects. Until someone edits it, the brief is generated deterministically
+from the change items; an explicit write is versioned — a write carries the
+version it started from, and a stale write is refused (carrying the current
+version and text so the edit is kept for reload or merge) rather than
+silently overwriting another writer's text. A batch has **one drafting owner
+at a time** through its task claim/lease: only that owner may edit the review
+brief or submit a proposal, while other sessions can still add change items
+and wait. An unowned batch takes the claim for the first writer; the claim is
+released back to pending or by publishing/withdrawing the batch.
+
+The change set is **frozen while a proposal is pending**: submitting a
+proposal (`prepareSpecChangeProposal`, reached from `yapa_spec_propose`)
+records the pending proposal bound to the parent revision, its content hash
+and the brief version. A proposal must change only clauses listed by the
+batch's change items (or non-clause text) and must address every open change
+item, so partial or out-of-scope proposals are refused. A new need or a brief
+edit during that time invalidates the pending proposal (its id is recorded in
+`invalidatedProposalIds` and the batch returns to `collecting`); re-submitting
+the invalidated proposal is refused and a fresh proposal must cover the
+updated batch. A different proposal replaces the pending one and invalidates
+it; moving the spec forward re-bases the batch and invalidates any frozen
+proposal when a proposal is generated. Approving publishes **one** revision
+that names the batch, closes the batch, marks its open items `published` and
+re-checks the batch's waiting tasks once against the new revision, admitting
+those whose fresh check conforms. Rejecting or withdrawing publishes nothing
+and leaves its waiting tasks blocked with a gate that says the request was
+withdrawn or rejected and what is needed next.
+
+A batch records its `target`: `project:<collection>` for a change to that
 project's own spec, or `baseline` for a change to the built-in template. The
-target is set when the request is created and never inferred later. A
-request's clause list comes from the waiting tasks' checks' `revise` lists,
-never from the clauses those checks cite as their basis; when a check has no
-`revise` list, no project request is created and the waiting task says why.
-A `project:<collection>` request whose clauses include a baseline-derived
+target is set when the batch/request is created and never inferred later. A
+batch's clauses come from the waiting tasks' checks' `revise` lists, never
+from the clauses those checks cite as their basis; when a check has no
+`revise` list, no project batch item is created and the waiting task says
+why. A `project:<collection>` item whose clauses include a baseline-derived
 clause is refused: baseline-derived clauses are the clause ids in the
 project's revision 1 (origin `baseline`), and changing one needs a baseline
 change (or a local `{overrides=<BASELINE-ID>}` clause; see Local overrides
-below). In a project revision, a new clause id
-must carry a project prefix (for example `YAPA-...`); a new unprefixed,
-baseline-style id is refused. The request
-task's title starts with the target: `Revise <collection>'s spec: <clauses>`
-or `Change the baseline spec: <clauses>`. A waiting task's gate text names
-the target in plain words (`target: project-yapa's own spec (YAPA product
-contract)` or `target: the default spec every new project copies`). Waiting
-tasks depend on the request, and a request can collect several waiting tasks.
-The request itself is exempt from spec admission and can be claimed and worked
-like other work, but it can complete as done only after a revision that names
-it is published. Withdrawing or rejecting a request publishes nothing; its
-waiting tasks remain blocked, now with a gate that says the request was
-withdrawn or rejected and what is needed next.
+below). In a project revision, a new clause id must carry a project prefix
+(for example `YAPA-...`); a new unprefixed, baseline-style id is refused.
+Baseline-only needs stay on the separate baseline path (a baseline-change
+decision, or a per-request baseline task with the title `Change the baseline
+spec: <clauses>`); they are never folded into a project batch. A legacy
+project request task (title `Revise <collection>'s spec: <clauses>`) remains
+publishable until the migration folds it into the batch and closes it as
+superseded; a waiting task's gate text names the target in plain words
+(`target: project-yapa's own spec (YAPA product contract)` or `target: the
+default spec every new project copies`). Waiting tasks depend on the batch,
+and the batch records them on its change items. The batch task itself is
+exempt from spec admission and can be claimed and worked like other work,
+but it can complete as done only after a revision that names it is published.
 
-Publication records the request on the revision, completes the request with
-the publication evidence and rechecks the waiting tasks. The store also
-requires an open request whose base revision and clause scope cover the
-changed clauses for agent publications, so a direct store call cannot skip
-the request workflow. Every published project revision is also checked
-against the project's baseline-derived clauses and the project-prefix rule,
-including human-approved revisions and direct edits.
+Publication records the batch (or legacy request) on the revision, completes
+that task with the publication evidence and rechecks the waiting tasks. The
+store also requires an open batch/request whose base revision and clause
+scope (the union of its change items' clauses) cover the changed clauses for
+agent publications, so a direct store call cannot skip the workflow. Every
+published project revision is also checked against the project's
+baseline-derived clauses and the project-prefix rule, including
+human-approved revisions and direct edits. The one-time migration of legacy
+open requests is `yapa spec migrate-batches [--collection C] [--apply]`
+(dry run by default, idempotent, nothing deleted): it folds valid requests
+into the one open batch as change items, re-points their waiting tasks'
+gate/dependency to the batch with status and definition of ready preserved,
+closes folded requests as superseded (or duplicate when the contribution
+already exists), cancels closable requests with no open waiting tasks, and
+leaves baseline-decision requests for the baseline path.
 
 ### Local overrides of baseline clauses
 
@@ -866,7 +915,7 @@ A task title names the work; its notes must tell a future reader why the work ex
 
 The Session panel's task card shows those notes, the definition-of-ready fields (value, acceptance, size_hint, non_goals), experiment fields (hypothesis, discard criteria), any fields still missing for a proposed task (normally none for newly created proposals), the origin session's title, readable titles and statuses for linked tasks/blockers, and the readable content of memories the task links to or waits on, not just ids, so a task can be understood and decided without the conversation that created it.
 
-Each task row's task ID is a button that opens the task card, and the card carries the actions. It shows the active spec revision, the task's spec check, its gate and next actor, and any spec-change request. A proposed task can be moved directly from the card: **Move to ready** accepts it into `pending` in one decision when its current spec check admits and its definition of ready is complete (missing fields are listed; when a spec gate blocks admission, the gate and reason are shown and this action is not offered), **Reject** closes it as cancelled with the reason "Rejected at task review", and **Close** dismisses the card without changing it. **Edit in session** and **Edit in new session** send a refinement prompt: the agent helps edit the task's details and fills missing or unclear definition-of-ready answers in one pass with a recommended answer for each, writes confirmed changes while keeping the task proposed, shows the updated details, and stops. It does not ask for acceptance or rejection, move the task to pending, or start work; the user makes that single decision from the card once the details are ready. A pending task whose check is missing, stale or non-admitting can still be started: the start attempt runs a fresh check and refuses it if the task cannot be admitted. A pending task behind a human-next spec gate is shown with that gate and is not offered a start action. A spec-change request task instead opens on a scrollable pop-up showing its proposed-change text (goal plus generation detail) in an editable field, with **View Diff** and **Cancel**. Editing the text saves it on the task. View Diff generates the revision against the currently active spec from that text (asking this session's agent to propose it, or showing a current pending proposal directly when the text is unchanged), then displays only the changed sections with their before/after clause diffs and additions and removals marked (or only the changed hunks with surrounding context when the proposal changes text outside clauses), with Approve and Reject and a stale-proposal warning when the active revision moved. Cancel closes the pop-up without generating a diff. **Edit spec manually** remains a secondary path; it shows a live changed-hunk diff preview while editing and submits to the human-only approval form (which loads the active spec and requires the expected revision and evidence). When the composer proposal dock already shows the same proposal, the task card suppresses its duplicate diff. The card does not offer an ordinary start action, and no agent tool can submit that approval.
+Each task row's task ID is a button that opens the task card, and the card carries the actions. It shows the active spec revision, the task's spec check, its gate and next actor, and any spec-change batch or request. A proposed task can be moved directly from the card: **Move to ready** accepts it into `pending` in one decision when its current spec check admits and its definition of ready is complete (missing fields are listed; when a spec gate blocks admission, the gate and reason are shown and this action is not offered), **Reject** closes it as cancelled with the reason "Rejected at task review", and **Close** dismisses the card without changing it. **Edit in session** and **Edit in new session** send a refinement prompt: the agent helps edit the task's details and fills missing or unclear definition-of-ready answers in one pass with a recommended answer for each, writes confirmed changes while keeping the task proposed, shows the updated details, and stops. It does not ask for acceptance or rejection, move the task to pending, or start work; the user makes that single decision from the card once the details are ready. A pending task whose check is missing, stale or non-admitting can still be started: the start attempt runs a fresh check and refuses it if the task cannot be admitted. A pending task behind a human-next spec gate is shown with that gate and is not offered a start action. A spec-change batch or legacy request task instead opens on a scrollable pop-up: a batch lists its change items (clauses, goal, detail, waiting tasks), and the review brief (goal plus generation detail) is editable in a field saved with the brief version it started from — a stale save is refused with the current version and text and the edit is kept, and another drafting owner is named — with **View Diff** and **Cancel**. Editing the text saves it on the task (a versioned write for a batch). View Diff generates the revision against the currently active spec from that text (asking this session's agent to propose it, or showing a current pending proposal directly when the text is unchanged), then displays only the changed sections with their before/after clause diffs and additions and removals marked (or only the changed hunks with surrounding context when the proposal changes text outside clauses), with Approve and Reject and a stale-proposal warning when the active revision moved. Cancel closes the pop-up without generating a diff. **Edit spec manually** remains a secondary path; it shows a live changed-hunk diff preview while editing and submits to the human-only approval form (which loads the active spec and requires the expected revision and evidence). When the composer proposal dock already shows the same proposal, the task card suppresses its duplicate diff. The card does not offer an ordinary start action, and no agent tool can submit that approval.
 
 The Session panel's task area shows, in order:
 

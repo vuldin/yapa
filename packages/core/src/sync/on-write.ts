@@ -14,7 +14,7 @@ export const SYNC_ON_WRITE_TOOL_NAMES: ReadonlySet<string> = new Set([
   'task_create', 'task_update', 'task_complete', 'task_close', 'task_delete',
   'task_add_dependency', 'task_remove_dependency', 'task_next',
   // Collections, trash and project specs.
-  'collection_merge', 'trash', 'spec_propose', 'spec_publish',
+  'collection_merge', 'trash', 'spec_propose', 'spec_publish', 'spec_request',
 ]);
 
 /** True when a tool (bare MCP name or DSH `yapa_` name) mutates syncable state. */

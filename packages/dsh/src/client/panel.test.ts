@@ -595,6 +595,76 @@ describe('client Session panel rendering', () => {
 });
 
 describe('task card for a spec-change request', () => {
+  it('shows the batch change items and posts the review-brief version with the save', async () => {
+    vi.stubGlobal('setInterval', () => 1);
+    const briefText = 'Change goal: revise the batch.\n\nDetails: cover both clauses.';
+    const fetchMock = vi.fn(async (url: any, init?: any) => {
+      if (String(url).startsWith('api/yapa.spec-proposals?')) {
+        return { ok: true, json: async () => ({ proposals: [] }) };
+      }
+      if (String(url) === 'api/yapa.task-spec-change' && init?.method === 'POST') {
+        return { ok: true, json: async () => ({ ok: true, briefVersion: 4 }) };
+      }
+      if (String(url).startsWith('api/yapa.spec?')) {
+        return { ok: true, json: async () => ({ spec: { revision: 'spec-rev-1', content: '### SCOPE-2 — Silence {authority=human-only}\nSilence.' } }) };
+      }
+      return { ok: false, json: async () => ({}) };
+    });
+    globalThis.fetch = fetchMock as any;
+    const task = {
+      id: 'batch-card', title: "Spec-change batch: project-test's own spec", status: 'pending',
+      specChangeRequest: {
+        revisionId: 'spec-rev-1', clauses: ['SCOPE-2', 'YAPA-SCOPE-1'], proposedChange: briefText,
+        target: 'project:project-test',
+      },
+      specChangeBatch: {
+        target: 'project:project-test', state: 'collecting', briefVersion: 3, briefText,
+        items: [
+          {
+            id: 'item-1', clauses: ['SCOPE-2'], goal: 'Clarify scope', details: 'Make scope explicit.',
+            waitingTaskIds: ['tester-9'], disposition: 'open',
+          },
+          {
+            id: 'item-2', clauses: ['YAPA-SCOPE-1'], goal: 'Extend product scope',
+            waitingTaskIds: [], disposition: 'open',
+          },
+        ],
+      },
+    };
+    const baseActions = taskDockCall.options.inject().taskActions;
+    const notify = vi.fn(async () => {});
+    const taskActions = { ...baseActions, notify };
+    const sessionId = 'session-batch-card';
+    await baseActions.open({ task, collection: 'project-test', currentSessionId: sessionId });
+    const dock = new MiniRenderer(YapaTaskDock, { sessionId, t, taskActions });
+    await until(() => textOf(dock.tree).includes(t('tasks.spec.batchItemsHeading')));
+    const initial = textOf(dock.tree);
+    expect(initial).toContain('Clarify scope');
+    expect(initial).toContain('Make scope explicit.');
+    expect(initial).toContain('Extend product scope');
+    expect(initial).toContain('SCOPE-2');
+    expect(initial).toContain('tester-9');
+    expect(initial).toContain(t('tasks.spec.briefLabel'));
+    expect(initial).not.toContain('Silence.');
+    const textarea = findAll(dock.tree, node => node.type === 'textarea')[0];
+    expect(textarea.props.value).toBe(briefText);
+    textarea.props.onChange({ target: { value: 'Change goal: revise the batch.\n\nDetails: cover both clauses clearly.' } });
+    await until(() => String(findAll(dock.tree, node => node.type === 'textarea')[0].props.value).includes('clearly'));
+    const view = findAll(dock.tree, node =>
+      node.type === 'button' && textOf(node) === t('tasks.spec.viewDiff'))[0];
+    view.props.onClick();
+    await until(() => notify.mock.calls.length === 1);
+    const saveCall = fetchMock.mock.calls.find(call =>
+      String(call[0]) === 'api/yapa.task-spec-change' && (call[1] as any)?.method === 'POST');
+    expect(JSON.parse(String((saveCall![1] as any).body))).toMatchObject({
+      taskId: 'batch-card',
+      collection: 'project-test',
+      proposedChange: 'Change goal: revise the batch.\n\nDetails: cover both clauses clearly.',
+      expectedVersion: 3,
+    });
+    expect(notify.mock.calls[0][1]).toContain('spec-change batch batch-card');
+  });
+
   it('shows proposed-change details and reveals only the changed diff on View Diff', async () => {
     vi.stubGlobal('setInterval', () => 1);
     const before = [

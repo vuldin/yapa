@@ -43,17 +43,21 @@ need no database: memories and tasks live in `~/.local/share/yapa/store`.
 
 ## What it adds
 
-- 39 `yapa_*` tools (memory, tasks, collections, journal, project specs, scope,
+- 40 `yapa_*` tools (memory, tasks, collections, journal, project specs, scope,
   waiting, status, decay, maintenance, impact and sync), including the DSH-only
   `yapa_capture_status`, `yapa_memory_expire`,
   `yapa_memory_harvest_summaries`, `yapa_memory_sweep_findings`,
   `yapa_janitor_status`, `yapa_impact_digest`, and `yapa_janitor_now`.
 - Project specs: each project-scoped collection gets a copy of the generic
   baseline, task admission is checked against its active revision, and the
-  task card shows spec checks and gates and, for spec-change requests, a
-  scrollable pop-up with the request's editable proposed-change text and
-  View Diff / Cancel; View Diff shows only the changed sections/hunks as a diff
-  when a proposal exists (from any session). The manual approval form shows a
+  task card shows spec checks and gates and, for a spec-change batch or
+  legacy request, a scrollable pop-up with its change items, the versioned
+  review brief (saved with the version it started from; a stale save is
+  refused and the edit kept) and View Diff / Cancel; View Diff shows only the
+  changed sections/hunks as a diff when a proposal exists (from any session),
+  and a proposal pending against the batch freezes its change set. Agents
+  open proactive needs with `yapa_spec_request`, which appends a change item
+  to the one open batch for the project target. The manual approval form shows a
   live changed-hunk edit diff. Read it with `yapa_project_spec`; agent
   tools never approve a
   human-approved revision.
@@ -90,7 +94,7 @@ need no database: memories and tasks live in `~/.local/share/yapa/store`.
   **Needs a person** (collapsed: blocked, tagged `needs-human` or
   `needs:<user>`, waiting on an open decision or question, behind a spec
   gate that waits on a person, or an open spec-change request awaiting
-  approval) and **Other open tasks** (collapsed). The two
+  approval, including a spec-change batch) and **Other open tasks** (collapsed). The two
   lists hold every unclaimed open task, the same in every session, paged 15
   entries at a time on the Host. Claims held by other sessions are not
   listed. Claimed tasks
@@ -116,9 +120,12 @@ need no database: memories and tasks live in `~/.local/share/yapa/store`.
   A pending task whose check is missing, stale or non-conforming still offers
   Start when its gate is agent-side; the start attempt runs a fresh check and
   refuses it when the task cannot be admitted. A pending task behind a
-  human-next spec gate does not offer a start action. A spec-change request task
-  opens on a scrollable pop-up with the request's editable proposed-change
-  text and **View Diff** / **Cancel** actions. View Diff saves the text and
+  human-next spec gate does not offer a start action. A spec-change batch or
+  request task opens on a scrollable pop-up: a batch lists its change items
+  (clauses, goal, detail, waiting tasks) and its review brief, saved with the
+  brief version it started from (stale saves are refused with the current
+  version and text, keeping the edit; another drafting owner is named), with
+  **View Diff** / **Cancel** actions. View Diff saves the text and
   generates the diff against the currently active spec (asking this session's
   agent, or showing a current pending proposal when the text is unchanged),
   then shows only the changed sections/hunks (also for a proposal made in

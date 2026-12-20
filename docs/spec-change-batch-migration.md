@@ -188,3 +188,26 @@ The refreshed open-request inventory now has 18 requests: 8 valid-for-batch
 (`vuldin-805`, `vuldin-840`, `vuldin-901`, `vuldin-946`, `vuldin-953`,
 `vuldin-957`, `vuldin-989`, `vuldin-992`, `vuldin-1005`, `vuldin-1014`).
 No migration has been applied and no other request was closed.
+
+## Implementation status
+
+The single-batch implementation is merged (workstream `vuldin-1231`,
+tasks `vuldin-1232`-`vuldin-1239`): one open batch per project target with
+deduplicated change items, one drafting owner (batch claim/lease), versioned
+review-brief writes with stale-write refusal, freeze-at-proposal and one
+waiting-task re-check after publication, agent/CLI/MCP request creation
+(`yapa_spec_request` / `yapa spec request`), and the DSH batch pop-up with
+View Diff and approval. The legacy per-request task path remains supported
+for baseline requests and for existing project requests until the migration
+is applied.
+
+The migration tool is `yapa spec migrate-batches [--collection C] [--apply]`
+(dry run by default; idempotent; nothing deleted). Its dry-run report for the
+live `project-yapa` collection is in
+[spec-change-batch-migration-dry-run.md](spec-change-batch-migration-dry-run.md):
+of the 18 open legacy requests, 7 fold into the new single open batch, 1
+(`vuldin-1191`, after `vuldin-1192` was closed as a duplicate during setup)
+is closable, and 10 are baseline-decision requests left for the baseline
+path. Applying the migration is the final rollout step (`vuldin-1240`) and
+waits for the owner to review the dry-run report; nothing was applied by the
+tooling work.

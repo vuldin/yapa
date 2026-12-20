@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import {
   createConfig,
   createLocalStore,
+  createSpecChangeRequest,
   createTaskWithMetadata,
   getActiveProjectSpec,
   getProjectSpecApproval,
@@ -19,7 +20,7 @@ import {
   updateTask,
   type TaskSpecCheck,
 } from '@yapa/core';
-import { SPEC_PROPOSE_TOOL, SPEC_PUBLISH_CHANNEL, SPEC_PUBLISH_TOOL, decideSpecProposal, proposalsForQuery, proposalsForRequest, proposalsForSession, registerSpecPublish, type SpecProposalDecisions, type SpecProposals } from './spec-publish.js';
+import { SPEC_PROPOSE_TOOL, SPEC_PUBLISH_CHANNEL, SPEC_PUBLISH_TOOL, SPEC_REQUEST_TOOL, decideSpecProposal, proposalsForQuery, proposalsForRequest, proposalsForSession, registerSpecPublish, type SpecProposalDecisions, type SpecProposals } from './spec-publish.js';
 import { SPEC_APPROVAL_CHANNEL } from './spec-route.js';
 
 let dir: string;
@@ -164,14 +165,44 @@ describe('spec publication through the harness approval prompt', () => {
 
   it('refuses a proposal once the active revision moved after it was shown', async () => {
     const { args, project, installed } = await openRequest();
+    const h = harness();
+    const first = await proposed(h, args);
+    // Move the active spec directly (a person's edit) after the proposal was shown.
+    const { publishHumanSpecEdit } = await import('@yapa/core');
+    await publishHumanSpecEdit({
+      project,
+      expectedRevision: installed.revision.id,
+      content: `${installed.revision.content}\n### DEMO-RULE-2 — Another rule {authority=human-only}\nMore.\n`,
+      approvedBy: 'owner',
+      channel: 'test-human',
+    });
+    expect((await getActiveProjectSpec(project))?.id).not.toBe(installed.revision.id);
+    expect(await h.preExecute(first.publish)).toMatchObject({ kind: 'deny', reason: expect.stringMatching(/no longer|re-read the spec|propose it again/) });
+  });
+
+  it('invalidates a pending proposal when a new need joins the batch, and refuses the stale proposal', async () => {
+    const { args, project, requestId, content } = await openRequest();
     setHostLLMCaller(async () => JSON.stringify({ outcome: 'conforms', clauses: ['SCOPE-2'], rationale: 'Fits now.' }));
     const h = harness();
     const first = await proposed(h, args);
-    const other = await proposed(h, { ...args, content: `${args.content}\n### DEMO-RULE-2 — Another rule {authority=human-only}\nMore.\n` });
-    await h.answer('call-1', 'allowed-once');
-    await h.execute(other.publish, 'call-1');
-    expect((await getActiveProjectSpec(project))?.id).not.toBe(installed.revision.id);
-    expect(await h.preExecute(first.publish)).toMatchObject({ kind: 'deny', reason: expect.stringContaining('no longer matches') });
+    // A new need for another clause joins the same open batch.
+    const created = await createSpecChangeRequest({ project, clauses: ['DEMO-RULE-2'], title: 'Add another rule', reason: 'New need', source: 'test:new-need' });
+    expect(created.batchId).toBe(requestId);
+    const batch = (await getTask(requestId))?.metadata.spec_change_batch;
+    expect(batch.state).toBe('collecting');
+    expect(batch.proposal).toBeUndefined();
+    expect(batch.invalidatedProposalIds).toContain(first.proposal.proposal_id);
+    expect(await h.preExecute(first.publish)).toMatchObject({ kind: 'deny', reason: expect.stringContaining('propose') });
+    // A fresh proposal covering every item is accepted and publishes one batch revision.
+    const both = await proposed(h, {
+      ...args,
+      content: `${content}\n### DEMO-RULE-2 — Another rule {authority=human-only}\nMore.\n`,
+    });
+    const decided = await decideSpecProposal(h.proposals, h.decisions, {
+      session: 'session-1', id: both.proposal.proposal_id, action: 'approve',
+    });
+    expect(decided.status).toBe(200);
+    expect((await getTask(requestId))?.metadata).toMatchObject({ status: 'complete', spec_change_batch: { state: 'published' } });
   });
 
   it('refuses proposals that change a baseline-derived clause or add an unprefixed clause', async () => {
@@ -204,6 +235,49 @@ describe('spec publication through the harness approval prompt', () => {
     });
     expect(decided.status).toBe(200);
     expect((await getTask(requestId))?.metadata.status).toBe('complete');
+  });
+
+  it('opens a spec-change need through the agent tool as a change item in the one open batch', async () => {
+    const { project, requestId } = await openRequest();
+    const h = harness();
+    const tool = h.tools.get(SPEC_REQUEST_TOOL);
+    expect(tool).toBeTruthy();
+    expect([...h.tools.keys()].some(name => /approve/i.test(name))).toBe(false);
+    const args = {
+      collection: project,
+      clauses: ['DEMO-RELEASE-1'],
+      title: 'Proactive wording improvement',
+      reason: 'Make the release wording clearer for the team.',
+      proposed_change: 'Change goal: clarify release wording.\n\nDetails: use approved terms.',
+    };
+    const first = await tool.execute(args, { agent: { id: 'session-1' } });
+    expect(first.batch_id).toBe(requestId);
+    expect(first.target).toBe(`project:${project}`);
+    expect(first.summary).toContain(`spec-change batch ${requestId}`);
+    const batch = (await getTask(requestId))?.metadata.spec_change_batch;
+    const before = batch.items.length;
+    const again = await tool.execute(args, { agent: { id: 'session-1' } });
+    expect(again.batch_id).toBe(requestId);
+    const after = (await getTask(requestId))?.metadata.spec_change_batch;
+    // Same session/trigger merges into the same item instead of adding another.
+    expect(after.items).toHaveLength(before);
+    expect(after.items.some((item: any) => item.goal === 'Proactive wording improvement')).toBe(true);
+    // A proposed new clause id with the project prefix is accepted.
+    const added = await tool.execute({
+      collection: project,
+      clauses: ['YAPA-PROPOSED-1'],
+      title: 'Add a new project rule',
+      reason: 'Needs a new clause.',
+    }, { agent: { id: 'session-1' } });
+    expect(added.clauses).toEqual(['YAPA-PROPOSED-1']);
+    // A baseline-only need stays separate from the project batch.
+    const baseline = await tool.execute({ collection: project, clauses: ['SCOPE-2'], title: 'Baseline tweak' }, { agent: { id: 'session-1' } });
+    expect(baseline.target).toBe('baseline');
+    expect(baseline.batch_id).not.toBe(requestId);
+    expect((await getTask(baseline.batch_id))?.metadata.spec_change_batch).toBeUndefined();
+    // A project need that would revise a baseline-derived clause is refused.
+    await expect(tool.execute({ collection: project, clauses: ['SCOPE-2', 'DEMO-RELEASE-1'], title: 'Mixed tweak' }, { agent: { id: 'session-1' } }))
+      .rejects.toThrow(/baseline/);
   });
 
   it('lists a pending proposal for its own session only, and drops it when the person rejects it', async () => {
@@ -253,6 +327,7 @@ describe('spec publication through the harness approval prompt', () => {
     expect(await h.preExecute(a.publish)).toMatchObject({ kind: 'deny', reason: expect.stringContaining('rejected') });
 
     const b = await proposed(h, args);
+    await createSpecChangeRequest({ project, clauses: ['DEMO-RULE-2'], title: 'Add another rule', reason: 'New need', source: 'test:card-need' });
     const c = await proposed(h, { ...args, content: `${args.content}\n### DEMO-RULE-2 — Another rule {authority=human-only}\nMore.\n` });
     await decideSpecProposal(h.proposals, h.decisions, { session: 'session-1', id: c.proposal.proposal_id, action: 'approve' });
     const stale = await decideSpecProposal(h.proposals, h.decisions, { session: 'session-1', id: b.proposal.proposal_id, action: 'approve' });

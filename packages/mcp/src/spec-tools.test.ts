@@ -81,6 +81,43 @@ describe('MCP project spec tools', () => {
     expect(text).toContain('**Content:**');
   });
 
+  it('opens a spec-change need as a change item in the one open batch', async () => {
+    const own = 'private-spec-mcp-batch-request';
+    const installed = await installBaselineProjectSpec(own);
+    await publishHumanSpecEdit({
+      project: own,
+      expectedRevision: installed.revision.id,
+      content: `${installed.revision.content}\n### DEMO-REQ-1 — Request clause {authority=human-only}\nA request clause.\n`,
+      approvedBy: 'owner',
+      channel: 'test-human',
+    });
+    const first = textOf(await call('spec_request', {
+      collection: own, clauses: ['DEMO-REQ-1'], title: 'Proactive improvement',
+      reason: 'Clarify the category rule.', source: 'test:trigger-1',
+    }));
+    expect(first).toContain('spec-change batch');
+    const batchId = (first.match(/spec-change batch ([^\s(]+)/)?.[1] ?? '') as string;
+    expect(batchId).toBeTruthy();
+    const batch = await getTask(batchId);
+    expect(batch?.metadata.spec_change_batch.items).toHaveLength(1);
+    expect(batch?.metadata.spec_change_batch.items[0]).toMatchObject({
+      clauses: ['DEMO-REQ-1'], goal: 'Proactive improvement', details: 'Clarify the category rule.',
+    });
+    // The same trigger merges into the same batch item.
+    const again = textOf(await call('spec_request', {
+      collection: own, clauses: ['DEMO-REQ-1'], title: 'Proactive improvement again',
+      reason: 'second', source: 'test:trigger-1',
+    }));
+    expect(again).toContain(batchId);
+    expect((await getTask(batchId))?.metadata.spec_change_batch.items).toHaveLength(1);
+    // A proposed new clause id with the project prefix is accepted.
+    const added = textOf(await call('spec_request', {
+      collection: own, clauses: ['YAPA-NEW-1'], title: 'Add a project rule', source: 'test:trigger-2',
+    }));
+    expect(added).toContain('YAPA-NEW-1');
+    expect((await getTask(batchId))?.metadata.spec_change_batch.items).toHaveLength(2);
+  });
+
   it('carries a task created through MCP from a spec gate to admission after an approved revision', async () => {
     const project = 'private-spec-mcp-lifecycle';
     const installed = await installBaselineProjectSpec(project);

@@ -6,6 +6,8 @@ import {
   createConfig,
   createLocalStore,
   createTaskWithMetadata,
+  getTask,
+  getStore,
   installBaselineProjectSpec,
   publishProjectSpecRevision,
   recordHumanSpecApproval,
@@ -80,6 +82,90 @@ describe('yapa spec', () => {
     });
     expect(result.text).toContain(`Revision: ${revision}`);
     expect(result.text).toContain('- SCOPE-2 Spec silence is not permission [human-only]');
+  });
+
+  it('opens a spec-change request as a change item in the open batch', async () => {
+    const own = 'private-spec-cli-request';
+    const installed = await installBaselineProjectSpec(own);
+    await publishHumanSpecEdit({
+      project: own,
+      expectedRevision: installed.revision.id,
+      content: `${installed.revision.content}\n### DEMO-CLI-1 — CLI clause {authority=human-only}\nA CLI clause.\n`,
+      approvedBy: 'owner',
+      channel: 'test-human',
+    });
+    const result = await runSpec('request', [
+      '--collection', own, '--clauses', 'DEMO-CLI-1', '--title', 'CLI improvement',
+      '--reason', 'Clarify the category via CLI.', '--source', 'cli-test:1',
+    ]);
+    expect(result.exit).toBe(0);
+    expect(result.json).toMatchObject({
+      ok: true,
+      collection: own,
+      batch: { target: `project:${own}`, clauses: ['DEMO-CLI-1'] },
+    });
+    const batchId = (result.json as any).batch.id as string;
+    const batch = await getTask(batchId);
+    expect(batch?.metadata.spec_change_batch.items[0]).toMatchObject({
+      clauses: ['DEMO-CLI-1'], goal: 'CLI improvement', details: 'Clarify the category via CLI.',
+    });
+    expect(result.text).toContain('spec-change batch');
+    // Same source merges into the same item; the batch stays the single open one.
+    const again = await runSpec('request', [
+      '--collection', own, '--clauses', 'DEMO-CLI-1,YAPA-CLI-NEW-1', '--title', 'CLI improvement',
+      '--source', 'cli-test:1',
+    ]);
+    expect(again.exit).toBe(0);
+    expect((again.json as any).batch.id).toBe(batchId);
+    expect((await getTask(batchId))?.metadata.spec_change_batch.items).toHaveLength(1);
+    expect((await getTask(batchId))?.metadata.spec_change_batch.items[0].clauses)
+      .toEqual(['DEMO-CLI-1', 'YAPA-CLI-NEW-1']);
+  });
+
+  it('plans and applies the single-batch migration from the CLI idempotently', async () => {
+    const own = 'private-spec-cli-migrate';
+    const installed = await installBaselineProjectSpec(own);
+    const seeded = await publishHumanSpecEdit({
+      project: own,
+      expectedRevision: installed.revision.id,
+      content: `${installed.revision.content}\n### DEMO-MIG-1 — Migration clause {authority=human-only}\nA clause.\n`,
+      approvedBy: 'owner',
+      channel: 'test-human',
+    });
+    await getStore().addDocument(own, 'legacy-cli-request', 'Revise project spec: DEMO-MIG-1', {
+      type: 'task', status: 'pending', priority: 'high', tags: ['spec-change', 'spec'], notes: '',
+      spec_change_request: {
+        revisionId: seeded.revision.id, clauses: ['DEMO-MIG-1'], target: `project:${own}`,
+        proposedChange: 'Change goal: migrate via CLI.',
+      },
+    });
+    await getStore().addDocument(own, 'legacy-cli-wait', 'Waiting on legacy request', {
+      type: 'task', status: 'proposed', priority: 'high', tags: [], notes: '',
+      depends_on: ['legacy-cli-request'],
+      spec_gate: { kind: 'spec-change', reason: 'Waiting', next_actor: 'agent', target: 'legacy-cli-request' },
+    });
+    const dry = await runSpec('migrate-batches', ['--collection', own]);
+    expect(dry.exit).toBe(0);
+    expect(dry.json).toMatchObject({
+      ok: true, dryRun: true,
+      counts: { fold: 1, closable: 0, baselineDecision: 0, alreadyFolded: 0, leave: 0 },
+    });
+    expect(dry.text).toContain('Dry run only');
+    expect((await getTask('legacy-cli-request'))?.metadata.status).toBe('pending');
+    const applied = await runSpec('migrate-batches', ['--collection', own, '--apply']);
+    expect(applied.exit).toBe(0);
+    expect(applied.json).toMatchObject({ ok: true, dryRun: false, changed: true });
+    const batchId = (applied.json as any).batchId as string;
+    expect(batchId).toBeTruthy();
+    expect((await getTask('legacy-cli-request'))?.metadata).toMatchObject({
+      status: 'complete', resolution: 'superseded', superseded_by: batchId,
+    });
+    expect((await getTask('legacy-cli-wait'))?.metadata.spec_gate.target).toBe(batchId);
+    const again = await runSpec('migrate-batches', ['--collection', own, '--apply']);
+    expect(again.exit).toBe(0);
+    expect(again.json).toMatchObject({ ok: true, dryRun: false, changed: false });
+    expect((again.json as any).batchId).toBe(batchId);
+    expect((await getTask(batchId))?.metadata.spec_change_batch.items).toHaveLength(1);
   });
 
   it('shows parsed project rules and a rules error in the readable output', async () => {

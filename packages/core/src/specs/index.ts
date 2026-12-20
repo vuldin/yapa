@@ -9,6 +9,7 @@ export * from './admission.js';
 export * from './surface.js';
 export * from './assess.js';
 export * from './batch.js';
+export * from './migration.js';
 export * from './change.js';
 export * from './change-policy.js';
 export * from './change-guard.js';
