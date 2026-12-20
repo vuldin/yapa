@@ -27,6 +27,7 @@ import {
   TaskClaimedError,
   TaskWipCapError,
   TaskDefinitionOfDoneError,
+  TaskCompletionStepsError,
   TaskDefinitionOfReadyError,
   TaskExperimentError,
   TaskDependencyError,
@@ -347,7 +348,7 @@ function memoryLabel(r: { metadata: Record<string, any>; content: string }): str
 }
 
 function typedError(e: unknown) {
-  if (e instanceof SessionFenceError || e instanceof TaskWipCapError || e instanceof TypedMemoryError || e instanceof MemoryNotFoundError || e instanceof RecordsElsewhereError || e instanceof RecurrenceError || e instanceof TaskResolutionError || e instanceof TaskDefinitionOfDoneError || e instanceof TaskDefinitionOfReadyError || e instanceof TaskExperimentError || e instanceof TaskIntakeError || e instanceof TaskDependencyError || e instanceof TaskFlowError || e instanceof TaskSpecAdmissionError || e instanceof TaskParentClaimError) {
+  if (e instanceof SessionFenceError || e instanceof TaskWipCapError || e instanceof TypedMemoryError || e instanceof MemoryNotFoundError || e instanceof RecordsElsewhereError || e instanceof RecurrenceError || e instanceof TaskResolutionError || e instanceof TaskDefinitionOfDoneError || e instanceof TaskCompletionStepsError || e instanceof TaskDefinitionOfReadyError || e instanceof TaskExperimentError || e instanceof TaskIntakeError || e instanceof TaskDependencyError || e instanceof TaskFlowError || e instanceof TaskSpecAdmissionError || e instanceof TaskParentClaimError) {
     return { content: [{ type: 'text' as const, text: e.message }], isError: true };
   }
   throw e;
@@ -944,6 +945,12 @@ export function registerTools(server: McpServer): void {
         const held = claimNote(task, await claimsFor(task.collection));
         if (held) lines.push(`Claim: ${held}`);
         if (task.metadata.notes) lines.push(`Notes: ${task.metadata.notes}`);
+        if (Array.isArray(task.metadata.required_steps) && task.metadata.required_steps.length) {
+          lines.push('Completion steps:');
+          for (const s of task.metadata.required_steps as Array<Record<string, any>>) {
+            lines.push(`- [${s.status}] ${s.id}: ${s.label}${s.evidence ? ` — ${s.evidence}` : ''}`);
+          }
+        }
         if (series && series.series_notes !== null && series.series_notes !== (task.metadata.notes ?? '')) {
           lines.push(`Series notes: ${series.series_notes || '(none)'}`);
         }

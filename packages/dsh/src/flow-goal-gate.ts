@@ -11,7 +11,8 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-tools';
 import {
-  getTask, isTaskClosed, isWorkstreamFlowParent, taskIdsInText, workstreamOpenChildren, workstreamParentsOfTask,
+  ensureRequiredSteps, getTask, incompleteRequiredSteps, isTaskClosed, isWorkstreamFlowParent, taskIdsInText,
+  workstreamOpenChildren, workstreamParentsOfTask, type TaskResult,
 } from '@yapa/core';
 import type { ResolvedConfig } from './config.js';
 import { detectCollection } from './scope.js';
@@ -64,14 +65,17 @@ export function registerFlowGoalGate(ctx: Context, getResolved: () => ResolvedCo
         }
       }
       const flowParents = new Set<string>();
+      const linkedTasks = new Map<string, TaskResult>();
       for (const id of taskIdsInText(objective)) {
         const task = await getTask(id).catch(() => null);
         if (!task) continue;
         if (sessionCollection && task.collection !== sessionCollection && !stablePointer) continue;
         if (isWorkstreamFlowParent(task.metadata)) flowParents.add(task.id);
-        for (const parent of await workstreamParentsOfTask(id)) {
+        const parents = await workstreamParentsOfTask(id);
+        for (const parent of parents) {
           if (!sessionCollection || parent.collection === sessionCollection || stablePointer) flowParents.add(parent.id);
         }
+        if (!isWorkstreamFlowParent(task.metadata) && parents.length === 0) linkedTasks.set(task.id, task);
       }
       if (stablePointer && flowParents.size === 0) {
         return {
@@ -92,6 +96,21 @@ export function registerFlowGoalGate(ctx: Context, getResolved: () => ResolvedCo
             reason: `Goal is tied to YAPA workstream flow ${parentId}${title}${open}. Close its remaining children with evidence; the parent completes when its last child closes, and the goal can complete then.`,
           };
         }
+      }
+      for (const task of linkedTasks.values()) {
+        if (isTaskClosed(task.metadata)) continue;
+        const steps = await ensureRequiredSteps(task.collection, task.metadata).catch(() => []);
+        const missing = incompleteRequiredSteps(steps);
+        if (missing.length) {
+          return {
+            kind: 'deny',
+            reason: `Goal is tied to YAPA task ${task.id} (${task.title}) whose required completion steps are still pending: ${missing.map(step => `${step.label} (${step.id})`).join('; ')}. Satisfy them with evidence and complete the task before completing the goal.`,
+          };
+        }
+        return {
+          kind: 'deny',
+          reason: `Goal is tied to open YAPA task ${task.id} (${task.title}). Complete the task with evidence before completing the goal.`,
+        };
       }
       return next();
     } catch (e) {

@@ -118,6 +118,7 @@ export * from './tasks/waiting.js';
 export * from './tasks/close.js';
 export * from './tasks/integration-state.js';
 export * from './tasks/integration.js';
+export * from './tasks/completion-steps.js';
 export * from './worktrees/git.js';
 export * from './worktrees/registry.js';
 export * from './worktrees/integration.js';

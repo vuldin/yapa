@@ -39,6 +39,7 @@ import {
 import { getActiveProjectSpec } from '../specs/store.js';
 import { taskSpecSurfaceView } from '../specs/surface.js';
 import { assertSpecChangeRequestCompletionAllowed } from '../specs/change-guard.js';
+import { ensureRequiredSteps, incompleteRequiredSteps, reconcileCompletionSteps, TaskCompletionStepsError } from './completion-steps.js';
 
 export interface TaskResult {
   id: string;
@@ -434,7 +435,7 @@ async function updateTaskHere(
   }
 
   // Structural fields that should trigger re-sync (not salience/accessed_at)
-  const structuralKeys = ['status', 'priority', 'title', 'notes', 'value', 'acceptance', 'non_goals', 'size_hint', 'task_type', 'program', 'flow_kind', 'flow_key', 'flow_role', 'flow_phase', 'flow_brief', 'hypothesis', 'discard_criteria', 'tags', 'due_date', 'reviewed_at', 'verified_commit', 'customer', 'project', 'depends_on', 'blocks', ...SERIES_PARAMS, 'completed_at', 'duration_minutes', 'claim_scope', 'blockedReason', 'waits_on', 'memory_ids', 'started_at', 'blocked_at', 'evidence', 'verifying_at', 'verified_at', 'verified_by_actor', 'verified_by_session', 'spec_check', 'spec_gate', 'spec_change_request', 'spec_change_batch', 'integration', ...CLOSURE_FIELDS];
+  const structuralKeys = ['status', 'priority', 'title', 'notes', 'value', 'acceptance', 'non_goals', 'size_hint', 'task_type', 'program', 'flow_kind', 'flow_key', 'flow_role', 'flow_phase', 'flow_brief', 'hypothesis', 'discard_criteria', 'tags', 'due_date', 'reviewed_at', 'verified_commit', 'customer', 'project', 'depends_on', 'blocks', ...SERIES_PARAMS, 'completed_at', 'duration_minutes', 'claim_scope', 'blockedReason', 'waits_on', 'memory_ids', 'started_at', 'blocked_at', 'evidence', 'verifying_at', 'verified_at', 'verified_by_actor', 'verified_by_session', 'spec_check', 'spec_gate', 'spec_change_request', 'spec_change_batch', 'integration', 'required_steps', ...CLOSURE_FIELDS];
   const hasStructuralChange = getConfig().SYNC_ENABLED && Object.keys(updates).some(k => structuralKeys.includes(k));
 
   // The write itself, under the task's lock and over the task as it is now:
@@ -606,6 +607,21 @@ async function updateTaskHere(
         updatedMetadata.verified_at = writeAt;
         updatedMetadata.verified_by_actor = String(ctx.actor ?? 'unknown');
         if (ctx.session) updatedMetadata.verified_by_session = ctx.session;
+      }
+    }
+    if (!nonDoneClose && (
+      Array.isArray(updatedMetadata.required_steps)
+      || transitionTo === 'in_progress'
+      || transitionTo === 'verifying'
+      || doneClose
+    )) {
+      const steps = Array.isArray(updatedMetadata.required_steps)
+        ? reconcileCompletionSteps(updatedMetadata.required_steps, updatedMetadata)
+        : await ensureRequiredSteps(t.collection, doneClose ? { ...updatedMetadata, status: transitionFrom } : updatedMetadata);
+      if (steps.length) updatedMetadata.required_steps = steps;
+      if (doneClose && getConfig().TASK_VERIFICATION_STRICT) {
+        const missing = incompleteRequiredSteps(steps);
+        if (missing.length) throw new TaskCompletionStepsError(t.id, missing);
       }
     }
     if (doneClose) {

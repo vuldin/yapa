@@ -111,8 +111,9 @@ export function apply(ctx: Context, config: Config): void {
   sessionWorktrees.register();
   const flowRouter = resolved.tasksEnabled ? new FlowRouter(ctx, getResolved) : undefined;
   flowRouter?.register();
+  let supervisor: TaskSupervisor | undefined;
   const flowEnforcer = resolved.tasksEnabled && flowRouter
-    ? new FlowEnforcer(ctx, getResolved, flowRouter)
+    ? new FlowEnforcer(ctx, getResolved, flowRouter, sessionId => supervisor?.activeTaskId(sessionId))
     : undefined;
   flowEnforcer?.register();
   if (resolved.tasksEnabled) registerFlowGoalGate(ctx, getResolved);
@@ -122,7 +123,7 @@ export function apply(ctx: Context, config: Config): void {
     registerImpactDigestSchedule(ctx, getResolved);
   }
   registerCompactionCapture(ctx, getResolved);
-  const supervisor = resolved.tasksEnabled ? new TaskSupervisor(ctx, getResolved, flowRouter) : undefined;
+  supervisor = resolved.tasksEnabled ? new TaskSupervisor(ctx, getResolved, flowRouter) : undefined;
   supervisor?.register();
   registerResponseCapture(ctx, getResolved, supervisor);
   registerApprovalGate(ctx);
