@@ -632,8 +632,10 @@ async function assertAgentRequestCoversChange(
   }
   const batch = doc.metadata.spec_change_batch;
   const batchClauses = batch && typeof batch === 'object' && Array.isArray(batch.items)
-    ? (batch.items as Array<{ clauses?: unknown }>).flatMap(item =>
-      Array.isArray(item.clauses) ? item.clauses.filter((id): id is string => typeof id === 'string') : [])
+    ? (batch.items as Array<{ clauses?: unknown; disposition?: unknown }>)
+      .filter(item => item.disposition === undefined || item.disposition === 'open' || item.disposition === 'pending')
+      .flatMap(item =>
+        Array.isArray(item.clauses) ? item.clauses.filter((id): id is string => typeof id === 'string') : [])
     : [];
   const scope = new Set([
     ...(request.clauses as string[]).map(id => id.trim()).filter(Boolean),

@@ -14,10 +14,12 @@ import {
   isSpecChangeBatchTask,
   listOpenSpecChangeBatches,
   prepareSpecChangeProposal,
+  repairSpecChangeItems,
   repointWaitingTaskToBatch,
   specChangeBatchClauses,
   SpecChangeBatchError,
   waitingTasksForBatch,
+  withdrawSpecChangeItem,
 } from './batch.js';
 import { createSpecChangeRequest, publishHumanSpecChange, rebaseSpecChangeRequest, SpecChangeError, withdrawSpecChangeRequest } from './change.js';
 import { isSpecChangeRequestTask, type TaskSpecCheck } from './admission.js';
@@ -115,6 +117,8 @@ describe('single-batch spec-change model', () => {
     expect(specChangeBatchClauses(batch)).toEqual(['DEMO-PROJECT-1', 'YAPA-NEW-1']);
     expect(batch.brief.text).toContain('Change goal: Change wording');
     expect(batch.brief.text).toContain('Change goal: Add a new rule');
+    expect(String(task?.metadata.notes)).toContain('- item-2: Add a new rule');
+    expect(String(task?.metadata.value)).toContain('Change wording; Add a new rule');
   });
 
   it('merges duplicate needs from the same trigger instead of creating a second item', async () => {
@@ -154,6 +158,7 @@ describe('single-batch spec-change model', () => {
     const second = await createTaskWithMetadata('Another waiting task', { ...dor }, project);
     const created = await createSpecChangeRequest({
       project, clauses: ['DEMO-PROJECT-1'], waitingTaskIds: [second.id], title: 'Manual request', source: 'manual:1',
+      reason: 'Clarify the project wording for the waiting task.',
     });
     expect(created.batchId).toBe(gateId);
     expect((await getTask(second.id))?.metadata.depends_on).toContain(gateId);
@@ -167,7 +172,9 @@ describe('single-batch spec-change model', () => {
   it('routes baseline targets separately and refuses folding baseline clauses into a project batch', async () => {
     const project = 'private-spec-batch-baseline';
     await install(project);
-    const baselineRequest = await createSpecChangeRequest({ project, clauses: ['SCOPE-2'] });
+    const baselineRequest = await createSpecChangeRequest({
+      project, clauses: ['SCOPE-2'], reason: 'Clarify the baseline scope rule.',
+    });
     expect(baselineRequest.target).toBe('baseline');
     expect(isSpecChangeBatchTask((await getTask(baselineRequest.requestId))?.metadata)).toBe(false);
     expect(await listOpenSpecChangeBatches(project)).toHaveLength(0);
@@ -369,6 +376,77 @@ describe('single-batch spec-change model', () => {
     expect(next.batchId).not.toBe(first.batchId);
     expect(next.merged).toBe(false);
     expect(next.item.id).toBe('item-1');
+  });
+
+  it('withdraws one change item without deleting history or leaving it in the active brief and clause scope', async () => {
+    const project = 'private-spec-batch-item-withdraw';
+    const active = await projectWithClause(project);
+    const first = await addSpecChangeItem({
+      project, clauses: ['DEMO-PROJECT-1'], goal: 'Clarify wording', details: 'Make the rule explicit.', source: 'task:w-1',
+    });
+    const second = await addSpecChangeItem({
+      project, clauses: ['YAPA-NEW-2'], goal: 'Add another rule', details: 'New rule detail.', source: 'task:w-2',
+    });
+    const batchId = first.batchId;
+    expect(batchId).toBe(second.batchId);
+
+    const repaired = await repairSpecChangeItems(batchId, [
+      { itemId: 'item-1', goal: 'Clarify the wording', details: 'Make the rule explicit.' },
+    ]);
+    expect(repaired).toMatchObject({ repaired: ['item-1'], briefChanged: true });
+
+    const withdrawn = await withdrawSpecChangeItem(batchId, 'item-2', 'Not needed for this spec change');
+    expect(withdrawn.changed).toBe(true);
+    expect(withdrawn.item).toMatchObject({ disposition: 'withdrawn', closedReason: 'Not needed for this spec change' });
+    expect(withdrawn.batch.items).toHaveLength(2);
+    expect(withdrawn.batch.items[0]).toMatchObject({ goal: 'Clarify the wording', details: 'Make the rule explicit.' });
+    expect(withdrawn.batch.brief.text).toContain('Clarify the wording');
+    expect(withdrawn.batch.brief.text).not.toContain('Add another rule');
+    expect(specChangeBatchClauses(withdrawn.batch)).toEqual(['DEMO-PROJECT-1']);
+
+    const task = await getTask(batchId);
+    expect(task?.metadata.spec_change_request.clauses).toEqual(['DEMO-PROJECT-1']);
+    expect(task?.metadata.spec_change_request.proposedChange).toBe(withdrawn.batch.brief.text);
+    expect(String(task?.metadata.notes)).toContain('- item-1: Clarify the wording');
+    expect(String(task?.metadata.notes)).toContain('- item-2: Add another rule');
+    expect(String(task?.metadata.notes)).toContain('disposition: withdrawn');
+    expect(String(task?.metadata.value)).toContain('Clarify the wording');
+    expect(String(task?.metadata.value)).not.toContain('Add another rule');
+
+    // Withdrawing again is idempotent, and the withdrawn item is no longer required by a proposal.
+    await expect(withdrawSpecChangeItem(batchId, 'item-2', '   ')).rejects.toThrow(/reason/);
+    const again = await withdrawSpecChangeItem(batchId, 'item-2', 'Still not needed');
+    expect(again.changed).toBe(false);
+    const content = setBody(active.content, 'DEMO-PROJECT-1', 'Clearer wording.');
+    const prepared = await prepareSpecChangeProposal(batchId, {
+      proposalId: 'spec-proposal-after-withdraw', content, evidence: 'Covers the open item.', parentRevisionId: active.id,
+    });
+    expect(prepared.ok).toBe(true);
+  });
+
+  it('repairing an item updates the generated brief and invalidates a frozen proposal', async () => {
+    const project = 'private-spec-batch-repair-frozen';
+    const active = await projectWithClause(project);
+    const created = await addSpecChangeItem({
+      project, clauses: ['DEMO-PROJECT-1'], goal: 'Old goal', source: 'task:repair',
+    });
+    const content = setBody(active.content, 'DEMO-PROJECT-1', 'Clearer wording.');
+    const frozen = await prepareSpecChangeProposal(created.batchId, {
+      proposalId: 'spec-proposal-before-repair', content, evidence: 'Covers item 1.', parentRevisionId: active.id,
+    });
+    expect(frozen.ok).toBe(true);
+    const repaired = await repairSpecChangeItems(created.batchId, [
+      { itemId: 'item-1', goal: 'Clear goal', details: 'Generation detail for the repair.' },
+    ]);
+    expect(repaired).toMatchObject({
+      repaired: ['item-1'], briefChanged: true, invalidatedProposal: 'spec-proposal-before-repair',
+    });
+    const task = await getTask(created.batchId);
+    expect(task?.metadata.spec_change_batch.state).toBe('collecting');
+    expect(task?.metadata.spec_change_batch.proposal).toBeUndefined();
+    expect(task?.metadata.spec_change_batch.invalidatedProposalIds).toContain('spec-proposal-before-repair');
+    expect(task?.metadata.spec_change_batch.brief.text).toContain('Change goal: Clear goal');
+    expect(task?.metadata.spec_change_request.proposedChange).toContain('Details: Generation detail for the repair.');
   });
 });
 
