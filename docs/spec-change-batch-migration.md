@@ -64,3 +64,105 @@ Counts: 23 open requests — 9 valid-for-batch, 11 baseline-decision, 3 closable
   not become a batch item.
 - Older requests with an unset target and only project clauses (`vuldin-869`)
   need the target resolved to `project:project-yapa` when folded.
+
+## Draft migration plan
+
+This is a non-normative draft plan for workstream `vuldin-1218`. It changes no
+product behavior, closes no tickets and implements nothing. Actual migration is
+out of scope for this workstream and waits for:
+
+1. approval and publication of the single-batch spec change (`spec-proposal-3355297c31d9`
+   for request `vuldin-1212`), and
+2. implementation of the single-batch model in YAPA (one open batch per
+   project target, change items, one drafting owner and versioned review-brief
+   writes, freeze-at-proposal, one publication re-check).
+
+### Preconditions and dry run
+
+- Confirm the active project spec contains the single-batch model and that
+  the batch implementation is present.
+- Re-run the inventory immediately before the migration; the 23-request
+  snapshot above is a planning input, not a frozen list.
+- Find or create the one open batch task for target `project:project-yapa`.
+  If more than one open batch for the target exists, stop and report instead
+  of choosing one.
+- Build a dry-run report mapping every open request to one disposition:
+  fold into the batch as a change item, close as obsolete/closable, or route
+  to the baseline-decision path. The report lists each waiting task and its
+  planned new gate/dependency. The owner reviews this report before any
+  task state changes.
+
+### Dispositions
+
+- **Valid-for-batch requests** — after `vuldin-1212` resolves itself, the
+  remaining items are `vuldin-869`, `vuldin-1124`, `vuldin-1154`,
+  `vuldin-1160`, `vuldin-1175`, `vuldin-1191`, `vuldin-1208` and
+  `vuldin-1210`. For each, add a change item to the open batch with:
+  source request id, source waiting-task ids, target clauses, the request's
+  goal/details (its proposed-change text or task notes), and its original
+  recorded revision for history. Resolve an unset target to
+  `project:project-yapa` only when every clause is project-owned
+  (`vuldin-869`). Then re-point each waiting task's `spec_gate.target` and
+  dependency from the old request to the batch, preserving the waiting task's
+  own status and definition of ready. Close the old request as `superseded`
+  (or `duplicate` when it is a duplicate contribution), naming the batch as
+  successor; never delete it.
+- **Closable requests** — `vuldin-794`, `vuldin-863` and `vuldin-1200` have no
+  open waiting tasks. Verify that again at migration time; close as cancelled
+  with the reason "no open waiting tasks after the single-batch design" and
+  keep the task for history. If an open waiting task exists by then,
+  reclassify instead of closing.
+- **Baseline-decision requests** — `vuldin-792`, `vuldin-805`, `vuldin-840`,
+  `vuldin-901`, `vuldin-946`, `vuldin-953`, `vuldin-957`, `vuldin-989`,
+  `vuldin-992`, `vuldin-1005` and `vuldin-1014` contain baseline-derived
+  clauses. Do not fold them into the project batch. Each is either withdrawn
+  with a recorded reason, left for the baseline-decision path, or reshaped so
+  its waiting tasks target the right spec. `vuldin-792` and its trigger
+  `vuldin-793` are recommended for retirement as written (the per-request
+  background-recheck design is superseded); preserve their waiting-task
+  dispositions before closing.
+- **Obsolete tickets** — start with `vuldin-1214` (the earlier conform pass),
+  which is superseded by this workstream. Close obsolete tickets with a
+  reason and successor after the single-batch spec change is approved, never
+  delete them.
+- **Current design change** — `vuldin-1212` is not a batch item; it resolves
+  the design spec change and unblocks the workstream. The workstream children
+  (`vuldin-1216`, `vuldin-1218`-`vuldin-1223`, `vuldin-1226`) are not
+  migration inputs.
+
+### Ordering
+
+1. Approve and publish the single-batch spec change (`vuldin-1212`).
+2. Implement and ship the single-batch batch model in YAPA.
+3. Refresh the inventory and run the dry-run report.
+4. Review the dry-run report with the owner; close clearly obsolete tickets
+   and fold valid-for-batch requests only in the reviewed scope.
+5. Apply the migration once, then verify.
+
+### Idempotency and rollback
+
+- The migration is one-time and idempotent. Its key is the tuple of target,
+  source request id, source waiting task id, normalized clause set and change
+  item id. A rerun reuses an existing batch, skips contributions that already
+  exist, and does not create a second batch for the target.
+- A failure before the first closure or supersession stops the run; no ticket
+  is closed until its waiting tasks have been re-pointed and the batch exists.
+- No task or request is deleted. Supersession, duplicate and cancellation
+  records preserve history, so a failure after partial migration can be
+  inspected and corrected without losing references. Reopening or reversing
+  an individual closure is a manual follow-up, not part of the migration.
+- After migration, new needs add change items to the existing open batch;
+  they do not create another spec-change task. While a proposal is pending,
+  the batch is frozen: new needs go to the next batch (or invalidate and
+  regenerate the proposal), so an approval covers only the diff shown.
+
+### Verification
+
+- The open request inventory after migration shows no uncleared
+  valid-for-batch or closable requests; only baseline-decision requests (if
+  intentionally retained), the one open batch, and completed/superseded
+  history remain.
+- Every waiting task that was attached to a folded request now points at the
+  batch, with its original status/definition-of-ready intact.
+- Every closed ticket has a reason and, where replaced, a successor link.
+- Re-running the migration tool changes nothing and reports the same state.
