@@ -12,7 +12,7 @@ a documentation preference.
 |---|---|---|---|
 | Tools | MCP server (`mcp__yapa__*`) | `ctx.tools.register`, `yapa_*` names | Parity (names differ by prefix only) |
 | Project specs and task admission | Auto-provisioned baseline; `project_spec` tool, spec check/gate fields in task tools, `yapa spec show` CLI | Auto-provisioned baseline; `yapa_project_spec` tool, spec check/gate fields in task tools, status and task cards; a Session panel **Spec → Open** action that opens the active spec with a rendered view and a Markdown editor whose save publishes a human-approved revision (editing is DSH-only by design; other frontends use spec-change requests); human approval card | Read/admission parity; DSH adds the human-only approval surface |
-| Human spec approval | No approval path yet (tracked: vuldin-765) | `yapa_spec_propose`, then Approve/Reject on its diff card above the message box (or `yapa_spec_publish` through the DSH approval prompt); a spec-change request task card with a pending proposal shows that same diff card, otherwise the authenticated Web approval form | Gap: approving is DSH-only today; Claude Code's permission prompt can serve the same role |
+| Human spec approval | No approval path yet (tracked: vuldin-765) | `yapa_spec_propose`, then Approve/Reject on its diff card above the message box (or `yapa_spec_publish` through the DSH approval prompt); a spec-change request task card is diff-first: it shows that same diff card when a pending proposal exists, a diff-style propose state with an ask-session action when none exists, and the authenticated Web manual-approval form as a secondary path | Gap: approving is DSH-only today; Claude Code's permission prompt can serve the same role |
 | Always-on rules | MCP server instructions + `CLAUDE.md` block | `systemPrompt.section` order 190 | Parity |
 | Prompt recall | `UserPromptSubmit` hook | `agent/pre-step` injector, `source: {kind:'yapa', form:'recall'}` | Parity |
 | Session start | `SessionStart` hook | first `agent/pre-step` per scope | Parity |
@@ -157,8 +157,13 @@ a documentation preference.
   task behind a human-next spec gate is not offered a start action. A spec-change
   request task with a pending spec proposal shows that proposal's before/after
   diff card, with Approve and Reject, in place of the generic task details;
-  without a pending proposal it shows a human-only approval form that loads the
-  active spec and requires the expected revision and evidence. The card does
+  without a pending proposal it shows a diff-style review state that names the
+  target, clauses and revision and explains no revision is proposed yet, with
+  **Ask this session to propose revision** and a secondary **Edit spec
+  manually** path to the human-only approval form that loads the active spec
+  and requires the expected revision and evidence. When the composer proposal
+  dock already shows the same proposal, the task card suppresses its duplicate
+  diff. The card does
   not offer an ordinary start action. An agent can instead propose the revision with `yapa_spec_propose`: the
   session shows its before/after diff in a card above the message box, with
   Approve and Reject buttons (or the agent calls `yapa_spec_publish`, which
