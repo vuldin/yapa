@@ -166,3 +166,25 @@ out of scope for this workstream and waits for:
   batch, with its original status/definition-of-ready intact.
 - Every closed ticket has a reason and, where replaced, a successor link.
 - Re-running the migration tool changes nothing and reports the same state.
+
+## Post-approval closure pass
+
+After the single-batch spec change was approved as revision
+`spec-rev-f6fca03a38621d7e7c224da6960cbe6e` (sequence 20), request
+`vuldin-1212` completed. The obsolete tickets identified above were closed
+with recorded reasons and successors:
+
+- `vuldin-1214` — superseded by workstream `vuldin-1218`.
+- `vuldin-1213` — superseded by workstream `vuldin-1218`.
+- `vuldin-1216` — superseded by the delivered design change `vuldin-1212`.
+- `vuldin-792` and `vuldin-793` — cancelled; the per-request automatic
+  background recheck is superseded by the single-batch model.
+- `vuldin-794`, `vuldin-863` and `vuldin-1200` — cancelled; no open waiting
+  tasks remained and they cannot be part of a project-spec batch.
+
+The refreshed open-request inventory now has 18 requests: 8 valid-for-batch
+(`vuldin-869`, `vuldin-1124`, `vuldin-1154`, `vuldin-1160`, `vuldin-1175`,
+`vuldin-1191`, `vuldin-1208`, `vuldin-1210`) and 10 baseline-decision
+(`vuldin-805`, `vuldin-840`, `vuldin-901`, `vuldin-946`, `vuldin-953`,
+`vuldin-957`, `vuldin-989`, `vuldin-992`, `vuldin-1005`, `vuldin-1014`).
+No migration has been applied and no other request was closed.
