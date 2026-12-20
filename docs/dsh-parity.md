@@ -177,7 +177,7 @@ a documentation preference.
   tasks show details only; **Close/Dismiss** closes the card.
   A parent (program) task is one entry in Other open tasks while one of its
   children can be claimed, with its children that don't need a person indented
-  under it; a child shown elsewhere carries an **Under …** parent reference. Every parent and child remains
+  under it; a child shown elsewhere carries an **Under …** parent reference labeled `<parent-id>: <parent-title>`. Every parent and child remains
   individually expandable.
 - **A linked local bundle does not hot-reload after its `dist` changes.**
   `install_bundle` applied the first time (`application: applied`), but after

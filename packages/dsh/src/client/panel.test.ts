@@ -386,6 +386,7 @@ describe('client Session panel rendering', () => {
     await until(() => textOf(panel.tree).includes(t('tasks.claimedCount', { count: 1 })));
     let text = textOf(panel.tree);
     expect(text).toContain('Claimed child');
+    expect(text).toContain(t('tasks.parentOf', { parent: 'parent-1: Selected parent' }));
     expect(text).toContain(t('tasks.othersCount', { count: 2 }));
     findAll(panel.tree, node => node.type === 'button')
       .find(node => textOf(node).includes(t('tasks.needsHumanCount', { count: 1 })))!.props.onClick();

@@ -81,7 +81,7 @@ describe('task parent nesting', () => {
     expect(roots[0].children).toEqual([]);
 
     const all = new Map([['parent', task({ id: 'parent', title: 'Parent across groups' })]]);
-    expect(taskParentReference(child, all)).toBe('Parent across groups (parent)');
+    expect(taskParentReference(child, all)).toBe('parent: Parent across groups');
     expect(taskParentReference(task({ id: 'no-parent' }), all)).toBeUndefined();
   });
 
@@ -91,8 +91,16 @@ describe('task parent nesting', () => {
       parentId: 'parent',
       linkedTasks: [{ id: 'parent', title: 'Linked parent', status: 'pending', relation: 'blocks' }],
     });
-    expect(taskParentReference(linked, new Map())).toBe('Linked parent (parent)');
+    expect(taskParentReference(linked, new Map())).toBe('parent: Linked parent');
     expect(taskParentReference(task({ id: 'child', parentId: 'parent' }), new Map())).toBe('parent');
+  });
+
+  it('labels a claimed child with its parent id before the title (vuldin-1229)', () => {
+    const child = task({ id: 'child', parentId: 'vuldin-1218' });
+    const all = new Map([['vuldin-1218', task({ id: 'vuldin-1218', title: 'Migrate spec change tasks to the single-batch model' })]]);
+    expect(taskParentReference(child, all)).toBe(
+      'vuldin-1218: Migrate spec change tasks to the single-batch model',
+    );
   });
 
   it('does not lose tasks in a malformed parent cycle', () => {
