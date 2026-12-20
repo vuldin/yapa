@@ -48,6 +48,13 @@ import {
 } from './task-card-store.js';
 import { getTasksEnabled, setTasksEnabled, subscribeTasksEnabled } from './task-ui-state.js';
 import {
+  getDockProposalIds,
+  notifyProposalRemoved,
+  setDockProposalIds,
+  subscribeDockProposals,
+  subscribeProposalRemoved,
+} from './spec-proposal-store.js';
+import {
   anySpecViewDirty,
   clearSpecView,
   getSpecView,
@@ -231,6 +238,16 @@ function useSpecView(sessionId: string | undefined): SpecViewState | undefined {
     return subscribeSpecView(sessionId, () => setView(getSpecView(sessionId)));
   }, [sessionId]);
   return view;
+}
+
+function useDockProposalIds(sessionId: string | undefined): ReadonlySet<string> {
+  const [ids, setIds] = React.useState(() => getDockProposalIds(sessionId));
+  React.useEffect(() => {
+    setIds(getDockProposalIds(sessionId));
+    if (!sessionId) return undefined;
+    return subscribeDockProposals(sessionId, () => setIds(getDockProposalIds(sessionId)));
+  }, [sessionId]);
+  return ids;
 }
 
 /** The YAPA section registered in `conversation.session.panel.section`. */
@@ -685,6 +702,7 @@ export function YapaTaskDock(props: any): any {
   const tasksEnabled = useTasksEnabled();
   const specTask = !!card && taskCardAction(card.task) === 'spec';
   const [pendingProposals, dropPendingProposal] = usePendingSpecProposals(specTask ? sessionId : undefined);
+  const dockProposalIds = useDockProposalIds(sessionId);
   const [specDiffExpanded, setSpecDiffExpanded] = React.useState(() => new Set<number>());
   const specDecisionInFlight = React.useRef(false);
   const useSessions = typeof props.useSessions === 'function'
@@ -701,13 +719,20 @@ export function YapaTaskDock(props: any): any {
   const [specEvidence, setSpecEvidence] = React.useState('');
   const [specRevision, setSpecRevision] = React.useState(undefined as string | undefined);
   const [specLoading, setSpecLoading] = React.useState(false);
+  const [manualSpecForm, setManualSpecForm] = React.useState(false);
   const specApprovalAvailable = !!card?.task.specChangeRequest
     && card.task.status !== 'complete'
     && !card.task.specChangeRequest.publishedRevisionId;
 
   React.useEffect(() => {
     setError(null);
+    setManualSpecForm(false);
   }, [sessionId, card?.task.id]);
+
+  React.useEffect(() => {
+    if (!sessionId) return undefined;
+    return subscribeProposalRemoved(sessionId, (id: string) => dropPendingProposal(id));
+  }, [sessionId]);
 
   React.useEffect(() => {
     if (!specApprovalAvailable || !card || !sessionId) {
@@ -752,6 +777,7 @@ export function YapaTaskDock(props: any): any {
   const specProposal = action === 'spec'
     ? pendingProposals.find(p => p.requestId === card.task.id)
     : undefined;
+  const specProposalInDock = !!specProposal && dockProposalIds.has(specProposal.id);
   const lines = taskDetailLines(card.task, card.collection, now, locale, translate, {
     originSessionTitle,
   });
@@ -847,10 +873,29 @@ export function YapaTaskDock(props: any): any {
       content: specContent,
       evidence: specEvidence.trim(),
     }).then(() => {
+      setManualSpecForm(false);
       clearTaskCard(sessionId);
       notifyTaskStatusChanged();
     }).catch((actionError: unknown) => {
       setError(taskSpecApprovalErrorMessage(actionError, translate));
+    }).finally(() => {
+      setBusy(null);
+    });
+  };
+  const runProposalRequest = (): void => {
+    if (busy) return;
+    const notify = props.taskActions?.notify;
+    if (typeof notify !== 'function' || !sessionId) {
+      setError(translate('tasks.spec.proposeUnavailable'));
+      return;
+    }
+    setBusy('propose');
+    setError(null);
+    const prompt = `[YAPA task card] Please draft a spec revision for spec-change request ${card.task.id} (${card.task.title}) and call yapa_spec_propose with request_id "${card.task.id}"; stop after proposing so I can review the before/after diff.`;
+    Promise.resolve(notify(sessionId, prompt)).catch((actionError: unknown) => {
+      setError(actionError instanceof Error && actionError.message.trim()
+        ? actionError.message.trim()
+        : translate('tasks.spec.proposeFailed'));
     }).finally(() => {
       setBusy(null);
     });
@@ -875,7 +920,7 @@ export function YapaTaskDock(props: any): any {
       setBusy(null);
     });
   };
-  if (specProposal) {
+  if (specProposal && !specProposalInDock) {
     const footer = h(React.Fragment, null,
       error ? h('span', { className: 'yapa-spec-diff-error yapa-spec-foot-error', role: 'alert' }, error) : null,
       h('button', {
@@ -891,6 +936,48 @@ export function YapaTaskDock(props: any): any {
       model: buildSpecDiffModel(specProposal.before, specProposal.after),
       expanded: specDiffExpanded,
       onExpand: (id: number) => setSpecDiffExpanded((prev: Set<number>) => new Set(prev).add(id)),
+      footer,
+    });
+  }
+  if (specProposal && specProposalInDock) {
+    return specReviewStateNode({
+      title: translate('tasks.spec.requestTitle', { collection: card.collection }),
+      meta: `before: ${specProposal.parentRevisionId} · after: proposed`,
+      summary: translate('tasks.spec.shownInDock', {
+        id: specProposal.id,
+        request: specProposal.requestId,
+      }),
+      footer: h('button', {
+        type: 'button', className: 'yapa-spec-btn', disabled: !!busy, onClick: () => clearTaskCard(sessionId),
+      }, translate('tasks.spec.close')),
+    });
+  }
+  if (action === 'spec' && !manualSpecForm) {
+    const request = card.task.specChangeRequest;
+    const clauses = request?.clauses?.length ? request.clauses.join(', ') : '—';
+    const target = request?.targetText
+      ?? (request?.target === 'baseline'
+        ? 'the default spec every new project copies'
+        : request?.target?.startsWith('project:')
+          ? `${request.target.slice('project:'.length)}'s own spec`
+          : 'this project');
+    const revision = request?.revisionId ?? specRevision ?? '—';
+    const footer = h(React.Fragment, null,
+      error ? h('span', { className: 'yapa-spec-diff-error yapa-spec-foot-error', role: 'alert' }, error) : null,
+      h('button', {
+        type: 'button', className: 'yapa-spec-btn', disabled: !!busy, onClick: () => setManualSpecForm(true),
+      }, translate('tasks.spec.editManually')),
+      h('button', {
+        type: 'button', className: 'yapa-spec-btn yapa-spec-btn-primary', disabled: !!busy, onClick: runProposalRequest,
+      }, translate(busy === 'propose' ? 'tasks.spec.proposing' : 'tasks.spec.askPropose')),
+      h('button', {
+        type: 'button', className: 'yapa-spec-btn', disabled: !!busy, onClick: () => clearTaskCard(sessionId),
+      }, translate('tasks.spec.close')));
+    return specReviewStateNode({
+      title: translate('tasks.spec.requestTitle', { collection: card.collection }),
+      meta: `before: ${revision} · after: not proposed yet`,
+      summary: translate('tasks.spec.noProposalSummary', { id: card.task.id, clauses, target, revision }),
+      body: translate('tasks.spec.noProposalBody'),
       footer,
     });
   }
@@ -956,6 +1043,13 @@ export function YapaTaskDock(props: any): any {
     );
   } else if (action === 'spec') {
     actionButtons.push(
+      h('button', {
+        type: 'button',
+        key: 'back-to-overview',
+        className: 'yapa-task-approval-cancel',
+        disabled: busy !== null,
+        onClick: () => setManualSpecForm(false),
+      }, translate('tasks.spec.backToDiff')),
       h('button', {
         type: 'button',
         key: 'approve-spec',
@@ -1081,6 +1175,7 @@ const SPEC_DIFF_CSS = `
 .yapa-spec-diff-stat-add { color: var(--dsw-alias-state-success-primary); }
 .yapa-spec-diff-stat-del { color: var(--dsw-alias-state-error-primary); }
 .yapa-spec-diff-summary { padding: 4px 10px 6px; color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-bg-layer-2); border-bottom: 1px solid var(--dsw-alias-border-l2); }
+.yapa-spec-diff-note { padding: 8px 10px; color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-bg-layer-1); font-size: 12px; line-height: 18px; }
 .yapa-spec-diff-body { max-height: 520px; overflow: auto; background: var(--dsw-alias-bg-layer-1); }
 .yapa-spec-diff-row { display: grid; grid-template-columns: 3.2em 3.2em 1.4em 1fr; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 18px; }
 .yapa-spec-diff-no { color: var(--dsw-alias-label-secondary); text-align: right; padding-right: 6px; user-select: none; opacity: .7; }
@@ -1173,6 +1268,20 @@ function specDiffCardNode(props: {
       props.parent ? h('span', { className: 'yapa-spec-diff-meta' }, `before: ${props.parent} · after: proposed`) : null),
     props.summary ? h('div', { className: 'yapa-spec-diff-summary' }, props.summary) : null,
     h('div', { className: 'yapa-spec-diff-body' }, ...body),
+    props.footer ? h('div', { className: 'yapa-spec-diff-foot' }, props.footer) : null);
+}
+
+/** The shared spec-diff card frame for a request with no diff yet, or a diff already shown in the dock. */
+function specReviewStateNode(props: {
+  title: string; meta?: string; summary?: string; body?: any; footer?: any;
+}): any {
+  return h('div', { className: 'yapa-spec-diff' },
+    h('style', { key: 'style' }, SPEC_DIFF_CSS),
+    h('div', { className: 'yapa-spec-diff-head' },
+      h('span', { className: 'yapa-spec-diff-title' }, props.title),
+      props.meta ? h('span', { className: 'yapa-spec-diff-meta' }, props.meta) : null),
+    props.summary ? h('div', { className: 'yapa-spec-diff-summary' }, props.summary) : null,
+    props.body ? h('div', { className: 'yapa-spec-diff-note' }, props.body) : null,
     props.footer ? h('div', { className: 'yapa-spec-diff-foot' }, props.footer) : null);
 }
 
@@ -1290,7 +1399,16 @@ export function YapaSpecProposalDock(props: any): any {
   const sessionId = typeof props.sessionId === 'string' ? props.sessionId : undefined;
   const [items, drop] = usePendingSpecProposals(sessionId);
   const [notices, setNotices] = React.useState([] as PublishedNotice[]);
+  const shownKey = items.map(p => p.id).join(',');
   React.useEffect(() => { setNotices([]); }, [sessionId]);
+  React.useEffect(() => {
+    if (!sessionId) return;
+    setDockProposalIds(sessionId, shownKey ? shownKey.split(',') : []);
+  }, [sessionId, shownKey]);
+  React.useEffect(() => {
+    if (!sessionId) return undefined;
+    return () => setDockProposalIds(sessionId, []);
+  }, [sessionId]);
   if ((!items.length && !notices.length) || !sessionId) return null;
   const noticeRows = (notices as PublishedNotice[]).map((n: PublishedNotice) => h('div', { key: `n-${n.id}`, className: 'yapa-spec-diff yapa-spec-done', role: 'status' },
     h('style', null, SPEC_DIFF_CSS),
@@ -1303,8 +1421,12 @@ export function YapaSpecProposalDock(props: any): any {
   const notify = typeof props.taskActions?.notify === 'function'
     ? (id: string, text: string) => props.taskActions.notify(id, text) as Promise<void>
     : undefined;
+  const remove = (id: string): void => {
+    if (sessionId) notifyProposalRemoved(sessionId, id);
+    drop(id);
+  };
   return h('div', { className: 'yapa-spec-dock' }, ...noticeRows, ...items.map(p => h(SpecProposalDockCard, {
-    key: p.id, sessionId, proposal: p, onDone: drop, notify,
+    key: p.id, sessionId, proposal: p, onDone: remove, notify,
     onPublished: (notice: PublishedNotice) => setNotices((prev: PublishedNotice[]) => [...prev.filter(x => x.id !== notice.id), notice]),
   })));
 }
