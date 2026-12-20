@@ -199,7 +199,10 @@ export async function getNextTaskId(floor = 0, localOnly = false): Promise<strin
 
   for (const collection of collections) {
     try {
-      const tasks = await getDocumentsByFilter(collection.name, { type: 'task' }, 1000);
+      // A large collection keeps its latest tasks past the old 1000-document
+      // cap; scanning only the first page missed the highest ids and handed
+      // out an id that was already taken.
+      const tasks = await getDocumentsByFilter(collection.name, { type: 'task' }, 100_000);
       for (const task of tasks) {
         const match = task.id.match(new RegExp(`^${getConfig().USERNAME}-(\\d+)$`));
         if (match) {
