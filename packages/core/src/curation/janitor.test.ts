@@ -53,7 +53,10 @@ describe('janitorSweep', () => {
   });
 
   it('stores merged content and archives the stale memory on supersede', async () => {
-    const old = await storeMemory('Service X runs on port 8000.', { salience: 2.0 });
+    // Keep the established memory unambiguously higher-salience so the
+    // candidate/neighbor framing is deterministic (the resolver may only
+    // supersede the memory it was shown as the neighbor).
+    const old = await storeMemory('Service X runs on port 8000.', { salience: 2.5 });
     const newer = await storeMemory('Service X now runs on port 9000.', { salience: 2.0 });
 
     const stats = await janitorSweep({
