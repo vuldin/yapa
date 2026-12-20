@@ -207,7 +207,11 @@ export function taskSpecSurfaceView(
       // itself admits the task; other stored spec gates are stale.
       if (gate.kind !== 'definition-of-ready') gate = undefined;
     } else if (gate.kind !== admission.gate) {
-      gate = undefined;
+      // A stale spec check would otherwise hide the stored spec-change gate
+      // and the open batch it points at (the task is still waiting for that
+      // change, not for the stale check itself).
+      const staleSpecChange = admission.gate === 'spec-check' && gate.kind === 'spec-change' && !!gate.target;
+      if (!staleSpecChange) gate = undefined;
     }
   }
   if (!gate && admission.applicable && !admission.ready) {

@@ -6,6 +6,7 @@ import {
   createConfig,
   createLocalStore,
   getStore,
+  installBaselineProjectSpec,
   resetConfig,
   resetStore,
   setConfig,
@@ -682,6 +683,57 @@ describe('status snapshot', () => {
     );
     expect(snapshot.lists?.needsHuman.entries.map(entry => entry.task.id)).toEqual(['request']);
     expect(snapshot.lists?.others.entries).toEqual([]);
+  });
+
+  it('puts a stale spec-gated task waiting on an open human-gated spec-change batch under Needs Human', async () => {
+    const now = 1_000_000_000;
+    const project = 'project-spec-gate';
+    writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
+    mkdirSync(join(dir, 'projects', 'spec-gate'), { recursive: true });
+    await installBaselineProjectSpec(project);
+    const add = (id: string, extra: Record<string, unknown> = {}) =>
+      getStore().addDocument(project, id, id, {
+        type: 'task', status: 'pending', priority: 'medium', ...extra,
+      });
+    const staleCheck = {
+      revision: 'spec-rev-old',
+      outcome: 'needs-spec-change',
+      clauses: ['SCOPE-2'],
+      rationale: 'Needs a new rule.',
+      assessor: 'agent:test',
+      assessed_at: 1_800_000_000,
+    };
+    await add('batch', {
+      spec_change_request: {
+        revisionId: 'spec-rev-1', clauses: ['SCOPE-2'], target: 'project:' + project,
+        proposedChange: 'Change goal: add the rule.',
+      },
+    });
+    await add('waiting', {
+      status: 'proposed',
+      spec_check: staleCheck,
+      spec_gate: {
+        kind: 'spec-change', reason: 'spec change is required before this task can be admitted',
+        next_actor: 'agent', target: 'batch',
+      },
+      depends_on: ['batch'],
+      tags: ['claim-gate', 'spec'],
+    });
+    await add('stale-only', {
+      status: 'proposed',
+      spec_check: staleCheck,
+      tags: ['spec'],
+    });
+
+    const snapshot = await buildStatusSnapshot(
+      { sessions: { get: () => undefined } },
+      () => resolveConfig({}),
+      { sessionId: 'ds-spec-gate', cwd: join(dir, 'projects', 'spec-gate'), localUser: 'tester', now },
+    );
+    expect(snapshot.lists?.needsHuman.entries.map(entry => entry.task.id)).toEqual(['batch', 'waiting']);
+    expect(snapshot.lists?.others.entries.map(entry => entry.task.id)).toEqual(['stale-only']);
+    expect(snapshot.lists?.needsHuman.entries.find(entry => entry.task.id === 'waiting')?.task.specGate)
+      .toMatchObject({ kind: 'spec-change', target: 'batch' });
   });
 
   it('surfaces a signed-out state with the sign-in hint', async () => {
