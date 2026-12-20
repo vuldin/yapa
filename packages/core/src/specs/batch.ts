@@ -142,6 +142,8 @@ export interface SpecChangeItem {
   /** Revision the need was recorded against (history; the batch re-bases when the spec moves). */
   originalRevisionId: string;
   disposition: SpecChangeItemDisposition;
+  /** Why a closed item was withdrawn or rejected, when recorded (history). */
+  closedReason?: string;
   addedAt: number;
   addedBy?: string;
 }
@@ -208,19 +210,42 @@ export function specChangeItemLines(item: SpecChangeItem): string[] {
   return lines;
 }
 
+/** The batch task's own value and notes, kept in step with its change items. */
+function specChangeBatchTaskFields(
+  project: string,
+  target: SpecChangeTarget,
+  revisionId: string,
+  items: SpecChangeItem[],
+): { notes: string; value: string } {
+  const live = items.filter(isLiveSpecChangeItem);
+  return {
+    notes: [
+      `Spec-change batch for ${specChangeTargetPlainText(project, target)}.`,
+      ...items.flatMap(specChangeItemLines),
+    ].join('\n'),
+    value: `The active spec (${revisionId}) needs a revision for: ${live.map(item => item.goal).join('; ') || '(no open change items)'}.`,
+  };
+}
+
 /** The one open batch task title for a project target. */
 export function specChangeBatchTitle(collection: string, target: SpecChangeTarget): string {
   return `Spec-change batch: ${specChangeTargetPlainText(collection, target)}`;
 }
 
 export function specChangeBatchClauses(batch: Pick<SpecChangeBatch, 'items'>): string[] {
-  return [...new Set(batch.items.flatMap(item => item.clauses))].sort();
+  return [...new Set(batch.items.filter(isLiveSpecChangeItem).flatMap(item => item.clauses))].sort();
+}
+
+/** A live item is an open need the batch still has to address. */
+export function isLiveSpecChangeItem(item: Pick<SpecChangeItem, 'disposition'>): boolean {
+  return item.disposition === 'open' || item.disposition === 'pending';
 }
 
 /** Deterministic review-brief text generated from the change items (used until someone edits it). */
 export function defaultSpecChangeBrief(items: SpecChangeItem[]): string {
-  if (!items.length) return '';
-  return items.map(item => [
+  const live = items.filter(isLiveSpecChangeItem);
+  if (!live.length) return '';
+  return live.map(item => [
     `Change goal: ${item.goal}`,
     ...(item.details ? [`Details: ${item.details}`] : []),
     `Target clauses: ${item.clauses.join(', ')}.`,
@@ -434,20 +459,18 @@ export async function addSpecChangeItem(input: AddSpecChangeItemInput): Promise<
         target,
         proposedChange: brief.text,
       };
+      const taskFields = specChangeBatchTaskFields(project, target, active.id, items);
       const created = await (await taskCreate()).createTaskWithMetadata(
         specChangeBatchTitle(project, target),
         {
           status: 'pending',
           priority: 'high',
           tags: ['spec-change', 'spec', 'spec-change-batch'],
-          value: `The active spec (${active.id}) needs a revision for: ${items.map(i => i.goal).join('; ')}.`,
+          value: taskFields.value,
           acceptance: 'One approved spec revision addresses every open change item, and the batch\'s waiting tasks are re-checked.',
           non_goals: 'Do not implement the waiting delivery work as part of the spec change.',
           size_hint: '<= 1 day',
-          notes: [
-            `Spec-change batch for ${specChangeTargetPlainText(project, target)}.`,
-            ...items.flatMap(specChangeItemLines),
-          ].join('\n'),
+          notes: taskFields.notes,
           spec_change_request: request,
           spec_change_batch: batch,
           created_by_actor: input.addedBy ?? 'spec-admission',
@@ -520,7 +543,7 @@ export async function addSpecChangeItem(input: AddSpecChangeItemInput): Promise<
       items.push(item);
     }
     const nextNumber = currentBatch.nextItemNumber + (merged ? 0 : 1);
-    const allClauses = [...new Set(items.flatMap(i => i.clauses))].sort();
+    const allClauses = specChangeBatchClauses({ items });
     let brief = { ...currentBatch.brief };
     if (!brief.edited) {
       const text = input.briefText?.trim() || defaultSpecChangeBrief(items);
@@ -545,6 +568,7 @@ export async function addSpecChangeItem(input: AddSpecChangeItemInput): Promise<
         : {}),
     };
     if (invalidatedProposal) delete nextBatch.proposal;
+    const taskFields = specChangeBatchTaskFields(project, currentBatch.target, currentBatch.revisionId, items);
     await (await taskUpdate()).updateTask(existing.id, {
       spec_change_batch: nextBatch,
       spec_change_request: {
@@ -552,6 +576,8 @@ export async function addSpecChangeItem(input: AddSpecChangeItemInput): Promise<
         clauses: allClauses,
         proposedChange: brief.text,
       },
+      value: taskFields.value,
+      notes: taskFields.notes,
     }, { actor: 'agent' });
     if (!input.skipWaitingTaskLinks && waitingTaskIds.length) {
       await linkTasksToBatch(project, existing.id, waitingTaskIds);
@@ -656,7 +682,9 @@ export async function waitingTasksForBatch(collection: string, batchId: string):
   const batchTask = await (await taskUpdate()).getTask(batchId);
   const recorded = new Set<string>(
     isSpecChangeBatchTask(batchTask?.metadata)
-      ? ((batchTask!.metadata.spec_change_batch as SpecChangeBatch).items ?? []).flatMap(item => item.waitingTaskIds ?? [])
+      ? ((batchTask!.metadata.spec_change_batch as SpecChangeBatch).items ?? [])
+        .filter(isLiveSpecChangeItem)
+        .flatMap(item => item.waitingTaskIds ?? [])
       : [],
   );
   const docs = (await getDocumentsByFilter(collection, { type: 'task' }, 5000))
@@ -761,7 +789,7 @@ export async function prepareSpecChangeProposal(
     if (!touched.size && !change.nonClauseChanged) {
       return { ok: false, reason: 'the proposed content is the same as the active revision' };
     }
-    const listed = new Set(currentBatch.items.flatMap(item => item.clauses));
+    const listed = new Set(specChangeBatchClauses(currentBatch));
     const outOfScope = [...touched].filter(id => !listed.has(id));
     if (outOfScope.length) {
       return {
@@ -916,6 +944,166 @@ export async function releaseSpecChangeBatchDrafting(
   const live = draftingOwnerOf(task);
   if (live && live.session !== owner) throw new SpecChangeBatchOwnerError(live, owner);
   await (await taskUpdate()).updateTask(batchId, { status: 'pending' }, { session: owner, actor: 'agent', claimDependencies: false });
+}
+
+export interface SpecChangeItemRepair {
+  itemId: string;
+  goal: string;
+  details?: string;
+}
+
+export interface RepairSpecChangeItemsResult {
+  repaired: string[];
+  briefChanged: boolean;
+  version?: number;
+  invalidatedProposal?: string;
+}
+
+/**
+ * Refresh migrated items' goal/details (backfill) while preserving every other
+ * field and any item added concurrently. The unedited generated brief and the
+ * request's clause/change text follow the repaired items.
+ */
+export async function repairSpecChangeItems(
+  batchId: string,
+  repairs: SpecChangeItemRepair[],
+): Promise<RepairSpecChangeItemsResult> {
+  if (!repairs.length) return { repaired: [], briefChanged: false };
+  const first = await (await taskUpdate()).getTask(batchId);
+  if (!first || !isSpecChangeBatchTask(first.metadata)) throw new SpecChangeBatchError(`${batchId} is not a spec-change batch`);
+  const collection = first.collection;
+  return withSpecChangeBatchLock(collection, async () => {
+    const task = await (await taskUpdate()).getTask(batchId);
+    if (!task || !isSpecChangeBatchTask(task.metadata)) throw new SpecChangeBatchError(`${batchId} is not a spec-change batch`);
+    if (isTaskClosed(task.metadata) || task.metadata.resolution || task.metadata.closed_at) {
+      throw new SpecChangeBatchError(`spec-change batch ${batchId} is already closed`);
+    }
+    const batch = task.metadata.spec_change_batch as SpecChangeBatch;
+    const request = task.metadata.spec_change_request as SpecChangeRequest;
+    const byId = new Map(repairs.map(repair => [repair.itemId, repair]));
+    const repaired: string[] = [];
+    const items = batch.items.map(item => {
+      const repair = byId.get(item.id);
+      if (!repair) return item;
+      const goal = repair.goal.trim();
+      if (!goal) return item;
+      const details = repair.details?.trim() || undefined;
+      if (item.goal.trim() === goal && (item.details ?? '').trim() === (details ?? '')) return item;
+      repaired.push(item.id);
+      const next: SpecChangeItem = { ...item, goal };
+      if (details) next.details = details;
+      else delete next.details;
+      return next;
+    });
+    if (!repaired.length) return { repaired: [], briefChanged: false };
+    const now = Math.floor(Date.now() / 1000);
+    const next: SpecChangeBatch = { ...batch, items };
+    let briefChanged = false;
+    let invalidatedProposal: string | undefined;
+    if (!next.brief.edited) {
+      const text = defaultSpecChangeBrief(items);
+      if (text !== next.brief.text) {
+        next.brief = { ...next.brief, text, version: next.brief.version + 1, updatedAt: now };
+        briefChanged = true;
+        if (next.state === 'frozen' && next.proposal) {
+          invalidatedProposal = next.proposal.id;
+          next.invalidatedProposalIds = [...new Set([...(next.invalidatedProposalIds ?? []), next.proposal.id])];
+          next.state = 'collecting';
+          delete next.proposal;
+        }
+      }
+    }
+    const taskFields = specChangeBatchTaskFields(collection, next.target, next.revisionId, items);
+    await (await taskUpdate()).updateTask(batchId, {
+      spec_change_batch: next,
+      spec_change_request: {
+        ...request,
+        clauses: specChangeBatchClauses(next),
+        proposedChange: next.brief.text,
+      },
+      notes: taskFields.notes,
+      value: taskFields.value,
+    }, { actor: 'agent' });
+    return {
+      repaired,
+      briefChanged,
+      ...(briefChanged ? { version: next.brief.version } : {}),
+      ...(invalidatedProposal ? { invalidatedProposal } : {}),
+    };
+  });
+}
+
+export interface WithdrawSpecChangeItemResult {
+  item: SpecChangeItem;
+  batch: SpecChangeBatch;
+  changed: boolean;
+  invalidatedProposal?: string;
+}
+
+/**
+ * Withdraw one live change item from an open batch without deleting history.
+ * The item keeps its id and record with disposition `withdrawn`; open clauses
+ * and the generated brief no longer include it. A pending proposal is
+ * invalidated because the change set it covered moved.
+ */
+export async function withdrawSpecChangeItem(
+  batchId: string,
+  itemId: string,
+  reason: string,
+): Promise<WithdrawSpecChangeItemResult> {
+  const why = reason.trim();
+  if (!why) throw new SpecChangeBatchError('withdrawing a change item needs a reason');
+  const first = await (await taskUpdate()).getTask(batchId);
+  if (!first || !isSpecChangeBatchTask(first.metadata)) throw new SpecChangeBatchError(`${batchId} is not a spec-change batch`);
+  const collection = first.collection;
+  return withSpecChangeBatchLock(collection, async () => {
+    const task = await (await taskUpdate()).getTask(batchId);
+    if (!task || !isSpecChangeBatchTask(task.metadata)) throw new SpecChangeBatchError(`${batchId} is not a spec-change batch`);
+    if (isTaskClosed(task.metadata) || task.metadata.resolution || task.metadata.closed_at) {
+      throw new SpecChangeBatchError(`spec-change batch ${batchId} is already closed`);
+    }
+    const batch = task.metadata.spec_change_batch as SpecChangeBatch;
+    const request = task.metadata.spec_change_request as SpecChangeRequest;
+    const item = batch.items.find(entry => entry.id === itemId);
+    if (!item) throw new SpecChangeBatchError(`spec-change batch ${batchId} has no change item ${itemId}`);
+    if (item.disposition === 'withdrawn') return { item, batch, changed: false };
+    if (!isLiveSpecChangeItem(item)) {
+      throw new SpecChangeBatchError(`change item ${itemId} is ${item.disposition} and cannot be withdrawn`);
+    }
+    const now = Math.floor(Date.now() / 1000);
+    const items = batch.items.map(entry => (entry.id === itemId
+      ? { ...entry, disposition: 'withdrawn' as const, closedReason: why }
+      : entry));
+    const next: SpecChangeBatch = { ...batch, items };
+    let invalidatedProposal: string | undefined;
+    if (next.state === 'frozen' && next.proposal) {
+      invalidatedProposal = next.proposal.id;
+      next.invalidatedProposalIds = [...new Set([...(next.invalidatedProposalIds ?? []), next.proposal.id])];
+      next.state = 'collecting';
+      delete next.proposal;
+    }
+    if (!next.brief.edited) {
+      const text = defaultSpecChangeBrief(items);
+      if (text !== next.brief.text) next.brief = { ...next.brief, text, version: next.brief.version + 1, updatedAt: now };
+    }
+    const taskFields = specChangeBatchTaskFields(collection, next.target, next.revisionId, items);
+    await (await taskUpdate()).updateTask(batchId, {
+      spec_change_batch: next,
+      spec_change_request: {
+        ...request,
+        clauses: specChangeBatchClauses(next),
+        proposedChange: next.brief.text,
+      },
+      notes: taskFields.notes,
+      value: taskFields.value,
+    }, { actor: 'agent' });
+    return {
+      item: items.find(entry => entry.id === itemId)!,
+      batch: next,
+      changed: true,
+      ...(invalidatedProposal ? { invalidatedProposal } : {}),
+    };
+  });
 }
 
 export interface UpdateSpecChangeBriefInput {

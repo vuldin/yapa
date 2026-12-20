@@ -26,11 +26,13 @@ import {
   addSpecChangeItem,
   findOpenSpecChangeBatch,
   isSpecChangeBatchTask,
+  repairSpecChangeItems,
   repointWaitingTaskToBatch,
   validateSpecChangeItemClauses,
   type SpecChangeBatch,
   type SpecChangeItem,
   type SpecChangeItemDisposition,
+  type SpecChangeItemRepair,
 } from './batch.js';
 
 export class SpecChangeMigrationError extends Error {
@@ -55,6 +57,10 @@ export interface MigrationRequestPlan {
   title: string;
   target?: string;
   clauses: string[];
+  /** Goal derived for the change item (proposed-change text, task notes, or the task title). */
+  goal?: string;
+  /** Generation detail derived for the change item (proposed-change text or task notes). */
+  details?: string;
   recordedRevisionId?: string;
   proposedChange?: string;
   waitingTaskIds: string[];
@@ -70,6 +76,15 @@ export interface MigrationRequestPlan {
     link?: string;
     reason: string;
   };
+}
+
+export interface MigrationItemRepairPlan {
+  batchId: string;
+  itemId: string;
+  sourceRequestId: string;
+  goal: string;
+  details?: string;
+  reason: string;
 }
 
 export interface MigrationReport {
@@ -89,33 +104,94 @@ export interface MigrationReport {
     baselineDecision: number;
     alreadyFolded: number;
     leave: number;
+    repair: number;
   };
   requests: MigrationRequestPlan[];
+  /** Already-migrated items whose goal/details are refreshed from their legacy request or its task notes. */
+  repairs: MigrationItemRepairPlan[];
   /** Human-readable plan/action lines. */
   actions: string[];
   error?: string;
 }
 
-interface LegacyRequest {
+interface CollectionTask {
   id: string;
   title: string;
   metadata: Record<string, any>;
+}
+
+interface LegacyRequest extends CollectionTask {
   request: SpecChangeRequest;
 }
 
-async function openTasks(collection: string): Promise<Array<{ id: string; title: string; metadata: Record<string, any> }>> {
+async function collectionTasks(collection: string): Promise<CollectionTask[]> {
   const docs = await getDocumentsByFilter(collection, { type: 'task' }, 5000);
   return docs
-    .filter(doc => doc.metadata.archived !== true && !isTaskClosed(doc.metadata))
+    .filter(doc => doc.metadata.archived !== true)
     .map(doc => ({ id: doc.id, title: String(doc.metadata.title ?? doc.content ?? ''), metadata: doc.metadata }));
 }
 
-function waitingTaskIdsFor(requestId: string, tasks: Array<{ id: string; metadata: Record<string, any> }>): string[] {
+function waitingTaskIdsFor(requestId: string, tasks: CollectionTask[]): string[] {
   return tasks
     .filter(task => task.id !== requestId
+      && !isTaskClosed(task.metadata)
       && (task.metadata.spec_gate?.target === requestId || metadataList(task.metadata.depends_on).includes(requestId)))
     .map(task => task.id)
     .sort();
+}
+
+function textValue(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
+
+function parseProposedChangeText(text: unknown): { goal?: string; details?: string; unstructured?: string } {
+  const value = textValue(text);
+  if (!value) return {};
+  let goal: string | undefined;
+  let details: string | undefined;
+  for (const paragraph of value.split(/\n\s*\n/).map(part => part.trim()).filter(Boolean)) {
+    const goalMatch = /^Change goal:\s*([\s\S]+)$/i.exec(paragraph);
+    if (goalMatch && !goal) { goal = goalMatch[1].trim(); continue; }
+    const detailsMatch = /^Details:\s*([\s\S]+)$/i.exec(paragraph);
+    if (detailsMatch && !details) { details = detailsMatch[1].trim(); continue; }
+  }
+  if (goal || details) return { ...(goal ? { goal } : {}), ...(details ? { details } : {}) };
+  return { unstructured: value };
+}
+
+function parseLegacyNotes(notes: unknown): { goal?: string; details?: string } {
+  const text = textValue(notes);
+  if (!text) return {};
+  const goal = /(?:^|\n)\s*Raised while checking:\s*([^\n]+)/i.exec(text)?.[1]?.trim();
+  const marker = /(?:^|\n)\s*Spec check:\s*/i.exec(text);
+  let details: string | undefined;
+  if (marker) {
+    const rest = text.slice(marker.index + marker[0].length);
+    details = rest.split(/\n\s*\n/)[0]?.trim() || undefined;
+  } else if (!goal) {
+    details = text;
+  }
+  return { ...(goal ? { goal } : {}), ...(details ? { details } : {}) };
+}
+
+/**
+ * Goal and generation detail for a change item migrated from a legacy
+ * spec-change request. Structured proposed-change text is unpacked instead of
+ * copied whole, and older requests without proposed-change text fall back to
+ * their task notes (`Raised while checking:` and `Spec check:`), as the
+ * migration plan requires.
+ */
+export function legacySpecChangeGoalDetails(input: {
+  title?: unknown;
+  notes?: unknown;
+  proposedChange?: unknown;
+}): { goal: string; details?: string } {
+  const proposed = parseProposedChangeText(input.proposedChange);
+  const notes = parseLegacyNotes(input.notes);
+  const goal = proposed.goal || notes.goal || textValue(input.title) || 'Spec change request';
+  const details = proposed.details
+    || (proposed.goal ? notes.details : (proposed.unstructured || notes.details));
+  return { goal, ...(details ? { details } : {}) };
 }
 
 function itemSourceFor(requestId: string): string {
@@ -134,8 +210,10 @@ async function computePlan(collection: string, dryRun: boolean): Promise<Migrati
   const target: SpecChangeTarget = `project:${collection}`;
   const baselineIds = await baselineDerivedClauseIds(collection);
   const baselineSet = new Set(baselineIds);
-  const tasks = await openTasks(collection);
+  const tasks = await collectionTasks(collection);
+  const tasksById = new Map(tasks.map(task => [task.id, task]));
   const legacy: LegacyRequest[] = tasks
+    .filter(task => !isTaskClosed(task.metadata))
     .filter(task => !isSpecChangeBatchTask(task.metadata) && isSpecChangeRequestTask(task.metadata))
     .map(task => ({ id: task.id, title: task.title, metadata: task.metadata, request: task.metadata.spec_change_request as SpecChangeRequest }))
     .sort((a, b) => a.id.localeCompare(b.id));
@@ -156,8 +234,9 @@ async function computePlan(collection: string, dryRun: boolean): Promise<Migrati
     generatedAt: Math.floor(Date.now() / 1000),
     dryRun,
     ...(openBatch ? { batchId: openBatch.id } : {}),
-    counts: { fold: 0, closable: 0, baselineDecision: 0, alreadyFolded: 0, leave: 0 },
+    counts: { fold: 0, closable: 0, baselineDecision: 0, alreadyFolded: 0, leave: 0, repair: 0 },
     requests: [],
+    repairs: [],
     actions: [],
   };
 
@@ -167,11 +246,18 @@ async function computePlan(collection: string, dryRun: boolean): Promise<Migrati
     const recordedTarget = recordedSpecChangeTarget(record, collection);
     const waitingTaskIds = waitingTaskIdsFor(request.id, tasks);
     const baselineClauses = clauses.filter(id => baselineSet.has(id));
+    const derived = legacySpecChangeGoalDetails({
+      title: request.title,
+      notes: request.metadata.notes,
+      proposedChange: record.proposedChange,
+    });
     const planBase: MigrationRequestPlan = {
       requestId: request.id,
       title: request.title,
       target: recordedTarget,
       clauses,
+      goal: derived.goal,
+      ...(derived.details ? { details: derived.details } : {}),
       ...(typeof record.revisionId === 'string' ? { recordedRevisionId: record.revisionId } : {}),
       ...(typeof record.proposedChange === 'string' && record.proposedChange.trim() ? { proposedChange: record.proposedChange.trim() } : {}),
       waitingTaskIds,
@@ -273,11 +359,21 @@ async function computePlan(collection: string, dryRun: boolean): Promise<Migrati
 
   // Items already migrated from requests (same state reported by a rerun).
   for (const [sourceRequestId, entry] of [...migratedBySource].sort((a, b) => a[0].localeCompare(b[0]))) {
+    const source = tasksById.get(sourceRequestId);
+    const sourceRequest = source?.metadata.spec_change_request as SpecChangeRequest | undefined;
+    const derived = source
+      ? legacySpecChangeGoalDetails({
+        title: source.title,
+        notes: source.metadata.notes,
+        proposedChange: sourceRequest?.proposedChange,
+      })
+      : undefined;
     report.requests.push({
       requestId: sourceRequestId,
-      title: entry.item.goal,
+      title: derived?.goal || entry.item.goal,
       target,
       clauses: entry.item.clauses,
+      ...(derived ? { goal: derived.goal, ...(derived.details ? { details: derived.details } : {}) } : {}),
       waitingTaskIds: entry.item.waitingTaskIds,
       disposition: 'already-folded',
       reason: `change item ${entry.item.id} in batch ${entry.batchId}`,
@@ -286,6 +382,33 @@ async function computePlan(collection: string, dryRun: boolean): Promise<Migrati
     });
     report.counts.alreadyFolded++;
     report.actions.push(`${sourceRequestId} [already-folded] change item ${entry.item.id} in batch ${entry.batchId}`);
+  }
+  if (openBatch && batch) {
+    for (const item of batch.items) {
+      if (!item.sourceRequestId || item.addedBy !== 'migration') continue;
+      const source = tasksById.get(item.sourceRequestId);
+      if (!source) continue;
+      const sourceRequest = source.metadata.spec_change_request as SpecChangeRequest | undefined;
+      const derived = legacySpecChangeGoalDetails({
+        title: source.title,
+        notes: source.metadata.notes,
+        proposedChange: sourceRequest?.proposedChange,
+      });
+      if (item.goal.trim() === derived.goal.trim()
+        && (item.details ?? '').trim() === (derived.details ?? '').trim()) continue;
+      report.repairs.push({
+        batchId: openBatch.id,
+        itemId: item.id,
+        sourceRequestId: item.sourceRequestId,
+        goal: derived.goal,
+        ...(derived.details ? { details: derived.details } : {}),
+        reason: `refresh ${item.id} from legacy request ${item.sourceRequestId} or its task notes`,
+      });
+    }
+    report.counts.repair = report.repairs.length;
+    for (const repair of report.repairs) {
+      report.actions.push(`repair ${repair.batchId} ${repair.itemId} from ${repair.sourceRequestId}: goal/details from the legacy request or its task notes`);
+    }
   }
   report.requests.sort((a, b) => a.requestId.localeCompare(b.requestId));
   if (!report.batchId && report.counts.fold > 0) report.actions.unshift('A new spec-change batch task will be created for this project target.');
@@ -319,7 +442,7 @@ export async function applySpecChangeBatchMigration(
   const active = await getActiveProjectSpec(collection);
   if (!active) throw new SpecChangeMigrationError(`project ${collection} has no active project spec`);
   const target: SpecChangeTarget = `project:${collection}`;
-  const tasks = await openTasks(collection);
+  const tasks = (await collectionTasks(collection)).filter(task => !isTaskClosed(task.metadata));
   let batchId = report.batchId;
   let changed = false;
 
@@ -329,7 +452,7 @@ export async function applySpecChangeBatchMigration(
     // Re-read the legacy request (it may have been closed by a concurrent run).
     const requestStillOpen = requestTask !== undefined;
     if (itemPlan.disposition === 'fold') {
-      const details = itemPlan.proposedChange ?? '';
+      const details = itemPlan.details?.trim() || '';
       const result = await addSpecChangeItem({
         project: collection,
         target,
@@ -338,7 +461,7 @@ export async function applySpecChangeBatchMigration(
         sourceTaskIds: itemPlan.waitingTaskIds,
         waitingTaskIds: itemPlan.waitingTaskIds,
         clauses: itemPlan.clauses,
-        goal: itemPlan.title || `Spec change request ${itemPlan.requestId}`,
+        goal: itemPlan.goal || itemPlan.title || `Spec change request ${itemPlan.requestId}`,
         ...(details ? { details } : {}),
         originalRevisionId: itemPlan.recordedRevisionId ?? active.id,
         addedBy: 'migration',
@@ -396,6 +519,22 @@ export async function applySpecChangeBatchMigration(
       reason: closePlan.close.reason,
     }, { actor: 'agent' });
     changed = true;
+  }
+  if (plan.repairs.length) {
+    const byBatch = new Map<string, SpecChangeItemRepair[]>();
+    for (const repair of plan.repairs) {
+      const list = byBatch.get(repair.batchId) ?? [];
+      list.push({
+        itemId: repair.itemId,
+        goal: repair.goal,
+        ...(repair.details ? { details: repair.details } : {}),
+      });
+      byBatch.set(repair.batchId, list);
+    }
+    for (const [batchId, repairs] of byBatch) {
+      const repaired = await repairSpecChangeItems(batchId, repairs);
+      if (repaired.repaired.length) changed = true;
+    }
   }
   report.changed = changed;
   return report;

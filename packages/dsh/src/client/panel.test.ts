@@ -628,6 +628,14 @@ describe('task card for a spec-change request', () => {
             id: 'item-2', clauses: ['YAPA-SCOPE-1'], goal: 'Extend product scope',
             waitingTaskIds: [], disposition: 'open',
           },
+          {
+            id: 'item-3', clauses: ['YAPA-SPECS-2'], goal: 'Withdrawn need', details: 'No longer in this batch.',
+            waitingTaskIds: ['tester-10'], disposition: 'withdrawn',
+          },
+          {
+            id: 'item-4', clauses: ['YAPA-SPECS-1'], goal: 'Rejected need', details: 'Declined for this batch.',
+            waitingTaskIds: ['tester-11'], disposition: 'rejected',
+          },
         ],
       },
     };
@@ -644,6 +652,12 @@ describe('task card for a spec-change request', () => {
     expect(initial).toContain('Extend product scope');
     expect(initial).toContain('SCOPE-2');
     expect(initial).toContain('tester-9');
+    expect(initial).not.toContain('Withdrawn need');
+    expect(initial).not.toContain('tester-10');
+    expect(initial).not.toContain('Rejected need');
+    expect(initial).not.toContain('tester-11');
+    expect(initial).not.toContain('YAPA-SPECS-2');
+    expect(initial).toContain('with 2 change item(s)');
     expect(initial).toContain(t('tasks.spec.briefLabel'));
     expect(initial).not.toContain('Silence.');
     const textarea = findAll(dock.tree, node => node.type === 'textarea')[0];

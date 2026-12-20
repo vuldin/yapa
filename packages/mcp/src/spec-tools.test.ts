@@ -112,7 +112,8 @@ describe('MCP project spec tools', () => {
     expect((await getTask(batchId))?.metadata.spec_change_batch.items).toHaveLength(1);
     // A proposed new clause id with the project prefix is accepted.
     const added = textOf(await call('spec_request', {
-      collection: own, clauses: ['YAPA-NEW-1'], title: 'Add a project rule', source: 'test:trigger-2',
+      collection: own, clauses: ['YAPA-NEW-1'], title: 'Add a project rule',
+      reason: 'Add a project-level rule for the new need.', source: 'test:trigger-2',
     }));
     expect(added).toContain('YAPA-NEW-1');
     expect((await getTask(batchId))?.metadata.spec_change_batch.items).toHaveLength(2);

@@ -7,8 +7,8 @@ import { createLocalStore, getStore, resetStore, setStore } from '../store/index
 import { DEFAULT_PROJECT_SPEC } from './baseline.js';
 import { installBaselineProjectSpec, publishProjectSpecRevision, recordHumanSpecApproval, type ProjectSpecRevision } from './store.js';
 import { addSpecChangeItem, findOpenSpecChangeBatch, listOpenSpecChangeBatches } from './batch.js';
-import { applySpecChangeBatchMigration, planSpecChangeBatchMigration } from './migration.js';
-import { getTask } from '../tasks/update.js';
+import { applySpecChangeBatchMigration, legacySpecChangeGoalDetails, planSpecChangeBatchMigration } from './migration.js';
+import { getTask, updateTask } from '../tasks/update.js';
 
 let root: string;
 
@@ -42,9 +42,9 @@ async function projectWithClause(project: string): Promise<ProjectSpecRevision> 
   });
 }
 
-async function addRequest(project: string, id: string, title: string, request: Record<string, unknown>) {
+async function addRequest(project: string, id: string, title: string, request: Record<string, unknown>, notes = '') {
   await getStore().addDocument(project, id, title, {
-    type: 'task', status: 'pending', priority: 'high', tags: ['spec-change', 'spec'], notes: '',
+    type: 'task', status: 'pending', priority: 'high', tags: ['spec-change', 'spec'], notes,
     spec_change_request: request,
   });
 }
@@ -113,7 +113,7 @@ describe('single-batch spec-change migration', () => {
     expect(batch.items).toHaveLength(1);
     expect(batch.items[0]).toMatchObject({
       sourceRequestId: 'legacy-a', clauses: ['DEMO-PROJECT-1'],
-      goal: 'Revise project spec: DEMO-PROJECT-1', details: 'Change goal: clarify wording.\n\nDetails: make the rule explicit.',
+      goal: 'clarify wording.', details: 'make the rule explicit.',
       waitingTaskIds: ['wait-a1'], disposition: 'open',
     });
     const waiting = await getTask('wait-a1');
@@ -206,5 +206,64 @@ describe('single-batch spec-change migration', () => {
       expect((await getTask(request))?.metadata.superseded_by).toBe(batchId);
       expect(batch.items.some((item: any) => item.clauses.includes(clause))).toBe(true);
     }
+  });
+
+  it('uses legacy task notes for old requests and repairs already-migrated items idempotently', async () => {
+    const project = 'private-spec-migrate-notes';
+    const active = await projectWithClause(project);
+    await addRequest(project, 'legacy-notes', 'Revise project spec: DEMO-PROJECT-1', {
+      revisionId: active.id, clauses: ['DEMO-PROJECT-1'], target: `project:${project}`,
+    }, 'Raised while checking: Clarify the project wording\n\nSpec check: The active wording is ambiguous for new projects.\n\nPrepared wording follows.');
+    await addWaitingTask(project, 'wait-notes', 'Waiting on wording clarity', 'legacy-notes');
+
+    const applied = await applySpecChangeBatchMigration(project, { apply: true });
+    const batchId = applied.batchId as string;
+    const folded = (await getTask(batchId))?.metadata.spec_change_batch;
+    expect(folded.items[0]).toMatchObject({
+      goal: 'Clarify the project wording',
+      details: 'The active wording is ambiguous for new projects.',
+    });
+
+    // Simulate the earlier migration result: generic goal, no details and a stale generated brief.
+    const { details: _details, ...withoutDetails } = folded.items[0];
+    await updateTask(batchId, {
+      spec_change_batch: {
+        ...folded,
+        items: [{ ...withoutDetails, goal: 'Revise project spec: DEMO-PROJECT-1' }],
+        brief: { ...folded.brief, text: 'Change goal: Revise project spec: DEMO-PROJECT-1\nTarget clauses: DEMO-PROJECT-1.' },
+      },
+    }, { actor: 'agent' });
+
+    const plan = await planSpecChangeBatchMigration(project);
+    expect(plan.counts.repair).toBe(1);
+    expect(plan.repairs[0]).toMatchObject({
+      batchId, itemId: 'item-1', sourceRequestId: 'legacy-notes',
+      goal: 'Clarify the project wording', details: 'The active wording is ambiguous for new projects.',
+    });
+    expect(plan.actions.some(line => line.includes('repair') && line.includes('item-1'))).toBe(true);
+
+    const repaired = await applySpecChangeBatchMigration(project, { apply: true });
+    expect(repaired.changed).toBe(true);
+    const after = (await getTask(batchId))?.metadata.spec_change_batch;
+    expect(after.items[0]).toMatchObject({
+      goal: 'Clarify the project wording',
+      details: 'The active wording is ambiguous for new projects.',
+    });
+    expect(after.brief.text).toContain('Change goal: Clarify the project wording');
+    expect(after.brief.text).toContain('Details: The active wording is ambiguous for new projects.');
+    expect(after.brief.text).not.toContain('Revise project spec: DEMO-PROJECT-1');
+
+    const again = await applySpecChangeBatchMigration(project, { apply: true });
+    expect(again.changed).toBe(false);
+    expect(again.counts.repair).toBe(0);
+    expect((await planSpecChangeBatchMigration(project)).counts.repair).toBe(0);
+  });
+
+  it('falls back to unstructured proposed-change text and the task title for legacy items', () => {
+    expect(legacySpecChangeGoalDetails({
+      title: 'Fallback title',
+      proposedChange: 'Please clarify the wording for every project.',
+    })).toEqual({ goal: 'Fallback title', details: 'Please clarify the wording for every project.' });
+    expect(legacySpecChangeGoalDetails({ title: 'Title only' })).toEqual({ goal: 'Title only' });
   });
 });

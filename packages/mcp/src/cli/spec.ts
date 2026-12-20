@@ -17,7 +17,7 @@ import { EXIT } from '../coord.js';
 
 export const SPEC_USAGE =
   'Usage: yapa spec show [--collection C] [--text]\n' +
-  '       yapa spec request --clauses A,B --title "goal" [--collection C] [--reason "..."] [--proposed-change "..."] [--waiting id1,id2] [--source S] [--text]\n' +
+  '       yapa spec request --clauses A,B --title "goal" --reason "..." [--collection C] [--proposed-change "..."] [--waiting id1,id2] [--source S] [--text]\n' +
   '       yapa spec migrate-batches [--collection C] [--apply] [--text]\n' +
   'show: read the active project spec revision for a collection (default: the folder\'s collection):\n' +
   'revision identity and provenance, clause ids/titles/authorities/bodies, and the full spec content.\n' +
@@ -77,7 +77,7 @@ export async function runSpec(sub: string | undefined, args: string[]): Promise<
         `Spec-change batch migration for ${collection} (${report.dryRun ? 'dry run' : 'applied'})`,
         `Target: ${report.target}`,
         `Open batch: ${report.batchId ?? '(none yet)'}${report.createdBatch ? ' (created)' : ''}`,
-        `Counts: fold=${report.counts.fold}, closable=${report.counts.closable}, baseline-decision=${report.counts.baselineDecision}, already-folded=${report.counts.alreadyFolded}, leave=${report.counts.leave}`,
+        `Counts: fold=${report.counts.fold}, closable=${report.counts.closable}, baseline-decision=${report.counts.baselineDecision}, already-folded=${report.counts.alreadyFolded}, leave=${report.counts.leave}, repair=${report.counts.repair}`,
         ...report.actions,
         ...(report.dryRun ? ['Dry run only: nothing was changed. Re-run with --apply to apply the migration.'] : [`Changed: ${report.changed ? 'yes' : 'no'}`]),
       ];
@@ -93,10 +93,13 @@ export async function runSpec(sub: string | undefined, args: string[]): Promise<
         ?? (await detectCollection(sessionFolder())).collection;
       const clauses = (flag(args, '--clauses') ?? '').split(',').map(value => value.trim()).filter(Boolean);
       const title = flag(args, '--title') ?? flag(args, '--goal') ?? 'Spec change request';
+      const reason = flag(args, '--reason');
       if (!clauses.length) {
         return { exit: EXIT.usage, json: { ok: false, error: 'usage' }, text: SPEC_USAGE };
       }
-      const reason = flag(args, '--reason');
+      if (!reason?.trim()) {
+        return { exit: EXIT.usage, json: { ok: false, error: 'reason required' }, text: SPEC_USAGE };
+      }
       const proposedChange = flag(args, '--proposed-change');
       const waitingTaskIds = (flag(args, '--waiting') ?? '').split(',').map(value => value.trim()).filter(Boolean);
       const source = flag(args, '--source');
@@ -104,7 +107,7 @@ export async function runSpec(sub: string | undefined, args: string[]): Promise<
         project: collection,
         clauses,
         title,
-        ...(reason ? { reason } : {}),
+        reason,
         ...(proposedChange ? { proposedChange } : {}),
         ...(waitingTaskIds.length ? { waitingTaskIds } : {}),
         ...(source ? { source } : {}),

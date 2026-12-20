@@ -113,13 +113,23 @@ describe('yapa spec', () => {
     // Same source merges into the same item; the batch stays the single open one.
     const again = await runSpec('request', [
       '--collection', own, '--clauses', 'DEMO-CLI-1,YAPA-CLI-NEW-1', '--title', 'CLI improvement',
-      '--source', 'cli-test:1',
+      '--reason', 'Clarify the category via CLI.', '--source', 'cli-test:1',
     ]);
     expect(again.exit).toBe(0);
     expect((again.json as any).batch.id).toBe(batchId);
     expect((await getTask(batchId))?.metadata.spec_change_batch.items).toHaveLength(1);
     expect((await getTask(batchId))?.metadata.spec_change_batch.items[0].clauses)
       .toEqual(['DEMO-CLI-1', 'YAPA-CLI-NEW-1']);
+    const missingReason = await runSpec('request', [
+      '--collection', own, '--clauses', 'DEMO-CLI-1', '--title', 'CLI improvement',
+    ]);
+    expect(missingReason.exit).not.toBe(0);
+    expect(missingReason.json).toMatchObject({ ok: false, error: 'reason required' });
+    const blankReason = await runSpec('request', [
+      '--collection', own, '--clauses', 'DEMO-CLI-1', '--title', 'CLI improvement', '--reason', '   ',
+    ]);
+    expect(blankReason.exit).not.toBe(0);
+    expect(blankReason.json).toMatchObject({ ok: false, error: 'reason required' });
   });
 
   it('plans and applies the single-batch migration from the CLI idempotently', async () => {
