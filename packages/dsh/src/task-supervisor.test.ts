@@ -571,6 +571,30 @@ ${JSON.stringify({ rules })}
     await supervisor.whenIdle();
   });
 
+  it('claims the active flow-router change task before the first file-changing tool', async () => {
+    const cwdName = 'change-flow-claim';
+    const sid = 'sess-change-flow-claim';
+    const flowTask = await createTaskWithMetadata('Fix the declared-workspace routing', {
+      status: 'pending',
+      flow_kind: 'change',
+      flow_key: 'sess-change-flow-claim',
+      value: 'v', acceptance: 'a', size_hint: 'small',
+    }, `project-${cwdName}`);
+    const { supervisor, send, session, runTool, cwdOf } = setup(true, {
+      flowForSession: id => id === sid ? { kind: 'change', id: flowTask.id, title: flowTask.content } : undefined,
+    });
+    const cwd = cwdOf(cwdName);
+    const s = session(sid, cwd);
+    send(s, 'turn/start', { turn: 1 });
+    await supervisor.whenIdle();
+    expect((await getTask(flowTask.id))?.metadata.status).toBe('pending');
+    expect((await runTool(sid, cwd, 'apply_patch')).pre.kind).toBe('allow');
+    await supervisor.whenIdle();
+    const claimed = await getTask(flowTask.id);
+    expect(claimed?.metadata.status).toBe('in_progress');
+    expect((claimed?.metadata.claim as any)?.session).toBe(sid);
+  });
+
   it('keeps an agent-created task as primary instead of adopting an active flow parent on a later signal', async () => {
     const cwd = join(dir, 'projects', 'flow-agent');
     mkdirSync(cwd, { recursive: true });
