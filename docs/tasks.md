@@ -586,6 +586,17 @@ active spec, the row says so instead; when the spec can't be read, it names
 the failure. The row is not shown while the collection is ambiguous or
 unknown.
 
+Beside **Open**, when the collection has an open project spec-change batch
+task with live change items, the row shows **Changes:** followed by that
+batch task's id as a link. Selecting the id opens the batch task's review
+card, where its change items and **View Diff** show the proposed change; the
+link is hidden when no open batch has live changes or when tasks are
+disabled. The Host resolves the single open project-target batch from the
+same task snapshot it already reads (baseline-target batches are not shown
+there), and the Client replaces the link on the panel's normal status refresh
+without a page reload, so a closed batch replaced by a new one is followed
+automatically.
+
 The card has a **View / Edit** toggle (YAPA-SPECS-2). **View** renders the
 Markdown (headings, lists, emphasis, code; authority markers as badges).
 **Edit** shows the Markdown source; switching back to **View** previews the

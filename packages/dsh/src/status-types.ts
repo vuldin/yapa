@@ -229,6 +229,14 @@ export interface YapaStatusSnapshot {
     localOnly: boolean;
     ambiguous: boolean;
   };
+  /**
+   * The collection's open project spec-change batch task, when it has live
+   * change items. The Spec row links to it as "Changes: <id>"; the task view
+   * is included so selecting the id can open its review card without another
+   * task read. Baseline-target batches and batches with no live changes are
+   * omitted.
+   */
+  specChangeBatch?: YapaTaskView;
   /** Only this Session's claims; claims held by other Sessions are omitted. */
   claimed: YapaTaskGroup;
   open: YapaOpenTasks;

@@ -152,6 +152,9 @@ const CSS = `
 .yapa-link:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; border-radius: 2px; }
 .yapa-link:disabled { opacity: .6; cursor: default; }
 .yapa-spec-row-value { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.yapa-spec-changes { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
+.yapa-spec-changes-label { color: var(--dsw-alias-label-secondary); white-space: nowrap; }
+.yapa-spec-changes-id { min-height: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
 .yapa-spec-view { display: flex; flex-direction: column; gap: 6px; margin: 2px 0 8px; padding: 10px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; background: var(--dsw-alias-bg-layer-2); }
 .yapa-spec-view-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 .yapa-spec-view-title { font: var(--dsw-font-xs-13); font-weight: 600; color: var(--dsw-alias-label-primary); }
@@ -605,6 +608,10 @@ export function YapaSection(props: YapaSectionProps): any {
       });
     };
     const specLabel = translate(specLoading ? 'spec.opening' : specShown ? 'spec.hide' : 'spec.open');
+    const specChanges = tasksEnabled && typeof snapshot.specChangeBatch?.id === 'string'
+      && snapshot.specChangeBatch.specChangeBatch?.target === `project:${specCollection}`
+      ? snapshot.specChangeBatch
+      : undefined;
     nodes.push(row('spec', translate('status.spec'), h('span', { className: 'yapa-spec-row-value' },
       h('button', {
         type: 'button',
@@ -615,6 +622,19 @@ export function YapaSection(props: YapaSectionProps): any {
         title: translate('spec.openTitle', { collection: specCollection }),
         onClick: toggleSpec,
       }, specLabel),
+      specChanges
+        ? h('span', { className: 'yapa-spec-changes', key: 'spec-changes' },
+          h('span', { className: 'yapa-spec-changes-label', key: 'label' }, translate('spec.changesLabel')),
+          h('button', {
+            type: 'button',
+            className: 'yapa-link yapa-spec-changes-id',
+            key: 'id',
+            disabled: opening,
+            title: translate('spec.changesTitle', { id: specChanges.id }),
+            'aria-label': translate('spec.changesTitle', { id: specChanges.id }),
+            onClick: () => showTask(specChanges),
+          }, specChanges.id))
+        : null,
     ), specNotice ?? undefined));
   }
 
