@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createConfig, resetConfig, setConfig } from '../config.js';
-import { createLocalStore, getDocumentsByFilter, resetStore, setStore } from '../store/index.js';
+import { createLocalStore, getDocumentsByFilter, getDocumentsByIds, resetStore, setStore } from '../store/index.js';
 import { DEFAULT_PROJECT_SPEC, baselineSpecRevisionId } from './baseline.js';
 import { installBaselineProjectSpec, publishProjectSpecRevision, recordHumanSpecApproval, type ProjectSpecRevision } from './store.js';
 import {
@@ -21,7 +21,7 @@ import {
   waitingTasksForBatch,
   withdrawSpecChangeItem,
 } from './batch.js';
-import { createSpecChangeRequest, linkSpecChangeRequest, publishHumanSpecChange, rebaseSpecChangeRequest, SpecChangeError, withdrawSpecChangeRequest } from './change.js';
+import { approveBaselineSpecChange, createSpecChangeRequest, linkSpecChangeRequest, publishHumanSpecChange, rebaseSpecChangeRequest, SpecChangeError, withdrawSpecChangeRequest } from './change.js';
 import { isSpecChangeRequestTask, type TaskSpecCheck } from './admission.js';
 import { createTaskWithMetadata } from '../tasks/create.js';
 import { getTask, updateTask } from '../tasks/update.js';
@@ -81,6 +81,13 @@ async function projectWithClause(project: string, clause = 'DEMO-PROJECT-1'): Pr
   const base = await install(project);
   return publishHumanRevision(project, base,
     `${DEFAULT_PROJECT_SPEC.content}\n### ${clause} — Project wording {authority=human-only}\nOriginal wording.\n`);
+}
+
+let projectYapaSpec: ProjectSpecRevision | undefined;
+/** project-yapa is shared by the baseline-target tests; install its spec once. */
+async function ensureProjectYapaSpec(): Promise<ProjectSpecRevision> {
+  if (!projectYapaSpec) projectYapaSpec = await projectWithClause('project-yapa');
+  return projectYapaSpec;
 }
 
 describe('single-batch spec-change model', () => {
@@ -170,8 +177,8 @@ describe('single-batch spec-change model', () => {
   });
 
   it('keeps a baseline target batch separate from the project batch and validates baseline clauses', async () => {
-    const project = 'private-spec-batch-baseline';
-    await projectWithClause(project);
+    const project = 'project-yapa';
+    await ensureProjectYapaSpec();
     const projectBatch = await addSpecChangeItem({
       project, clauses: ['DEMO-PROJECT-1'], goal: 'Change project wording', source: 'task:p-1',
     });
@@ -215,6 +222,7 @@ describe('single-batch spec-change model', () => {
     expect(await rebaseSpecChangeRequest(baselineRequest.batchId)).toMatchObject({
       rebased: false, revisionId: baselineSpecRevisionId(),
     });
+    await withdrawSpecChangeRequest(baselineRequest.batchId, 'test cleanup');
 
     // Baseline clauses cannot enter a project batch and project-only clauses
     // cannot enter the baseline batch.
@@ -227,8 +235,8 @@ describe('single-batch spec-change model', () => {
   });
 
   it('freezes a baseline target proposal against the baseline and validates coverage', async () => {
-    const project = 'private-spec-batch-baseline-proposal';
-    await projectWithClause(project);
+    const project = 'project-yapa';
+    await ensureProjectYapaSpec();
     const first = await addSpecChangeItem({
       project, target: 'baseline', clauses: ['SCOPE-2'], goal: 'Clarify baseline scope', details: 'Make the baseline scope rule explicit.',
       source: 'task:b-1',
@@ -275,6 +283,74 @@ describe('single-batch spec-change model', () => {
     });
     expect(prepared.batch?.revisionId).toBe(baselineSpecRevisionId());
     expect((await getTask(first.batchId))?.metadata.spec_change_request.revisionId).toBe(baselineSpecRevisionId());
+
+    // A project-spec publication path cannot publish a baseline batch.
+    await expect(publishHumanSpecChange(first.batchId, {
+      content,
+      evidence: 'Trying to publish the baseline as a project revision.',
+      approvedBy: 'owner',
+      channel: 'test-human',
+    })).rejects.toThrow(/baseline/);
+
+    // A person approves the frozen baseline proposal with an approver and
+    // human channel; the approval record is stored and the batch completes.
+    await expect(approveBaselineSpecChange(first.batchId, {
+      content, evidence: 'Owner approved.', approvedBy: 'owner', channel: '',
+    })).rejects.toThrow(/approver|human channel/);
+    const approved = await approveBaselineSpecChange(first.batchId, {
+      content, evidence: 'Owner approved.', approvedBy: 'owner', channel: 'test-human',
+      rollout: 'not-offered',
+    });
+    expect(approved).toMatchObject({
+      batchId: first.batchId, rollout: 'not-offered', requestCompleted: true,
+    });
+    const [approvalDoc] = await getDocumentsByIds(project, [approved.approvalId]);
+    expect(approvalDoc?.metadata).toMatchObject({
+      type: 'baseline_spec_approval', batch_id: first.batchId,
+      parent_revision_id: baselineSpecRevisionId(), content_hash: approved.contentHash,
+      approved_by: 'owner', channel: 'test-human', rollout: 'not-offered',
+    });
+    const completed = await getTask(first.batchId);
+    expect(completed?.metadata.status).toBe('complete');
+    expect(completed?.metadata.spec_change_batch).toMatchObject({
+      state: 'published', baselineApprovalId: approved.approvalId, baselineRollout: 'not-offered',
+    });
+    expect(completed?.metadata.spec_change_batch.items.every((item: any) => item.disposition === 'published')).toBe(true);
+  });
+
+  it('refuses baseline targets outside the project-yapa collection', async () => {
+    const project = 'private-spec-batch-baseline-other';
+    await projectWithClause(project);
+    await expect(createSpecChangeRequest({
+      project, clauses: ['SCOPE-2'], reason: 'Clarify the baseline scope rule elsewhere.',
+    })).rejects.toThrow(/project-yapa/);
+    await expect(addSpecChangeItem({
+      project, target: 'baseline', clauses: ['SCOPE-2'], goal: 'Baseline change elsewhere',
+    })).rejects.toThrow(/project-yapa/);
+    expect(await listOpenSpecChangeBatches(project)).toHaveLength(0);
+  });
+
+  it('routes a project-yapa task baseline need into the baseline batch and keeps other projects on the decision path', async () => {
+    const active = await ensureProjectYapaSpec();
+    const task = await createTaskWithMetadata('Baseline need from project-yapa', {
+      status: 'proposed', ...dor,
+      spec_check: check(active, 'needs-spec-change', ['SCOPE-2'], ['SCOPE-2']),
+    }, 'project-yapa');
+    expect(task.metadata.spec_gate).toMatchObject({ kind: 'spec-change', target: expect.any(String) });
+    const batchId = task.metadata.spec_gate.target as string;
+    const batchTask = await getTask(batchId);
+    expect(batchTask?.metadata.spec_change_batch).toMatchObject({ target: 'baseline' });
+    expect(batchTask?.metadata.spec_change_batch.items.some((item: any) => item.waitingTaskIds.includes(task.id))).toBe(true);
+    await withdrawSpecChangeRequest(batchId, 'test cleanup');
+
+    const other = 'private-spec-batch-baseline-task-other';
+    const otherActive = await projectWithClause(other);
+    const otherTask = await createTaskWithMetadata('Baseline need from another project', {
+      status: 'proposed', ...dor,
+      spec_check: check(otherActive, 'needs-spec-change', ['SCOPE-2'], ['SCOPE-2']),
+    }, other);
+    expect(otherTask.metadata.spec_gate).toMatchObject({ kind: 'human-decision', next_actor: 'human' });
+    expect(await listOpenSpecChangeBatches(other, 'baseline')).toHaveLength(0);
   });
 
   it('refuses unknown unprefixed clauses but accepts proposed clause ids with the project prefix', async () => {

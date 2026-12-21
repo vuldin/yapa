@@ -25,7 +25,7 @@ import { createHash } from 'node:crypto';
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { getActiveProjectSpec, baselineDerivedClauseIds } from './store.js';
-import { DEFAULT_PROJECT_SPEC, baselineSpecRevisionId } from './baseline.js';
+import { DEFAULT_PROJECT_SPEC, baselineSpecRevisionId, type BaselineRollout } from './baseline.js';
 import { parseSpecClauses } from './format.js';
 import { analyzeSpecRevision } from './change-policy.js';
 import { isSpecChangeRequestTask, type SpecChangeRequest } from './admission.js';
@@ -33,6 +33,7 @@ import { claimMetadataOf } from '../tasks/claim-meta.js';
 import { isCoordinationUnavailable, requireCoordination } from '../sync/coordination.js';
 import {
   isBaselineStyleClauseId,
+  baselineTargetRefusal,
   isPrefixedProjectClauseId,
   isSpecChangeTarget,
   projectSpecChangeTarget,
@@ -190,6 +191,12 @@ export interface SpecChangeBatch {
   nextItemNumber: number;
   publishedRevisionId?: string;
   publishedAt?: number;
+  /** Human approval record for an approved baseline batch (baseline target only). */
+  baselineApprovalId?: string;
+  /** Rollout the person approved for a baseline change. */
+  baselineRollout?: BaselineRollout;
+  /** When the person approved the baseline batch. */
+  baselineApprovedAt?: number;
 }
 
 /** Whether a task carries the single-batch metadata (as opposed to a legacy per-request task). */
@@ -350,6 +357,8 @@ export async function validateSpecChangeItemClauses(
     throw new SpecChangeBatchError(`a spec-change batch for ${project} cannot target ${target}`);
   }
   if (target === 'baseline') {
+    const refusal = baselineTargetRefusal(project);
+    if (refusal) throw new SpecChangeBatchError(refusal);
     const known = new Set(activeClauseIds ?? (await specChangeReference(project, target))?.clauseIds ?? []);
     const unknown = normalized.filter(id => !known.has(id));
     const bad = unknown.filter(id => !isBaselineStyleClauseId(id));
@@ -443,6 +452,10 @@ export async function addSpecChangeItem(input: AddSpecChangeItemInput): Promise<
   if (!isSpecChangeTarget(target)) throw new SpecChangeBatchError(`unknown spec-change target: ${String(input.target)}`);
   if (target !== 'baseline' && target !== projectSpecChangeTarget(project)) {
     throw new SpecChangeBatchError(`a spec-change batch for ${project} cannot target ${target}`);
+  }
+  if (target === 'baseline') {
+    const refusal = baselineTargetRefusal(project);
+    if (refusal) throw new SpecChangeBatchError(refusal);
   }
   const reference = await specChangeReference(project, target);
   if (!reference) {

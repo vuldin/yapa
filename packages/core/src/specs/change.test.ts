@@ -592,7 +592,7 @@ describe('spec-change requests and publication', () => {
   });
 
   it('requires change detail for a baseline request too', async () => {
-    const project = 'private-spec-change-baseline-detail';
+    const project = 'project-yapa';
     await install(project);
     await expect(createSpecChangeRequest({ project, clauses: ['SCOPE-2'] }))
       .rejects.toThrow(/needs a reason/);
@@ -601,6 +601,7 @@ describe('spec-change requests and publication', () => {
     });
     const request = await getTask(created.requestId);
     expect(String(request?.metadata.spec_change_request.proposedChange)).toContain('Make the baseline scope rule explicit.');
+    await withdrawSpecChangeRequest(created.requestId, 'test cleanup');
   });
 
   it('recovers a request whose revision was published but whose task was not finalized', async () => {
@@ -779,7 +780,7 @@ describe('spec-change requests and publication', () => {
   });
 
   it('records a baseline target when every revised clause is baseline-derived', async () => {
-    const project = 'private-spec-change-baseline-target';
+    const project = 'project-yapa';
     await install(project);
     const created = await createSpecChangeRequest({ project, clauses: ['SCOPE-2'], reason: 'Clarify the baseline scope rule.' });
     expect(created.target).toBe('baseline');
@@ -792,6 +793,7 @@ describe('spec-change requests and publication', () => {
     expect(request?.metadata.spec_change_batch).toMatchObject({
       target: 'baseline', revisionId: baselineSpecRevisionId(),
     });
+    await withdrawSpecChangeRequest(created.requestId, 'test cleanup');
   });
 
   it('refuses a project-target request that would revise a baseline-derived clause', async () => {

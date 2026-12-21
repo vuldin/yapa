@@ -53,6 +53,12 @@ export interface SpecChangeRequest {
   publishedRevisionId?: string;
   /** When that revision was published. */
   publishedAt?: number;
+  /** Human approval record for an approved baseline batch (baseline target only). */
+  baselineApprovalId?: string;
+  /** Rollout choice a person approved for the baseline change. */
+  baselineRollout?: 'not-offered' | 'offered';
+  /** When a person approved the baseline batch. */
+  baselineApprovedAt?: number;
 }
 
 /** A spec check recorded on a task, bound to the exact project-spec revision it assessed. */
