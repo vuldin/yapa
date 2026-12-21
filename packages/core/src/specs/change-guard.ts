@@ -1,5 +1,7 @@
 import { isSpecChangeRequestTask } from './admission.js';
 import { getProjectSpecRevision } from './store.js';
+import { getDocumentsByIds } from '../store/index.js';
+import { BASELINE_SPEC_APPROVAL_TYPE } from './baseline.js';
 
 /** A spec-change request was completed without publishing the revision it asked for. */
 export class TaskSpecChangeError extends Error {
@@ -21,6 +23,18 @@ export async function assertSpecChangeRequestCompletionAllowed(
 ): Promise<void> {
   if (!isSpecChangeRequestTask(metadata)) return;
   const request = metadata.spec_change_request;
+  const batch = metadata.spec_change_batch;
+  if (batch && typeof batch === 'object' && batch.target === 'baseline') {
+    const approvalId = typeof batch.baselineApprovalId === 'string' ? batch.baselineApprovalId.trim() : '';
+    if (!approvalId) {
+      throw new TaskSpecChangeError('A baseline spec-change batch can be completed only after a person approves its proposed baseline change.');
+    }
+    const [approval] = await getDocumentsByIds(project, [approvalId]).catch(() => []);
+    if (!approval || approval.metadata?.type !== BASELINE_SPEC_APPROVAL_TYPE || approval.metadata?.batch_id !== metadata.id) {
+      throw new TaskSpecChangeError('The baseline approval record for this batch is missing or does not resolve it.');
+    }
+    return;
+  }
   const revisionId = typeof request.publishedRevisionId === 'string' ? request.publishedRevisionId.trim() : '';
   if (!revisionId) throw new TaskSpecChangeError();
   const revision = await getProjectSpecRevision(project, revisionId).catch(() => null);

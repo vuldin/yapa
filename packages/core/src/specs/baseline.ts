@@ -38,6 +38,9 @@ export const DEFAULT_PROJECT_SPEC = Object.freeze({
   source: DEFAULT_PROJECT_SPEC_SOURCE_PATH,
 });
 
+/** A person's approval of an exact baseline spec-change batch proposal. */
+export const BASELINE_SPEC_APPROVAL_TYPE = 'baseline_spec_approval';
+
 /**
  * The revision identifier a baseline spec-change batch records while it is
  * open. The built-in baseline is product code rather than a stored project

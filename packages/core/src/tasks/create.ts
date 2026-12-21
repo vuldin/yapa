@@ -24,6 +24,8 @@ import { assessTaskSpec, type SpecAssessmentOptions } from '../specs/assess.js';
 import { DEFAULT_PROJECT_SPEC_VERSION } from '../specs/baseline.js';
 import { baselineDerivedClauseIds } from '../specs/store.js';
 import {
+  baselineTargetRefusal,
+  YAPA_SELF_COLLECTION,
   inferSpecChangeTarget,
   isSpecChangeTarget,
   projectSpecChangeTarget,
@@ -333,65 +335,35 @@ export async function ensureSpecChangeTask(
   if (resolvedTarget !== 'baseline' && resolvedTarget !== projectSpecChangeTarget(collection)) {
     throw new Error(`a spec-change request for ${collection} cannot target ${resolvedTarget}`);
   }
+  if (resolvedTarget === 'baseline') {
+    const refusal = baselineTargetRefusal(collection);
+    if (refusal) throw new Error(refusal);
+  }
   const violation = projectTargetClauseViolation(resolvedTarget, normalized, baselineIds);
   if (violation) throw new Error(violation);
-  // A project target keeps one open batch: needs become change items there
-  // instead of separate spec-change request tasks. Baseline changes stay on
-  // the per-request path because they are not part of a project batch.
-  if (resolvedTarget !== 'baseline') {
-    const goal = triggerTitle.trim() || 'Revise the project spec';
-    const details = rationale.trim() ? rationale.trim() : undefined;
-    const source = opts.source?.trim()
-      || (opts.triggerTaskId ? `task:${opts.triggerTaskId}` : `trigger:${goal}`);
-    const result = await addSpecChangeItem({
-      project: collection,
-      target: resolvedTarget,
-      source,
-      sourceTaskIds: opts.triggerTaskId ? [opts.triggerTaskId] : [],
-      clauses: normalized,
-      goal,
-      ...(details ? { details } : {}),
-      waitingTaskIds: [...new Set([
-        ...(opts.waitingTaskIds ?? []),
-        ...(opts.triggerTaskId ? [opts.triggerTaskId] : []),
-      ])],
-      ...(proposedChange?.trim() ? { briefText: proposedChange.trim() } : {}),
-      originalRevisionId: revisionId,
-      ...(opts.addedBy ? { addedBy: opts.addedBy } : {}),
-    });
-    return result.batchId;
-  }
-  const key = specClauseKey(normalized);
-  const changeText = proposedChange?.trim() || [
-    `Change goal: ${triggerTitle.trim() || 'Revise the project spec'}.`,
-    rationale.trim() ? `Details: ${rationale.trim()}` : '',
-    `Target clauses: ${normalized.join(', ')}.`,
-    `Generate the revised spec against the currently active revision; the request was opened against ${revisionId}, which may no longer be active.`,
-  ].filter(Boolean).join('\n\n');
-  return withDocLock(collection, TASK_CREATE_LOCK, async () => {
-    const open = (await getDocumentsByFilter(collection, { type: 'task' }, 5000))
-      .filter(d => d.metadata.archived !== true && !isTaskClosed(d.metadata));
-    const existing = open.find(d => sameSpecChangeRequest(d.metadata, revisionId, key, resolvedTarget, collection));
-    if (existing) return existing.id;
-    const made = await createTaskWithMetadata(
-      specChangeRequestTitle(collection, normalized, resolvedTarget),
-      {
-        status: 'pending',
-        priority: 'high',
-        tags: ['spec-change', 'spec'],
-        value: `Tasks cannot be admitted against active spec revision ${revisionId} until clause(s) ${normalized.join(', ')} are revised.`,
-        acceptance: 'A new project spec revision resolves these clauses, is approved and active, and the waiting tasks are re-checked.',
-        non_goals: 'Do not implement the waiting delivery work as part of the spec change.',
-        size_hint: '<= 1 day',
-        notes: `Raised while checking: ${triggerTitle}\n\nSpec check: ${rationale}`,
-        spec_change_request: { revisionId, clauses: normalized, target: resolvedTarget, proposedChange: changeText },
-        created_by_actor: 'spec-admission',
-      },
-      collection,
-      { allowDuplicate: true, exactCollection: true },
-    );
-    return made.id;
+  // Every target keeps one open batch: a need becomes a change item there
+  // instead of a separate request task.
+  const goal = triggerTitle.trim() || 'Revise the project spec';
+  const details = rationale.trim() ? rationale.trim() : undefined;
+  const source = opts.source?.trim()
+    || (opts.triggerTaskId ? `task:${opts.triggerTaskId}` : `trigger:${goal}`);
+  const result = await addSpecChangeItem({
+    project: collection,
+    target: resolvedTarget,
+    source,
+    sourceTaskIds: opts.triggerTaskId ? [opts.triggerTaskId] : [],
+    clauses: normalized,
+    goal,
+    ...(details ? { details } : {}),
+    waitingTaskIds: [...new Set([
+      ...(opts.waitingTaskIds ?? []),
+      ...(opts.triggerTaskId ? [opts.triggerTaskId] : []),
+    ])],
+    ...(proposedChange?.trim() ? { briefText: proposedChange.trim() } : {}),
+    originalRevisionId: revisionId,
+    ...(opts.addedBy ? { addedBy: opts.addedBy } : {}),
   });
+  return result.batchId;
 }
 
 /** A human decision memory that holds a conflicting task until a person decides. */
@@ -563,8 +535,37 @@ async function admitNewTask(
     const baselineIds = await baselineDerivedClauseIds(collection);
     const baselineClauses = revisedBaselineClauseIds(check, baselineIds);
     if (baselineClauses.length) {
+      const otherClauses = reviseClauses.filter(id => !baselineClauses.includes(id));
+      if (collection === YAPA_SELF_COLLECTION && otherClauses.length === 0) {
+        try {
+          const gateId = await ensureSpecChangeTask(
+            collection, title, check.revision, baselineClauses, check.rationale, 'baseline', undefined,
+            { ...(triggerTaskId ? { triggerTaskId } : {}) },
+          );
+          const reason = `${gateReason ?? check.rationale} — target: ${specChangeTargetPlainText(collection, 'baseline')}`;
+          return {
+            ...base,
+            depends_on: [...new Set([...(options.depends_on ?? []), gateId])],
+            spec_gate: {
+              kind: 'spec-change',
+              reason,
+              next_actor: 'agent',
+              target: gateId,
+            },
+          };
+        } catch (e) {
+          const reason = e instanceof Error ? e.message : String(e);
+          return {
+            ...base,
+            spec_gate: {
+              kind: 'spec-change',
+              reason: `${gateReason ?? check.rationale} — target: ${specChangeTargetPlainText(collection, 'baseline')} (the baseline spec-change batch could not be created: ${reason})`,
+              next_actor: 'agent',
+            },
+          };
+        }
+      }
       try {
-        const otherClauses = reviseClauses.filter(id => !baselineClauses.includes(id));
         const decisionId = await createBaselineChangeDecision(collection, title, check.revision, baselineClauses, check.rationale, otherClauses);
         return {
           ...base,

@@ -428,7 +428,12 @@ project-yapa collection, with the same change-item, review-brief, drafting-owner
 freeze and waiting-task behavior as a project batch. Only a project-yapa
 session may create or work a baseline-target request or batch; a baseline need
 raised in another project stays a human-decision need. Baseline targets are
-never folded into a project batch. A legacy
+never folded into a project batch. A baseline batch is approved only by a person
+through a baseline approval record carrying the approver, human channel, exact
+content hash, evidence and rollout choice; the project spec publication path
+refuses a baseline batch, and no agent path can approve or publish one. The
+approved change is applied as YAPA product code (baseline Markdown, generated
+copy, version, hash/rollout record) and its waiting tasks are re-checked. A legacy
 project request task (title `Revise <collection>'s spec: <clauses>`) remains
 publishable until the migration folds it into the batch and closes it as
 superseded; a waiting task's gate text names the target in plain words

@@ -10,7 +10,8 @@
  * approval record produced by a human-only surface; task status, task notes
  * and memories are not approvals.
  */
-import { getDocumentsByFilter } from '../store/index.js';
+import { createHash } from 'node:crypto';
+import { addDocument, getDocumentsByFilter, getDocumentsByIds } from '../store/index.js';
 import { metadataList } from '../metadata-adapter.js';
 import { baselineDerivedClauseIds, getActiveProjectSpec, publishProjectSpecRevision, recordHumanSpecApproval, type ProjectSpecRevision } from './store.js';
 import {
@@ -25,6 +26,7 @@ import {
 import { assessTaskSpec, type SpecAssessmentOptions } from './assess.js';
 import {
   inferSpecChangeTarget,
+  baselineTargetRefusal,
   isSpecChangeTarget,
   projectSpecChangeTarget,
   projectTargetClauseViolation,
@@ -32,6 +34,7 @@ import {
   specChangeTargetPlainText,
   type SpecChangeTarget,
 } from './target.js';
+import { BASELINE_SPEC_APPROVAL_TYPE, DEFAULT_PROJECT_SPEC, baselineSpecRevisionId, type BaselineRollout } from './baseline.js';
 import {
   evaluateTaskSpecAdmission, isAdmittingTaskSpecOutcome, isSpecChangeRequestTask,
   type SpecChangeRequest, type TaskAdmissionGate, type TaskSpecCheck,
@@ -45,6 +48,7 @@ import {
   attachWaitingTaskToBatch,
   isLiveSpecChangeItem,
   isSpecChangeBatchTask,
+  specChangeBatchClauses,
   specChangeReference,
   type SpecChangeBatch,
   type SpecChangeItem,
@@ -152,6 +156,11 @@ async function loadOpenRequest(requestId: string) {
     throw new SpecChangeError(`spec-change request ${requestId} is closed and cannot publish a revision`);
   }
   const request = task.metadata.spec_change_request as SpecChangeRequest;
+  if (recordedSpecChangeTarget(request, task.collection) === 'baseline') {
+    throw new SpecChangeError(
+      `spec-change request ${requestId} targets the baseline; a baseline change is approved only by a person through the baseline batch approval, not a project spec revision`,
+    );
+  }
   const active = await getActiveProjectSpec(task.collection);
   if (!active) throw new SpecChangeError(`project ${task.collection} has no active project spec`);
   const resolvesThisRequest = active.requestId === requestId && active.parentRevisionId === request.revisionId;
@@ -217,6 +226,10 @@ export async function createSpecChangeRequest(input: CreateSpecChangeRequestInpu
   if (target !== 'baseline' && target !== projectSpecChangeTarget(project)) {
     throw new SpecChangeError(`a spec-change request for ${project} cannot target ${target}`);
   }
+  if (target === 'baseline') {
+    const refusal = baselineTargetRefusal(project);
+    if (refusal) throw new SpecChangeError(refusal);
+  }
   const reference = await specChangeReference(project, target);
   if (!reference) {
     throw new SpecChangeError(target === 'baseline'
@@ -272,6 +285,10 @@ export async function linkSpecChangeRequest(requestId: string, taskIds: string[]
     throw new SpecChangeError(`spec-change request ${requestId} already has a published revision`);
   }
   const target = recordedSpecChangeTarget(request.metadata.spec_change_request, request.collection);
+  if (target === 'baseline') {
+    const refusal = baselineTargetRefusal(request.collection);
+    if (refusal) throw new SpecChangeError(refusal);
+  }
   const reference = await specChangeReference(request.collection, target);
   if (!reference) {
     throw new SpecChangeError(target === 'baseline'
@@ -320,6 +337,10 @@ export async function rebaseSpecChangeRequest(
     throw new SpecChangeError(`spec-change request ${requestId} already has a published revision`);
   }
   const target = recordedSpecChangeTarget(request, task.collection);
+  if (target === 'baseline') {
+    const refusal = baselineTargetRefusal(task.collection);
+    if (refusal) throw new SpecChangeError(refusal);
+  }
   const reference = await specChangeReference(task.collection, target);
   if (!reference) {
     throw new SpecChangeError(target === 'baseline'
@@ -661,6 +682,139 @@ export async function publishHumanSpecChange(
   const rechecked = await recheckWaitingTasks(task.collection, requestId, revision, options);
   await completeRequestAfterPublish(requestId, revision, ctx);
   return { requestId, revision, approvalId: approval.id, requestCompleted: true, rechecked };
+}
+
+export interface BaselineSpecApprovalInput {
+  /** The exact baseline spec content the person reviewed and approved. */
+  content: string;
+  evidence: string;
+  approvedBy: string;
+  channel: string;
+  /** Whether the approved baseline change is offered to existing project copies. */
+  rollout?: BaselineRollout;
+}
+
+export interface BaselineSpecApprovalResult {
+  batchId: string;
+  approvalId: string;
+  contentHash: string;
+  rollout: BaselineRollout;
+  requestCompleted: boolean;
+  rechecked: RecheckedTask[];
+}
+
+/**
+ * Record a person's approval of a frozen baseline spec-change batch. This is
+ * the human-only baseline lane: it takes the exact approved content from the
+ * human surface, verifies it is the pending proposal and covers every open
+ * baseline item, records the approval and rollout choice, and completes the
+ * batch. It never publishes a project spec revision; the approved change is
+ * YAPA product code (baseline Markdown, generated copy, version/hash/rollout).
+ */
+export async function approveBaselineSpecChange(
+  batchId: string,
+  input: BaselineSpecApprovalInput,
+  options: SpecChangePublishOptions = {},
+): Promise<BaselineSpecApprovalResult> {
+  if (!input.content?.trim()) throw new SpecChangeError('a baseline approval needs the exact approved spec content');
+  if (!input.evidence?.trim()) throw new SpecChangeError('a human baseline approval needs evidence');
+  if (!input.approvedBy?.trim() || !input.channel?.trim()) {
+    throw new SpecChangeError('a human baseline approval needs an approver and a human channel');
+  }
+  const task = await getTask(batchId);
+  if (!task) throw new SpecChangeError(`spec-change batch ${batchId} not found`);
+  if (!isSpecChangeBatchTask(task.metadata)) throw new SpecChangeError(`task ${batchId} is not a spec-change batch`);
+  const refusal = baselineTargetRefusal(task.collection);
+  if (refusal) throw new SpecChangeError(refusal);
+  const batch = task.metadata.spec_change_batch as SpecChangeBatch;
+  if (batch.target !== 'baseline') throw new SpecChangeError(`spec-change batch ${batchId} does not target the baseline`);
+  if (isTaskClosed(task.metadata) || task.metadata.resolution || task.metadata.closed_at) {
+    throw new SpecChangeError(`spec-change batch ${batchId} is already closed`);
+  }
+  const request = task.metadata.spec_change_request as SpecChangeRequest;
+  if (batch.state !== 'frozen' || !batch.proposal) {
+    throw new SpecChangeError(`the batch is not frozen for a pending proposal; propose the revision again from the batch (${batchId})`);
+  }
+  const contentHash = createHash('sha256').update(input.content).digest('hex');
+  if (batch.proposal.contentHash !== contentHash) {
+    throw new SpecChangeError('the approved content does not match the pending proposal; propose the revision again from the batch');
+  }
+  if (batch.proposal.parentRevisionId !== baselineSpecRevisionId()) {
+    throw new SpecChangeError(`the pending proposal targets baseline revision ${batch.proposal.parentRevisionId}, not ${baselineSpecRevisionId()}`);
+  }
+  const change = analyzeSpecRevision(DEFAULT_PROJECT_SPEC.content, input.content);
+  const touched = new Set([
+    ...change.addedClauseIds,
+    ...change.changedClauseIds,
+    ...change.removedClauseIds,
+  ]);
+  const listed = new Set(specChangeBatchClauses(batch));
+  const outOfScope = [...touched].filter(id => !listed.has(id));
+  if (outOfScope.length) {
+    throw new SpecChangeError(`the approved content changes clause(s) ${outOfScope.join(', ')} that no change item in the batch lists`);
+  }
+  const openItems = batch.items.filter(isLiveSpecChangeItem);
+  if (!openItems.length) throw new SpecChangeError('the batch has no open change items to approve');
+  const unaddressed = openItems.filter(item => !item.clauses.some(id => touched.has(id)));
+  if (unaddressed.length) {
+    throw new SpecChangeError(`the approved content does not address open change item(s) ${unaddressed.map(item => item.id).join(', ')}`);
+  }
+  const rollout: BaselineRollout = input.rollout === 'offered' ? 'offered' : 'not-offered';
+  const now = Math.floor(Date.now() / 1000);
+  const approvalId = `baseline-spec-approval-${createHash('sha256')
+    .update([batchId, batch.proposal.id, contentHash, input.approvedBy.trim(), input.channel.trim(), input.evidence.trim(), rollout].join('\u0000'))
+    .digest('hex').slice(0, 12)}`;
+  const [existing] = await getDocumentsByIds(task.collection, [approvalId]);
+  if (existing) {
+    if (existing.metadata?.type !== BASELINE_SPEC_APPROVAL_TYPE) {
+      throw new SpecChangeError(`document ${approvalId} occupies the baseline approval id with another type`);
+    }
+  } else {
+    await addDocument(task.collection, approvalId, input.content, {
+      type: BASELINE_SPEC_APPROVAL_TYPE,
+      target: 'baseline',
+      batch_id: batchId,
+      proposal_id: batch.proposal.id,
+      parent_revision_id: baselineSpecRevisionId(),
+      content_hash: contentHash,
+      evidence: input.evidence.trim(),
+      approved_by: input.approvedBy.trim(),
+      channel: input.channel.trim(),
+      rollout,
+      approved_at: now,
+    });
+  }
+  const evidence = `Baseline spec change approved by ${input.approvedBy.trim()} via ${input.channel.trim()} (approval ${approvalId}); rollout ${rollout}.`;
+  const nextBatch: SpecChangeBatch = {
+    ...batch,
+    state: 'published',
+    proposal: undefined,
+    publishedAt: now,
+    baselineApprovalId: approvalId,
+    baselineRollout: rollout,
+    baselineApprovedAt: now,
+    items: batch.items.map(item => (isLiveSpecChangeItem(item)
+      ? { ...item, disposition: 'published' as const }
+      : item)),
+  };
+  const ctx = options.ctx ?? { actor: 'user' as const, reclaim: true };
+  await updateTask(batchId, {
+    status: 'verifying',
+    evidence,
+    spec_change_batch: nextBatch,
+    spec_change_request: {
+      ...request,
+      baselineApprovalId: approvalId,
+      baselineRollout: rollout,
+      baselineApprovedAt: now,
+    },
+  }, ctx);
+  const activeProject = await getActiveProjectSpec(task.collection);
+  const rechecked = activeProject
+    ? await recheckWaitingTasks(task.collection, batchId, activeProject, options)
+    : [];
+  await completeTask(batchId, undefined, ctx, {}, { evidence });
+  return { batchId, approvalId, contentHash, rollout, requestCompleted: true, rechecked };
 }
 
 export interface HumanSpecEditInput {

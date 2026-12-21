@@ -144,6 +144,16 @@ baseline target request or batch is available only in a project-yapa session;
 a baseline need raised from any other project stays a human-decision need. The
 person approves the batch's revision, not a spec-check result:
 
+Only the project-yapa collection can create or work a baseline batch; a
+baseline need raised by another project's task stays a human-decision record
+there. A baseline batch proposal is approved only by a person through the
+baseline approval record (approver, channel, exact content hash, evidence and
+rollout choice); neither `yapa_spec_publish` nor any other agent path can
+publish it as a project spec revision. Approval records the accepted baseline
+change and rollout decision, and the approved change is then implemented as
+YAPA product code (baseline Markdown, generated copy, baseline version,
+hash/rollout record), after which the batch's waiting tasks are re-checked.
+
 1. **Owner decision first.** A task that changes baseline content always gets a
    `human-decision` gate. The decision (owner vuldin) states the clause change
    and why it belongs in the baseline rather than in project-yapa. In

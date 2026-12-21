@@ -13,6 +13,15 @@
 /** Where a spec change applies: a named project's own spec, or the built-in baseline. */
 export type SpecChangeTarget = `project:${string}` | 'baseline';
 
+/** The collection of YAPA itself; only this project may work a baseline-target change. */
+export const YAPA_SELF_COLLECTION = 'project-yapa';
+
+/** The reason a baseline target is refused outside project-yapa, or undefined when allowed. */
+export function baselineTargetRefusal(project: string): string | undefined {
+  if (project === YAPA_SELF_COLLECTION) return undefined;
+  return `baseline spec changes (target: the default spec every new project copies) can only be created or worked from the ${YAPA_SELF_COLLECTION} session/collection, not ${project}; a baseline need raised elsewhere is recorded as a human-decision need`;
+}
+
 /** The target for a change to a named project's own spec. */
 export function projectSpecChangeTarget(collection: string): SpecChangeTarget {
   return `project:${collection}`;
