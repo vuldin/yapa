@@ -12,16 +12,21 @@ import {
   projectSpecReadView,
   sessionFolder,
   specChangeTargetPlainText,
+  withdrawSpecChangeItem,
 } from '@yapa/core';
 import { EXIT } from '../coord.js';
 
 export const SPEC_USAGE =
   'Usage: yapa spec show [--collection C] [--text]\n' +
   '       yapa spec request --clauses A,B --title "goal" --reason "..." [--collection C] [--proposed-change "..."] [--waiting id1,id2] [--source S] [--text]\n' +
+  '       yapa spec withdraw --batch ID --item item-1 --reason "..." [--text]\n' +
   '       yapa spec migrate-batches [--collection C] [--apply] [--text]\n' +
   'show: read the active project spec revision for a collection (default: the folder\'s collection):\n' +
   'revision identity and provenance, clause ids/titles/authorities/bodies, and the full spec content.\n' +
   'request: append a change item to the collection\'s single open spec-change batch task (creating it if none is open).\n' +
+  'Baseline-only clauses create or join the separate baseline batch only when the collection is project-yapa;\n' +
+  'other collections are refused and keep the human-decision path. A person approves every batch revision.\n' +
+  'withdraw: mark one live change item withdrawn with a reason; history is preserved and it leaves the active brief/scope.\n' +
   'Clauses may include proposed new clause ids a revision would add (they must carry the project prefix, e.g. YAPA-NEW-1).\n' +
   'migrate-batches: plan (dry run) or apply the one-time migration of open legacy spec-change requests into the single\n' +
   'open batch for the collection\'s own spec; baseline requests are left for the baseline path; nothing is deleted; idempotent.\n' +
@@ -130,6 +135,32 @@ export async function runSpec(sub: string | undefined, args: string[]): Promise<
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
       return { exit: EXIT.error, json: { ok: false, error: message }, text: `yapa spec request: ${message}` };
+    }
+  }
+  if (sub === 'withdraw') {
+    try {
+      const batch = flag(args, '--batch');
+      const item = flag(args, '--item');
+      const reason = flag(args, '--reason');
+      if (!batch?.trim() || !item?.trim() || !reason?.trim()) {
+        return { exit: EXIT.usage, json: { ok: false, error: 'batch, item and reason required' }, text: SPEC_USAGE };
+      }
+      const result = await withdrawSpecChangeItem(batch.trim(), item.trim(), reason.trim());
+      return {
+        exit: EXIT.ok,
+        json: {
+          ok: true,
+          batch: batch.trim(),
+          item: item.trim(),
+          changed: result.changed,
+        },
+        text: result.changed
+          ? `Withdrew change item ${item.trim()} from spec-change batch ${batch.trim()}: ${reason.trim()}.`
+          : `Change item ${item.trim()} was already withdrawn from spec-change batch ${batch.trim()}.`,
+      };
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      return { exit: EXIT.error, json: { ok: false, error: message }, text: `yapa spec withdraw: ${message}` };
     }
   }
   if (sub !== 'show') {

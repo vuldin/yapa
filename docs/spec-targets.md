@@ -40,7 +40,7 @@ This came from two gaps in the current code:
 | What it is | The template every managed project starts from: `packages/core/specs/default-project-spec.md`, built in as `DEFAULT_PROJECT_SPEC` with `DEFAULT_PROJECT_SPEC_VERSION` | project-yapa's revision chain: its baseline copy plus `YAPA-*` clauses | That project's revision chain: its baseline copy plus its own clauses |
 | What it governs | How *any* project governs itself: purpose belongs to people, admission, evidence, no self-approval, change rules | What YAPA *the product* does, for every project it manages: scoping, privacy, sync, frontends, curation | That project's purpose, scope and commitments |
 | Clause ids | Unprefixed: `PURPOSE-1`, `SCOPE-2`, `ADMISSION-1`… | `YAPA-*` | Prefixed by that project |
-| How it changes | Its own open baseline batch, worked only in a project-yapa session and approved by a person; the approved change is then YAPA code (below) | `yapa_spec_propose` (diff in the session), then `yapa_spec_publish`, approved by a person in the approval prompt | Same as project-yapa |
+| How it changes | Its own open baseline batch, worked only in a project-yapa session; a person approves the frozen proposal on the spec card, recording a baseline approval and rollout; the approved change is then YAPA code (below) | `yapa_spec_propose` (diff in the session), then the card Approve or `yapa_spec_publish` with the approval prompt | Same as project-yapa |
 
 project-yapa has two roles. It is a managed project like any other, with its own
 baseline copy. Its `YAPA-*` clauses are also the product contract for behavior

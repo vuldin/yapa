@@ -132,6 +132,59 @@ describe('yapa spec', () => {
     expect(blankReason.json).toMatchObject({ ok: false, error: 'reason required' });
   });
 
+  it('withdraws a change item with a reason and accepts baseline-only needs only from project-yapa', async () => {
+    const own = 'private-spec-cli-withdraw';
+    const installed = await installBaselineProjectSpec(own);
+    await publishHumanSpecEdit({
+      project: own,
+      expectedRevision: installed.revision.id,
+      content: `${installed.revision.content}\n### DEMO-CLI-W-1 — CLI withdraw clause {authority=human-only}\nA clause.\n`,
+      approvedBy: 'owner',
+      channel: 'test-human',
+    });
+    const first = await runSpec('request', [
+      '--collection', own, '--clauses', 'DEMO-CLI-W-1', '--title', 'First need',
+      '--reason', 'First need for the clause.', '--source', 'cli-test:withdraw-1',
+    ]);
+    expect(first.exit).toBe(0);
+    const batchId = (first.json as any).batch.id as string;
+    const second = await runSpec('request', [
+      '--collection', own, '--clauses', 'DEMO-CLI-W-1', '--title', 'Second need',
+      '--reason', 'Second need for the clause.', '--source', 'cli-test:withdraw-2',
+    ]);
+    expect(second.exit).toBe(0);
+    const item = (await getTask(batchId))?.metadata.spec_change_batch.items
+      .find((candidate: any) => candidate.source === 'cli-test:withdraw-2');
+    expect(item).toBeTruthy();
+    const withdrawn = await runSpec('withdraw', [
+      '--batch', batchId, '--item', item.id, '--reason', 'Duplicate need.',
+    ]);
+    expect(withdrawn.exit).toBe(0);
+    expect(withdrawn.json).toMatchObject({ ok: true, batch: batchId, item: item.id, changed: true });
+    expect((await getTask(batchId))?.metadata.spec_change_batch.items.find((candidate: any) => candidate.id === item.id))
+      .toMatchObject({ disposition: 'withdrawn', closedReason: 'Duplicate need.' });
+
+    // A baseline-only need outside project-yapa is refused.
+    const refused = await runSpec('request', [
+      '--collection', own, '--clauses', 'SCOPE-2', '--title', 'Baseline need elsewhere',
+      '--reason', 'Should not create a baseline batch here.',
+    ]);
+    expect(refused.exit).not.toBe(0);
+    expect(refused.text).toContain('project-yapa');
+
+    // The project-yapa collection can create its separate baseline batch.
+    await installBaselineProjectSpec('project-yapa');
+    const allowed = await runSpec('request', [
+      '--collection', 'project-yapa', '--clauses', 'SCOPE-2', '--title', 'Clarify baseline scope',
+      '--reason', 'Make the baseline scope rule explicit.', '--source', 'cli-test:baseline',
+    ]);
+    expect(allowed.exit).toBe(0);
+    expect(allowed.json).toMatchObject({
+      ok: true, collection: 'project-yapa',
+      batch: { target: 'baseline', targetText: 'the default spec every new project copies' },
+    });
+  });
+
   it('plans and applies the single-batch migration from the CLI idempotently', async () => {
     const own = 'private-spec-cli-migrate';
     const installed = await installBaselineProjectSpec(own);

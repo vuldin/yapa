@@ -18,6 +18,7 @@ const USAGE =
   '       yapa task <command> [options]             list, pick, claim and release tasks (yapa task help)\n' +
   '       yapa spec show [--collection C]           read the active project spec revision, clauses and content\n' +
   '       yapa spec request --clauses A,B --title "goal" --reason "..." [--collection C]  add a change item to the open spec-change batch\n' +
+  '       yapa spec withdraw --batch ID --item item-N --reason "..."  withdraw a change item from a batch\n' +
   '       yapa spec migrate-batches [--collection C] [--apply]  plan or apply the single-batch spec-change migration (idempotent)\n' +
   '       yapa memory <command> [options]           list, put and update typed memories (yapa memory help)\n' +
   '       yapa waiting [--for U | --everyone]       decisions, questions and steps waiting on a person\n' +

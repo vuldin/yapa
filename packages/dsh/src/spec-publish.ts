@@ -37,9 +37,11 @@ import { withSyncOnWrite } from './sync-on-write.js';
 import type {} from '@deepseek-ai/dsh-user-approval';
 import {
   analyzeSpecRevision,
+  approveBaselineSpecChange,
   baselineDerivedClauseIds,
   checkProjectRevisionContent,
   createSpecChangeRequest,
+  DEFAULT_PROJECT_SPEC_VERSION,
   getActiveProjectSpec,
   getConfig,
   getTask,
@@ -52,8 +54,10 @@ import {
   publishHumanSpecChange,
   rebaseSpecChangeRequest,
   recordedSpecChangeTarget,
+  specChangeReference,
   specChangeApprovalHeading,
   specChangeTargetPlainText,
+  withdrawSpecChangeItem,
   type SpecChangeTarget,
 } from '@yapa/core';
 import { effectivePolicy } from './approval-gate.js';
@@ -62,6 +66,7 @@ import { SPEC_APPROVAL_CHANNEL } from './spec-route.js';
 export const SPEC_PUBLISH_TOOL = 'yapa_spec_publish';
 export const SPEC_PROPOSE_TOOL = 'yapa_spec_propose';
 export const SPEC_REQUEST_TOOL = 'yapa_spec_request';
+export const SPEC_WITHDRAW_TOOL = 'yapa_spec_withdraw_item';
 export const SPEC_PUBLISH_CHANNEL = 'dsh-approval-prompt';
 
 const MAX_CONTENT_CHARS = 200_000;
@@ -104,6 +109,7 @@ export interface SpecProposalView {
   id: string;
   requestId: string;
   collection: string;
+  target: SpecChangeTarget;
   parentRevisionId: string;
   changeLine: string;
   before: string;
@@ -114,7 +120,7 @@ export interface SpecProposalView {
 
 function proposalView(p: SpecProposal): SpecProposalView {
   return {
-    id: p.id, requestId: p.requestId, collection: p.collection, parentRevisionId: p.parentRevisionId,
+    id: p.id, requestId: p.requestId, collection: p.collection, target: p.target, parentRevisionId: p.parentRevisionId,
     changeLine: p.changeLine, before: p.before, after: p.content,
     ...(p.sessionId ? { sessionId: p.sessionId } : {}),
   };
@@ -184,21 +190,28 @@ export async function buildSpecProposal(
   if (isTaskClosed(task.metadata) || task.metadata.resolution || task.metadata.closed_at) {
     return { ok: false, reason: `spec-change request ${requestId} is already closed` };
   }
-  const active = await getActiveProjectSpec(task.collection);
-  if (!active) return { ok: false, reason: `no project spec is installed for ${task.collection}` };
-  const expected = typeof args.expected_revision === 'string' ? args.expected_revision.trim() : '';
-  if (expected && expected !== active.id) {
-    return { ok: false, reason: `the active revision is ${active.id}, not ${expected}; re-read the spec and propose again` };
+  const target = recordedSpecChangeTarget(task.metadata.spec_change_request, task.collection);
+  const reference = await specChangeReference(task.collection, target);
+  if (!reference) {
+    return {
+      ok: false,
+      reason: target === 'baseline' ? 'the baseline spec is unavailable' : `no project spec is installed for ${task.collection}`,
+    };
   }
-  const change = analyzeSpecRevision(active.content, content);
+  const expected = typeof args.expected_revision === 'string' ? args.expected_revision.trim() : '';
+  if (expected && expected !== reference.revisionId) {
+    return { ok: false, reason: `the active revision is ${reference.revisionId}, not ${expected}; re-read the spec and propose again` };
+  }
+  const change = analyzeSpecRevision(reference.content, content);
   const changed = change.addedClauseIds.length + change.changedClauseIds.length + change.removedClauseIds.length;
   if (!changed && !change.nonClauseChanged) return { ok: false, reason: 'the proposed content is the same as the active revision' };
-  const baselineIds = await baselineDerivedClauseIds(task.collection);
-  const issues = checkProjectRevisionContent(active.content, content, baselineIds);
-  if (issues.length) return { ok: false, reason: projectRevisionIssueMessage(issues[0]) };
+  const baselineIds = target === 'baseline' ? reference.clauseIds : await baselineDerivedClauseIds(task.collection);
+  if (target !== 'baseline') {
+    const issues = checkProjectRevisionContent(reference.content, content, baselineIds);
+    if (issues.length) return { ok: false, reason: projectRevisionIssueMessage(issues[0]) };
+  }
   const isBatch = isSpecChangeBatchTask(task.metadata);
-  const target = recordedSpecChangeTarget(task.metadata.spec_change_request, task.collection);
-  const titles = new Map([...parseSpecClauses(active.content), ...parseSpecClauses(content)].map(c => [c.id, c.title]));
+  const titles = new Map([...parseSpecClauses(reference.content), ...parseSpecClauses(content)].map(c => [c.id, c.title]));
   const list = (ids: string[]) => ids.map(id => (titles.get(id) ? `${id} (${titles.get(id)})` : id)).join(', ') || 'none';
   const baselineSet = new Set(baselineIds);
   const baselineTouched = [...new Set([
@@ -214,7 +227,7 @@ export async function buildSpecProposal(
     ...(change.nonClauseChanged ? ['Text outside clauses changes too.'] : []),
     `Baseline-derived clauses: ${baselineTouched.length ? baselineTouched.join(', ') : 'unchanged'}.`,
   ].join(' ');
-  const id = `spec-proposal-${createHash('sha256').update([requestId, active.id, content, evidence].join('\u0000')).digest('hex').slice(0, 12)}`;
+  const id = `spec-proposal-${createHash('sha256').update([requestId, reference.revisionId, content, evidence].join('\u0000')).digest('hex').slice(0, 12)}`;
   if (isBatch) {
     if (options.freeze) {
       // Freeze the batch's change set for this proposal (one drafting owner; a
@@ -223,7 +236,7 @@ export async function buildSpecProposal(
         proposalId: id,
         content,
         evidence,
-        parentRevisionId: active.id,
+        parentRevisionId: reference.revisionId,
         proposedBy: 'agent',
         ...(options.owner ? { owner: options.owner } : {}),
       });
@@ -231,7 +244,7 @@ export async function buildSpecProposal(
     } else {
       // Re-validating (describe/publish/approve): the frozen pending proposal
       // must still be this exact one for the batch.
-      const current = await isSpecChangeProposalCurrent(requestId, { id, parentRevisionId: active.id });
+      const current = await isSpecChangeProposalCurrent(requestId, { id, parentRevisionId: reference.revisionId });
       if (!current.current) {
         return { ok: false, reason: `${current.reason ?? 'the proposal is no longer current for this batch'}; propose it again from the batch` };
       }
@@ -242,11 +255,14 @@ export async function buildSpecProposal(
     // proposal that was generated against the current spec.
     await rebaseSpecChangeRequest(requestId);
   }
+  const parentSequence = target === 'baseline'
+    ? DEFAULT_PROJECT_SPEC_VERSION
+    : (await getActiveProjectSpec(task.collection))?.sequence ?? 0;
   return {
     ok: true,
     proposal: {
-      id, requestId, collection: task.collection, target, parentRevisionId: active.id, parentSequence: active.sequence,
-      before: active.content, content, evidence, changeLine,
+      id, requestId, collection: task.collection, target, parentRevisionId: reference.revisionId, parentSequence,
+      before: reference.content, content, evidence, changeLine,
       ...(isBatch ? { batch: true } : {}),
     },
   };
@@ -265,6 +281,12 @@ export async function describeSpecPublish(
   const proposal = proposals.get(proposalId);
   if (!proposal) {
     return { ok: false, reason: `proposal ${proposalId} is not known in this DSH process (proposals end with a restart); propose it again with ${SPEC_PROPOSE_TOOL}` };
+  }
+  if (proposal.target === 'baseline') {
+    return {
+      ok: false,
+      reason: 'a baseline change is approved only by a person on the spec-change card; the project spec publish tool cannot publish it',
+    };
   }
   // Re-check against the store: the request may have closed or the spec moved since the person saw the diff.
   const fresh = await buildSpecProposal({
@@ -329,11 +351,11 @@ export function registerSpecPublish(
   const propose = defineTool({
     name: SPEC_PROPOSE_TOOL,
     description:
-      'Propose a project spec revision for an open spec-change request. Changes nothing itself: YAPA diffs the complete revised '
-      + 'content against the active revision and shows the before/after diff on a card above the message box, where the '
+      'Propose a project or baseline spec revision for an open spec-change request. Changes nothing itself: YAPA diffs the complete revised '
+      + 'content against the active revision (the active baseline for a baseline target) and shows the before/after diff on a card above the message box, where the '
       + 'person approves or rejects it. Then stop and let them decide; do not call '
       + `${SPEC_PUBLISH_TOOL} unless they ask for the approval prompt instead. `
-      + 'Read the active spec first (yapa_project_spec) and pass the complete revised content.',
+      + 'Read the active spec first (yapa_project_spec for a project target; the baseline for a baseline target) and pass the complete revised content.',
     parameters: {
       request_id: { type: 'string', required: true, description: 'The open spec-change request task (e.g. vuldin-750)' },
       content: { type: 'string', required: true, description: 'The complete revised spec text (not a diff)' },
@@ -444,8 +466,9 @@ export function registerSpecPublish(
       + '(creating the batch when none is open) instead of creating a separate spec-change request task. Use it to ask '
       + 'proactively for a change to the project\'s own spec — pass the target clause ids (existing clauses, or proposed '
       + 'new clause ids that carry the project prefix such as YAPA-NEW-1), the change goal and enough detail for an agent '
-      + 'to generate the revision. Baseline changes are not opened through this tool. Duplicate needs from the same source '
-      + 'merge into one change item.',
+      + 'to generate the revision. Baseline-only clause needs create or join the separate baseline batch, but only when '
+      + 'the collection is project-yapa; any other collection is refused and must use its human-decision path. Duplicate '
+      + 'needs from the same source merge into one change item.',
     parameters: {
       collection: { type: 'string', required: true, description: 'The collection (project) whose own spec should change' },
       clauses: { type: 'array', items: { type: 'string' }, required: true, description: 'Target clause ids incl. proposed new clause ids' },
@@ -502,6 +525,53 @@ export function registerSpecPublish(
   onRegister?.(requestTool.name);
   disposers.push(ctx.tools.register(withSyncOnWrite(requestTool)));
 
+  const withdraw = defineTool({
+    name: SPEC_WITHDRAW_TOOL,
+    description:
+      'Withdraw one live change item from an open spec-change batch with a reason. History is preserved: the item stays '
+      + 'in the batch as withdrawn with its reason, leaves the active brief and clause scope, and any frozen proposal '
+      + 'that included it is invalidated. Use it when a need is no longer valid or duplicated.',
+    parameters: {
+      batch_id: { type: 'string', required: true, description: 'The spec-change batch task id' },
+      item_id: { type: 'string', required: true, description: 'The change item id inside the batch (item-1, ...)' },
+      reason: { type: 'string', required: true, description: 'Why the item is withdrawn' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          batch_id: { type: 'string', required: true },
+          item_id: { type: 'string', required: true },
+          changed: { type: 'boolean', required: true },
+          summary: { type: 'string', required: true },
+        },
+      },
+      render: (_args, v) => text(v.summary),
+    },
+    async execute(args) {
+      if (!args.batch_id?.trim()) throw new Error('YAPA spec item withdrawal refused: batch_id is required');
+      if (!args.item_id?.trim()) throw new Error('YAPA spec item withdrawal refused: item_id is required');
+      if (!args.reason?.trim()) throw new Error('YAPA spec item withdrawal refused: reason is required');
+      try {
+        const result = await withdrawSpecChangeItem(args.batch_id.trim(), args.item_id.trim(), args.reason.trim());
+        return {
+          batch_id: args.batch_id.trim(),
+          item_id: args.item_id.trim(),
+          changed: result.changed,
+          summary: result.changed
+            ? `Withdrew change item ${args.item_id.trim()} from batch ${args.batch_id.trim()}: ${args.reason.trim()}.`
+            : `Change item ${args.item_id.trim()} was already withdrawn from batch ${args.batch_id.trim()}.`,
+        };
+      } catch (error) {
+        throw new Error(`YAPA spec item withdrawal refused: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    },
+    presentCall: args => ({ card: 'generic', title: `Withdraw spec item ${args.item_id}`, kind: 'edit' }),
+  });
+  onRegister?.(withdraw.name);
+  disposers.push(ctx.tools.register(withSyncOnWrite(withdraw)));
+
   registerProposalsRoute(ctx, proposals, decisions);
 
   return () => { for (const d of disposers.reverse()) d(); };
@@ -528,6 +598,23 @@ export async function decideSpecProposal(
   const approvedBy = getConfig().USERNAME;
   if (!approvedBy.trim()) return { status: 409, body: { error: 'A YAPA user identity is required to approve a spec change.' } };
   try {
+    if (p.target === 'baseline') {
+      const result = await approveBaselineSpecChange(p.requestId, {
+        content: p.content, evidence: p.evidence, approvedBy, channel: SPEC_APPROVAL_CHANNEL,
+        rollout: 'not-offered',
+      });
+      proposals.delete(p.id);
+      decisions.set(p.id, { action: 'approved', revision: result.approvalId });
+      return {
+        status: 200,
+        body: {
+          ok: true, action, baseline: true, approvalId: result.approvalId,
+          revision: result.approvalId, collection: p.collection, rollout: result.rollout,
+          requestCompleted: result.requestCompleted,
+          rechecked: Array.isArray(result.rechecked) ? result.rechecked.length : 0,
+        },
+      };
+    }
     const result = await publishHumanSpecChange(p.requestId, { content: p.content, evidence: p.evidence, approvedBy, channel: SPEC_APPROVAL_CHANNEL });
     proposals.delete(p.id);
     decisions.set(p.id, { action: 'approved', revision: result.revision.id });

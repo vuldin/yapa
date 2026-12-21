@@ -364,7 +364,8 @@ migration plan and the migration dry-run report are in
 [spec-change-batch-migration-dry-run.md](spec-change-batch-migration-dry-run.md).
 
 A **spec-change batch** is an ordinary durable task with the internal
-spec-change-request role plus batch metadata. For a project target there is
+spec-change-request role plus batch metadata. For each target (a project's own
+spec or, in project-yapa, the separate baseline) there is
 at most one open batch task; when more than one exists YAPA stops and reports
 instead of choosing one. A need for a change — from a task's spec check, an
 agent-opened request through the `yapa_spec_request` tool or the `yapa spec
@@ -380,7 +381,10 @@ withdrawal/rejection is never resurrected by a later need, which opens a new
 batch instead. Contribution appends are serialized across processes and
 machines (a coordination lease plus the local document lock), and a
 per-collection lock prevents two concurrent writers from creating two open
-batches.
+batches. A live item can be withdrawn with a reason through exposed runtimes
+(`yapa_spec_withdraw_item` in DSH, `yapa spec withdraw` in the CLI); its
+history stays in the batch and it leaves the active brief, clause scope and any
+frozen proposal.
 
 The batch's **proposed-change text is the review brief** for everything it
 collects. Until someone edits it, the brief is generated deterministically

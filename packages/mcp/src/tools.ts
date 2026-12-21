@@ -75,6 +75,8 @@ import {
   getProjectSpecHead,
   projectSpecReadView,
   describeProjectRule,
+  SpecChangeBatchError,
+  SpecChangeError,
   recordedSpecChangeTarget,
   specChangeTargetPlainText,
   taskSpecSurfaceView,
@@ -348,7 +350,7 @@ function memoryLabel(r: { metadata: Record<string, any>; content: string }): str
 }
 
 function typedError(e: unknown) {
-  if (e instanceof SessionFenceError || e instanceof TaskWipCapError || e instanceof TypedMemoryError || e instanceof MemoryNotFoundError || e instanceof RecordsElsewhereError || e instanceof RecurrenceError || e instanceof TaskResolutionError || e instanceof TaskDefinitionOfDoneError || e instanceof TaskCompletionStepsError || e instanceof TaskDefinitionOfReadyError || e instanceof TaskExperimentError || e instanceof TaskIntakeError || e instanceof TaskDependencyError || e instanceof TaskFlowError || e instanceof TaskSpecAdmissionError || e instanceof TaskParentClaimError) {
+  if (e instanceof SessionFenceError || e instanceof TaskWipCapError || e instanceof TypedMemoryError || e instanceof MemoryNotFoundError || e instanceof RecordsElsewhereError || e instanceof RecurrenceError || e instanceof TaskResolutionError || e instanceof TaskDefinitionOfDoneError || e instanceof TaskCompletionStepsError || e instanceof TaskDefinitionOfReadyError || e instanceof TaskExperimentError || e instanceof TaskIntakeError || e instanceof TaskDependencyError || e instanceof TaskFlowError || e instanceof TaskSpecAdmissionError || e instanceof TaskParentClaimError || e instanceof SpecChangeError || e instanceof SpecChangeBatchError) {
     return { content: [{ type: 'text' as const, text: e.message }], isError: true };
   }
   throw e;
@@ -730,7 +732,7 @@ export function registerTools(server: McpServer): void {
 
   server.tool(
     'spec_request',
-    'Open a spec-change need for a project: appends a change item to the collection\'s single open spec-change batch task (creating the batch when none is open) instead of creating a separate spec-change request task. Use it to ask proactively for a change to the project\'s own spec. Pass target clause ids — existing clauses, or proposed new clause ids a revision would add (they must carry the project prefix, e.g. YAPA-NEW-1) — the change goal, and enough detail for an agent to generate the revision. Baseline changes are not opened through this tool; duplicate needs from the same source merge into one change item. A person approves the batch\'s revision (a request from a tool or the CLI never approves it).',
+    'Open a spec-change need for a project: appends a change item to the collection\'s single open spec-change batch task (creating the batch when none is open) instead of creating a separate spec-change request task. Use it to ask proactively for a change to the project\'s own spec. Pass target clause ids — existing clauses, or proposed new clause ids a revision would add (they must carry the project prefix, e.g. YAPA-NEW-1) — the change goal, and enough detail for an agent to generate the revision. Baseline-only clause needs create or join the separate baseline batch only when the collection is project-yapa; other collections are refused and keep the human-decision path. Duplicate needs from the same source merge into one change item. A person approves the batch\'s revision (a request from a tool or the CLI never approves it).',
     {
       collection: z.string().optional().describe('Collection (project) whose own spec should change (default: this session\'s collection)'),
       clauses: z.array(z.string()).describe('Target clause ids, including proposed new clause ids a revision would add'),

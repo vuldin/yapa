@@ -58,4 +58,17 @@ describe('spec card decision message', () => {
       .toBe('[YAPA spec card] I approved spec proposal spec-proposal-1: published revision r2 (sequence 4) of project-yapa\'s own spec; request vuldin-819 completed; 3 waiting tasks re-checked.');
     expect(specDecisionMessage(p, 'reject', {})).toContain('Nothing was published');
   });
+
+  it('carries a baseline approval without claiming a project spec revision was published', async () => {
+    const { specDecisionMessage } = await import('./spec-diff.js');
+    const baseline = { ...p, target: 'baseline' };
+    const message = specDecisionMessage(baseline, 'approve', {
+      baseline: true, approvalId: 'baseline-spec-approval-1', rechecked: 2, requestCompleted: true,
+    });
+    expect(message).toContain('approved baseline spec proposal spec-proposal-1');
+    expect(message).toContain('approval baseline-spec-approval-1 recorded');
+    expect(message).toContain('2 waiting tasks re-checked');
+    expect(message).not.toContain('published revision');
+    expect(specDecisionMessage(baseline, 'reject', {})).toContain('Nothing was approved or published');
+  });
 });

@@ -190,7 +190,7 @@ export function wordSpansFor(lines: readonly DiffLine[]): Map<number, DiffSpan[]
 
 /** A proposal waiting for the person's decision, as the composer card lists it. */
 export interface PendingSpecProposal {
-  id: string; requestId: string; collection: string; parentRevisionId: string; changeLine: string; before: string; after: string;
+  id: string; requestId: string; collection: string; target?: string; parentRevisionId: string; changeLine: string; before: string; after: string;
   /** Session that proposed it, when known; a request task card can act on it from another session. */
   sessionId?: string;
 }
@@ -198,10 +198,15 @@ export interface PendingSpecProposal {
 /** The message the card sends to the session's agent after the person decides, so it continues without being told. */
 export function specDecisionMessage(p: PendingSpecProposal, action: 'approve' | 'reject', body: any): string {
   if (action === 'reject') {
-    return `[YAPA spec card] I rejected spec proposal ${p.id} for request ${p.requestId} (${p.collection}'s own spec). Nothing was published.`;
+    return p.target === 'baseline'
+      ? `[YAPA spec card] I rejected baseline spec proposal ${p.id} for request ${p.requestId}. Nothing was approved or published.`
+      : `[YAPA spec card] I rejected spec proposal ${p.id} for request ${p.requestId} (${p.collection}'s own spec). Nothing was published.`;
   }
   const rechecked = typeof body?.rechecked === 'number' ? `; ${body.rechecked} waiting task${body.rechecked === 1 ? '' : 's'} re-checked` : '';
   const completed = body?.requestCompleted === true ? `; request ${p.requestId} completed` : '';
+  if (p.target === 'baseline' || body?.baseline === true) {
+    return `[YAPA spec card] I approved baseline spec proposal ${p.id}: approval ${body?.approvalId ?? body?.revision ?? '?'} recorded for ${p.collection}'s baseline spec change${completed}${rechecked}.`;
+  }
   return `[YAPA spec card] I approved spec proposal ${p.id}: published revision ${body?.revision ?? '?'}`
     + `${body?.sequence ? ` (sequence ${body.sequence})` : ''} of ${p.collection}'s own spec${completed}${rechecked}.`;
 }
