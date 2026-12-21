@@ -25,11 +25,14 @@ import { createHash } from 'node:crypto';
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { getActiveProjectSpec, baselineDerivedClauseIds } from './store.js';
+import { DEFAULT_PROJECT_SPEC, baselineSpecRevisionId } from './baseline.js';
+import { parseSpecClauses } from './format.js';
 import { analyzeSpecRevision } from './change-policy.js';
 import { isSpecChangeRequestTask, type SpecChangeRequest } from './admission.js';
 import { claimMetadataOf } from '../tasks/claim-meta.js';
 import { isCoordinationUnavailable, requireCoordination } from '../sync/coordination.js';
 import {
+  isBaselineStyleClauseId,
   isPrefixedProjectClauseId,
   isSpecChangeTarget,
   projectSpecChangeTarget,
@@ -268,6 +271,36 @@ export interface OpenSpecChangeBatch {
   request: SpecChangeRequest;
 }
 
+/**
+ * The spec text and revision id a batch target revises. A project target uses
+ * the project's active revision; a baseline target uses the built-in baseline
+ * content with its version-pinned revision id. This is the one place a batch
+ * target chooses what it is diffed against.
+ */
+export interface SpecChangeReference {
+  revisionId: string;
+  content: string;
+  clauseIds: string[];
+}
+
+export async function specChangeReference(project: string, target: SpecChangeTarget): Promise<SpecChangeReference | undefined> {
+  if (target === 'baseline') {
+    const content = DEFAULT_PROJECT_SPEC.content;
+    return {
+      revisionId: baselineSpecRevisionId(),
+      content,
+      clauseIds: parseSpecClauses(content).map(clause => clause.id),
+    };
+  }
+  const active = await getActiveProjectSpec(project);
+  if (!active) return undefined;
+  return {
+    revisionId: active.id,
+    content: active.content,
+    clauseIds: active.clauses.map(clause => clause.id),
+  };
+}
+
 function batchOf(doc: { id: string; content?: string; metadata: Record<string, any> }, collection: string): OpenSpecChangeBatch {
   return {
     id: doc.id,
@@ -313,11 +346,19 @@ export async function validateSpecChangeItemClauses(
 ): Promise<string[]> {
   const normalized = normalizeClauseList(clauses);
   if (!normalized.length) throw new SpecChangeBatchError('a change item needs at least one target clause id');
-  if (target === 'baseline') {
-    throw new SpecChangeBatchError('baseline changes are not part of a project spec-change batch; use the baseline-change path');
-  }
-  if (target !== projectSpecChangeTarget(project)) {
+  if (target !== 'baseline' && target !== projectSpecChangeTarget(project)) {
     throw new SpecChangeBatchError(`a spec-change batch for ${project} cannot target ${target}`);
+  }
+  if (target === 'baseline') {
+    const known = new Set(activeClauseIds ?? (await specChangeReference(project, target))?.clauseIds ?? []);
+    const unknown = normalized.filter(id => !known.has(id));
+    const bad = unknown.filter(id => !isBaselineStyleClauseId(id));
+    if (bad.length) {
+      throw new SpecChangeBatchError(
+        `spec-change item cites unknown clause${bad.length === 1 ? '' : 's'} ${bad.join(', ')}: a new baseline clause id must be a baseline-style id (for example NEW-1)`,
+      );
+    }
+    return normalized;
   }
   const baselineIds = await baselineDerivedClauseIds(project);
   const violation = projectTargetClauseViolation(target, normalized, baselineIds);
@@ -336,7 +377,7 @@ export async function validateSpecChangeItemClauses(
 
 export interface AddSpecChangeItemInput {
   project: string;
-  /** Defaults to the project's own spec target. Baseline targets are refused. */
+  /** Defaults to the project's own spec target; `baseline` is a separate batch target. */
   target?: SpecChangeTarget;
   /** Dedupe key of the trigger. Defaults to `trigger:<goal>`. */
   source?: string;
@@ -398,19 +439,20 @@ function nextItemDisposition(): SpecChangeItemDisposition {
 export async function addSpecChangeItem(input: AddSpecChangeItemInput): Promise<AddSpecChangeItemResult> {
   const project = input.project.trim();
   if (!project) throw new SpecChangeBatchError('a spec-change batch needs a project/collection');
-  const active = await getActiveProjectSpec(project);
-  if (!active) throw new SpecChangeBatchError(`project ${project} has no active project spec`);
   const target = input.target ?? projectSpecChangeTarget(project);
   if (!isSpecChangeTarget(target)) throw new SpecChangeBatchError(`unknown spec-change target: ${String(input.target)}`);
-  if (target === 'baseline') {
-    throw new SpecChangeBatchError('baseline changes are not part of a project spec-change batch; use the baseline-change path');
-  }
-  if (target !== projectSpecChangeTarget(project)) {
+  if (target !== 'baseline' && target !== projectSpecChangeTarget(project)) {
     throw new SpecChangeBatchError(`a spec-change batch for ${project} cannot target ${target}`);
   }
-  const clauses = await validateSpecChangeItemClauses(project, input.clauses, target);
-  const activeClauseIds = active.clauses.map(clause => clause.id);
-  const originalRevisionId = input.originalRevisionId?.trim() || active.id;
+  const reference = await specChangeReference(project, target);
+  if (!reference) {
+    throw new SpecChangeBatchError(target === 'baseline'
+      ? 'the baseline spec is unavailable'
+      : `project ${project} has no active project spec`);
+  }
+  const clauses = await validateSpecChangeItemClauses(project, input.clauses, target, reference.clauseIds);
+  const activeClauseIds = reference.clauseIds;
+  const originalRevisionId = input.originalRevisionId?.trim() || reference.revisionId;
   const source = input.source?.trim() || `trigger:${input.goal.trim() || 'spec change'}`;
   const goal = input.goal.trim() || 'Revise the project spec';
   const details = input.details?.trim() || undefined;
@@ -447,19 +489,19 @@ export async function addSpecChangeItem(input: AddSpecChangeItemInput): Promise<
       };
       const batch: SpecChangeBatch = {
         target,
-        revisionId: active.id,
+        revisionId: reference.revisionId,
         items,
         brief,
         state: 'collecting',
         nextItemNumber: 2,
       };
       const request: SpecChangeRequest = {
-        revisionId: active.id,
+        revisionId: reference.revisionId,
         clauses: specChangeBatchClauses(batch),
         target,
         proposedChange: brief.text,
       };
-      const taskFields = specChangeBatchTaskFields(project, target, active.id, items);
+      const taskFields = specChangeBatchTaskFields(project, target, reference.revisionId, items);
       const created = await (await taskCreate()).createTaskWithMetadata(
         specChangeBatchTitle(project, target),
         {
@@ -743,10 +785,16 @@ export async function prepareSpecChangeProposal(
     return { ok: false, reason: `spec-change batch ${batchId} is already closed` };
   }
   const collection = first.collection;
-  const active = await getActiveProjectSpec(collection);
-  if (!active) return { ok: false, reason: `no project spec is installed for ${collection}` };
-  if (input.parentRevisionId !== active.id) {
-    return { ok: false, reason: `the active revision is ${active.id}, not ${input.parentRevisionId}; re-read the spec and propose again` };
+  const target = (first.metadata.spec_change_batch as SpecChangeBatch).target;
+  const reference = await specChangeReference(collection, target);
+  if (!reference) {
+    return {
+      ok: false,
+      reason: target === 'baseline' ? 'the baseline spec is unavailable' : `no project spec is installed for ${collection}`,
+    };
+  }
+  if (input.parentRevisionId !== reference.revisionId) {
+    return { ok: false, reason: `the active revision is ${reference.revisionId}, not ${input.parentRevisionId}; re-read the spec and propose again` };
   }
   if (!input.content.trim()) return { ok: false, reason: 'the proposed spec content is empty' };
   const { claimSession } = await taskClaim();
@@ -780,7 +828,7 @@ export async function prepareSpecChangeProposal(
     }
     const openItems = currentBatch.items.filter(item => item.disposition === 'open' || item.disposition === 'pending');
     if (!openItems.length) return { ok: false, reason: 'the batch has no open change items to propose a revision for' };
-    const change = analyzeSpecRevision(active.content, input.content);
+    const change = analyzeSpecRevision(reference.content, input.content);
     const touched = new Set([
       ...change.addedClauseIds,
       ...change.changedClauseIds,
@@ -809,7 +857,7 @@ export async function prepareSpecChangeProposal(
     const current = currentBatch.proposal;
     if (currentBatch.state === 'frozen' && current
       && current.id === proposalId && current.contentHash === contentHash
-      && current.briefVersion === currentBatch.brief.version && current.parentRevisionId === active.id) {
+      && current.briefVersion === currentBatch.brief.version && current.parentRevisionId === reference.revisionId) {
       return { ok: true, collection, target: currentBatch.target, batch: currentBatch, changed: false };
     }
     const invalidatedPrevious = current && (current.id !== proposalId || currentBatch.state !== 'frozen') ? current.id : undefined;
@@ -817,7 +865,7 @@ export async function prepareSpecChangeProposal(
       id: proposalId,
       contentHash,
       ...(input.evidence?.trim() ? { evidence: input.evidence.trim() } : {}),
-      parentRevisionId: active.id,
+      parentRevisionId: reference.revisionId,
       briefVersion: currentBatch.brief.version,
       proposedAt: now,
       ...(input.proposedBy?.trim() ? { proposedBy: input.proposedBy.trim() } : {}),
@@ -825,7 +873,7 @@ export async function prepareSpecChangeProposal(
     };
     const nextBatch: SpecChangeBatch = {
       ...currentBatch,
-      revisionId: active.id,
+      revisionId: reference.revisionId,
       state: 'frozen',
       proposal,
       ...(invalidatedPrevious
@@ -836,7 +884,7 @@ export async function prepareSpecChangeProposal(
     };
     await (await taskUpdate()).updateTask(batchId, {
       spec_change_batch: nextBatch,
-      spec_change_request: { ...ownedRequest, revisionId: active.id },
+      spec_change_request: { ...ownedRequest, revisionId: reference.revisionId },
     }, { actor: 'agent' });
     return {
       ok: true,

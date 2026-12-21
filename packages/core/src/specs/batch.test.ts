@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createConfig, resetConfig, setConfig } from '../config.js';
 import { createLocalStore, getDocumentsByFilter, resetStore, setStore } from '../store/index.js';
-import { DEFAULT_PROJECT_SPEC } from './baseline.js';
+import { DEFAULT_PROJECT_SPEC, baselineSpecRevisionId } from './baseline.js';
 import { installBaselineProjectSpec, publishProjectSpecRevision, recordHumanSpecApproval, type ProjectSpecRevision } from './store.js';
 import {
   addSpecChangeItem,
@@ -21,7 +21,7 @@ import {
   waitingTasksForBatch,
   withdrawSpecChangeItem,
 } from './batch.js';
-import { createSpecChangeRequest, publishHumanSpecChange, rebaseSpecChangeRequest, SpecChangeError, withdrawSpecChangeRequest } from './change.js';
+import { createSpecChangeRequest, linkSpecChangeRequest, publishHumanSpecChange, rebaseSpecChangeRequest, SpecChangeError, withdrawSpecChangeRequest } from './change.js';
 import { isSpecChangeRequestTask, type TaskSpecCheck } from './admission.js';
 import { createTaskWithMetadata } from '../tasks/create.js';
 import { getTask, updateTask } from '../tasks/update.js';
@@ -169,22 +169,112 @@ describe('single-batch spec-change model', () => {
       .toEqual([waiting.id, second.id].sort());
   });
 
-  it('routes baseline targets separately and refuses folding baseline clauses into a project batch', async () => {
+  it('keeps a baseline target batch separate from the project batch and validates baseline clauses', async () => {
     const project = 'private-spec-batch-baseline';
-    await install(project);
+    await projectWithClause(project);
+    const projectBatch = await addSpecChangeItem({
+      project, clauses: ['DEMO-PROJECT-1'], goal: 'Change project wording', source: 'task:p-1',
+    });
     const baselineRequest = await createSpecChangeRequest({
       project, clauses: ['SCOPE-2'], reason: 'Clarify the baseline scope rule.',
     });
     expect(baselineRequest.target).toBe('baseline');
-    expect(isSpecChangeBatchTask((await getTask(baselineRequest.requestId))?.metadata)).toBe(false);
-    expect(await listOpenSpecChangeBatches(project)).toHaveLength(0);
+    expect(baselineRequest.requestId).toBe(baselineRequest.batchId);
+    expect(baselineRequest.batchId).not.toBe(projectBatch.batchId);
+    const baselineTask = await getTask(baselineRequest.requestId);
+    expect(isSpecChangeBatchTask(baselineTask?.metadata)).toBe(true);
+    expect(baselineTask?.title).toBe('Spec-change batch: the default spec every new project copies');
+    expect(baselineTask?.metadata.spec_change_request).toMatchObject({
+      clauses: ['SCOPE-2'], target: 'baseline', revisionId: baselineSpecRevisionId(),
+    });
+    expect(baselineTask?.metadata.spec_change_batch).toMatchObject({
+      target: 'baseline', revisionId: baselineSpecRevisionId(), state: 'collecting',
+    });
+    expect(await listOpenSpecChangeBatches(project, 'baseline')).toHaveLength(1);
+    expect(await listOpenSpecChangeBatches(project, `project:${project}`)).toHaveLength(1);
+    expect(await listOpenSpecChangeBatches(project)).toHaveLength(2);
 
-    await expect(addSpecChangeItem({
-      project, target: 'baseline', clauses: ['SCOPE-2'], goal: 'Change baseline',
-    })).rejects.toBeInstanceOf(SpecChangeBatchError);
+    // A same-source baseline need merges into the baseline item, and a new
+    // baseline-style clause id is accepted.
+    const baselineItem = baselineTask!.metadata.spec_change_batch.items[0];
+    const merged = await addSpecChangeItem({
+      project, target: 'baseline', clauses: ['SCOPE-2', 'SCOPE-9'], goal: 'Clarify the baseline scope rule.',
+      source: baselineItem.source,
+    });
+    expect(merged.batchId).toBe(baselineRequest.batchId);
+    expect(merged.merged).toBe(true);
+    expect(merged.item.clauses).toEqual(['SCOPE-2', 'SCOPE-9']);
+
+    // A waiting task can be linked to the baseline batch, and re-basing keeps
+    // the baseline revision id rather than comparing it with the project spec.
+    const waiting = await createTaskWithMetadata('Waits on the baseline change', { ...dor }, project);
+    await linkSpecChangeRequest(baselineRequest.batchId, [waiting.id]);
+    expect((await getTask(waiting.id))?.metadata.depends_on).toContain(baselineRequest.batchId);
+    const linked = await getTask(baselineRequest.batchId);
+    expect(linked?.metadata.spec_change_batch.items.some((item: any) => item.waitingTaskIds.includes(waiting.id))).toBe(true);
+    expect(await rebaseSpecChangeRequest(baselineRequest.batchId)).toMatchObject({
+      rebased: false, revisionId: baselineSpecRevisionId(),
+    });
+
+    // Baseline clauses cannot enter a project batch and project-only clauses
+    // cannot enter the baseline batch.
     await expect(addSpecChangeItem({
       project, clauses: ['SCOPE-2'], goal: 'Change baseline clause in a project batch',
     })).rejects.toMatchObject({ code: 'spec_change' });
+    await expect(addSpecChangeItem({
+      project, target: 'baseline', clauses: ['DEMO-PROJECT-1'], goal: 'Change project clause in a baseline batch',
+    })).rejects.toThrow(/baseline/);
+  });
+
+  it('freezes a baseline target proposal against the baseline and validates coverage', async () => {
+    const project = 'private-spec-batch-baseline-proposal';
+    await projectWithClause(project);
+    const first = await addSpecChangeItem({
+      project, target: 'baseline', clauses: ['SCOPE-2'], goal: 'Clarify baseline scope', details: 'Make the baseline scope rule explicit.',
+      source: 'task:b-1',
+    });
+    await addSpecChangeItem({
+      project, target: 'baseline', clauses: ['SCOPE-1'], goal: 'Clarify baseline scope ownership', details: 'State who records scope.',
+      source: 'task:b-2',
+    });
+
+    // Changing only one item's listed clause leaves the other item unaddressed.
+    const partial = await prepareSpecChangeProposal(first.batchId, {
+      proposalId: 'spec-proposal-baseline-partial',
+      content: setBody(DEFAULT_PROJECT_SPEC.content, 'SCOPE-2', 'Clarified baseline scope rule.'),
+      evidence: 'Covers one item only.',
+      parentRevisionId: baselineSpecRevisionId(),
+    });
+    expect(partial.ok).toBe(false);
+    expect(partial.reason).toContain('does not address');
+
+    // A clause no baseline item lists is out of scope for the proposal.
+    const outOfScope = await prepareSpecChangeProposal(first.batchId, {
+      proposalId: 'spec-proposal-baseline-out-of-scope',
+      content: setBody(DEFAULT_PROJECT_SPEC.content, 'PURPOSE-1', 'Clarified purpose.'),
+      evidence: 'Changes an unlisted clause.',
+      parentRevisionId: baselineSpecRevisionId(),
+    });
+    expect(outOfScope.ok).toBe(false);
+    expect(outOfScope.reason).toContain('PURPOSE-1');
+
+    const content = setBody(
+      setBody(DEFAULT_PROJECT_SPEC.content, 'SCOPE-2', 'Clarified baseline scope rule.'),
+      'SCOPE-1', 'Scope ownership is recorded by a person.',
+    );
+    const prepared = await prepareSpecChangeProposal(first.batchId, {
+      proposalId: 'spec-proposal-baseline-1',
+      content,
+      evidence: 'Covers both baseline items.',
+      parentRevisionId: baselineSpecRevisionId(),
+    });
+    expect(prepared.ok).toBe(true);
+    expect(prepared.batch?.state).toBe('frozen');
+    expect(prepared.batch?.proposal).toMatchObject({
+      id: 'spec-proposal-baseline-1', parentRevisionId: baselineSpecRevisionId(),
+    });
+    expect(prepared.batch?.revisionId).toBe(baselineSpecRevisionId());
+    expect((await getTask(first.batchId))?.metadata.spec_change_request.revisionId).toBe(baselineSpecRevisionId());
   });
 
   it('refuses unknown unprefixed clauses but accepts proposed clause ids with the project prefix', async () => {

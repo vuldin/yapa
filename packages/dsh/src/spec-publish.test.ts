@@ -276,13 +276,14 @@ describe('spec publication through the harness approval prompt', () => {
     await expect(tool.execute({
       collection: project, clauses: ['DEMO-RELEASE-1'], title: 'Blank detail', reason: '   ',
     }, { agent: { id: 'session-1' } })).rejects.toThrow(/reason/);
-    // A baseline-only need stays separate from the project batch.
+    // A baseline-only need still stays separate from the project batch, in its
+    // own baseline-target batch.
     const baseline = await tool.execute({
       collection: project, clauses: ['SCOPE-2'], title: 'Baseline tweak', reason: 'Clarify the baseline scope rule.',
     }, { agent: { id: 'session-1' } });
     expect(baseline.target).toBe('baseline');
     expect(baseline.batch_id).not.toBe(requestId);
-    expect((await getTask(baseline.batch_id))?.metadata.spec_change_batch).toBeUndefined();
+    expect((await getTask(baseline.batch_id))?.metadata.spec_change_batch).toMatchObject({ target: 'baseline' });
     // A project need that would revise a baseline-derived clause is refused.
     await expect(tool.execute({
       collection: project, clauses: ['SCOPE-2', 'DEMO-RELEASE-1'], title: 'Mixed tweak',

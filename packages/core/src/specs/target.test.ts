@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  isBaselineStyleClauseId,
   projectSpecChangeTarget,
   specChangeApprovalHeading,
   specChangeRequestTitle,
@@ -20,5 +21,19 @@ describe('spec-change target wording', () => {
       .toBe("Revise project-yapa's spec: YAPA-DATA-1");
     expect(specChangeRequestTitle('project-yapa', ['ADMISSION-1'], 'baseline'))
       .toBe('Change the baseline spec: ADMISSION-1');
+  });
+});
+
+describe('baseline-style clause ids', () => {
+  it('accepts a baseline family and rejects prefixed, bare or over-segmented ids', () => {
+    const table: Array<[string, boolean]> = [
+      ['NEW-1', true],
+      ['SCOPE-2', true],
+      ['YAPA-DATA-1', false],
+      ['FOO', false],
+      ['A-B-C-1', false],
+      ['new-1', false],
+    ];
+    for (const [id, expected] of table) expect(isBaselineStyleClauseId(id), id).toBe(expected);
   });
 });
