@@ -591,6 +591,108 @@ describe('client Session panel rendering', () => {
       await until(() => textOf(unknown.tree).includes(t('status.collection')));
       expect(textOf(unknown.tree)).not.toContain(t('status.spec'));
     });
+
+    const batchTask = (id: string) => ({
+      id,
+      title: "Spec-change batch: project-test's own spec",
+      status: 'pending',
+      specChangeRequest: {
+        revisionId: 'spec-rev-1',
+        clauses: ['YAPA-SCOPE-1'],
+        target: 'project:project-test',
+      },
+      specChangeBatch: {
+        target: 'project:project-test',
+        state: 'collecting',
+        briefVersion: 1,
+        briefText: 'Change goal: show the batch link.',
+        items: [{ id: 'item-1', clauses: ['YAPA-SCOPE-1'], goal: 'Show the batch link', waitingTaskIds: [] }],
+      },
+    });
+
+    it('shows the open batch id as a Changes link beside Open and opens that batch card', async () => {
+      const batch = batchTask('batch-42');
+      snapshotBody = { ...baseSnapshot, specChangeBatch: batch };
+      const open = vi.fn(async () => {});
+      globalThis.fetch = vi.fn(async () => ({ ok: true, json: async () => snapshotBody })) as any;
+      const panel = new MiniRenderer(YapaSection, {
+        sessionId: 'session-spec-changes', t, taskActions: { open },
+      });
+      await until(() => textOf(panel.tree).includes(batch.id));
+      const rowValue = findAll(panel.tree, node => node.props?.className === 'yapa-spec-row-value')[0];
+      const rowText = textOf(rowValue);
+      expect(rowText).toContain(t('spec.open'));
+      expect(rowText).toContain(t('spec.changesLabel'));
+      expect(rowText.indexOf(t('spec.open'))).toBeLessThan(rowText.indexOf(t('spec.changesLabel')));
+      expect(rowText.indexOf(t('spec.changesLabel'))).toBeLessThan(rowText.indexOf(batch.id));
+
+      const link = findAll(panel.tree, node =>
+        node.type === 'button' && String(node.props.className ?? '').includes('yapa-spec-changes-id'))[0];
+      expect(textOf(link)).toBe(batch.id);
+      expect(link.props.title).toBe(t('spec.changesTitle', { id: batch.id }));
+      expect(link.props['aria-label']).toBe(t('spec.changesTitle', { id: batch.id }));
+      link.props.onClick();
+      await until(() => open.mock.calls.length === 1);
+      expect(open).toHaveBeenCalledWith(expect.objectContaining({
+        task: expect.objectContaining({
+          id: batch.id,
+          specChangeRequest: expect.objectContaining({ target: 'project:project-test' }),
+        }),
+        collection: 'project-test',
+        currentSessionId: 'session-spec-changes',
+      }));
+    });
+
+    it('hides the Changes link when there is no live batch or tasks are disabled', async () => {
+      snapshotBody = { ...baseSnapshot };
+      const none = renderPanel();
+      await until(() => !!specButton(none.tree));
+      expect(textOf(none.tree)).not.toContain(t('spec.changesLabel'));
+
+      snapshotBody = { ...baseSnapshot, tasksEnabled: false, specChangeBatch: batchTask('batch-off') };
+      const off = renderPanel();
+      await until(() => textOf(off.tree).includes(t('status.spec')));
+      expect(textOf(off.tree)).not.toContain(t('spec.changesLabel'));
+    });
+
+    it('hides the Changes link for a foreign-target batch or without a resolved scope', async () => {
+      const foreign = {
+        ...batchTask('batch-foreign'),
+        specChangeBatch: { ...batchTask('batch-foreign').specChangeBatch, target: 'project:other' },
+      };
+      snapshotBody = { ...baseSnapshot, specChangeBatch: foreign };
+      const mismatched = renderPanel();
+      await until(() => textOf(mismatched.tree).includes(t('status.spec')));
+      expect(textOf(mismatched.tree)).not.toContain(t('spec.changesLabel'));
+
+      snapshotBody = { ...baseSnapshot, scopeKnown: false, scope: undefined, specChangeBatch: batchTask('batch-no-scope') };
+      const noScope = renderPanel();
+      await until(() => textOf(noScope.tree).includes(t('status.collection')));
+      expect(textOf(noScope.tree)).not.toContain(t('status.spec'));
+      expect(textOf(noScope.tree)).not.toContain(t('spec.changesLabel'));
+    });
+
+    it('follows a replaced batch task on the next status refresh without a reload', async () => {
+      let current = { ...baseSnapshot, specChangeBatch: batchTask('batch-old') };
+      globalThis.fetch = vi.fn(async () => ({ ok: true, json: async () => current })) as any;
+      const originalSetInterval = bundleWindow.setInterval;
+      const callbacks: Array<() => void> = [];
+      bundleWindow.setInterval = (fn: () => void) => {
+        callbacks.push(fn);
+        return callbacks.length;
+      };
+      try {
+        const panel = new MiniRenderer(YapaSection, { sessionId: 'session-spec-refresh', t });
+        await until(() => textOf(panel.tree).includes('batch-old'));
+        current = { ...baseSnapshot, specChangeBatch: batchTask('batch-new') };
+        expect(callbacks.length).toBeGreaterThan(0);
+        for (const callback of callbacks) callback();
+        await until(() => textOf(panel.tree).includes('batch-new'));
+        expect(textOf(panel.tree)).not.toContain('batch-old');
+      } finally {
+        bundleWindow.setInterval = originalSetInterval;
+      }
+    });
   });
 });
 

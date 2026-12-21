@@ -31,6 +31,9 @@ import {
   metadataList,
   missingDefinitionOfReady,
   missingExperimentDefinition,
+  isLiveSpecChangeItem,
+  isSpecChangeBatchTask,
+  projectSpecChangeTarget,
   recordedSpecChangeTarget,
   readSyncHealth,
   readUpdateState,
@@ -40,6 +43,7 @@ import {
   type SyncHealth,
   type TaskListResult,
   type ProjectSpecRevision,
+  type SpecChangeItemDisposition,
   taskSpecSurfaceView,
   remoteStatuses,
   isAnySyncConfigured,
@@ -138,6 +142,8 @@ export function classifyTasks(
     activeSpec?: ProjectSpecRevision | null;
     /** When the project's spec head was created. */
     specHeadCreatedAt?: number;
+    /** Task ids to include even when a claim would otherwise hide them (for display-only links). */
+    include?: ReadonlySet<string>;
   } = {},
 ): { claimed: YapaTaskView[]; open: YapaTaskView[] } {
   const claimed: YapaTaskView[] = [];
@@ -202,7 +208,10 @@ export function classifyTasks(
       }
     }
 
-    if (disposition === 'hidden') continue;
+    if (disposition === 'hidden') {
+      if (!opts.include?.has(task.id)) continue;
+      disposition = 'open';
+    }
 
     const reviewedAt = milliseconds(meta.reviewed_at);
     const createdAt = milliseconds(meta.created_at);
@@ -370,6 +379,34 @@ export function classifyTasks(
 }
 
 /**
+ * The one open project spec-change batch task with live change items, if any.
+ * Baseline-target batches are omitted: the Spec row's Open action is for the
+ * collection's own spec, and project-yapa may also have a baseline batch.
+ * More than one open batch for the target breaks the single-batch invariant;
+ * the most recently updated is followed so the link still names a real task.
+ */
+export function openSpecChangeBatchTask(
+  tasks: readonly TaskListResult[],
+  collection: string,
+): TaskListResult | undefined {
+  const target = projectSpecChangeTarget(collection);
+  const live = tasks.filter(task => {
+    if (isTaskClosed(task.metadata) || !isSpecChangeBatchTask(task.metadata)) return false;
+    const batch = task.metadata.spec_change_batch as { target?: unknown; items?: unknown };
+    if (batch.target !== target || !Array.isArray(batch.items)) return false;
+    return batch.items.some(item => {
+      const disposition = item && typeof item === 'object'
+        ? (item as { disposition?: SpecChangeItemDisposition }).disposition
+        : undefined;
+      return disposition !== undefined && isLiveSpecChangeItem({ disposition });
+    });
+  });
+  if (live.length <= 1) return live[0];
+  return live
+    .sort((a, b) => Number(b.metadata.updated_at ?? 0) - Number(a.metadata.updated_at ?? 0) || a.id.localeCompare(b.id))[0];
+}
+
+/**
  * Ids in the open tasks' `waits_on` that are still open decisions or
  * questions, by the ready queue's own rule (core `openWaits`: any collection,
  * chunked ids, superseded memories followed to their replacement). Only tasks
@@ -532,6 +569,7 @@ export async function buildStatusSnapshot(
   let claimed: YapaStatusSnapshot['claimed'] = { total: 0, tasks: [] };
   let openTotal = 0;
   let lists: YapaStatusSnapshot['lists'];
+  let specChangeBatch: YapaTaskView | undefined;
   let scopeKnown = false;
   let tasksKnown = false;
 
@@ -666,7 +704,7 @@ export async function buildStatusSnapshot(
             });
           }
         }
-        const grouped = classifyTasks(openTasks, claims, {
+        const classifyOptions = {
           sessionId,
           localUser,
           activeSpec,
@@ -674,7 +712,18 @@ export async function buildStatusSnapshot(
           ...(linkedMemories ? { memories: linkedMemories } : {}),
           ...(linkedTasks ? { taskLinks: linkedTasks } : {}),
           ...(parentIds.size > 0 ? { parents: parentIds } : {}),
-        });
+        };
+        const grouped = classifyTasks(openTasks, claims, classifyOptions);
+        const batchTask = openSpecChangeBatchTask(openTasks, detection.collection);
+        if (batchTask) {
+          // The batch task is the Spec row's link target even while another
+          // Session holds its claim (which normally hides it from the lists).
+          const views = classifyTasks([batchTask], claims, {
+            ...classifyOptions,
+            include: new Set([batchTask.id]),
+          });
+          specChangeBatch = views.claimed[0] ?? views.open[0];
+        }
         // Only this Session's claims are "claimed"; the unclaimed backlog is
         // the part that can be long, so it goes out paged through `lists`.
         claimed = { total: grouped.claimed.length, tasks: grouped.claimed };
@@ -708,6 +757,7 @@ export async function buildStatusSnapshot(
     tasksEnabled,
     tasksKnown,
     ...(scope ? { scope } : {}),
+    ...(specChangeBatch ? { specChangeBatch } : {}),
     claimed,
     ...(lists ? { lists } : {}),
     // The open backlog is sent through `lists`; `open` keeps only the count.

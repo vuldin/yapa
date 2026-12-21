@@ -21,6 +21,7 @@ import {
   __testing,
   buildStatusSnapshot,
   classifyTasks,
+  openSpecChangeBatchTask,
   parentIdsByChild,
   registerStatusRoute,
   STATUS_PATH,
@@ -734,6 +735,110 @@ describe('status snapshot', () => {
     expect(snapshot.lists?.others.entries.map(entry => entry.task.id)).toEqual(['stale-only']);
     expect(snapshot.lists?.needsHuman.entries.find(entry => entry.task.id === 'waiting')?.task.specGate)
       .toMatchObject({ kind: 'spec-change', target: 'batch' });
+  });
+
+  it('finds only the open project spec-change batch with live change items', () => {
+    const batch = (
+      id: string,
+      dispositions: string[],
+      options: { target?: string; status?: string; updatedAt?: number } = {},
+    ): TaskListResult => ({
+      id,
+      title: `Batch ${id}`,
+      collection: 'project-batch-helpers',
+      metadata: {
+        type: 'task',
+        status: options.status ?? 'pending',
+        updated_at: options.updatedAt ?? 10,
+        spec_change_request: { revisionId: 'spec-rev-1', clauses: ['YAPA-DEMO-1'], target: options.target ?? 'project:project-batch-helpers' },
+        spec_change_batch: {
+          target: options.target ?? 'project:project-batch-helpers',
+          state: 'collecting',
+          brief: { text: 'Brief', version: 1 },
+          items: dispositions.map((disposition, index) => ({
+            id: `item-${index + 1}`, source: `source-${index}`, sourceTaskIds: [], clauses: ['YAPA-DEMO-1'],
+            goal: 'Change it', waitingTaskIds: [], originalRevisionId: 'spec-rev-1', disposition, addedAt: 1,
+          })),
+        },
+      },
+    });
+    const collection = 'project-batch-helpers';
+    expect(openSpecChangeBatchTask([
+      batch('closed', ['open'], { status: 'complete' }),
+      batch('no-live', ['published', 'withdrawn']),
+      batch('baseline', ['open'], { target: 'baseline' }),
+      batch('foreign', ['open'], { target: 'project:another-collection' }),
+      { id: 'legacy', title: 'Legacy request', collection, metadata: { status: 'pending', spec_change_request: { revisionId: 'spec-rev-1', clauses: ['SCOPE-2'] } } },
+      batch('live', ['published', 'pending', 'open']),
+    ], collection)?.id).toBe('live');
+    expect(openSpecChangeBatchTask([
+      batch('older', ['open'], { updatedAt: 10 }),
+      batch('newer', ['open'], { updatedAt: 20 }),
+    ], collection)?.id).toBe('newer');
+    expect(openSpecChangeBatchTask([
+      batch('batch-b', ['open'], { updatedAt: 30 }),
+      batch('batch-a', ['open'], { updatedAt: 30 }),
+    ], collection)?.id).toBe('batch-a');
+    expect(openSpecChangeBatchTask([batch('no-live', ['published'])], collection)).toBeUndefined();
+    expect(openSpecChangeBatchTask(
+      [batch('baseline', ['open'], { target: 'baseline' })],
+      'baseline-internal',
+    )).toBeUndefined();
+  });
+
+  it('snapshots the live project spec-change batch task even while another session holds its claim', async () => {
+    const now = 1_000_000_000;
+    const project = 'project-batch-link';
+    writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
+    mkdirSync(join(dir, 'projects', 'batch-link'), { recursive: true });
+    const fields = (dispositions: string[], target = `project:${project}`) => ({
+      spec_change_request: {
+        revisionId: 'spec-rev-1', clauses: ['YAPA-DEMO-1'], target,
+        proposedChange: 'Change the panel.',
+      },
+      spec_change_batch: {
+        target,
+        state: 'collecting',
+        brief: { text: 'Change the panel.', version: 1 },
+        items: dispositions.map((disposition, index) => ({
+          id: `item-${index + 1}`, source: `source-${index}`, sourceTaskIds: [], clauses: ['YAPA-DEMO-1'],
+          goal: 'Change the panel', waitingTaskIds: [], originalRevisionId: 'spec-rev-1', disposition, addedAt: 1,
+        })),
+      },
+    });
+    const add = (id: string, extra: Record<string, any>) =>
+      getStore().addDocument(project, id, id, { type: 'task', status: 'pending', priority: 'high', ...extra });
+    await add('live-batch', {
+      ...fields(['published', 'open']),
+      status: 'in_progress',
+      claim: {
+        user: 'teammate', session: 'other-session', device: null,
+        acquired_at: now, heartbeat_at: now, expires_at: now + 3600, ttl_seconds: 7200, shared: true,
+      },
+    });
+    await add('closed-batch', { ...fields(['open']), status: 'complete' });
+    await add('empty-batch', fields(['published']));
+    await add('baseline-batch', fields(['open'], 'baseline'));
+
+    const read = () => buildStatusSnapshot(
+      { sessions: { get: () => undefined } },
+      () => resolveConfig({}),
+      { sessionId: 'ds-batch-link', cwd: join(dir, 'projects', 'batch-link'), localUser: 'tester', now },
+    );
+    const first = await read();
+    expect(first.specChangeBatch).toMatchObject({
+      id: 'live-batch',
+      status: 'in_progress',
+      specChangeBatch: { target: `project:${project}`, items: [{ disposition: 'published' }, { disposition: 'open' }] },
+    });
+    expect(first.specChangeBatch?.claim).toBeUndefined();
+    // The other session's claim keeps it out of the task lists, but not out of the link.
+    expect(listTasks(first).map(item => item.id)).not.toContain('live-batch');
+
+    await getStore().updateDocument(project, 'live-batch', { status: 'complete' });
+    await add('replacement-batch', { ...fields(['pending']), updated_at: 20 });
+    const second = await read();
+    expect(second.specChangeBatch?.id).toBe('replacement-batch');
   });
 
   it('surfaces a signed-out state with the sign-in hint', async () => {
