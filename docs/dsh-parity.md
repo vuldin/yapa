@@ -163,22 +163,24 @@ a documentation preference.
   with **View Diff** and **Cancel**. Editing the text saves it on the task
   (a versioned write for a batch). Agents open proactive needs with
   `yapa_spec_request`, which appends a change item to the one open batch for
-  the project target. View Diff generates the
-  revision against the currently active spec from that text (asking this
+  the project target (or, in project-yapa, the separate baseline batch). View Diff generates the
+  revision against the active project or baseline spec from that text (asking this
   session's agent, or showing a current pending proposal when the text is
   unchanged), then shows only the changed sections with their clause diffs and
   additions/removals marked (or changed hunks when text outside clauses
   changes), with Approve and Reject and a stale-proposal warning when the
-  active revision moved. Cancel closes the pop-up without generating a diff.
-  **Edit spec manually** remains a secondary path with a live changed-hunk edit
+  active revision moved; a baseline proposal shows baseline-specific wording and
+  Approve records a human baseline approval instead of publishing a project
+  revision. Cancel closes the pop-up without generating a diff.
+  **Edit spec manually** remains a secondary path for a project target with a live changed-hunk edit
   diff and the human-only approval form that loads the active spec and requires
-  the expected revision and evidence. When the composer proposal dock already shows the same proposal, the
+  the expected revision and evidence; baseline cards hide it. When the composer proposal dock already shows the same proposal, the
   task card suppresses its duplicate diff. The card does
   not offer an ordinary start action. An agent can instead propose the revision with `yapa_spec_propose`: the
   session shows its changed hunks in a card above the message box, with
   Approve and Reject buttons (or the agent calls `yapa_spec_publish`, which
-  publishes only after the person approves that call in DSH's approval
-  prompt). A new Session is opened in the same
+  publishes a project revision only after the person approves that call in DSH's approval
+  prompt; a baseline proposal is approved only on the card). A new Session is opened in the same
   workspace only when a new-session action is chosen. Verifying and claimed
   tasks show details only; **Close/Dismiss** closes the card.
   A parent (program) task is one entry in Other open tasks while one of its

@@ -208,7 +208,10 @@ waiting-task re-check after publication, agent/CLI/MCP request creation
 (`yapa_spec_request` / `yapa spec request`), and the DSH batch pop-up with
 View Diff and approval. The legacy per-request task path remains supported
 for baseline requests and for existing project requests until the migration
-is applied.
+is applied. A later workstream (`vuldin-1336`) added the separate
+baseline-target batch, available only in project-yapa and approved by a person
+through the baseline approval record; the project-target migration described
+here is unchanged.
 
 The migration tool is `yapa spec migrate-batches [--collection C] [--apply]`
 (dry run by default; idempotent; nothing deleted). Its dry-run report for the
