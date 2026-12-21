@@ -423,9 +423,12 @@ project's revision 1 (origin `baseline`), and changing one needs a baseline
 change (or a local `{overrides=<BASELINE-ID>}` clause; see Local overrides
 below). In a project revision, a new clause id must carry a project prefix
 (for example `YAPA-...`); a new unprefixed, baseline-style id is refused.
-Baseline-only needs stay on the separate baseline path (a baseline-change
-decision, or a per-request baseline task with the title `Change the baseline
-spec: <clauses>`); they are never folded into a project batch. A legacy
+Baseline needs are collected in a separate open baseline-target batch in the
+project-yapa collection, with the same change-item, review-brief, drafting-owner,
+freeze and waiting-task behavior as a project batch. Only a project-yapa
+session may create or work a baseline-target request or batch; a baseline need
+raised in another project stays a human-decision need. Baseline targets are
+never folded into a project batch. A legacy
 project request task (title `Revise <collection>'s spec: <clauses>`) remains
 publishable until the migration folds it into the batch and closes it as
 superseded; a waiting task's gate text names the target in plain words

@@ -40,7 +40,7 @@ This came from two gaps in the current code:
 | What it is | The template every managed project starts from: `packages/core/specs/default-project-spec.md`, built in as `DEFAULT_PROJECT_SPEC` with `DEFAULT_PROJECT_SPEC_VERSION` | project-yapa's revision chain: its baseline copy plus `YAPA-*` clauses | That project's revision chain: its baseline copy plus its own clauses |
 | What it governs | How *any* project governs itself: purpose belongs to people, admission, evidence, no self-approval, change rules | What YAPA *the product* does, for every project it manages: scoping, privacy, sync, frontends, curation | That project's purpose, scope and commitments |
 | Clause ids | Unprefixed: `PURPOSE-1`, `SCOPE-2`, `ADMISSION-1`… | `YAPA-*` | Prefixed by that project |
-| How it changes | A YAPA code change, approved by the owner (below) | `yapa_spec_propose` (diff in the session), then `yapa_spec_publish`, approved by a person in the approval prompt | Same as project-yapa |
+| How it changes | Its own open baseline batch, worked only in a project-yapa session and approved by a person; the approved change is then YAPA code (below) | `yapa_spec_propose` (diff in the session), then `yapa_spec_publish`, approved by a person in the approval prompt | Same as project-yapa |
 
 project-yapa has two roles. It is a managed project like any other, with its own
 baseline copy. Its `YAPA-*` clauses are also the product contract for behavior
@@ -136,11 +136,19 @@ upgrades are never applied automatically.
 ## 4. The baseline-change path
 
 The baseline is YAPA code, so changing it is YAPA product work in project-yapa.
-The person approves the change itself, not a spec-check result:
+Its needs are collected in a **separate baseline spec-change batch** (the
+`baseline` target): at most one open baseline batch exists, in the project-yapa
+collection, with change items, one drafting owner, a versioned review brief,
+a frozen pending proposal and waiting-task gating, like a project batch. A
+baseline target request or batch is available only in a project-yapa session;
+a baseline need raised from any other project stays a human-decision need. The
+person approves the batch's revision, not a spec-check result:
 
 1. **Owner decision first.** A task that changes baseline content always gets a
    `human-decision` gate. The decision (owner vuldin) states the clause change
-   and why it belongs in the baseline rather than in project-yapa.
+   and why it belongs in the baseline rather than in project-yapa. In
+   project-yapa the need joins the open baseline batch; in another project it
+   records the decision without creating a baseline change there.
 2. **Code change.** Edit `packages/core/specs/default-project-spec.md`,
    regenerate `default-project-spec.generated.ts`, and bump
    `DEFAULT_PROJECT_SPEC_VERSION`. A test pins the hash to the version, so

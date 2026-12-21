@@ -70,6 +70,15 @@ export function isPrefixedProjectClauseId(id: string): boolean {
   return /^[A-Z][A-Z0-9]*(?:-[A-Z0-9]+){2,}$/.test(id);
 }
 
+/**
+ * Whether a clause id is a baseline-style id (one word plus a number, e.g.
+ * `SCOPE-3`), not a project-prefixed id (`YAPA-DATA-1`). Used for proposed new
+ * clauses in a baseline-target spec-change batch.
+ */
+export function isBaselineStyleClauseId(id: string): boolean {
+  return /^[A-Z][A-Z0-9]*-\d+$/.test(id) && !isPrefixedProjectClauseId(id);
+}
+
 /** The target a request gets when none is given: baseline only when every clause is baseline-derived. */
 export function inferSpecChangeTarget(
   collection: string,

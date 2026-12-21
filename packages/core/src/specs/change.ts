@@ -45,6 +45,7 @@ import {
   attachWaitingTaskToBatch,
   isLiveSpecChangeItem,
   isSpecChangeBatchTask,
+  specChangeReference,
   type SpecChangeBatch,
   type SpecChangeItem,
 } from './batch.js';
@@ -183,12 +184,6 @@ async function loadOpenRequest(requestId: string) {
 export async function createSpecChangeRequest(input: CreateSpecChangeRequestInput): Promise<SpecChangeRequestCreated> {
   const project = input.project.trim();
   if (!project) throw new SpecChangeError('a spec-change request needs a project/collection');
-  const active = await getActiveProjectSpec(project);
-  if (!active) throw new SpecChangeError(`project ${project} has no active project spec`);
-  const revisionId = input.revisionId?.trim() || active.id;
-  if (revisionId !== active.id) {
-    throw new SpecChangeError(`spec-change requests must use the active revision ${active.id}, not ${revisionId}`);
-  }
   const waitingTaskIds = [...new Set((input.waitingTaskIds ?? []).map(id => id.trim()).filter(Boolean))];
   const waitingDocs = await Promise.all(waitingTaskIds.map(async id => {
     const task = await getTask(id);
@@ -207,14 +202,30 @@ export async function createSpecChangeRequest(input: CreateSpecChangeRequestInpu
   if (!clauses.length) {
     throw new SpecChangeError('a spec-change request needs at least one clause id (or a waiting task check with a revise list)');
   }
-  const known = new Set(active.clauses.map(clause => clause.id));
   if (input.target !== undefined && !isSpecChangeTarget(input.target)) {
     throw new SpecChangeError(`unknown spec-change target: ${String(input.target)}`);
   }
   const baselineIds = await baselineDerivedClauseIds(project);
-  const target = input.target ?? inferSpecChangeTarget(project, clauses, baselineIds);
+  let target: SpecChangeTarget;
+  if (input.target !== undefined) {
+    target = input.target;
+  } else {
+    const active = await getActiveProjectSpec(project);
+    if (!active) throw new SpecChangeError(`project ${project} has no active project spec`);
+    target = inferSpecChangeTarget(project, clauses, baselineIds);
+  }
   if (target !== 'baseline' && target !== projectSpecChangeTarget(project)) {
     throw new SpecChangeError(`a spec-change request for ${project} cannot target ${target}`);
+  }
+  const reference = await specChangeReference(project, target);
+  if (!reference) {
+    throw new SpecChangeError(target === 'baseline'
+      ? 'the baseline spec is unavailable'
+      : `project ${project} has no active project spec`);
+  }
+  const revisionId = input.revisionId?.trim() || reference.revisionId;
+  if (revisionId !== reference.revisionId) {
+    throw new SpecChangeError(`spec-change requests must use the active revision ${reference.revisionId}, not ${revisionId}`);
   }
   const violation = projectTargetClauseViolation(target, clauses, baselineIds);
   if (violation) throw new SpecChangeError(violation);
@@ -223,17 +234,9 @@ export async function createSpecChangeRequest(input: CreateSpecChangeRequestInpu
   if (!reason || reason === 'Requested spec change') {
     throw new SpecChangeError('a spec-change request needs a reason: why the change is needed and enough detail for an agent to generate it');
   }
-  if (target === 'baseline') {
-    const unknown = clauses.filter(id => !known.has(id));
-    if (unknown.length) {
-      throw new SpecChangeError(`spec-change request cites unknown clause(s) ${unknown.join(', ')} for revision ${revisionId}`);
-    }
-    const requestId = await ensureSpecChangeTask(project, String(trigger), revisionId, clauses, reason, target, input.proposedChange);
-    if (waitingTaskIds.length) await linkSpecChangeRequest(requestId, waitingTaskIds);
-    return { requestId, batchId: requestId, project, revisionId, clauses, target, waitingTaskIds };
-  }
-  // A project target keeps one open batch: the need becomes a change item in
-  // that batch (deduplicated per trigger) instead of a new request task.
+  // Each target keeps one open batch: the need becomes a change item in that
+  // batch (deduplicated per trigger) instead of a new request task. Baseline
+  // and project targets never share a batch.
   const added = await addSpecChangeItem({
     project,
     target,
@@ -268,10 +271,15 @@ export async function linkSpecChangeRequest(requestId: string, taskIds: string[]
   if (request.metadata.spec_change_request.publishedRevisionId) {
     throw new SpecChangeError(`spec-change request ${requestId} already has a published revision`);
   }
-  const active = await getActiveProjectSpec(request.collection);
-  if (!active) throw new SpecChangeError(`project ${request.collection} has no active project spec`);
-  if (request.metadata.spec_change_request.revisionId !== active.id) {
-    throw new SpecChangeError(`spec-change request ${requestId} is stale: it targets revision ${request.metadata.spec_change_request.revisionId}, not the active revision ${active.id}`);
+  const target = recordedSpecChangeTarget(request.metadata.spec_change_request, request.collection);
+  const reference = await specChangeReference(request.collection, target);
+  if (!reference) {
+    throw new SpecChangeError(target === 'baseline'
+      ? 'the baseline spec is unavailable'
+      : `project ${request.collection} has no active project spec`);
+  }
+  if (request.metadata.spec_change_request.revisionId !== reference.revisionId) {
+    throw new SpecChangeError(`spec-change request ${requestId} is stale: it targets revision ${request.metadata.spec_change_request.revisionId}, not the active revision ${reference.revisionId}`);
   }
   const ids = [...new Set(taskIds.map(id => id.trim()).filter(Boolean))];
   const isBatch = isSpecChangeBatchTask(request.metadata);
@@ -311,15 +319,20 @@ export async function rebaseSpecChangeRequest(
   if (request.publishedRevisionId) {
     throw new SpecChangeError(`spec-change request ${requestId} already has a published revision`);
   }
-  const active = await getActiveProjectSpec(task.collection);
-  if (!active) throw new SpecChangeError(`project ${task.collection} has no active project spec`);
-  if (request.revisionId === active.id) {
-    return { rebased: false, revisionId: active.id, previousRevisionId: request.revisionId };
+  const target = recordedSpecChangeTarget(request, task.collection);
+  const reference = await specChangeReference(task.collection, target);
+  if (!reference) {
+    throw new SpecChangeError(target === 'baseline'
+      ? 'the baseline spec is unavailable'
+      : `project ${task.collection} has no active project spec`);
   }
-  const patch: Record<string, any> = { spec_change_request: { ...request, revisionId: active.id } };
+  if (request.revisionId === reference.revisionId) {
+    return { rebased: false, revisionId: reference.revisionId, previousRevisionId: request.revisionId };
+  }
+  const patch: Record<string, any> = { spec_change_request: { ...request, revisionId: reference.revisionId } };
   if (isSpecChangeBatchTask(task.metadata)) {
     const current = task.metadata.spec_change_batch as SpecChangeBatch;
-    const next: SpecChangeBatch = { ...current, revisionId: active.id };
+    const next: SpecChangeBatch = { ...current, revisionId: reference.revisionId };
     if (current.state === 'frozen') {
       // A proposal was bound to the old parent revision; moving the spec
       // forward invalidates it so the frozen change set is regenerated.
@@ -332,7 +345,7 @@ export async function rebaseSpecChangeRequest(
     patch.spec_change_batch = next;
   }
   await updateTask(requestId, patch, { actor: 'agent' });
-  return { rebased: true, revisionId: active.id, previousRevisionId: request.revisionId };
+  return { rebased: true, revisionId: reference.revisionId, previousRevisionId: request.revisionId };
 }
 
 function gateFromAssessment(

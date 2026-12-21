@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createConfig, resetConfig, setConfig } from '../config.js';
 import { addDocument, createLocalStore, getDocumentsByFilter, getDocumentsByIds, resetStore, setStore } from '../store/index.js';
-import { DEFAULT_PROJECT_SPEC, DEFAULT_PROJECT_SPEC_VERSION } from './baseline.js';
+import { DEFAULT_PROJECT_SPEC, DEFAULT_PROJECT_SPEC_VERSION, baselineSpecRevisionId } from './baseline.js';
 import {
   getProjectSpecApproval,
   baselineUpgradeOfferFor,
@@ -379,8 +379,10 @@ describe('spec-change requests and publication', () => {
     }
 
     const humanOnly = await install('private-spec-change-human-only');
-    const humanOnlyRequest = await createSpecChangeRequest({ project: 'private-spec-change-human-only', clauses: ['SAFETY-1'], reason: 'Attempt a protected safety change.' });
-    const humanOnlyContent = setClauseBody(humanOnly.content, 'SAFETY-1', 'Agent attempted a protected safety change.');
+    const humanOnlyActive = await publishHumanRevision('private-spec-change-human-only', humanOnly,
+      `${DEFAULT_PROJECT_SPEC.content}\n### SAFETY-LOCAL-1 — Local safety rule {authority=human-only}\nOriginal human-only wording.\n`);
+    const humanOnlyRequest = await createSpecChangeRequest({ project: 'private-spec-change-human-only', clauses: ['SAFETY-LOCAL-1'], reason: 'Attempt a protected safety change.' });
+    const humanOnlyContent = setClauseBody(humanOnlyActive.content, 'SAFETY-LOCAL-1', 'Agent attempted a protected safety change.');
     await expect(publishAgentSpecChange(humanOnlyRequest.requestId, {
       content: humanOnlyContent, lane: 'generated', evidence: 'No human approval.',
     })).rejects.toMatchObject({ code: 'spec_change_denied', reason: 'not-delegated' });
@@ -781,10 +783,14 @@ describe('spec-change requests and publication', () => {
     await install(project);
     const created = await createSpecChangeRequest({ project, clauses: ['SCOPE-2'], reason: 'Clarify the baseline scope rule.' });
     expect(created.target).toBe('baseline');
+    expect(created.requestId).toBe(created.batchId);
     const request = await getTask(created.requestId);
-    expect(request?.title).toBe('Change the baseline spec: SCOPE-2');
+    expect(request?.title).toBe('Spec-change batch: the default spec every new project copies');
     expect(request?.metadata.spec_change_request).toMatchObject({
-      clauses: ['SCOPE-2'], target: 'baseline',
+      clauses: ['SCOPE-2'], target: 'baseline', revisionId: baselineSpecRevisionId(),
+    });
+    expect(request?.metadata.spec_change_batch).toMatchObject({
+      target: 'baseline', revisionId: baselineSpecRevisionId(),
     });
   });
 

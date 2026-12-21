@@ -37,3 +37,13 @@ export const DEFAULT_PROJECT_SPEC = Object.freeze({
   content: DEFAULT_PROJECT_SPEC_CONTENT,
   source: DEFAULT_PROJECT_SPEC_SOURCE_PATH,
 });
+
+/**
+ * The revision identifier a baseline spec-change batch records while it is
+ * open. The built-in baseline is product code rather than a stored project
+ * revision, so this stable id (version-pinned to the shipped baseline) is the
+ * baseline counterpart of a project revision id.
+ */
+export function baselineSpecRevisionId(version = DEFAULT_PROJECT_SPEC_VERSION): string {
+  return `baseline:${DEFAULT_PROJECT_SPEC_ID}@v${version}`;
+}
