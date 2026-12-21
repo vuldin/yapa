@@ -117,6 +117,24 @@ describe('MCP project spec tools', () => {
     }));
     expect(added).toContain('YAPA-NEW-1');
     expect((await getTask(batchId))?.metadata.spec_change_batch.items).toHaveLength(2);
+
+    // A baseline-only need is refused outside project-yapa.
+    const refused = await call('spec_request', {
+      collection: own, clauses: ['SCOPE-2'], title: 'Baseline need elsewhere',
+      reason: 'Should not open a baseline batch in this collection.',
+    });
+    expect(textOf(refused)).toContain('project-yapa');
+  });
+
+  it('opens a baseline-only need in the project-yapa collection in its own batch', async () => {
+    await installBaselineProjectSpec('project-yapa');
+    const added = textOf(await call('spec_request', {
+      collection: 'project-yapa', clauses: ['SCOPE-2'], title: 'Clarify baseline scope',
+      reason: 'Make the baseline scope rule explicit.', source: 'test:baseline-trigger',
+    }));
+    expect(added).toContain('the default spec every new project copies');
+    const batchId = (added.match(/spec-change batch ([^\s(]+)/)?.[1] ?? '') as string;
+    expect((await getTask(batchId))?.metadata.spec_change_batch).toMatchObject({ target: 'baseline' });
   });
 
   it('carries a task created through MCP from a spec gate to admission after an approved revision', async () => {

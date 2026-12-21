@@ -890,6 +890,10 @@ export function YapaTaskDock(props: any): any {
   };
   const runSpecApproval = (): void => {
     if (busy) return;
+    if (card.task.specChangeRequest?.target === 'baseline') {
+      setError(translate('tasks.spec.baselineManualUnsupported'));
+      return;
+    }
     const actions = props.taskActions;
     if (!actions || typeof actions.approveSpec !== 'function') {
       setError(translate('tasks.spec.unavailable'));
@@ -934,7 +938,7 @@ export function YapaTaskDock(props: any): any {
       return;
     }
     const validProposal = !!specProposal
-      && (!activeSpec || activeSpec.revision === specProposal.parentRevisionId)
+      && (specProposal.target === 'baseline' || !activeSpec || activeSpec.revision === specProposal.parentRevisionId)
       && text === savedSpecChangeText;
     setBusy('view-diff');
     setError(null);
@@ -954,9 +958,12 @@ export function YapaTaskDock(props: any): any {
         throw new Error(translate('tasks.spec.proposeUnavailable'));
       }
       setAwaitingSpecDiff(pendingProposals.map(p => p.id));
+      const generateAgainst = card.task.specChangeRequest?.target === 'baseline'
+        ? 'the active baseline spec'
+        : 'the currently active spec revision';
       const prompt = card.task.specChangeBatch
-        ? `[YAPA task card] Draft a spec revision for spec-change batch ${card.task.id} (${card.task.title}) and call yapa_spec_propose with request_id "${card.task.id}"; stop after proposing so I can review the diff. Generate it against the currently active spec revision from this review brief, changing only the clauses listed in the batch's change items:\n\n${text}`
-        : `[YAPA task card] Draft a spec revision for spec-change request ${card.task.id} (${card.task.title}) and call yapa_spec_propose with request_id "${card.task.id}"; stop after proposing so I can review the diff. Generate it against the currently active spec revision from this proposed change:\n\n${text}`;
+        ? `[YAPA task card] Draft a spec revision for spec-change batch ${card.task.id} (${card.task.title}) and call yapa_spec_propose with request_id "${card.task.id}"; stop after proposing so I can review the diff. Generate it against ${generateAgainst} from this review brief, changing only the clauses listed in the batch's change items:\n\n${text}`
+        : `[YAPA task card] Draft a spec revision for spec-change request ${card.task.id} (${card.task.title}) and call yapa_spec_propose with request_id "${card.task.id}"; stop after proposing so I can review the diff. Generate it against ${generateAgainst} from this proposed change:\n\n${text}`;
       return Promise.resolve(notify(sessionId, prompt));
     }).catch((actionError: unknown) => {
       setAwaitingSpecDiff(null);
@@ -998,13 +1005,20 @@ export function YapaTaskDock(props: any): any {
       h('button', {
         type: 'button', className: 'yapa-spec-btn yapa-spec-btn-primary', disabled: !!busy, onClick: () => runSpecProposalDecision('approve'),
       }, busy === 'approve' ? 'Publishing…' : 'Approve'));
-    const staleProposal = activeSpec?.revision && specProposal.parentRevisionId !== activeSpec.revision
+    const staleProposal = specProposal.target !== 'baseline' && activeSpec?.revision && specProposal.parentRevisionId !== activeSpec.revision
       ? translate('tasks.spec.staleProposal', {
         proposal: specProposal.parentRevisionId,
         active: activeSpec.revision,
       })
       : undefined;
-    const summary = translate('tasks.spec.proposalSummary', {
+    const baselineProposal = specProposal.target === 'baseline';
+    const proposalTitle = translate(baselineProposal ? 'tasks.spec.waitingBaselineTitle' : 'tasks.spec.waitingTitle', {
+      collection: specProposal.collection,
+    });
+    const proposalMeta = baselineProposal
+      ? translate('tasks.spec.baselineProposalMeta', { revision: specProposal.parentRevisionId })
+      : `before: ${specProposal.parentRevisionId} · after: proposed`;
+    const summary = translate(baselineProposal ? 'tasks.spec.proposalBaselineSummary' : 'tasks.spec.proposalSummary', {
       id: specProposal.id,
       request: specProposal.requestId,
       changeLine: specProposal.changeLine,
@@ -1016,15 +1030,15 @@ export function YapaTaskDock(props: any): any {
     }).filter(section => section.status === 'changed' || section.status === 'added' || section.status === 'removed');
     if (changedSections.length && !specProposal.changeLine.includes('Text outside clauses')) {
       return specReviewStateNode({
-        title: translate('tasks.spec.waitingTitle', { collection: specProposal.collection }),
-        meta: `before: ${specProposal.parentRevisionId} · after: proposed`,
+        title: proposalTitle,
+        meta: proposalMeta,
         summary,
         sections: changedSections.map(section => specSectionCardNode(section, translate)),
         footer,
       });
     }
     return specDiffCardNode({
-      title: translate('tasks.spec.waitingTitle', { collection: specProposal.collection }),
+      title: proposalTitle,
       parent: specProposal.parentRevisionId,
       summary,
       model: buildSpecDiffModel(specProposal.before, specProposal.after),
@@ -1033,8 +1047,12 @@ export function YapaTaskDock(props: any): any {
   }
   if (specProposal && specProposalInDock && showSpecDiff) {
     return specReviewStateNode({
-      title: translate('tasks.spec.requestTitle', { collection: card.collection }),
-      meta: `before: ${specProposal.parentRevisionId} · after: proposed`,
+      title: specProposal.target === 'baseline'
+        ? translate('tasks.spec.waitingBaselineTitle', { collection: card.collection })
+        : translate('tasks.spec.requestTitle', { collection: card.collection }),
+      meta: specProposal.target === 'baseline'
+        ? translate('tasks.spec.baselineProposalMeta', { revision: specProposal.parentRevisionId })
+        : `before: ${specProposal.parentRevisionId} · after: proposed`,
       summary: translate('tasks.spec.shownInDock', {
         id: specProposal.id,
         request: specProposal.requestId,
@@ -1059,8 +1077,10 @@ export function YapaTaskDock(props: any): any {
         : request?.target?.startsWith('project:')
           ? `${request.target.slice('project:'.length)}'s own spec`
           : 'this project');
-    const revision = activeSpec?.revision ?? specRevision ?? request?.revisionId ?? '—';
-    const staleRequest = request?.revisionId && activeSpec?.revision && request.revisionId !== activeSpec.revision
+    const revision = request?.target === 'baseline'
+      ? (request?.revisionId ?? '—')
+      : (activeSpec?.revision ?? specRevision ?? request?.revisionId ?? '—');
+    const staleRequest = request?.target !== 'baseline' && request?.revisionId && activeSpec?.revision && request.revisionId !== activeSpec.revision
       ? translate('tasks.spec.staleRequest', { request: request.revisionId, active: activeSpec.revision })
       : undefined;
     const awaiting = awaitingSpecDiff !== null;
@@ -1082,9 +1102,11 @@ export function YapaTaskDock(props: any): any {
       h('button', {
         type: 'button', className: 'yapa-spec-btn yapa-spec-btn-primary', disabled: !!busy || awaiting || !specChangeText.trim(), onClick: runViewDiff,
       }, translate(awaiting ? 'tasks.spec.generatingDiffButton' : busy === 'view-diff' ? 'tasks.spec.viewDiffBusy' : 'tasks.spec.viewDiff')),
-      h('button', {
-        type: 'button', className: 'yapa-spec-btn', disabled: !!busy || awaiting, onClick: () => setManualSpecForm(true),
-      }, translate('tasks.spec.editManually')),
+      request?.target === 'baseline'
+        ? null
+        : h('button', {
+          type: 'button', className: 'yapa-spec-btn', disabled: !!busy || awaiting, onClick: () => setManualSpecForm(true),
+        }, translate('tasks.spec.editManually')),
       h('button', {
         type: 'button', className: 'yapa-spec-btn', disabled: !!busy, onClick: () => clearTaskCard(sessionId),
       }, translate('tasks.spec.dismiss')));
@@ -1537,7 +1559,7 @@ async function decideProposal(sessionId: string, id: string, action: 'approve' |
 }
 
 /** One pending proposal: its diff and the person's Approve / Reject decision. */
-interface PublishedNotice { id: string; collection: string; revision: string; sequence?: number; rechecked?: number }
+interface PublishedNotice { id: string; collection: string; revision: string; sequence?: number; rechecked?: number; baseline?: boolean }
 
 function SpecProposalDockCard(props: {
   sessionId: string; proposal: PendingSpecProposal; onDone: (id: string) => void; onPublished: (notice: PublishedNotice) => void;
@@ -1552,7 +1574,11 @@ function SpecProposalDockCard(props: {
     decideProposal(props.sessionId, p.id, action)
       .then((body) => {
         if (action === 'approve') {
-          props.onPublished({ id: p.id, collection: p.collection, revision: String(body.revision ?? ''), sequence: body.sequence, rechecked: body.rechecked });
+          props.onPublished({
+            id: p.id, collection: p.collection, revision: String(body.revision ?? ''),
+            sequence: body.sequence, rechecked: body.rechecked,
+            ...(p.target === 'baseline' ? { baseline: true } : {}),
+          });
         }
         props.onDone(p.id);
         // The decision is recorded either way; telling the agent is best effort.
@@ -1567,11 +1593,15 @@ function SpecProposalDockCard(props: {
     }, busy === 'reject' ? 'Rejecting…' : 'Reject'),
     h('button', {
       type: 'button', className: 'yapa-spec-btn yapa-spec-btn-primary', disabled: !!busy, onClick: () => act('approve'),
-    }, busy === 'approve' ? 'Publishing…' : 'Approve'));
+    }, busy === 'approve' ? (p.target === 'baseline' ? 'Approving…' : 'Publishing…') : 'Approve'));
   return h(SpecDiffCard, {
-    title: `Spec change waiting for your approval: ${p.collection}'s own spec`,
+    title: p.target === 'baseline'
+      ? 'Baseline spec change waiting for your approval'
+      : `Spec change waiting for your approval: ${p.collection}'s own spec`,
     collection: p.collection, parent: p.parentRevisionId, before: p.before, after: p.after,
-    summary: `${p.id} for request ${p.requestId}. ${p.changeLine} Approve publishes it as a new revision, approved by you; Reject discards it.`,
+    summary: p.target === 'baseline'
+      ? `${p.id} for request ${p.requestId}. ${p.changeLine} Approve records the baseline change and its rollout, approved by you; Reject discards it.`
+      : `${p.id} for request ${p.requestId}. ${p.changeLine} Approve publishes it as a new revision, approved by you; Reject discards it.`,
     footer,
   });
 }
@@ -1594,8 +1624,11 @@ export function YapaSpecProposalDock(props: any): any {
   if ((!items.length && !notices.length) || !sessionId) return null;
   const noticeRows = (notices as PublishedNotice[]).map((n: PublishedNotice) => h('div', { key: `n-${n.id}`, className: 'yapa-spec-diff yapa-spec-done', role: 'status' },
     h('style', null, SPEC_DIFF_CSS),
-    h('span', null, `Approved: published revision ${n.revision}${n.sequence ? ` (sequence ${n.sequence})` : ''} of ${n.collection}'s spec`
-      + `${typeof n.rechecked === 'number' ? `; ${n.rechecked} waiting task${n.rechecked === 1 ? '' : 's'} re-checked` : ''}.`),
+    h('span', null, n.baseline
+      ? `Approved: baseline change approval ${n.revision} recorded for ${n.collection}'s baseline spec`
+        + `${typeof n.rechecked === 'number' ? `; ${n.rechecked} waiting task${n.rechecked === 1 ? '' : 's'} re-checked` : ''}.`
+      : `Approved: published revision ${n.revision}${n.sequence ? ` (sequence ${n.sequence})` : ''} of ${n.collection}'s spec`
+        + `${typeof n.rechecked === 'number' ? `; ${n.rechecked} waiting task${n.rechecked === 1 ? '' : 's'} re-checked` : ''}.`),
     h('button', {
       type: 'button', className: 'yapa-spec-btn',
       onClick: () => setNotices((prev: PublishedNotice[]) => prev.filter(x => x.id !== n.id)),

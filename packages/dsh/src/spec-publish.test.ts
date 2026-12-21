@@ -3,6 +3,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  addSpecChangeItem,
+  baselineSpecRevisionId,
   createConfig,
   createLocalStore,
   createSpecChangeRequest,
@@ -20,7 +22,7 @@ import {
   updateTask,
   type TaskSpecCheck,
 } from '@yapa/core';
-import { SPEC_PROPOSE_TOOL, SPEC_PUBLISH_CHANNEL, SPEC_PUBLISH_TOOL, SPEC_REQUEST_TOOL, decideSpecProposal, proposalsForQuery, proposalsForRequest, proposalsForSession, registerSpecPublish, type SpecProposalDecisions, type SpecProposals } from './spec-publish.js';
+import { SPEC_PROPOSE_TOOL, SPEC_PUBLISH_CHANNEL, SPEC_PUBLISH_TOOL, SPEC_REQUEST_TOOL, SPEC_WITHDRAW_TOOL, decideSpecProposal, proposalsForQuery, proposalsForRequest, proposalsForSession, registerSpecPublish, type SpecProposalDecisions, type SpecProposals } from './spec-publish.js';
 import { SPEC_APPROVAL_CHANNEL } from './spec-route.js';
 
 let dir: string;
@@ -394,3 +396,74 @@ describe('spec publication through the harness approval prompt', () => {
     await expect(h.execute(publish, 'call-1')).rejects.toThrow(/not approved/);
   });
 });
+
+describe('baseline batches and change-item withdrawal through DSH tools', () => {
+  it('accepts a baseline-only need from project-yapa and approves it on the card as a human baseline change', async () => {
+    const project = 'project-yapa';
+    const installed = await installBaselineProjectSpec(project);
+    const h = harness();
+    const created = await h.tools.get(SPEC_REQUEST_TOOL).execute({
+      collection: project, clauses: ['SCOPE-2'], title: 'Clarify baseline scope',
+      reason: 'Make the baseline scope rule explicit.',
+    }, { agent: { id: 'session-1' } });
+    expect(created.target).toBe('baseline');
+    const content = setBody(installed.revision.content, 'SCOPE-2', 'Clarified baseline scope rule.');
+    const p = await h.propose({ request_id: created.batch_id, content, evidence: 'Owner decided the baseline scope wording.' });
+    expect(p.parent_revision).toBe(baselineSpecRevisionId());
+    expect(p.summary).toContain('the default spec every new project copies');
+    expect(proposalsForRequest(h.proposals, created.batch_id)).toEqual([
+      expect.objectContaining({ target: 'baseline', parentRevisionId: baselineSpecRevisionId() }),
+    ]);
+    // The approval prompt tool refuses baseline proposals; the card is the human surface.
+    expect(await h.preExecute({ proposal_id: p.proposal_id })).toMatchObject({
+      kind: 'deny', reason: expect.stringContaining('card'),
+    });
+    const decided = await decideSpecProposal(h.proposals, h.decisions, {
+      session: 'session-1', id: p.proposal_id, action: 'approve',
+    });
+    expect(decided).toMatchObject({
+      status: 200,
+      body: { baseline: true, action: 'approve', requestCompleted: true, rollout: 'not-offered' },
+    });
+    const task = await getTask(created.batch_id);
+    expect(task?.metadata.status).toBe('complete');
+    expect(task?.metadata.spec_change_batch).toMatchObject({
+      target: 'baseline', state: 'published', baselineApprovalId: (decided.body as any).approvalId,
+      baselineRollout: 'not-offered',
+    });
+  });
+
+  it('withdraws a change item with a reason through the exposed tool', async () => {
+    const { project, requestId } = await openRequest();
+    await addSpecChangeItem({
+      project, clauses: ['YAPA-WITHDRAW-1'], goal: 'A withdrawable need', source: 'test:second-need',
+    });
+    const withSecond = await getTask(requestId);
+    expect(withSecond?.metadata.spec_change_batch.brief.text).toContain('A withdrawable need');
+    const second = withSecond!.metadata.spec_change_batch.items.find((item: any) => item.source === 'test:second-need');
+    expect(second).toBeTruthy();
+    const h = harness();
+    const result = await h.tools.get(SPEC_WITHDRAW_TOOL).execute({
+      batch_id: requestId, item_id: second.id, reason: 'No longer needed.',
+    }, { agent: { id: 'session-1' } });
+    expect(result).toMatchObject({ batch_id: requestId, item_id: second.id, changed: true });
+    const after = await getTask(requestId);
+    expect(after?.metadata.spec_change_batch.items.find((item: any) => item.id === second.id)).toMatchObject({
+      disposition: 'withdrawn', closedReason: 'No longer needed.',
+    });
+    expect(after?.metadata.spec_change_batch.brief.text).not.toContain('A withdrawable need');
+    const liveClauses = after!.metadata.spec_change_batch.items
+      .filter((item: any) => item.disposition === 'open' || item.disposition === 'pending')
+      .flatMap((item: any) => item.clauses);
+    expect(liveClauses).not.toContain('YAPA-WITHDRAW-1');
+  });
+});
+
+function setBody(content: string, id: string, body: string): string {
+  const lines = content.split('\n');
+  const start = lines.findIndex(line => new RegExp(`^#{2,6}\\s+${id}\\s+[—–-]`).test(line));
+  if (start < 0) throw new Error(`clause ${id} not found`);
+  let end = start + 1;
+  while (end < lines.length && !/^#{2,6}\s+/.test(lines[end])) end++;
+  return [...lines.slice(0, start + 1), body, '', ...lines.slice(end)].join('\n');
+}
