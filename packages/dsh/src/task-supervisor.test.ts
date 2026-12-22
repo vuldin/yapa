@@ -1018,4 +1018,35 @@ ${JSON.stringify({ rules })}
     const ctx = await supervisor.workContext(sid);
     expect(ctx?.tasks?.some(t => t.id === closed.id && t.closed === true && t.status === 'complete')).toBe(true);
   });
+
+  it('includes spec-change batch tasks and session-claimed tasks in the extractor context', async () => {
+    const { supervisor, toolResult, send, session, cwdOf } = setup();
+    const sid = 'sess-spec-context';
+    const cwd = cwdOf('spec-context');
+    const collection = 'project-spec-context';
+    const batch = await createTaskWithMetadata('Spec-change batch: demo', {}, collection);
+    const proposed = await createTaskWithMetadata('Spec-change batch: proposed', {}, collection);
+    const withdrawn = await createTaskWithMetadata('Spec-change batch: withdrawn', {}, collection);
+    const claimed = await createTaskWithMetadata('Claimed demo work', {}, collection);
+    const s = session(sid, cwd);
+    send(s, 'turn/start', { turn: 1 });
+    toolResult(sid, cwd, 'yapa_spec_request', { collection }, {
+      batch_id: batch.id, clauses: ['SCOPE-2'], target: `project:${collection}`, summary: 'Added a change item.',
+    });
+    await supervisor.whenIdle();
+    toolResult(sid, cwd, 'yapa_spec_propose', { request_id: proposed.id }, {
+      proposal_id: 'spec-proposal-test', summary: 'Proposed a change.',
+    });
+    await supervisor.whenIdle();
+    toolResult(sid, cwd, 'yapa_spec_withdraw_item', { batch_id: 'not-the-batch', item_id: 'item-2', reason: 'duplicate' }, {
+      batch_id: withdrawn.id, item_id: 'item-2', changed: true, summary: 'Withdrew the item.',
+    });
+    await supervisor.whenIdle();
+    await updateTask(claimed.id, { status: 'in_progress' }, { session: sid });
+    const ctx = await supervisor.workContext(sid);
+    expect(ctx?.tasks?.some(t => t.id === batch.id)).toBe(true);
+    expect(ctx?.tasks?.some(t => t.id === proposed.id)).toBe(true);
+    expect(ctx?.tasks?.some(t => t.id === withdrawn.id)).toBe(true);
+    expect(ctx?.tasks?.some(t => t.id === claimed.id)).toBe(true);
+  });
 });

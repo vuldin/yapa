@@ -1,5 +1,6 @@
 import { getActiveProjectSpec, type ProjectSpecRevision } from './store.js';
 import { isSpecChangeTarget, type SpecChangeTarget } from './target.js';
+import { metadataList } from '../metadata-adapter.js';
 
 /** What a spec check may conclude about a task. */
 export const TASK_SPEC_CHECK_OUTCOMES = [
@@ -108,9 +109,14 @@ export function isTaskSpecCheck(value: unknown): value is TaskSpecCheck {
     && typeof c.assessed_at === 'number' && Number.isFinite(c.assessed_at) && c.assessed_at > 0;
 }
 
-/** Internal gate records are not themselves judged against the project spec. */
+/** A completed session-work ledger entry records history, not work to admit. */
+function isSupervisorLedger(metadata: Record<string, any>): boolean {
+  return metadata.created_by_actor === 'supervisor' && metadataList(metadata.tags).includes('ledger');
+}
+
+/** Internal gate records and completed work ledgers are not judged against the project spec. */
 export function isSpecExemptTask(metadata: Record<string, any> | undefined | null): boolean {
-  return !!metadata && (metadata.program === true || isSpecChangeRequestTask(metadata));
+  return !!metadata && (metadata.program === true || isSpecChangeRequestTask(metadata) || isSupervisorLedger(metadata));
 }
 
 export function isSpecChangeRequestTask(metadata: Record<string, any> | undefined | null): boolean {

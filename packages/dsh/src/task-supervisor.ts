@@ -66,6 +66,8 @@ interface SessionState {
   turn?: number;
   /** Tasks created by this session, keyed by turn, so a late capture still knows which were fresh. */
   createdByTurn: Map<number, Set<string>>;
+  /** Spec-change batch/request tasks this session created or proposed on. */
+  trackedTaskIds: Set<string>;
   primaryTaskId?: string;
   primarySource?: 'agent' | 'supervisor' | 'prompt' | 'resume' | 'flow';
   workSignalSeen: boolean;
@@ -354,7 +356,7 @@ export class TaskSupervisor {
   async workContext(sessionId: string, turn?: number): Promise<ExtractorWorkContext | undefined> {
     const state = this.states.get(sessionId);
     if (!state || state.disposed) return undefined;
-    if (!state.workSignalSeen && !state.primaryTaskId && !state.todos.length && !state.goal && !state.createdByTurn.size) return undefined;
+    if (!state.workSignalSeen && !state.primaryTaskId && !state.todos.length && !state.goal && !state.createdByTurn.size && !state.trackedTaskIds.size) return undefined;
     let collection: string;
     try {
       collection = (await this.collectionFor(state)).collection;
@@ -364,7 +366,12 @@ export class TaskSupervisor {
     const all = await listTasks({ collection, includeComplete: true, includeUpcoming: true }).catch(() => []);
     const open = all.filter(t => !isTaskClosed(t.metadata));
     const relevant = new Map<string, (typeof open)[number]>();
-    for (const t of open) if (t.metadata.created_by_session === sessionId) relevant.set(t.id, t);
+    const claims = localClaimsFor(open);
+    for (const t of open) {
+      if (t.metadata.created_by_session === sessionId
+        || state.trackedTaskIds.has(t.id)
+        || claims.get(t.id)?.holder.session === sessionId) relevant.set(t.id, t);
+    }
     // A task matched from the prompt is part of this session's work even
     // though an earlier session created it.
     if (state.primaryTaskId) {
@@ -416,12 +423,26 @@ export class TaskSupervisor {
   private stateFor(sessionId: string, cwd?: string): SessionState {
     let state = this.states.get(sessionId);
     if (!state) {
-      state = { sessionId, cwd, todos: [], tools: [], calls: new Map(), createdByTurn: new Map(), workSignalSeen: false };
+      state = {
+        sessionId, cwd, todos: [], tools: [], calls: new Map(), createdByTurn: new Map(),
+        trackedTaskIds: new Set(), workSignalSeen: false,
+      };
       this.states.set(sessionId, state);
     } else if (cwd && !state.cwd) {
       state.cwd = cwd;
     }
     return state;
+  }
+
+  /** Remember a spec-change task this session worked on, bounded for long sessions. */
+  private trackSpecTask(state: SessionState, id: string): void {
+    state.trackedTaskIds.add(id);
+    while (state.trackedTaskIds.size > 50) {
+      const oldest = state.trackedTaskIds.values().next().value;
+      if (oldest === undefined) break;
+      state.trackedTaskIds.delete(oldest);
+    }
+    state.workSignalSeen = true;
   }
 
   private track(p: Promise<unknown>): void {
@@ -544,6 +565,18 @@ export class TaskSupervisor {
       if (action === 'complete' && state.primaryTaskId) {
         this.track(this.closePrimary(state, 'Goal completed.'));
       }
+      return;
+    }
+    if (name === 'yapa_spec_request' || name === 'yapa_spec_withdraw_item') {
+      const id = typeof value?.batch_id === 'string'
+        ? value.batch_id
+        : (name === 'yapa_spec_withdraw_item' && typeof args.batch_id === 'string' ? args.batch_id : undefined);
+      if (id) this.trackSpecTask(state, id);
+      return;
+    }
+    if (name === 'yapa_spec_propose') {
+      const id = typeof args.request_id === 'string' ? args.request_id.trim() : '';
+      if (id) this.trackSpecTask(state, id);
       return;
     }
     if (name === 'yapa_task_create') {
