@@ -291,22 +291,38 @@ describe('spec publication through the harness approval prompt', () => {
       }],
     }, { agent: { id: 'session-1' } });
     expect(added.clauses).toEqual(['YAPA-PROPOSED-1']);
+    const edits = (clauseId: string, content: string) => [{ clause_id: clauseId, action: 'replace', content }];
     await expect(tool.execute({
       collection: project, clauses: ['DEMO-RELEASE-1'], title: 'No detail',
+      clause_edits: edits('DEMO-RELEASE-1', 'Revised terms.'),
     }, { agent: { id: 'session-1' } })).rejects.toThrow(/reason/);
     await expect(tool.execute({
       collection: project, clauses: ['DEMO-RELEASE-1'], title: 'Blank detail', reason: '   ',
+      clause_edits: edits('DEMO-RELEASE-1', 'Revised terms.'),
     }, { agent: { id: 'session-1' } })).rejects.toThrow(/reason/);
     // A baseline-only need is refused outside the project-yapa collection.
     await expect(tool.execute({
       collection: project, clauses: ['SCOPE-2'], title: 'Baseline tweak', reason: 'Clarify the baseline scope rule.',
+      clause_edits: edits('SCOPE-2', 'Revised baseline scope.'),
     }, { agent: { id: 'session-1' } })).rejects.toThrow(/project-yapa/);
     // A project need that would revise a baseline-derived clause is refused.
     await expect(tool.execute({
       collection: project, clauses: ['SCOPE-2', 'DEMO-RELEASE-1'], title: 'Mixed tweak',
       reason: 'Try to change a baseline and project clause together.',
+      clause_edits: [
+        { clause_id: 'SCOPE-2', action: 'replace', content: 'Revised baseline scope.' },
+        { clause_id: 'DEMO-RELEASE-1', action: 'replace', content: 'Revised terms.' },
+      ],
     }, { agent: { id: 'session-1' } }))
       .rejects.toThrow(/baseline/);
+    // Missing generated edits are refused before anything can be added.
+    await expect(tool.execute({
+      collection: project, clauses: ['DEMO-RELEASE-1'], title: 'No edits', reason: 'No generated edits supplied.',
+    }, { agent: { id: 'session-1' } })).rejects.toThrow(/clause_edits/);
+    await expect(tool.execute({
+      collection: project, clauses: ['DEMO-RELEASE-1'], title: 'Empty edits', reason: 'No generated edits supplied.',
+      clause_edits: [],
+    }, { agent: { id: 'session-1' } })).rejects.toThrow(/clause_edits/);
   });
 
   it('builds View Diff for a batch deterministically from its generated clause edits and approves that exact revision', async () => {
@@ -580,6 +596,7 @@ describe('baseline batches and change-item withdrawal through DSH tools', () => 
     const created = await h.tools.get(SPEC_REQUEST_TOOL).execute({
       collection: project, clauses: ['SCOPE-2'], title: 'Clarify baseline scope',
       reason: 'Make the baseline scope rule explicit.',
+      clause_edits: [{ clause_id: 'SCOPE-2', action: 'replace', content: 'Clarified baseline scope rule.' }],
     }, { agent: { id: 'session-1' } });
     expect(created.target).toBe('baseline');
     const content = setBody(installed.revision.content, 'SCOPE-2', 'Clarified baseline scope rule.');

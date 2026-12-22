@@ -19,7 +19,7 @@ import { EXIT } from '../coord.js';
 
 export const SPEC_USAGE =
   'Usage: yapa spec show [--collection C] [--text]\n' +
-  '       yapa spec request --clauses A,B --title "goal" --reason "..." [--collection C] [--proposed-change "..."] [--clause-edits JSON] [--waiting id1,id2] [--source S] [--text]\n' +
+  '       yapa spec request --clauses A,B --title "goal" --reason "..." --clause-edits JSON [--collection C] [--proposed-change "..."] [--waiting id1,id2] [--source S] [--text]\n' +
   '       yapa spec withdraw --batch ID --item item-1 --reason "..." [--text]\n' +
   '       yapa spec migrate-batches [--collection C] [--apply] [--text]\n' +
   'show: read the active project spec revision for a collection (default: the folder\'s collection):\n' +
@@ -109,20 +109,23 @@ export async function runSpec(sub: string | undefined, args: string[]): Promise<
       }
       const proposedChange = flag(args, '--proposed-change');
       const clauseEditsFlag = flag(args, '--clause-edits');
-      let generatedEdits;
-      if (clauseEditsFlag !== undefined) {
-        let raw: unknown;
-        try {
-          raw = JSON.parse(clauseEditsFlag);
-        } catch {
-          return { exit: EXIT.usage, json: { ok: false, error: 'clause edits must be valid JSON' }, text: SPEC_USAGE };
-        }
-        const edits = readSpecClauseEdits(raw);
-        if (!edits.ok) {
-          return { exit: EXIT.usage, json: { ok: false, error: edits.reason }, text: SPEC_USAGE };
-        }
-        generatedEdits = edits.edits;
+      if (clauseEditsFlag === undefined) {
+        return { exit: EXIT.usage, json: { ok: false, error: 'clause edits required' }, text: SPEC_USAGE };
       }
+      let raw: unknown;
+      try {
+        raw = JSON.parse(clauseEditsFlag);
+      } catch {
+        return { exit: EXIT.usage, json: { ok: false, error: 'clause edits must be valid JSON' }, text: SPEC_USAGE };
+      }
+      const edits = readSpecClauseEdits(raw);
+      if (!edits.ok) {
+        return { exit: EXIT.usage, json: { ok: false, error: edits.reason }, text: SPEC_USAGE };
+      }
+      if (!edits.edits.length) {
+        return { exit: EXIT.usage, json: { ok: false, error: 'clause edits must provide one edit per target clause' }, text: SPEC_USAGE };
+      }
+      const generatedEdits = edits.edits;
       const waitingTaskIds = (flag(args, '--waiting') ?? '').split(',').map(value => value.trim()).filter(Boolean);
       const source = flag(args, '--source');
       const created = await createSpecChangeRequest({
@@ -130,7 +133,7 @@ export async function runSpec(sub: string | undefined, args: string[]): Promise<
         clauses,
         title,
         reason,
-        ...(generatedEdits ? { generatedEdits } : {}),
+        generatedEdits,
         ...(proposedChange ? { proposedChange } : {}),
         ...(waitingTaskIds.length ? { waitingTaskIds } : {}),
         ...(source ? { source } : {}),

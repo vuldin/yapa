@@ -327,7 +327,9 @@ a fresh assessment against the active revision and the current task text,
 records the resulting check and gate, and proceeds with the claim only if the
 result admits and the definition of ready is complete. A non-admitting or
 unavailable result refuses the claim and leaves the task proposed with its
-typed gate. A current admitting check is not assessed again.
+typed gate. A current admitting check is not assessed again. A pending task
+already waiting on an open spec-change batch is not reassessed and creates no
+new change item; it stays gated on that batch.
 
 Publishing a revision makes earlier checks stale. Waiting tasks attached to
 the resolving request are rechecked immediately: a task whose check now
@@ -336,7 +338,8 @@ stays or returns to proposed with a fresh check and gate. Other tasks holding
 checks against an older revision remain blocked by a spec-check gate until
 they are checked against the current revision. A pending task with a stale
 check is therefore reachable through the ready queue: its claim attempt runs
-the assessment before deciding whether it can start.
+the assessment before deciding whether it can start, except a task already
+waiting on an open spec-change batch.
 
 Pending tasks created before the project spec was first provisioned are no
 longer grandfathered. The first claim attempt checks them; if no claim is
@@ -350,7 +353,9 @@ A `spec-check` gate left by an unavailable assessment is therefore retried by
 accepting the task again; a `spec-clarity` gate clears when the task's content
 is refined in the accepting call. A current, valid check stands as recorded:
 a non-admitting one refuses with its own gate without calling the model. A
-check supplied by the caller is validated, not re-run.
+check supplied by the caller is validated, not re-run. A task already waiting
+on an open spec-change batch is not reassessed on acceptance and receives no
+new change item.
 
 ### Spec-change requests
 
@@ -392,12 +397,20 @@ Each change item records its **generated clause edits** when the change is
 added: the complete replacement body for each existing clause it changes, the
 full definition for each clause it adds, and the ids of clauses it removes.
 The edits cover every live item and carry one edit per affected clause; they
-are proposed clause text, not a precomputed diff. `yapa_spec_request` accepts
-the generated edits; an automatic spec check may supply them too. View Diff
-applies the batch's generated edits to the currently active revision (or the
-active baseline for a baseline batch) at review time. A missing edit, an edit
-that no longer applies, or duplicate edits for a clause are refused with the
-reason, and there is no agent fallback.
+are proposed clause text, not a precomputed diff. Agent-facing requests —
+`yapa_spec_request`, MCP `spec_request`, and `yapa spec request` — require the
+generated edits and refuse a request without them. An automatic spec check
+must also supply them for a `needs-spec-change` or `auto-amendable` answer with
+a revise list; missing or invalid edits are retried, and when the assessment
+cannot supply them it opens no change item. View Diff applies the batch's
+generated edits to the currently active revision (or the active baseline for
+a baseline batch) at review time. A missing edit, an edit that no longer
+applies, or duplicate edits for a clause are refused with the reason, and
+there is no agent fallback.
+
+A task already waiting on an open spec-change batch is gated on that batch.
+Accepting or claiming it does not run another spec assessment or add another
+change item for the same need; the publication re-checks its waiting tasks.
 
 The batch's **proposed-change text is the review brief** for everything it
 collects. Until someone edits it, the brief is generated deterministically

@@ -193,6 +193,10 @@ describe('automatic spec assessment', () => {
         outcome: 'needs-spec-change',
         clauses: ['SCOPE-2'],
         revise: ['SCOPE-1', 'SCOPE-2'],
+        edits: [
+          { clause_id: 'SCOPE-1', action: 'replace', content: 'Revised scope one.' },
+          { clause_id: 'SCOPE-2', action: 'replace', content: 'Revised scope two.' },
+        ],
         rationale: 'The task needs a scope revision.',
       }),
     });
@@ -201,6 +205,10 @@ describe('automatic spec assessment', () => {
       clauses: ['SCOPE-2'],
       revise: ['SCOPE-1', 'SCOPE-2'],
     });
+    expect(withRevise.generatedEdits).toEqual([
+      { clauseId: 'SCOPE-1', action: 'replace', content: 'Revised scope one.' },
+      { clauseId: 'SCOPE-2', action: 'replace', content: 'Revised scope two.' },
+    ]);
     for (const revise of [['NO-SUCH-CLAUSE'], 'SCOPE-1', ['SCOPE-1', ''], ['SCOPE-1', 2]]) {
       const result = await assessTaskSpec(input, {
         call: async () => JSON.stringify({
@@ -213,6 +221,25 @@ describe('automatic spec assessment', () => {
       expect(result).toMatchObject({ applicable: true, gate: 'spec-check' });
       expect(result.check).toBeUndefined();
     }
+  });
+
+  it('rejects a spec-change assessment that omits the generated clause edits', async () => {
+    let calls = 0;
+    const result = await assessTaskSpec(input, {
+      call: async () => {
+        calls++;
+        return JSON.stringify({
+          outcome: 'needs-spec-change',
+          clauses: ['SCOPE-2'],
+          revise: ['SCOPE-1'],
+          rationale: 'The task needs a scope revision.',
+        });
+      },
+    });
+    expect(calls).toBe(2);
+    expect(result).toMatchObject({ applicable: true, gate: 'spec-check' });
+    expect(result.check).toBeUndefined();
+    expect(result.reason).toContain('generated clause edits');
   });
 
   it('keeps a defect-fix check free of a revise list when the model returns none', async () => {

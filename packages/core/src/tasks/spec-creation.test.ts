@@ -59,7 +59,10 @@ function check(
 function model(outcome: string, clauses: string[] = ['SCOPE-2'], rationale = `Assessment for ${outcome}.`) {
   return async () => JSON.stringify({
     outcome, clauses,
-    ...(outcome === 'needs-spec-change' || outcome === 'auto-amendable' ? { revise: clauses } : {}),
+    ...(outcome === 'needs-spec-change' || outcome === 'auto-amendable' ? {
+      revise: clauses,
+      edits: clauses.map(clause => ({ clause_id: clause, action: 'replace', content: `Revised ${clause}.` })),
+    } : {}),
     rationale,
   });
 }
@@ -170,6 +173,7 @@ describe('task creation spec admission', () => {
         outcome: 'needs-spec-change',
         clauses: ['SCOPE-2'],
         revise: ['DEMO-CATEGORY-1'],
+        edits: [{ clause_id: 'DEMO-CATEGORY-1', action: 'replace', content: 'Revised category rule.' }],
         rationale: 'Needs a category revision.',
       }),
     });
@@ -185,9 +189,42 @@ describe('task creation spec admission', () => {
       clauses: ['DEMO-CATEGORY-1'],
       target: `project:${project}`,
     });
+    expect(gate?.metadata.spec_change_batch.items[0]).toMatchObject({
+      clauses: ['DEMO-CATEGORY-1'],
+      generatedEdits: [{
+        clauseId: 'DEMO-CATEGORY-1',
+        action: 'replace',
+        content: 'Revised category rule.',
+      }],
+    });
     expect(gate?.metadata.spec_change_request.proposedChange).toContain('Change goal: Change an existing rule');
     expect(gate?.metadata.spec_change_request.proposedChange).toContain('Needs a category revision.');
     expect(gate?.metadata.spec_change_request.proposedChange).toContain('currently active revision');
+  });
+
+  it('does not open a spec-change item when the automatic check omits generated edits', async () => {
+    const project = 'private-spec-create-no-edits';
+    await installWithClause(project, 'DEMO-NO-EDITS-1', 'No edits', 'A project rule.');
+    let calls = 0;
+    const id = await createTask('Change a rule without generated edits', { ...dor }, project, {
+      specAssessmentCall: async () => {
+        calls++;
+        return JSON.stringify({
+          outcome: 'needs-spec-change',
+          clauses: ['SCOPE-2'],
+          revise: ['DEMO-NO-EDITS-1'],
+          rationale: 'Needs a project rule revision.',
+        });
+      },
+    });
+    expect(calls).toBe(2);
+    expect((await getTask(id))?.metadata).toMatchObject({
+      status: 'proposed',
+      spec_gate: { kind: 'spec-check', next_actor: 'agent' },
+    });
+    const batches = (await getDocumentsByFilter(project, { type: 'task' }, 1000))
+      .filter(doc => doc.metadata.spec_change_batch);
+    expect(batches).toHaveLength(0);
   });
 
   it('routes a baseline-content spec check to a human decision owned by the user', async () => {
