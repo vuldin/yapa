@@ -1751,7 +1751,7 @@ export function YapaSpecProposalDock(props: any): any {
       ? `Approved: baseline change approval ${n.revision} recorded for ${n.collection}'s baseline spec`
         + `${typeof n.rechecked === 'number' ? `; ${n.rechecked} waiting task${n.rechecked === 1 ? '' : 's'} re-checked` : ''}.`
       : `Approved: published revision ${n.revision}${n.sequence ? ` (sequence ${n.sequence})` : ''} of ${n.collection}'s spec`
-        + `${typeof n.rechecked === 'number' ? `; ${n.rechecked} waiting task${n.rechecked === 1 ? '' : 's'} re-checked` : ''}.`),
+        + `${typeof n.rechecked === 'number' ? `; ${n.rechecked} open task${n.rechecked === 1 ? '' : 's'} revalidated` : ''}.`),
     h('button', {
       type: 'button', className: 'yapa-spec-btn',
       onClick: () => setNotices((prev: PublishedNotice[]) => prev.filter(x => x.id !== n.id)),

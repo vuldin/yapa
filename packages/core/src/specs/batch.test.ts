@@ -470,7 +470,7 @@ describe('single-batch spec-change model', () => {
       publishedRevisionId: result.revision.id,
     });
     expect(batchTask?.metadata.spec_change_batch.items.every((item: any) => item.disposition === 'published')).toBe(true);
-    expect((await getTask(waiting.id))?.metadata).toMatchObject({ status: 'pending', spec_check: { outcome: 'conforms' } });
+    expect((await getTask(waiting.id))?.metadata).toMatchObject({ status: 'proposed', spec_check: { outcome: 'conforms' } });
     // The next need opens a new batch.
     const next = await addSpecChangeItem({
       project, clauses: ['DEMO-PROJECT-1'], goal: 'Follow-up change', source: 'task:next',

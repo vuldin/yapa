@@ -658,7 +658,7 @@ export async function addSpecChangeItem(input: AddSpecChangeItemInput): Promise<
           priority: 'high',
           tags: ['spec-change', 'spec', 'spec-change-batch'],
           value: taskFields.value,
-          acceptance: 'One approved spec revision addresses every open change item, and the batch\'s waiting tasks are re-checked.',
+          acceptance: 'One approved spec revision addresses every open change item, and all open tasks are revalidated.',
           non_goals: 'Do not implement the waiting delivery work as part of the spec change.',
           size_hint: '<= 1 day',
           notes: taskFields.notes,

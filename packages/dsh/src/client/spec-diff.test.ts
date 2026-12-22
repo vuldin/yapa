@@ -55,7 +55,7 @@ describe('spec card decision message', () => {
   it('names the published revision on approve and says nothing was published on reject', async () => {
     const { specDecisionMessage } = await import('./spec-diff.js');
     expect(specDecisionMessage(p, 'approve', { revision: 'r2', sequence: 4, rechecked: 3, requestCompleted: true }))
-      .toBe('[YAPA spec card] I approved spec proposal spec-proposal-1: published revision r2 (sequence 4) of project-yapa\'s own spec; request vuldin-819 completed; 3 waiting tasks re-checked.');
+      .toBe('[YAPA spec card] I approved spec proposal spec-proposal-1: published revision r2 (sequence 4) of project-yapa\'s own spec; request vuldin-819 completed; 3 open tasks revalidated.');
     expect(specDecisionMessage(p, 'reject', {})).toContain('Nothing was published');
   });
 
