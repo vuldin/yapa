@@ -733,7 +733,7 @@ export function registerTools(server: McpServer): void {
 
   server.tool(
     'spec_request',
-    'Open a spec-change need for a project: appends a change item to the collection\'s single open spec-change batch task (creating the batch when none is open) instead of creating a separate spec-change request task. Use it to ask proactively for a change to the project\'s own spec. Pass target clause ids — existing clauses, or proposed new clause ids a revision would add (they must carry the project prefix, e.g. YAPA-NEW-1) — the change goal, enough detail, and the exact generated clause edits (`clause_edits`, one per target clause) that View Diff will apply to the active revision with no agent run. Baseline-only clause needs create or join the separate baseline batch only when the collection is project-yapa; other collections are refused and keep the human-decision path. Duplicate needs from the same source merge into one change item. A person approves the batch\'s revision (a request from a tool or the CLI never approves it).',
+    'Open a spec-change need for a project: appends a change item to the collection\'s single open spec-change batch task (creating the batch when none is open) instead of creating a separate spec-change request task. Use it to ask proactively for a change to the project\'s own spec. Pass target clause ids — existing clauses, or proposed new clause ids a revision would add (they must carry the project prefix, e.g. YAPA-NEW-1) — the change goal, enough detail, and the exact generated clause edits (`clause_edits`, required, one per target clause) that View Diff will apply to the active revision with no agent run. Baseline-only clause needs create or join the separate baseline batch only when the collection is project-yapa; other collections are refused and keep the human-decision path. Duplicate needs from the same source merge into one change item. A person approves the batch\'s revision (a request from a tool or the CLI never approves it).',
     {
       collection: z.string().optional().describe('Collection (project) whose own spec should change (default: this session\'s collection)'),
       clauses: z.array(z.string()).describe('Target clause ids, including proposed new clause ids a revision would add'),
@@ -744,7 +744,7 @@ export function registerTools(server: McpServer): void {
         clause_id: z.string(),
         action: z.enum(['replace', 'add', 'remove']),
         content: z.string().optional(),
-      })).optional().describe('Exact generated clause edits, one per target clause: replace supplies its complete replacement body (no heading), add the full clause definition, remove no content; View Diff applies them with no agent run'),
+      })).describe('Required exact generated clause edits, one per target clause: replace supplies its complete replacement body (no heading), add the full clause definition, remove no content; View Diff applies them with no agent run'),
       waiting_task_ids: z.array(z.string()).optional().describe('Existing proposed/pending tasks that wait on this change; they are linked to the batch'),
       source: z.string().optional().describe('Dedupe key of the trigger (default: this session and the clauses); the same trigger merges into one item'),
     },
@@ -752,14 +752,15 @@ export function registerTools(server: McpServer): void {
       try {
         const project = collection ?? await sessionCollection();
         const session = currentSession();
-        const edits = clause_edits !== undefined ? readSpecClauseEdits(clause_edits) : undefined;
-        if (edits && !edits.ok) throw new Error(edits.reason);
+        const edits = readSpecClauseEdits(clause_edits);
+        if (!edits.ok) throw new Error(edits.reason);
+        if (!edits.edits.length) throw new Error('clause_edits must provide exactly one generated edit for every target clause');
         const created = await createSpecChangeRequest({
           project,
           clauses,
           title,
           reason,
-          ...(edits?.ok ? { generatedEdits: edits.edits } : {}),
+          generatedEdits: edits.edits,
           ...(proposed_change ? { proposedChange: proposed_change } : {}),
           ...(waiting_task_ids?.length ? { waitingTaskIds: waiting_task_ids } : {}),
           ...(source ? { source } : session ? { source: `session:${session}:${title}:${clauses.join(',')}` } : {}),

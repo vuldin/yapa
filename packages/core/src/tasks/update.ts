@@ -183,6 +183,15 @@ async function preparePendingTaskForClaim(task: TaskResult, updates: TaskUpdates
   if (surface.gate?.next_actor === 'human' && !await humanGateSettled(task)) {
     throw admissionFailure(surface.gate, metadata);
   }
+  // A task already waiting on an open spec-change batch is gated on that
+  // batch. Re-running the spec assessor here used to add a second change item
+  // for the same need (and, when the assessment omitted generated edits, one
+  // that View Diff could not render). The batch publication re-checks waiting
+  // tasks; do not mint another item while it is still open.
+  const openSpecChange = await openSpecChangeGate(task);
+  if (openSpecChange) {
+    throw admissionFailure(surface.gate?.kind === 'spec-change' ? surface.gate : openSpecChange, metadata);
+  }
 
   const oldGate = metadata.spec_gate as TaskAdmissionGate | undefined;
   let dependsOn = metadataList(merged.depends_on);
@@ -286,6 +295,17 @@ async function specChangeRequestWithdrawn(task: TaskResult): Promise<boolean> {
   if (!request) return false;
   const resolution = request.metadata.resolution;
   return request.metadata.status === 'complete' && !!resolution && resolution !== 'done';
+}
+
+/** The task's spec-change gate when it is still waiting on an open spec-change batch or request. */
+async function openSpecChangeGate(task: TaskResult): Promise<TaskAdmissionGate | undefined> {
+  let gate = task.metadata.spec_gate as TaskAdmissionGate | string | undefined;
+  if (typeof gate === 'string') {
+    try { gate = JSON.parse(gate) as TaskAdmissionGate; } catch { return undefined; }
+  }
+  if (!gate || gate.kind !== 'spec-change' || !gate.target) return undefined;
+  const request = await getTask(gate.target).catch(() => null);
+  return request && !isTaskClosed(request.metadata) ? gate : undefined;
 }
 
 /** Keep both sides of the spec-change request dependency in sync after a claim-time refresh. */

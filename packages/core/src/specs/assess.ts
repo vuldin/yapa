@@ -145,7 +145,9 @@ function taskPrompt(input: SpecAssessmentInput, spec: ProjectSpecRevision): stri
     `Spec content:\n${spec.content}`,
     `Proposed task title: ${clip(clean(input.title), 400)}`,
     fields ? `Task details:\n${fields}` : '',
-    `Assess this task against the active spec. Return JSON with outcome, clauses, revise and rationale only.`,
+    `Assess this task against the active spec. Return JSON with outcome, clauses, revise, edits and rationale only. `
+      + 'When outcome is needs-spec-change or auto-amendable, edits must contain exactly one complete generated edit for every clause in revise; '
+      + 'use an empty array when there is no revise list.',
   ].filter(Boolean).join('\n\n');
 }
 
@@ -190,7 +192,7 @@ export async function assessTaskSpec(
           { role: 'user', content: `${taskPrompt(input, spec)}${retry}` },
         ],
         temperature: 0,
-        max_tokens: 2500,
+        max_tokens: 4096,
         json_mode: true,
         purpose: 'task_spec_check',
       }), timeoutMs);
@@ -230,7 +232,12 @@ export async function assessTaskSpec(
         lastReason = `automatic spec assessment was rejected: ${valid.reason}`;
         continue;
       }
+      const editsRequired = (outcome === 'needs-spec-change' || outcome === 'auto-amendable') && revise.length > 0;
       let generatedEdits: SpecClauseEdit[] | undefined;
+      if (editsRequired && obj.edits === undefined) {
+        lastReason = `automatic spec assessment needs generated clause edits for ${revise.join(', ')}`;
+        continue;
+      }
       if (revise.length && obj.edits !== undefined) {
         const read = readSpecClauseEdits(obj.edits);
         if (read.ok) {
@@ -240,6 +247,10 @@ export async function assessTaskSpec(
             const applied = applySpecClauseEdits(spec.content, read.edits);
             if (applied.ok) generatedEdits = read.edits;
           }
+        }
+        if (editsRequired && !generatedEdits) {
+          lastReason = `automatic spec assessment returned invalid generated clause edits for ${revise.join(', ')}`;
+          continue;
         }
       }
       return {

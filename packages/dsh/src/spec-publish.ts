@@ -512,7 +512,7 @@ export function registerSpecPublish(
       + '(creating the batch when none is open) instead of creating a separate spec-change request task. Use it to ask '
       + 'proactively for a change to the project\'s own spec — pass the target clause ids (existing clauses, or proposed '
       + 'new clause ids that carry the project prefix such as YAPA-NEW-1), the change goal, enough detail, and the exact '
-      + 'generated clause edits for every target clause: a complete replacement body for an existing clause, a full '
+      + 'generated clause edits for every target clause (clause_edits is required): a complete replacement body for an existing clause, a full '
       + 'clause definition for an added clause, or the id of a removed clause. View Diff later applies those edits to the '
       + 'active revision with no agent run. Baseline-only clause needs create or join the separate baseline batch, but only when '
       + 'the collection is project-yapa; any other collection is refused and must use its human-decision path. Duplicate '
@@ -525,6 +525,7 @@ export function registerSpecPublish(
       proposed_change: { type: 'string', description: 'Optional review text for the batch review brief' },
       clause_edits: {
         type: 'array',
+        required: true,
         description: 'Exact generated clause edits: one edit per target clause; replace carries its complete replacement body (no heading), add carries the full clause definition including heading, remove carries no content',
         items: {
           type: 'object',
@@ -560,15 +561,21 @@ export function registerSpecPublish(
       if (!args.reason?.trim()) throw new Error('YAPA spec request refused: reason (why the change is needed and enough detail for an agent to generate it) is required');
       if (!clauses.length) throw new Error('YAPA spec request refused: at least one target clause id is required');
       const rawEdits = (args as any).clause_edits ?? (args as any).clauseEdits;
-      const edits = rawEdits !== undefined ? readSpecClauseEdits(rawEdits) : undefined;
-      if (edits && !edits.ok) throw new Error(`YAPA spec request refused: ${edits.reason}`);
+      if (rawEdits === undefined) {
+        throw new Error('YAPA spec request refused: clause_edits is required; provide exactly one generated edit for every target clause');
+      }
+      const edits = readSpecClauseEdits(rawEdits);
+      if (!edits.ok) throw new Error(`YAPA spec request refused: ${edits.reason}`);
+      if (!edits.edits.length) {
+        throw new Error('YAPA spec request refused: clause_edits must provide exactly one generated edit for every target clause');
+      }
       try {
         const created = await createSpecChangeRequest({
           project: args.collection.trim(),
           clauses,
           title: args.title.trim(),
           reason: args.reason.trim(),
-          ...(edits?.ok ? { generatedEdits: edits.edits } : {}),
+          generatedEdits: edits.edits,
           ...(args.proposed_change?.trim() ? { proposedChange: args.proposed_change.trim() } : {}),
           ...(Array.isArray(args.waiting_task_ids) && args.waiting_task_ids.length ? { waitingTaskIds: args.waiting_task_ids.map(String) } : {}),
           source: args.source?.trim() || `${sessionId ? `session:${sessionId}:` : ''}${args.title.trim()}:${clauses.join(',')}`,

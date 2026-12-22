@@ -94,6 +94,7 @@ describe('MCP project spec tools', () => {
     const first = textOf(await call('spec_request', {
       collection: own, clauses: ['DEMO-REQ-1'], title: 'Proactive improvement',
       reason: 'Clarify the category rule.', source: 'test:trigger-1',
+      clause_edits: [{ clause_id: 'DEMO-REQ-1', action: 'replace', content: 'A clarified request clause.' }],
     }));
     expect(first).toContain('spec-change batch');
     const batchId = (first.match(/spec-change batch ([^\s(]+)/)?.[1] ?? '') as string;
@@ -107,6 +108,7 @@ describe('MCP project spec tools', () => {
     const again = textOf(await call('spec_request', {
       collection: own, clauses: ['DEMO-REQ-1'], title: 'Proactive improvement again',
       reason: 'second', source: 'test:trigger-1',
+      clause_edits: [{ clause_id: 'DEMO-REQ-1', action: 'replace', content: 'A clarified request clause.' }],
     }));
     expect(again).toContain(batchId);
     expect((await getTask(batchId))?.metadata.spec_change_batch.items).toHaveLength(1);
@@ -114,14 +116,24 @@ describe('MCP project spec tools', () => {
     const added = textOf(await call('spec_request', {
       collection: own, clauses: ['YAPA-NEW-1'], title: 'Add a project rule',
       reason: 'Add a project-level rule for the new need.', source: 'test:trigger-2',
+      clause_edits: [{
+        clause_id: 'YAPA-NEW-1', action: 'add',
+        content: '### YAPA-NEW-1 — New project rule {authority=human-only}\nNew rule body.',
+      }],
     }));
     expect(added).toContain('YAPA-NEW-1');
+    expect((await getTask(batchId))?.metadata.spec_change_batch.items).toHaveLength(2);
+    await expect(call('spec_request', {
+      collection: own, clauses: ['DEMO-REQ-1'], title: 'No generated edits',
+      reason: 'This request has no clause edits.', source: 'test:no-edits',
+    })).rejects.toThrow(/clause edits/i);
     expect((await getTask(batchId))?.metadata.spec_change_batch.items).toHaveLength(2);
 
     // A baseline-only need is refused outside project-yapa.
     const refused = await call('spec_request', {
       collection: own, clauses: ['SCOPE-2'], title: 'Baseline need elsewhere',
       reason: 'Should not open a baseline batch in this collection.',
+      clause_edits: [{ clause_id: 'SCOPE-2', action: 'replace', content: 'Clarified baseline scope.' }],
     });
     expect(textOf(refused)).toContain('project-yapa');
   });
@@ -131,6 +143,7 @@ describe('MCP project spec tools', () => {
     const added = textOf(await call('spec_request', {
       collection: 'project-yapa', clauses: ['SCOPE-2'], title: 'Clarify baseline scope',
       reason: 'Make the baseline scope rule explicit.', source: 'test:baseline-trigger',
+      clause_edits: [{ clause_id: 'SCOPE-2', action: 'replace', content: 'Clarified baseline scope.' }],
     }));
     expect(added).toContain('the default spec every new project copies');
     const batchId = (added.match(/spec-change batch ([^\s(]+)/)?.[1] ?? '') as string;
@@ -154,6 +167,7 @@ describe('MCP project spec tools', () => {
           outcome: 'needs-spec-change',
           clauses: ['SCOPE-2'],
           revise: ['DEMO-REPORT-1'],
+          edits: [{ clause_id: 'DEMO-REPORT-1', action: 'replace', content: 'Project reports use the approved team format.' }],
           rationale: 'This report needs the project format clause updated.',
         });
       }

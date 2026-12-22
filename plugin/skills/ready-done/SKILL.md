@@ -27,17 +27,19 @@ needed decision instead of guessing.
 When the collection has an active project spec, the task also needs a current
 spec check that conforms to its active revision and no unresolved gate. YAPA
 records the check at creation. If a pending task's check is missing, stale or
-non-conforming, claiming it runs a fresh check; the claim proceeds only when
-the check conforms and the definition of ready is complete, and otherwise the
-task stays or returns to proposed with its gate. `task_next` surfaces pending
-tasks that need a check; a current conforming check is not re-run. `task_list`
+non-conforming, claiming it runs a fresh check (unless the task is already
+waiting on an open spec-change batch: it is not reassessed and receives no new
+change item); the claim proceeds only when the check conforms and the
+definition of ready is complete, and otherwise the task stays or returns to
+proposed with its gate. `task_next` surfaces pending tasks that need a check;
+a current conforming check is not re-run. `task_list`
 shows the check, gate and any spec-change request. A `spec-check` or
 `spec-clarity` gate on a pending task is retried by claiming it; on a proposed
 task, accepting it (`status: pending`) re-runs a missing or stale check, and
 refining the task's content in that call re-runs an unclear one. A
 `human-decision` gate waits on its named decision; a spec-change gate waits on
 its spec-change batch (or legacy spec-change request; add a proactive need with
-`spec_request`). Do not bypass a gate by moving its task to ready. Do
+`spec_request`, which requires `clause_edits` for every target clause). Do not bypass a gate by moving its task to ready. Do
 not mark a spec-change batch or request done to clear it; a human-approved revision
 must be approved and published by a person, which agent tools cannot submit.
 

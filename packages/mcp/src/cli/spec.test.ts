@@ -97,6 +97,7 @@ describe('yapa spec', () => {
     const result = await runSpec('request', [
       '--collection', own, '--clauses', 'DEMO-CLI-1', '--title', 'CLI improvement',
       '--reason', 'Clarify the category via CLI.', '--source', 'cli-test:1',
+      '--clause-edits', JSON.stringify([{ clause_id: 'DEMO-CLI-1', action: 'replace', content: 'Revised CLI clause.' }]),
     ]);
     expect(result.exit).toBe(0);
     expect(result.json).toMatchObject({
@@ -114,6 +115,10 @@ describe('yapa spec', () => {
     const again = await runSpec('request', [
       '--collection', own, '--clauses', 'DEMO-CLI-1,YAPA-CLI-NEW-1', '--title', 'CLI improvement',
       '--reason', 'Clarify the category via CLI.', '--source', 'cli-test:1',
+      '--clause-edits', JSON.stringify([
+        { clause_id: 'DEMO-CLI-1', action: 'replace', content: 'Revised CLI clause.' },
+        { clause_id: 'YAPA-CLI-NEW-1', action: 'add', content: '### YAPA-CLI-NEW-1 — New CLI rule {authority=human-only}\nAdded by CLI.' },
+      ]),
     ]);
     expect(again.exit).toBe(0);
     expect((again.json as any).batch.id).toBe(batchId);
@@ -122,14 +127,21 @@ describe('yapa spec', () => {
       .toEqual(['DEMO-CLI-1', 'YAPA-CLI-NEW-1']);
     const missingReason = await runSpec('request', [
       '--collection', own, '--clauses', 'DEMO-CLI-1', '--title', 'CLI improvement',
+      '--clause-edits', JSON.stringify([{ clause_id: 'DEMO-CLI-1', action: 'replace', content: 'Revised CLI clause.' }]),
     ]);
     expect(missingReason.exit).not.toBe(0);
     expect(missingReason.json).toMatchObject({ ok: false, error: 'reason required' });
     const blankReason = await runSpec('request', [
       '--collection', own, '--clauses', 'DEMO-CLI-1', '--title', 'CLI improvement', '--reason', '   ',
+      '--clause-edits', JSON.stringify([{ clause_id: 'DEMO-CLI-1', action: 'replace', content: 'Revised CLI clause.' }]),
     ]);
     expect(blankReason.exit).not.toBe(0);
     expect(blankReason.json).toMatchObject({ ok: false, error: 'reason required' });
+    const missingEdits = await runSpec('request', [
+      '--collection', own, '--clauses', 'DEMO-CLI-1', '--title', 'CLI improvement', '--reason', 'Clarify via CLI.',
+    ]);
+    expect(missingEdits.exit).not.toBe(0);
+    expect(missingEdits.json).toMatchObject({ ok: false, error: 'clause edits required' });
   });
 
   it('withdraws a change item with a reason and accepts baseline-only needs only from project-yapa', async () => {
@@ -138,19 +150,22 @@ describe('yapa spec', () => {
     await publishHumanSpecEdit({
       project: own,
       expectedRevision: installed.revision.id,
-      content: `${installed.revision.content}\n### DEMO-CLI-W-1 — CLI withdraw clause {authority=human-only}\nA clause.\n`,
+      content: `${installed.revision.content}\n### DEMO-CLI-W-1 — CLI withdraw clause {authority=human-only}\nA clause.\n`
+        + '### DEMO-CLI-W-2 — CLI withdraw second clause {authority=human-only}\nA second clause.\n',
       approvedBy: 'owner',
       channel: 'test-human',
     });
     const first = await runSpec('request', [
       '--collection', own, '--clauses', 'DEMO-CLI-W-1', '--title', 'First need',
       '--reason', 'First need for the clause.', '--source', 'cli-test:withdraw-1',
+      '--clause-edits', JSON.stringify([{ clause_id: 'DEMO-CLI-W-1', action: 'replace', content: 'Revised first withdraw clause.' }]),
     ]);
     expect(first.exit).toBe(0);
     const batchId = (first.json as any).batch.id as string;
     const second = await runSpec('request', [
-      '--collection', own, '--clauses', 'DEMO-CLI-W-1', '--title', 'Second need',
+      '--collection', own, '--clauses', 'DEMO-CLI-W-2', '--title', 'Second need',
       '--reason', 'Second need for the clause.', '--source', 'cli-test:withdraw-2',
+      '--clause-edits', JSON.stringify([{ clause_id: 'DEMO-CLI-W-2', action: 'replace', content: 'Revised second withdraw clause.' }]),
     ]);
     expect(second.exit).toBe(0);
     const item = (await getTask(batchId))?.metadata.spec_change_batch.items
@@ -168,6 +183,7 @@ describe('yapa spec', () => {
     const refused = await runSpec('request', [
       '--collection', own, '--clauses', 'SCOPE-2', '--title', 'Baseline need elsewhere',
       '--reason', 'Should not create a baseline batch here.',
+      '--clause-edits', JSON.stringify([{ clause_id: 'SCOPE-2', action: 'replace', content: 'Clarified baseline scope.' }]),
     ]);
     expect(refused.exit).not.toBe(0);
     expect(refused.text).toContain('project-yapa');
@@ -177,6 +193,7 @@ describe('yapa spec', () => {
     const allowed = await runSpec('request', [
       '--collection', 'project-yapa', '--clauses', 'SCOPE-2', '--title', 'Clarify baseline scope',
       '--reason', 'Make the baseline scope rule explicit.', '--source', 'cli-test:baseline',
+      '--clause-edits', JSON.stringify([{ clause_id: 'SCOPE-2', action: 'replace', content: 'Clarified baseline scope.' }]),
     ]);
     expect(allowed.exit).toBe(0);
     expect(allowed.json).toMatchObject({

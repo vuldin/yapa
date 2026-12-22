@@ -72,7 +72,10 @@ async function install(project: string): Promise<ProjectSpecRevision> {
 function model(outcome: TaskSpecCheckOutcome, clauses = ['SCOPE-2']) {
   return async () => JSON.stringify({
     outcome, clauses,
-    ...(outcome === 'needs-spec-change' || outcome === 'auto-amendable' ? { revise: clauses } : {}),
+    ...(outcome === 'needs-spec-change' || outcome === 'auto-amendable' ? {
+      revise: clauses,
+      edits: clauses.map(clause => ({ clause_id: clause, action: 'replace', content: `Revised ${clause}.` })),
+    } : {}),
     rationale: `Assessment for ${outcome}.`,
   });
 }
@@ -385,6 +388,42 @@ describe('task spec admission enforcement', () => {
       const task = await propose(project, 'Task judged once');
       setHostLLMCaller(async () => { throw new Error('the model must not be called'); });
       await expect(updateTask(task.id, { status: 'pending' })).rejects.toMatchObject({ gate: 'spec-change' });
+    });
+
+    it('does not reassess or duplicate an item for a pending task waiting on an open spec-change batch', async () => {
+      const project = 'private-spec-recheck-open-batch';
+      const base = await install(project);
+      await installHumanRevision(
+        project,
+        base.id,
+        `${base.content}\n### DEMO-GATE-1 — Gate rule {authority=human-only}\nExisting gate rule.\n`,
+      );
+      let checks = 0;
+      const made = await createTaskWithMetadata('Task waiting on a spec change', { ...dor }, project, {
+        specAssessmentCall: async () => {
+          checks++;
+          return JSON.stringify({
+            outcome: 'needs-spec-change',
+            clauses: ['SCOPE-2'],
+            revise: ['DEMO-GATE-1'],
+            edits: [{ clause_id: 'DEMO-GATE-1', action: 'replace', content: 'Revised gate rule.' }],
+            rationale: 'Needs a project-rule revision.',
+          });
+        },
+      });
+      expect(checks).toBe(1);
+      expect(made.metadata.spec_gate?.target).toBeTruthy();
+      // This is the queued-task shape that triggered the bug: a pending task
+      // whose existing plain check is non-conforming and whose gate is open.
+      await patchDocument(project, made.id, { status: 'pending' });
+      const batchId = made.metadata.spec_gate.target as string;
+      const before = (await getTask(batchId))?.metadata.spec_change_batch.items.length;
+      setHostLLMCaller(async () => { throw new Error('the model must not be called while the batch is open'); });
+      await expect(updateTask(made.id, { status: 'in_progress' }, { session: 'claim-open-batch' }))
+        .rejects.toMatchObject({ code: 'task_spec_admission', gate: 'spec-change' });
+      expect(checks).toBe(1);
+      expect((await getTask(batchId))?.metadata.spec_change_batch.items).toHaveLength(before);
+      expect((await getTask(made.id))?.metadata.status).toBe('pending');
     });
 
     it('accepting re-checks a check made against an older revision', async () => {
