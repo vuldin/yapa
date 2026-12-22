@@ -178,7 +178,8 @@ export async function applyWorkItems(
         await applyToTask(task, item);
         continue;
       }
-      const plannedReady = item.state === 'done' && item.certain
+      const ledger = item.state === 'done' && item.certain;
+      const plannedReady = ledger
         ? undefined
         : fillReadyFieldsDeterministic({
             title,
@@ -192,7 +193,7 @@ export async function applyWorkItems(
         // Completed-and-certain work with no task is a ledger entry, not a
         // proposal; it still carries a minimal definition of ready and is
         // closed below. Planned or in-progress work starts in intake.
-        ...(item.state === 'done' && item.certain
+        ...(ledger
           ? {
               status: 'pending' as const,
               value: item.notes?.trim() || title,

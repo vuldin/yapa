@@ -555,4 +555,47 @@ describe('task creation spec admission', () => {
     }, project);
     expect(fresh.created).toBe(true);
   });
+
+  it('records completed supervisor ledger work without spec admission or a spec change item', async () => {
+    const project = 'private-spec-ledger-exempt';
+    await installWithClause(project, 'DEMO-LEDGER-1', 'Ledger rule', 'The existing ledger rule.');
+    let assessed = 0;
+    setHostLLMCaller(async request => {
+      if (request.purpose === 'task_spec_check') assessed++;
+      return JSON.stringify({
+        outcome: 'needs-spec-change', clauses: ['DEMO-LEDGER-1'], revise: ['DEMO-LEDGER-1'],
+        rationale: 'Needs a new rule.',
+      });
+    });
+    try {
+      const result = await applyWorkItems(project, 'session-ledger', [{
+        title: 'Add a ledger rule', state: 'done', certain: true,
+        notes: 'Recorded the completed batch repair.', evidence: 'The batch was repaired.', tags: ['ledger-test'],
+      }], { turn: 1 });
+      expect(result.created).toHaveLength(1);
+      const task = await getTask(result.created[0]);
+      expect(task?.metadata).toMatchObject({ status: 'complete', resolution: 'done' });
+      expect(task?.metadata.spec_check).toBeUndefined();
+      expect(task?.metadata.spec_gate).toBeUndefined();
+      expect(assessed).toBe(0);
+    } finally {
+      setHostLLMCaller(undefined);
+    }
+  });
+
+  it('still runs spec admission for ordinary pending work even when it carries the ledger tag', async () => {
+    const project = 'private-spec-ledger-boundary';
+    await installWithClause(project, 'DEMO-BOUNDARY-1', 'Boundary rule', 'The existing boundary rule.');
+    let assessed = 0;
+    const made = await createTaskWithMetadata('Ordinary pending work', {
+      status: 'pending', ...dor, tags: ['ledger'], created_by_actor: 'agent',
+    }, project, {
+      specAssessmentCall: async () => {
+        assessed++;
+        return JSON.stringify({ outcome: 'defect-fix', clauses: ['DEMO-BOUNDARY-1'], rationale: 'Restores the boundary rule.' });
+      },
+    });
+    expect(assessed).toBe(1);
+    expect((await getTask(made.id))?.metadata.spec_check).toMatchObject({ outcome: 'defect-fix' });
+  });
 });
