@@ -20,9 +20,10 @@ import {
   setHostLLMCaller,
   setStore,
   updateTask,
+  withdrawSpecChangeItem,
   type TaskSpecCheck,
 } from '@yapa/core';
-import { SPEC_PROPOSE_TOOL, SPEC_PUBLISH_CHANNEL, SPEC_PUBLISH_TOOL, SPEC_REQUEST_TOOL, SPEC_WITHDRAW_TOOL, decideSpecProposal, proposalsForQuery, proposalsForRequest, proposalsForSession, registerSpecPublish, type SpecProposalDecisions, type SpecProposals } from './spec-publish.js';
+import { SPEC_DIFF_PATH, SPEC_PROPOSE_TOOL, SPEC_PUBLISH_CHANNEL, SPEC_PUBLISH_TOOL, SPEC_REQUEST_TOOL, SPEC_WITHDRAW_TOOL, decideSpecProposal, materializeBatchSpecProposal, proposalsForQuery, proposalsForRequest, proposalsForSession, registerSpecPublish, type SpecProposalDecisions, type SpecProposals } from './spec-publish.js';
 import { SPEC_APPROVAL_CHANNEL } from './spec-route.js';
 
 let dir: string;
@@ -62,10 +63,14 @@ function check(revision: string, revise: string[] = ['SCOPE-2']): TaskSpecCheck 
 function harness(policy: 'ask' | 'never' = 'ask') {
   const listeners = new Map<string, (...args: any[]) => any>();
   const tools = new Map<string, any>();
+  const routes: any[] = [];
   const ctx = {
     on: (name: string, fn: any) => { listeners.set(name, fn); return () => listeners.delete(name); },
     tools: { register: (def: any) => { tools.set(def.name, def); return () => tools.delete(def.name); } },
     approval: { overrideOf: () => policy },
+    inject: (_deps: string[], callback: (child: any) => void) => {
+      callback({ connection: { fetch: { register: (value: any) => { routes.push(value); return () => {}; } } } });
+    },
   };
   const proposals: SpecProposals = new Map();
   const decisions: SpecProposalDecisions = new Map();
@@ -73,6 +78,7 @@ function harness(policy: 'ask' | 'never' = 'ask') {
   const agent = { id: 'session-1', session: {} };
   return {
     tools,
+    routes,
     proposals,
     decisions,
     propose: (args: unknown) => tools.get(SPEC_PROPOSE_TOOL).execute(args, { callId: 'propose', agent }),
@@ -251,6 +257,11 @@ describe('spec publication through the harness approval prompt', () => {
       title: 'Proactive wording improvement',
       reason: 'Make the release wording clearer for the team.',
       proposed_change: 'Change goal: clarify release wording.\n\nDetails: use approved terms.',
+      clause_edits: [{
+        clause_id: 'DEMO-RELEASE-1',
+        action: 'replace',
+        content: "Release notes use the project's own approved terms.",
+      }],
     };
     const first = await tool.execute(args, { agent: { id: 'session-1' } });
     expect(first.batch_id).toBe(requestId);
@@ -264,12 +275,20 @@ describe('spec publication through the harness approval prompt', () => {
     // Same session/trigger merges into the same item instead of adding another.
     expect(after.items).toHaveLength(before);
     expect(after.items.some((item: any) => item.goal === 'Proactive wording improvement')).toBe(true);
+    expect(after.items.find((item: any) => item.goal === 'Proactive wording improvement').generatedEdits).toEqual([{
+      clauseId: 'DEMO-RELEASE-1', action: 'replace', content: "Release notes use the project's own approved terms.",
+    }]);
     // A proposed new clause id with the project prefix is accepted.
     const added = await tool.execute({
       collection: project,
       clauses: ['YAPA-PROPOSED-1'],
       title: 'Add a new project rule',
       reason: 'Needs a new clause.',
+      clause_edits: [{
+        clause_id: 'YAPA-PROPOSED-1',
+        action: 'add',
+        content: '### YAPA-PROPOSED-1 — New project rule {authority=human-only}\nNew rule body.',
+      }],
     }, { agent: { id: 'session-1' } });
     expect(added.clauses).toEqual(['YAPA-PROPOSED-1']);
     await expect(tool.execute({
@@ -288,6 +307,162 @@ describe('spec publication through the harness approval prompt', () => {
       reason: 'Try to change a baseline and project clause together.',
     }, { agent: { id: 'session-1' } }))
       .rejects.toThrow(/baseline/);
+  });
+
+  it('builds View Diff for a batch deterministically from its generated clause edits and approves that exact revision', async () => {
+    const project = 'project-diff-view';
+    const installed = await installBaselineProjectSpec(project);
+    const seeded = await publishHumanSpecEdit({
+      project,
+      expectedRevision: installed.revision.id,
+      content: `${installed.revision.content}\n### DEMO-RELEASE-1 — Release wording {authority=human-only}\nRelease notes use the project's own terms.\n`,
+      approvedBy: 'owner',
+      channel: 'test-human',
+    });
+    const base = seeded.revision;
+    const created = await createSpecChangeRequest({
+      project,
+      clauses: ['DEMO-RELEASE-1'],
+      title: 'Clarify the release wording',
+      reason: 'The release wording must use approved terms.',
+      source: 'test:deterministic-diff',
+      generatedEdits: [{
+        clauseId: 'DEMO-RELEASE-1',
+        action: 'replace',
+        content: "Release notes use the project's own approved terms.",
+      }],
+    });
+    const generated = await materializeBatchSpecProposal({
+      task_id: created.batchId, session: 'session-1',
+    }, { owner: 'session-1' });
+    expect(generated.ok).toBe(true);
+    const proposal = generated.proposal!;
+    expect(proposal).toMatchObject({
+      requestId: created.batchId,
+      collection: project,
+      target: `project:${project}`,
+      parentRevisionId: base.id,
+      sessionId: 'session-1',
+    });
+    expect(proposal.content).toContain("Release notes use the project's own approved terms.");
+    expect(proposal.content).not.toContain("Release notes use the project's own terms.");
+    expect(proposal.before).toBe(base.content);
+    const approved = await decideSpecProposal(
+      new Map([[proposal.id, proposal]]) as SpecProposals,
+      new Map() as SpecProposalDecisions,
+      { session: 'session-1', id: proposal.id, action: 'approve' },
+    );
+    expect(approved.status).toBe(200);
+    expect((await getActiveProjectSpec(project))?.content).toContain("Release notes use the project's own approved terms.");
+  });
+
+  it('serves deterministic View Diff on its route and refuses a batch without generated edits', async () => {
+    const project = 'project-diff-route';
+    const installed = await installBaselineProjectSpec(project);
+    const seeded = await publishHumanSpecEdit({
+      project,
+      expectedRevision: installed.revision.id,
+      content: `${installed.revision.content}\n### DEMO-RELEASE-1 — Release wording {authority=human-only}\nRelease notes use the project's own terms.\n`,
+      approvedBy: 'owner',
+      channel: 'test-human',
+    });
+    const created = await createSpecChangeRequest({
+      project,
+      clauses: ['DEMO-RELEASE-1'],
+      title: 'Clarify the release wording',
+      reason: 'Use approved terms in release notes.',
+      source: 'test:diff-route',
+      generatedEdits: [{
+        clauseId: 'DEMO-RELEASE-1',
+        action: 'replace',
+        content: "Release notes use the project's own approved terms.",
+      }],
+    });
+    const h = harness();
+    const route = h.routes.find(entry => entry.path === SPEC_DIFF_PATH);
+    expect(route).toBeTruthy();
+    const response = await route.fetch(new Request('http://localhost/api/yapa.task-spec-diff', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ taskId: created.batchId, collection: project, session: 'session-1' }),
+    }));
+    expect(response.status).toBe(200);
+    const body = await response.json() as { proposal: { id: string; target: string; sessionId: string } };
+    expect(body.proposal).toMatchObject({ target: `project:${project}`, sessionId: 'session-1' });
+    expect(h.proposals.get(body.proposal.id)).toMatchObject({ requestId: created.batchId, sessionId: 'session-1', batch: true });
+    expect((await getActiveProjectSpec(project))?.id).toBe(seeded.revision.id);
+
+    // The route may materialize a diff for the session that clicked View Diff,
+    // but the core drafting-owner rule still refuses another session while
+    // this one owns the batch.
+    const otherSession = await route.fetch(new Request('http://localhost/api/yapa.task-spec-diff', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ taskId: created.batchId, collection: project, session: 'session-2' }),
+    }));
+    expect(otherSession.status).toBe(409);
+    expect((await otherSession.json() as { message: string }).message).toContain('being drafted by');
+
+    const missingProject = 'project-diff-route-missing';
+    const missingInstalled = await installBaselineProjectSpec(missingProject);
+    await publishHumanSpecEdit({
+      project: missingProject,
+      expectedRevision: missingInstalled.revision.id,
+      content: `${missingInstalled.revision.content}\n### DEMO-MISSING-1 — Missing edits {authority=human-only}\nNo generated text yet.\n`,
+      approvedBy: 'owner',
+      channel: 'test-human',
+    });
+    const missing = await createSpecChangeRequest({
+      project: missingProject,
+      clauses: ['DEMO-MISSING-1'],
+      title: 'Clarify silence',
+      reason: 'This need has no generated clause text yet.',
+    });
+    const refused = await route.fetch(new Request('http://localhost/api/yapa.task-spec-diff', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ taskId: missing.batchId, collection: missingProject, session: 'session-1' }),
+    }));
+    expect(refused.status).toBe(409);
+    expect((await refused.json() as { message: string }).message).toContain('no generated clause edits');
+  });
+
+  it('does not revive a withdrawn need through a previously shown batch proposal', async () => {
+    const project = 'project-diff-withdraw';
+    const installed = await installBaselineProjectSpec(project);
+    const seeded = await publishHumanSpecEdit({
+      project,
+      expectedRevision: installed.revision.id,
+      content: `${installed.revision.content}\n### DEMO-RELEASE-1 — Release wording {authority=human-only}\nRelease notes use the project's own terms.\n`,
+      approvedBy: 'owner',
+      channel: 'test-human',
+    });
+    const created = await createSpecChangeRequest({
+      project,
+      clauses: ['DEMO-RELEASE-1'],
+      title: 'Clarify the release wording',
+      reason: 'Use approved terms in release notes.',
+      source: 'test:diff-withdraw',
+      generatedEdits: [{
+        clauseId: 'DEMO-RELEASE-1',
+        action: 'replace',
+        content: "Release notes use the project's own approved terms.",
+      }],
+    });
+    const generated = await materializeBatchSpecProposal({
+      task_id: created.batchId, session: 'session-1',
+    }, { owner: 'session-1' });
+    expect(generated.ok).toBe(true);
+    const proposal = generated.proposal!;
+    const withdrawn = await withdrawSpecChangeItem(created.batchId, 'item-1', 'No longer needed.');
+    expect(withdrawn.changed).toBe(true);
+    const decided = await decideSpecProposal(
+      new Map([[proposal.id, proposal]]) as SpecProposals,
+      new Map() as SpecProposalDecisions,
+      { session: 'session-1', id: proposal.id, action: 'approve' },
+    );
+    expect(decided.status).toBe(409);
+    expect((await getActiveProjectSpec(project))?.id).toBe(seeded.revision.id);
   });
 
   it('lists a pending proposal for its own session only, and drops it when the person rejects it', async () => {
@@ -341,7 +516,7 @@ describe('spec publication through the harness approval prompt', () => {
     const c = await proposed(h, { ...args, content: `${args.content}\n### DEMO-RULE-2 — Another rule {authority=human-only}\nMore.\n` });
     await decideSpecProposal(h.proposals, h.decisions, { session: 'session-1', id: c.proposal.proposal_id, action: 'approve' });
     const stale = await decideSpecProposal(h.proposals, h.decisions, { session: 'session-1', id: b.proposal.proposal_id, action: 'approve' });
-    expect(stale).toMatchObject({ status: 409, body: { error: expect.stringContaining('propose it again') } });
+    expect(stale).toMatchObject({ status: 409, body: { error: expect.stringContaining('Generate a fresh View Diff') } });
   });
 
   it('denies instead of allowing when the session never asks for approval', async () => {

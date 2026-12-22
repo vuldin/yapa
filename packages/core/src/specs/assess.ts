@@ -7,6 +7,7 @@ import {
   type TaskSpecGate,
 } from './admission.js';
 import { getActiveProjectSpec, type ProjectSpecRevision } from './store.js';
+import { applySpecClauseEdits, readSpecClauseEdits, type SpecClauseEdit } from './edit.js';
 
 /**
  * A safety net against a hung call, not a latency target: a large gateway
@@ -23,6 +24,7 @@ Return exactly these keys:
 - outcome: one of "conforms", "defect-fix", "auto-amendable", "needs-spec-change", "conflict", "unclear"
 - clauses: array of one or more clause IDs copied exactly from the spec that support the decision; for "defect-fix", the clause(s) the fix restores
 - revise: array of clause IDs copied exactly from the spec that the task would add, change or remove; use [] when none, and never list a clause only because it is cited as the basis of the decision
+- edits: when outcome is "needs-spec-change" or "auto-amendable", the generated clause edits for the revise list; an array of objects with clause_id, action ("replace", "add" or "remove") and, except for remove, content. Carry exactly one edit for every clause in revise: "replace" supplies the complete replacement body (no clause heading), "add" supplies the full clause definition including its heading and authority marker, and "remove" supplies the clause id alone. Use [] when there is no revise list. These are proposed clause text, not a diff, and must not cover clauses outside revise.
 - rationale: one or two sentences explaining the decision and naming what the task would add, change, or preserve; for "defect-fix", name the current behavior that contradicts the restored clause(s)
 
 Outcome meanings:
@@ -82,6 +84,8 @@ export interface SpecAssessmentResult {
   applicable: boolean;
   revisionId?: string;
   check?: TaskSpecCheck;
+  /** Exact clause edits generated with a spec-change check, when the model supplied valid ones. */
+  generatedEdits?: SpecClauseEdit[];
   /** Named gate when no trustworthy check could be produced. */
   gate?: TaskSpecGate;
   reason?: string;
@@ -186,7 +190,7 @@ export async function assessTaskSpec(
           { role: 'user', content: `${taskPrompt(input, spec)}${retry}` },
         ],
         temperature: 0,
-        max_tokens: 800,
+        max_tokens: 2500,
         json_mode: true,
         purpose: 'task_spec_check',
       }), timeoutMs);
@@ -226,7 +230,24 @@ export async function assessTaskSpec(
         lastReason = `automatic spec assessment was rejected: ${valid.reason}`;
         continue;
       }
-      return { applicable: true, revisionId: spec.id, check };
+      let generatedEdits: SpecClauseEdit[] | undefined;
+      if (revise.length && obj.edits !== undefined) {
+        const read = readSpecClauseEdits(obj.edits);
+        if (read.ok) {
+          const targets = new Set(revise);
+          const covered = new Set(read.edits.map(edit => edit.clauseId));
+          if (read.edits.length === targets.size && covered.size === targets.size && [...targets].every(id => covered.has(id))) {
+            const applied = applySpecClauseEdits(spec.content, read.edits);
+            if (applied.ok) generatedEdits = read.edits;
+          }
+        }
+      }
+      return {
+        applicable: true,
+        revisionId: spec.id,
+        check,
+        ...(generatedEdits ? { generatedEdits } : {}),
+      };
     } catch (e) {
       return unavailable(spec, `automatic spec assessment unavailable: ${clip(e instanceof Error ? e.message : String(e), 240)}`);
     }
