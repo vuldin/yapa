@@ -1108,9 +1108,7 @@ export function YapaTaskDock(props: any): any {
       }, busy === 'reject' ? 'Rejecting…' : 'Reject'),
       h('button', {
         type: 'button', className: 'yapa-spec-btn yapa-spec-btn-primary', disabled: !!busy, onClick: () => runSpecProposalDecision('approve'),
-      }, busy === 'approve'
-        ? specApproveLabel(specProposal.target === 'baseline' ? 'Approving…' : 'Publishing…', specProposal.progress)
-        : 'Approve'));
+      }, busy === 'approve' ? (specProposal.target === 'baseline' ? 'Approving…' : 'Publishing…') : 'Approve'));
     const staleProposal = specProposal.target !== 'baseline' && activeSpec?.revision && specProposal.parentRevisionId !== activeSpec.revision
       ? translate('tasks.spec.staleProposal', {
         proposal: specProposal.parentRevisionId,
@@ -1636,12 +1634,6 @@ function specProgressNode(progress?: { completed?: number; total?: number } | nu
       h('span', { className: 'yapa-spec-progress-fill', style: { width: `${percent}%` } })));
 }
 
-function specApproveLabel(base: string, progress?: { completed?: number; total?: number } | null): string {
-  const total = Number(progress?.total ?? 0);
-  if (!Number.isFinite(total) || total <= 0) return base;
-  return `${base} ${Math.max(0, Math.min(total, Number(progress?.completed ?? 0)))}/${total}`;
-}
-
 /** Poll this session's pending spec proposals (cheap: an in-memory lookup on the Host). */
 function usePendingSpecProposals(sessionId: string | undefined, requestId?: string): [PendingSpecProposal[], (id: string) => void] {
   const [items, setItems] = React.useState([] as PendingSpecProposal[]);
@@ -1798,9 +1790,7 @@ export function YapaSpecProposalDock(props: any): any {
       }, cardBusy === 'reject' ? 'Rejecting…' : 'Reject'),
       h('button', {
         type: 'button', className: 'yapa-spec-btn yapa-spec-btn-primary', disabled: !!cardBusy, onClick: () => act(p, 'approve'),
-      }, cardBusy === 'approve'
-        ? specApproveLabel(p.target === 'baseline' ? 'Approving…' : 'Publishing…', p.progress)
-        : 'Approve'));
+      }, cardBusy === 'approve' ? (p.target === 'baseline' ? 'Approving…' : 'Publishing…') : 'Approve'));
     return h(React.Fragment, { key: p.id }, specDiffCardNode({
       title: p.target === 'baseline'
         ? 'Baseline spec change waiting for your approval'

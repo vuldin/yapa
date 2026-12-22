@@ -612,7 +612,9 @@ approval. In DSH a person approves a revision in one of two ways:
   the DSH process), Approve is refused and the agent proposes again. The
   approval card shows live progress while it publishes and revalidates open
   tasks — the number checked out of the total, with a progress bar —
-  instead of only an indeterminate Publishing label. If the
+  instead of only an indeterminate Publishing label. The action button stays
+  plain `Publishing…` (or `Approving…` for a baseline) and does not repeat the
+  count. If the
   person prefers DSH's approval prompt, the agent can instead call
   `yapa_spec_publish` with the proposal id; that prompt only asks for approval
   (target, proposal, clauses added, changed and removed) and points to the
