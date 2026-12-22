@@ -129,12 +129,17 @@ need no database: memories and tasks live in `~/.local/share/yapa/store`.
   generates the diff against the currently active spec (asking this session's
   agent, or showing a current pending proposal when the text is unchanged),
   then shows only the changed sections/hunks (also for a proposal made in
-  another session), with Approve and Reject and a stale-proposal warning.
+  another session), with Approve, Reject and a stale-proposal warning. An open
+  diff window also offers **Close**, which dismisses the pending proposal
+  without publishing and closes it on every surface; a stale window whose
+  proposal is no longer pending closes the same way.
   Cancel closes the pop-up without generating a diff. **Edit spec manually**
   remains a secondary path with a live changed-hunk edit diff leading to the
   human-only approval form (expected revision and evidence required). The card has no ordinary start
-  action. When the composer proposal dock already shows the same proposal, the
-  task card suppresses its duplicate diff. A new Session
+  action. A proposal is shown in only one diff window: when the composer
+  proposal dock already shows the same proposal, the task card suppresses its
+  duplicate diff, and while the task card is showing it the composer dock hides
+  it. A new Session
   is opened in the same workspace only when one of the new-session actions is
   chosen. Verifying and already-claimed tasks show details without a start or
   review action; **Close/Dismiss** closes the card. With

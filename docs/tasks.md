@@ -572,14 +572,19 @@ approval. In DSH a person approves a revision in one of two ways:
   outside clauses also changes. It warns when a project request or proposal is older
   than the active revision, and offers Approve and Reject on a pending
   proposal (a baseline proposal is approved as a baseline change, not a project
-  revision). **Cancel** closes the pop-up without generating a diff. **Edit spec
+  revision). **Close** dismisses that pending proposal without publishing and
+  closes its diff window on every surface; a stale window whose proposal is no
+  longer pending closes the same way. **Cancel** closes the pop-up without
+  generating a diff. **Edit spec
   manually** remains a secondary path for a project target and opens
   the human-only approval form: it loads the active spec, requires the revision
   the form was loaded against and evidence, and submits through an authenticated
   Web route that records the local YAPA user and the `dsh-web` channel, not
-  values supplied by a caller. When the composer proposal dock above the message
-  box already shows the same pending proposal, the task card suppresses its
-  duplicate diff and points to that card.
+  values supplied by a caller. A proposal is shown in only one diff window:
+  when the composer proposal dock above the message box already shows the same
+  pending proposal, the task card suppresses its duplicate diff and points to
+  that card, and while the task card is showing the diff the composer dock hides
+  it.
 
 Both paths are reachable only by the DSH owner: the Web route sits behind
 DSH's authentication (401 without credentials, 403 for non-owner peers), and
