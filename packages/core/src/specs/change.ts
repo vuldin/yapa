@@ -402,8 +402,8 @@ function gateFromAssessment(
 
 /**
  * Re-check tasks that were waiting on this request against the newly active
- * revision. Conforming, ready tasks are admitted; still-nonconforming tasks
- * stay proposed with a fresh check/gate, never admitted by dependence alone.
+ * revision. The task keeps its lifecycle stage: a fresh check/gate may clear a
+ * spec gate, but admission never accepts the work or changes its stage.
  */
 async function recheckWaitingTasks(
   project: string,
@@ -452,7 +452,6 @@ async function recheckWaitingTasks(
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       await updateTask(doc.id, {
-        status: 'proposed',
         spec_gate: { kind: 'spec-check', reason: `the project spec could not be checked after publication: ${reason}`, next_actor: 'agent' },
       }, options.ctx).catch(() => undefined);
       out.push({ taskId: doc.id, admitted: false, reason });
@@ -464,7 +463,6 @@ async function recheckWaitingTasks(
     try {
       if (admits && !missing.length) {
         await updateTask(doc.id, {
-          status: 'pending',
           spec_check: check,
           spec_gate: undefined,
         }, options.ctx);
@@ -473,7 +471,6 @@ async function recheckWaitingTasks(
       }
       if (admits) {
         await updateTask(doc.id, {
-          status: 'proposed',
           spec_check: check,
           spec_gate: {
             kind: 'definition-of-ready',
@@ -493,7 +490,6 @@ async function recheckWaitingTasks(
           const decisionId = await createBaselineChangeDecision(project, title, check.revision, baselineClauses, check.rationale, otherClauses);
           const waitsOn = [...new Set([...metadataList(doc.metadata.waits_on), decisionId])];
           await updateTask(doc.id, {
-            status: 'proposed',
             spec_check: check,
             waits_on: waitsOn,
             spec_gate: {
@@ -515,7 +511,6 @@ async function recheckWaitingTasks(
         gate = { ...gate, reason: `${gate.reason} — target: ${specChangeTargetPlainText(project, target)}` };
       }
       await updateTask(doc.id, {
-        status: 'proposed',
         spec_check: check,
         spec_gate: gate,
       }, options.ctx);

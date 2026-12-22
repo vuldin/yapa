@@ -21,7 +21,7 @@ import { createTaskWithMetadata } from './create.js';
 import { closeTask, getTask, updateTask } from './update.js';
 import { nextTasks } from './next.js';
 import { applyWorkItems } from './supervise.js';
-import { TaskDefinitionOfReadyError, TaskIntakeError } from './status.js';
+import { TaskDefinitionOfReadyError, TaskIntakeError, TaskReopenError } from './status.js';
 
 let root: string;
 
@@ -621,7 +621,7 @@ describe('task spec admission enforcement', () => {
     await expect(updateTask('task-spec-dor', { status: 'in_progress' }))
       .rejects.toBeInstanceOf(TaskDefinitionOfReadyError);
     expect((await getTask('task-spec-dor'))?.metadata).toMatchObject({
-      status: 'proposed',
+      status: 'pending',
       spec_check: { revision: revision.id, outcome: 'conforms' },
       spec_gate: { kind: 'definition-of-ready', next_actor: 'agent' },
     });
@@ -718,56 +718,52 @@ describe('task spec admission enforcement', () => {
   });
 
   describe('admission on every entry to ready or active work, edits and reopens', () => {
-    it('validates blocked creation and keeps a conforming blocked task blocked', async () => {
+    it('validates paused creation and keeps a conforming paused task paused at ready', async () => {
       const project = 'private-spec-blocked-create';
       const revision = await install(project);
       setHostLLMCaller(model('conforms'));
-      const blocked = await createTaskWithMetadata('Blocked task with ready fields', { status: 'blocked', ...dor }, project, { allowDuplicate: true });
+      const blocked = await createTaskWithMetadata('Paused task with ready fields', { status: 'pending', paused: true, blockedReason: 'waiting', ...dor }, project, { allowDuplicate: true });
       expect(blocked.metadata).toMatchObject({
-        status: 'blocked',
+        status: 'pending',
+        paused: true,
         spec_check: { revision: revision.id, outcome: 'conforms' },
       });
-      const withoutReady = await createTaskWithMetadata('Blocked task without ready fields', { status: 'blocked' }, project, { allowDuplicate: true });
-      expect(withoutReady.metadata).toMatchObject({
-        status: 'proposed',
-        spec_gate: { kind: 'definition-of-ready' },
-      });
+      await expect(createTaskWithMetadata('Paused task without ready fields', { status: 'pending', paused: true }, project, { allowDuplicate: true }))
+        .rejects.toBeInstanceOf(TaskDefinitionOfReadyError);
     });
 
-    it('requires the definition of ready when leaving blocked for pending', async () => {
+    it('resumes a paused ready task at ready without re-accepting it', async () => {
       const project = 'private-spec-blocked-pending';
       await install(project);
       setHostLLMCaller(model('conforms'));
-      const task = await createTaskWithMetadata('Blocked then resumed', { status: 'proposed', ...dor }, project, { allowDuplicate: true });
-      await updateTask(task.id, { status: 'blocked' });
-      await patchDocument(project, task.id, { value: null, acceptance: null, size_hint: null });
-      await expect(updateTask(task.id, { status: 'pending' })).rejects.toBeInstanceOf(TaskDefinitionOfReadyError);
-      expect((await getTask(task.id))?.metadata.status).toBe('blocked');
-
-      const ready = await createTaskWithMetadata('Blocked work ready to resume', { ...dor }, project, { allowDuplicate: true });
-      await updateTask(ready.id, { status: 'blocked' });
-      await updateTask(ready.id, { status: 'pending' });
-      expect((await getTask(ready.id))?.metadata.status).toBe('pending');
+      const task = await createTaskWithMetadata('Paused ready then resumed', { status: 'pending', paused: true, blockedReason: 'waiting', ...dor }, project, { allowDuplicate: true });
+      const before = (await getTask(task.id))!.metadata;
+      expect(before).toMatchObject({ status: 'pending', paused: true, spec_check: { outcome: 'conforms' } });
+      await updateTask(task.id, { paused: true, blockedReason: 'waiting' });
+      const resumed = await updateTask(task.id, { paused: false });
+      expect(resumed.metadata).toMatchObject({ status: 'pending', spec_check: before.spec_check });
+      expect(resumed.metadata.paused).toBeUndefined();
     });
 
-    it('refreshes and enforces admission for blocked work entering in_progress or verifying', async () => {
+    it('refreshes and enforces admission for paused work entering in_progress or verifying', async () => {
       const project = 'private-spec-blocked-active';
       const revision = await install(project);
       setHostLLMCaller(model('conforms'));
-      const blocked = await createTaskWithMetadata('Blocked task ready to start', { status: 'blocked', ...dor }, project, { allowDuplicate: true });
-      await updateTask(blocked.id, { status: 'in_progress' }, { session: 'blocked-start', actor: 'agent' });
+      const blocked = await createTaskWithMetadata('Paused task ready to start', { status: 'pending', paused: true, blockedReason: 'waiting', ...dor }, project, { allowDuplicate: true });
+      await updateTask(blocked.id, { status: 'in_progress', paused: false }, { session: 'blocked-start', actor: 'agent' });
       expect((await getTask(blocked.id))?.metadata).toMatchObject({
         status: 'in_progress',
         spec_check: { revision: revision.id, outcome: 'conforms' },
       });
 
-      const refused = await createTaskWithMetadata('Blocked task with unclear work', { status: 'blocked', ...dor }, project, { allowDuplicate: true });
+      const refused = await createTaskWithMetadata('Paused task with unclear work', { status: 'pending', paused: true, blockedReason: 'waiting', ...dor }, project, { allowDuplicate: true });
       await patchDocument(project, refused.id, { spec_check: check(revision, 'unclear') });
       setHostLLMCaller(model('unclear'));
-      await expect(updateTask(refused.id, { status: 'verifying' }, { session: 'blocked-verify', actor: 'agent' }))
+      await expect(updateTask(refused.id, { status: 'verifying', paused: false }, { session: 'blocked-verify', actor: 'agent' }))
         .rejects.toMatchObject({ code: 'task_spec_admission', gate: 'spec-clarity' });
       expect((await getTask(refused.id))?.metadata).toMatchObject({
-        status: 'blocked',
+        status: 'pending',
+        paused: true,
         spec_check: { outcome: 'unclear' },
       });
     });
@@ -824,18 +820,18 @@ describe('task spec admission enforcement', () => {
       });
     });
 
-    it('refreshes a stale blocked task check when it enters verifying', async () => {
+    it('refreshes a stale paused task check when it enters verifying', async () => {
       const project = 'private-spec-blocked-stale';
       const v1 = await install(project);
       setHostLLMCaller(model('conforms'));
-      const blocked = await createTaskWithMetadata('Blocked task with a stale check', { status: 'blocked', ...dor }, project, { allowDuplicate: true });
+      const blocked = await createTaskWithMetadata('Paused task with a stale check', { status: 'pending', paused: true, blockedReason: 'waiting', ...dor }, project, { allowDuplicate: true });
       const v2 = await installHumanRevision(
         project,
         v1.id,
         `${DEFAULT_PROJECT_SPEC.content}\n### TEST-EXTRA-BLOCKED — Stale check rule {authority=human-only}\nKeep this rule.\n`,
       );
       setHostLLMCaller(model('conforms'));
-      await updateTask(blocked.id, { status: 'verifying' }, { session: 'blocked-stale', actor: 'agent' });
+      await updateTask(blocked.id, { status: 'verifying', paused: false }, { session: 'blocked-stale', actor: 'agent' });
       expect((await getTask(blocked.id))?.metadata).toMatchObject({
         status: 'verifying',
         spec_check: { revision: v2.id, outcome: 'conforms' },
@@ -863,7 +859,7 @@ describe('task spec admission enforcement', () => {
     it('refuses every entry into pending, in_progress or verifying for an unadmitted task', async () => {
       const project = 'private-spec-transition-matrix';
       const revision = await install(project);
-      const sources = ['proposed', 'pending', 'blocked', 'in_progress', 'verifying', 'complete'] as const;
+      const sources = ['proposed', 'pending', 'in_progress', 'verifying', 'complete'] as const;
       const targets = ['pending', 'in_progress', 'verifying'] as const;
       for (const source of sources) {
         for (const target of targets) {
@@ -883,6 +879,8 @@ describe('task spec admission enforcement', () => {
             .catch((e: unknown) => e);
           if (source === 'proposed' && target !== 'pending') {
             expect(error).toBeInstanceOf(TaskIntakeError);
+          } else if (source === 'complete' && target !== 'pending') {
+            expect(error).toBeInstanceOf(TaskReopenError);
           } else {
             expect(error).toMatchObject({ code: 'task_spec_admission', gate: 'human-decision' });
           }

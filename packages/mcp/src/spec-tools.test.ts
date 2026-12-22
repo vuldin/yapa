@@ -150,7 +150,7 @@ describe('MCP project spec tools', () => {
     expect((await getTask(batchId))?.metadata.spec_change_batch).toMatchObject({ target: 'baseline' });
   });
 
-  it('carries a task created through MCP from a spec gate to admission after an approved revision', async () => {
+  it('revalidates a task created through MCP after an approved revision; acceptance stays explicit', async () => {
     const project = 'private-spec-mcp-lifecycle';
     const installed = await installBaselineProjectSpec(project);
     const seeded = await publishHumanSpecEdit({
@@ -217,12 +217,15 @@ describe('MCP project spec tools', () => {
 
       const admitted = await getTask(taskId!);
       expect(admitted?.metadata).toMatchObject({
-        status: 'pending',
+        status: 'proposed',
         spec_check: { revision: published.revision.id, outcome: 'conforms' },
       });
       const detail = textOf(await call('task_list', { id: taskId! }));
       expect(detail).toContain(`Spec revision: ${published.revision.id}`);
       expect(detail).toContain('Spec check: conforms');
+      expect(textOf(await call('task_next', { collection: project }))).not.toContain(`**${taskId}**`);
+      const accepted = await call('task_update', { id: taskId!, status: 'pending' });
+      expect(accepted.isError).not.toBe(true);
       expect(textOf(await call('task_next', { collection: project }))).toContain(`**${taskId}**`);
     } finally {
       setHostLLMCaller(undefined);

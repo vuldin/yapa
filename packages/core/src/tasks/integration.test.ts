@@ -193,7 +193,7 @@ describe('merge-gated task lifecycle', () => {
     });
     expect(result.outcome.status).toBe('needs-human');
     const task = await getTask(id);
-    expect(task?.metadata).toMatchObject({ status: 'blocked', integration: { status: 'needs-human' } });
+    expect(task?.metadata).toMatchObject({ status: 'pending', paused: true, integration: { status: 'needs-human' } });
     expect(task?.metadata.tags).toContain('needs-human');
     await expect(completeTask(id, undefined, { session: 'sess-human', actor: 'agent' })).rejects.toBeInstanceOf(TaskMergeRequiredError);
   });
@@ -215,7 +215,7 @@ describe('merge-gated task lifecycle', () => {
     expect(result.outcome).toMatchObject({ status: 'blocked', stage: 'gates' });
     expect(pr.mergeCalls).toBe(0);
     const task = await getTask(id);
-    expect(task?.metadata).toMatchObject({ status: 'blocked', integration: { status: 'blocked' } });
+    expect(task?.metadata).toMatchObject({ status: 'pending', paused: true, integration: { status: 'blocked' } });
     expect(task?.metadata.tags).toContain('needs-human');
     expect(String(task?.metadata.integration.reason)).toContain('required tests');
   });

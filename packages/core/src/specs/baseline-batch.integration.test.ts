@@ -133,7 +133,8 @@ describe('baseline and project-yapa spec-change batches together', () => {
     const activeBefore = (await getActiveProjectSpec('project-yapa'))?.id;
 
     // Re-checking the waiting baseline task after approval asks the assessor;
-    // the task conforms in this stub, proving it was re-checked.
+    // the task conforms in this stub, proving it was re-checked without being
+    // accepted on the task's behalf.
     setHostLLMCaller(async () => JSON.stringify({
       outcome: 'conforms', clauses: ['SCOPE-2'], rationale: 'The owner approved the baseline change.',
     }));
@@ -145,7 +146,8 @@ describe('baseline and project-yapa spec-change batches together', () => {
     });
     expect(approved.requestCompleted).toBe(true);
     expect(approved.rechecked.map(entry => entry.taskId)).toContain(baselineTask.id);
-    expect((await getTask(baselineTask.id))?.metadata.status).toBe('pending');
+    expect((await getTask(baselineTask.id))?.metadata).toMatchObject({ status: 'proposed' });
+    expect((await getTask(baselineTask.id))?.metadata.spec_gate).toBeUndefined();
 
     // A baseline approval records a baseline approval, not a project spec revision.
     expect((await getActiveProjectSpec('project-yapa'))?.id).toBe(activeBefore);

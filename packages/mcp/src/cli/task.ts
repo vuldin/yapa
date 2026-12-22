@@ -14,8 +14,10 @@ import {
   ClaimBusyError, claimKey, claimNote, claimSession, claimsFor, closeTask, closedTaskText, completeTask, describeClaim, getTask, nextTasks, pushDocsNow, recordForTask,
   recordLastWrite, releaseTaskClaim, requestDecision, withDocLock, TaskClaimedError, TypedMemoryError, updateTask, validateLearned, checkFollowUpCollections, sessionFolder, SharedCollectionNotAllowedError, RecordsElsewhereError,
   TaskWipCapError,
-  closeText, nextOccurrenceText, releaseText, listTasksCounted, metadataList, seriesInfo, taskStatusText,
+  closeText, nextOccurrenceText, releaseText, listTasksCounted, metadataList, seriesInfo,
+  taskStatusLabel, taskStageOf, taskStageFromInput, storedStatusForStage, isTaskPaused,
   auditTaskBacklog, formatTaskAudit, getActiveProjectSpec, getProjectSpecHead, recordedSpecChangeTarget, specChangeTargetPlainText, taskSpecClausesText, taskSpecOutcomeLabel, taskSpecSurfaceView,
+  migrateLegacyTaskStages,
   type ClaimResult, type DecisionNeeded, type FollowUp, type LearnedItem, type Lease, type TaskStatus,
 } from '@yapa/core';
 import { EXIT } from '../coord.js';
@@ -27,18 +29,20 @@ export const TASK_USAGE =
   '       yapa task claim   ID|cleanup:KIND [--collection C] [--session S] [--scope a,b] [--ttl SECONDS] [--title T] [--reclaim]\n' +
   '       yapa task close   ID --resolution cancelled|duplicate|superseded [--duplicate-of T] [--superseded-by T] [--reason R]\n' +
   '                         [--learned-file F] [--follow-ups-file F] [--session S]\n' +
-  '       yapa task release ID --status pending|verifying|blocked|complete [--reason R] [--note N] [--tag a,b] [--duration MIN]\n' +
+  '       yapa task release ID [--status intake|ready|in_progress|verifying|closed] [--paused] [--reason R] [--blocked-next-actor agent|human] [--note N] [--tag a,b] [--duration MIN]\n' +
   '                         [--value S] [--acceptance S] [--non-goals S] [--size-hint S] [--evidence E]\n' +
   '                         [--task-type task|experiment] [--hypothesis S] [--discard-criteria S] [--outcome adopt|reject|learned]\n' +
   '                         [--waits-on MEM,..] [--learned-file F] [--follow-ups-file F] [--decision-needed-file F] [--session S]\n' +
   '       yapa task release cleanup:KIND --collection C [--session S]\n' +
   '       yapa task show    ID\n' +
+  '       yapa task migrate-stages [--collection C] [--apply]   migrate legacy blocked task rows (dry run without --apply)\n' +
   'claim moves the task to in_progress and takes a lease on its id (shared collections); release sets the new\n' +
-  'status and releases it. close keeps the task in history with its resolution (duplicate/superseded link to the\n' +
-  'canonical task); completion is still release --status complete. A cleanup:KIND key (from next) is a lease only. --learned-file and --follow-ups-file\n' +
+  'status and releases it; --paused (or --reason / --blocked-next-actor) keeps it at its current stage with a\n' +
+  'blocked reason, and a --status without them resumes at that stage. close keeps the task in history with its resolution (duplicate/superseded link to the\n' +
+  'canonical task); completion is still release --status closed. A cleanup:KIND key (from next) is a lease only. --learned-file and --follow-ups-file\n' +
   'hold a JSON array (learned: {content, kind, status, ...}; follow-ups: {title, priority, tags, notes});\n' +
   '--decision-needed-file a JSON object {question, options, recommendation, owner, context} (the task then waits\n' +
-  'on it, pending). list leaves out recurring occurrences that have not opened yet unless --include-upcoming.\n' +
+  'on it, ready). list leaves out recurring occurrences that have not opened yet unless --include-upcoming.\n' +
   '"-" reads stdin. --session defaults to $YAPA_SESSION, then $CLAUDE_CODE_SESSION_ID, else this process.\n' +
   'Prints one JSON object (--text: a short summary).\n' +
   'Exit: 0 done, 3 refused (held by someone else), 4 done locally but not shared, 2 bad arguments, 1 other error.\n';
@@ -70,7 +74,7 @@ function int(v: string | undefined, name: string): number | undefined {
 
 class UsageError extends Error {}
 
-const STATUSES = ['proposed', 'pending', 'in_progress', 'verifying', 'blocked', 'complete'];
+const STATUSES = ['intake', 'ready', 'in_progress', 'verifying', 'closed'];
 
 function taskJson(
   t: { id: string; title: string; collection: string; metadata: Record<string, any> },
@@ -94,10 +98,12 @@ function taskJson(
       },
     } : {}),
     ...(m.spec_change_request && typeof m.spec_change_request === 'object' ? { spec_change_request: m.spec_change_request } : {}),
-    id: t.id, title: t.title, collection: t.collection, status: m.status, priority: m.priority,
+    id: t.id, title: t.title, collection: t.collection, status: taskStageOf(m), priority: m.priority,
     tags: metadataList(m.tags), depends_on: metadataList(m.depends_on), blocks: metadataList(m.blocks),
     claim_scope: metadataList(m.claim_scope), waits_on: metadataList(m.waits_on), memory_ids: metadataList(m.memory_ids),
     blocked_reason: m.blockedReason || m.blocked_reason || null,
+    blocked_next_actor: m.blockedNextActor ?? null,
+    paused: isTaskPaused(m),
     value: m.value ?? null, acceptance: m.acceptance ?? null, non_goals: m.non_goals ?? null, size_hint: m.size_hint ?? null,
     task_type: m.task_type ?? null, hypothesis: m.hypothesis ?? null, discard_criteria: m.discard_criteria ?? null, outcome: m.outcome ?? null,
     evidence: m.evidence ?? null, verifying_at: m.verifying_at ?? null, verified_at: m.verified_at ?? null,
@@ -164,13 +170,23 @@ async function dispatch(sub: string | undefined, args: string[]): Promise<TaskCl
     reclaim: args.includes('--reclaim') || undefined,
   };
   switch (sub) {
+    case 'migrate-stages': {
+      const collection = flag(args, '--collection');
+      const result = await migrateLegacyTaskStages({ ...(collection ? { collection } : {}), apply: args.includes('--apply') });
+      const text = result.entries.length === 0
+        ? 'No legacy blocked task rows found.'
+        : `${result.applied ? 'Migrated' : 'Would migrate'} ${result.entries.length} legacy blocked task row(s): `
+          + result.entries.map(entry => `${entry.id} (${entry.stage})`).join(', ');
+      return { exit: EXIT.ok, json: { ...result }, text };
+    }
     case 'list': {
       const status = flag(args, '--status');
-      if (status && !STATUSES.includes(status)) throw new UsageError(`--status must be one of ${STATUSES.join(', ')}`);
+      const stage = status !== undefined ? taskStageFromInput(status) : undefined;
+      if (status !== undefined && (!stage || !STATUSES.includes(stage))) throw new UsageError(`--status must be one of ${STATUSES.join(', ')}`);
       const collection = flag(args, '--collection');
       const wantTags = list(flag(args, '--tag')) ?? [];
       const listed = await listTasksCounted({
-        collection, status: status as TaskStatus | undefined, tags: wantTags,
+        collection, status: (stage ? storedStatusForStage(stage) : undefined) as TaskStatus | undefined, tags: wantTags,
         includeComplete: args.includes('--include-complete'), includeUpcoming: args.includes('--include-upcoming'),
       });
       const tasks = listed.tasks;
@@ -204,7 +220,10 @@ async function dispatch(sub: string | undefined, args: string[]): Promise<TaskCl
         ? specRequest.clauses.filter((id: unknown): id is string => typeof id === 'string')
         : [];
       const text = [
-        `${t.id} [${taskStatusText(t.metadata.status, t.metadata.resolution)}] ${t.title}`,
+        `${t.id} [${taskStatusLabel(t.metadata)}] ${t.title}`,
+        ...(isTaskPaused(t.metadata) || t.metadata.blockedReason || t.metadata.blockedNextActor
+          ? [`Paused/blocked${t.metadata.blockedReason ? `: ${t.metadata.blockedReason}` : ''}${t.metadata.blockedNextActor ? `; next actor: ${t.metadata.blockedNextActor}` : ''}`]
+          : []),
         ...(spec.revision ? [`Spec revision: ${spec.revision}`] : []),
         ...(spec.check ? [`Spec check: ${taskSpecOutcomeLabel(spec.check.outcome)} @ ${spec.check.revision}; clauses: ${taskSpecClausesText(spec.check.clauses, spec.overrides)}`
           + (spec.check.revise?.length ? `; revise: ${taskSpecClausesText(spec.check.revise, spec.overrides)}` : '')
@@ -301,7 +320,15 @@ async function dispatch(sub: string | undefined, args: string[]): Promise<TaskCl
         return { exit: rel.kind === 'unshared' ? EXIT.unavailable : EXIT.ok, json: { ok: true, id: positional, release: rel }, text: `${positional} released` };
       }
       const status = flag(args, '--status');
-      if (!status || !['pending', 'verifying', 'blocked', 'complete'].includes(status)) throw new UsageError('--status must be pending, verifying, blocked or complete');
+      const statusStage = status !== undefined ? taskStageFromInput(status) : undefined;
+      const pausedFlag = args.includes('--paused');
+      const nextActor = flag(args, '--blocked-next-actor');
+      const reason = flag(args, '--reason');
+      const pauseRequested = pausedFlag || Boolean(reason?.trim()) || Boolean(nextActor);
+      if (nextActor && nextActor !== 'agent' && nextActor !== 'human') throw new UsageError('--blocked-next-actor must be agent or human');
+      if (status !== undefined && !statusStage) throw new UsageError(`--status must be one of ${STATUSES.join(', ')}`);
+      if (!statusStage && !pauseRequested && !args.includes('--decision-needed-file')) throw new UsageError('--status, --paused, --reason, --blocked-next-actor or --decision-needed-file is required');
+      if (statusStage === 'closed' && pauseRequested) throw new UsageError('a closing task cannot be paused; leave out --paused, --reason and --blocked-next-actor');
       const t = await getTask(positional);
       if (!t) return { exit: EXIT.error, json: { ok: false, error: 'not_found' }, text: `${positional} not found` };
       const note = flag(args, '--note');
@@ -319,7 +346,8 @@ async function dispatch(sub: string | undefined, args: string[]): Promise<TaskCl
       const followUps = jsonFile<FollowUp[]>(flag(args, '--follow-ups-file'), 'array');
       const decisionNeeded = jsonFile<DecisionNeeded>(flag(args, '--decision-needed-file'), 'object');
       const waitsOn = list(flag(args, '--waits-on'));
-      if (decisionNeeded && status !== 'pending') throw new UsageError('--decision-needed-file goes with --status pending');
+      if (decisionNeeded && statusStage !== undefined) throw new UsageError('--decision-needed-file keeps the task at its stage; leave --status out and change the stage separately');
+      if (decisionNeeded && (pausedFlag || reason !== undefined || nextActor !== undefined)) throw new UsageError('--decision-needed-file keeps the task at its stage and claim; pause it in a separate call');
       validateLearned(learned);
       await checkFollowUpCollections(followUps, sessionFolder());
       // The note, tags and waits_on are appended under the task's lock, to
@@ -344,7 +372,7 @@ async function dispatch(sub: string | undefined, args: string[]): Promise<TaskCl
       let regenerated: { id: string; due_date: number; opens_at: number } | undefined;
       let nextLine = '';
       let existingNext: string | undefined;
-      if (status === 'complete') {
+      if (statusStage === 'closed') {
         const durationMinutes = int(flag(args, '--duration'), '--duration');
         const c = await completeTask(t.id, durationMinutes, { session, actor: 'script' }, { learned, follow_ups: followUps }, {
           ...(evidence !== undefined ? { evidence } : {}),
@@ -362,9 +390,10 @@ async function dispatch(sub: string | undefined, args: string[]): Promise<TaskCl
         nextLine = nextOccurrenceText(c);
         existingNext = c.existingNext;
       } else {
-        const reason = flag(args, '--reason');
         const fields = {
+          ...(statusStage || pauseRequested ? { paused: pauseRequested } : {}),
           ...(reason ? { blockedReason: reason } : {}),
+          ...(nextActor ? { blockedNextActor: nextActor as 'agent' | 'human' } : {}),
           ...(value !== undefined ? { value } : {}),
           ...(acceptance !== undefined ? { acceptance } : {}),
           ...(nonGoals !== undefined ? { non_goals: nonGoals } : {}),
@@ -380,7 +409,10 @@ async function dispatch(sub: string | undefined, args: string[]): Promise<TaskCl
           release = d.release;
           decision = d.decision;
         } else {
-          const updated = await updateTask(t.id, { status: status as TaskStatus, ...fields }, { session, actor: 'script' });
+          const updated = await updateTask(t.id, {
+            ...(statusStage ? { status: storedStatusForStage(statusStage) as TaskStatus } : {}),
+            ...fields,
+          }, { session, actor: 'script' });
           release = updated.release;
           wipWarning = updated.wipWarning;
         }
@@ -392,11 +424,14 @@ async function dispatch(sub: string | undefined, args: string[]): Promise<TaskCl
       const exit = release?.kind === 'unshared' || (pushed && pushed.errors > 0) ? EXIT.unavailable : EXIT.ok;
       // The first line keeps its format for scripts ("ID -> status; claim released", the holder's full session id).
       const released = releaseText(release, { fullSession: true });
-      const text = `${t.id} -> ${status}${released ? `; ${released[0].toLowerCase()}${released.slice(1, -1)}` : ''}`;
+      const after = await getTask(t.id);
+      const displayStatus = after ? taskStageOf(after.metadata) : (statusStage ?? taskStageOf(t.metadata));
+      const displayPaused = after ? isTaskPaused(after.metadata) : pauseRequested;
+      const text = `${t.id} -> ${displayStatus}${displayPaused ? ' (paused)' : ''}${released ? `; ${released[0].toLowerCase()}${released.slice(1, -1)}` : ''}`;
       const more = [nextLine, decision ? `decision ${decision} recorded; the task waits on it` : '', verificationWarning ?? '', dependencyWarning ?? '', wipWarning ?? '', closeText({ recorded, nudge })].filter(Boolean);
       return {
         exit,
-        json: { ok: true, id: t.id, status, release: release ?? null, decision: decision ?? null, recorded: recorded ?? null, nudge: nudge ?? null, verification_warning: verificationWarning ?? null, dependency_warning: dependencyWarning ?? null, wip_warning: wipWarning ?? null, regenerated: regenerated ?? null, existing_next: existingNext ?? null },
+        json: { ok: true, id: t.id, status: displayStatus, paused: displayPaused, blocked_next_actor: after?.metadata.blockedNextActor ?? null, release: release ?? null, decision: decision ?? null, recorded: recorded ?? null, nudge: nudge ?? null, verification_warning: verificationWarning ?? null, dependency_warning: dependencyWarning ?? null, wip_warning: wipWarning ?? null, regenerated: regenerated ?? null, existing_next: existingNext ?? null },
         text: more.length ? `${text}\n${more.join('\n')}` : text,
       };
     }

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { YapaTaskView } from './status-types.js';
 import { buildTaskEntries, buildTaskLists, compareTasks, needsHuman, pageEntries } from './task-lists.js';
 
-const t = (id: string, extra: Partial<YapaTaskView> = {}): YapaTaskView => ({ id, title: id, status: 'pending', priority: 'medium', createdAt: 1, ...extra });
+const t = (id: string, extra: Partial<YapaTaskView> = {}): YapaTaskView => ({ id, title: id, status: 'ready', priority: 'medium', createdAt: 1, ...extra });
 const inputs = (tasks: YapaTaskView[], extra: { openWaitIds?: string[]; closed?: string[] } = {}) => ({
   tasks,
   openTaskIds: new Set(tasks.map(x => x.id).filter(id => !(extra.closed ?? []).includes(id))),
@@ -12,13 +12,13 @@ const inputs = (tasks: YapaTaskView[], extra: { openWaitIds?: string[]; closed?:
 describe('session panel task lists', () => {
   it('puts blocked, needs-human/needs:<user>, open-decision and human-gated tasks under Needs Human', () => {
     const tasks = [
-      t('blocked', { status: 'blocked' }),
+      t('blocked', { paused: true }),
       t('tagged', { tags: ['needs-human'] }),
       t('for-josh', { tags: ['needs:josh'] }),
       t('decision', { waitsOn: ['mem-d'] }),
       t('settled', { waitsOn: ['mem-done'] }),
-      t('spec-human', { status: 'proposed', specGate: { kind: 'spec-change', reason: 'r', nextActor: 'human' } }),
-      t('spec-agent', { status: 'proposed', specGate: { kind: 'spec-check', reason: 'r', nextActor: 'agent' } }),
+      t('spec-human', { status: 'intake', specGate: { kind: 'spec-change', reason: 'r', nextActor: 'human' } }),
+      t('spec-agent', { status: 'intake', specGate: { kind: 'spec-check', reason: 'r', nextActor: 'agent' } }),
       t('spec-request', { specChangeRequest: { revisionId: 'spec-rev-1', clauses: ['SCOPE-2'] } }),
       t('spec-request-published', {
         specChangeRequest: { revisionId: 'spec-rev-1', clauses: ['SCOPE-2'], publishedRevisionId: 'spec-rev-2' },
@@ -33,10 +33,10 @@ describe('session panel task lists', () => {
 
   it('shows a parent as one entry with its agent children while one child is claimable, ranked by the parent priority', () => {
     const tasks = [
-      t('parent', { program: true, priority: 'critical', status: 'pending' }),
+      t('parent', { program: true, priority: 'critical', status: 'ready' }),
       t('c1', { parentId: 'parent', priority: 'low' }),
       t('c2', { parentId: 'parent', priority: 'high', dependsOn: ['c1'] }),
-      t('c3', { parentId: 'parent', status: 'blocked' }),
+      t('c3', { parentId: 'parent', paused: true }),
       t('solo-high', { priority: 'high' }),
     ];
     const { needsHuman: human, others } = buildTaskEntries(inputs(tasks));
@@ -47,22 +47,22 @@ describe('session panel task lists', () => {
 
   it('puts a task waiting on a human-gated spec-change batch under Needs Human even when its agent gate is stale', () => {
     const tasks = [
-      t('batch', { status: 'pending', specChangeRequest: { revisionId: 'spec-rev-1', clauses: ['SCOPE-2'] } }),
+      t('batch', { status: 'ready', specChangeRequest: { revisionId: 'spec-rev-1', clauses: ['SCOPE-2'] } }),
       t('waiting', {
-        status: 'proposed',
+        status: 'intake',
         specGate: { kind: 'spec-change', reason: 'spec change required', nextActor: 'agent', target: 'batch' },
         dependsOn: ['batch'],
       }),
       t('published-batch', {
-        status: 'pending',
+        status: 'ready',
         specChangeRequest: { revisionId: 'spec-rev-1', clauses: ['SCOPE-2'], publishedRevisionId: 'spec-rev-2' },
       }),
       t('waiting-published', {
-        status: 'proposed',
+        status: 'intake',
         specGate: { kind: 'spec-change', reason: 'spec change required', nextActor: 'agent', target: 'published-batch' },
       }),
       t('stale', {
-        status: 'proposed',
+        status: 'intake',
         specGate: { kind: 'spec-check', reason: 'stale check', nextActor: 'agent' },
       }),
     ];
@@ -77,7 +77,7 @@ describe('session panel task lists', () => {
       t('c1', { parentId: 'parent', dependsOn: ['other'] }),
       t('other', { status: 'in_progress', claim: { kind: 'none', shared: true } }),
       t('empty', { program: true }),
-      t('blocked-parent', { program: true, status: 'blocked' }),
+      t('blocked-parent', { program: true, paused: true }),
     ];
     const { needsHuman: human, others } = buildTaskEntries(inputs(tasks));
     expect(others.map(e => e.task.id).sort()).toEqual(['c1', 'other']);
@@ -96,7 +96,7 @@ describe('session panel task lists', () => {
   });
 
   it('lists a parent that needs a person under Needs Human even when no child is claimable', () => {
-    const tasks = [t('p', { program: true, status: 'blocked' }), t('k', { parentId: 'p', status: 'proposed' })];
+    const tasks = [t('p', { program: true, paused: true }), t('k', { parentId: 'p', status: 'intake' })];
     const { needsHuman: human, others } = buildTaskEntries(inputs(tasks));
     expect(human.map(e => e.task.id)).toEqual(['p']);
     expect(others.map(e => e.task.id)).toEqual(['k']);

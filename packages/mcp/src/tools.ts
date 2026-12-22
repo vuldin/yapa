@@ -33,6 +33,9 @@ import {
   TaskDependencyError,
   TaskFlowError,
   TaskIntakeError,
+  TaskPausedError,
+  TaskReopenError,
+  TaskStageError,
   TaskSpecAdmissionError,
   TaskResolutionError,
   type Lease,
@@ -85,7 +88,11 @@ import {
   taskSpecOutcomeLabel,
   type TaskSpecSurfaceView,
   recordLastWrite,
-  taskStatusText,
+  taskStatusLabel,
+  isTaskPaused,
+  taskStageOf,
+  taskStageFromInput,
+  storedStatusForStage,
   janitorSweep,
   readJanitorRecord,
   useSubscriptionModelIfNoKey,
@@ -351,7 +358,7 @@ function memoryLabel(r: { metadata: Record<string, any>; content: string }): str
 }
 
 function typedError(e: unknown) {
-  if (e instanceof SessionFenceError || e instanceof TaskWipCapError || e instanceof TypedMemoryError || e instanceof MemoryNotFoundError || e instanceof RecordsElsewhereError || e instanceof RecurrenceError || e instanceof TaskResolutionError || e instanceof TaskDefinitionOfDoneError || e instanceof TaskCompletionStepsError || e instanceof TaskDefinitionOfReadyError || e instanceof TaskExperimentError || e instanceof TaskIntakeError || e instanceof TaskDependencyError || e instanceof TaskFlowError || e instanceof TaskSpecAdmissionError || e instanceof TaskParentClaimError || e instanceof SpecChangeError || e instanceof SpecChangeBatchError) {
+  if (e instanceof SessionFenceError || e instanceof TaskWipCapError || e instanceof TypedMemoryError || e instanceof MemoryNotFoundError || e instanceof RecordsElsewhereError || e instanceof RecurrenceError || e instanceof TaskResolutionError || e instanceof TaskDefinitionOfDoneError || e instanceof TaskCompletionStepsError || e instanceof TaskDefinitionOfReadyError || e instanceof TaskExperimentError || e instanceof TaskIntakeError || e instanceof TaskPausedError || e instanceof TaskReopenError || e instanceof TaskStageError || e instanceof TaskDependencyError || e instanceof TaskFlowError || e instanceof TaskSpecAdmissionError || e instanceof TaskParentClaimError || e instanceof SpecChangeError || e instanceof SpecChangeBatchError) {
     return { content: [{ type: 'text' as const, text: e.message }], isError: true };
   }
   throw e;
@@ -550,7 +557,7 @@ export function registerTools(server: McpServer): void {
 
   server.tool(
     'waiting',
-    'Everything waiting on a person: decisions to make, questions to answer, task steps only a person can take (tags needs-human, needs:<user>), and blocked tasks. Defaults to what waits on you (or on anyone) across every collection.',
+    'Everything waiting on a person: decisions to make, questions to answer, task steps only a person can take (tags needs-human, needs:<user>), and paused/blocked tasks. Defaults to what waits on you (or on anyone) across every collection.',
     {
       collection: z.string().optional().describe('One collection (default: all)'),
       user: z.string().optional().describe('Whose items (default: you). Use "*" for everyone.'),
@@ -745,7 +752,7 @@ export function registerTools(server: McpServer): void {
         action: z.enum(['replace', 'add', 'remove']),
         content: z.string().optional(),
       })).describe('Required exact generated clause edits, one per target clause: replace supplies its complete replacement body (no heading), add the full clause definition, remove no content; View Diff applies them with no agent run'),
-      waiting_task_ids: z.array(z.string()).optional().describe('Existing proposed/pending tasks that wait on this change; they are linked to the batch'),
+      waiting_task_ids: z.array(z.string()).optional().describe('Existing intake/ready tasks that wait on this change; they are linked to the batch'),
       source: z.string().optional().describe('Dedupe key of the trigger (default: this session and the clauses); the same trigger merges into one item'),
     },
     async ({ collection, clauses, title, reason, proposed_change, clause_edits, waiting_task_ids, source }) => {
@@ -783,10 +790,10 @@ export function registerTools(server: McpServer): void {
   // --- Tasks ---
   server.tool(
     'task_create',
-    'Create a task with title, priority, due date, tags, and collection. New tasks start proposed (intake) with suggested value, acceptance and size_hint filled when omitted; review them in the task card and accept the task before working it. If an open task already covers the same work (normalized title or very close wording), returns that task instead of making a duplicate; pass allow_duplicate for genuinely separate work. When a reworded title may match existing open work, returns candidates and creates nothing; reuse one of those tasks or pass allow_duplicate only if this is genuinely separate work. Without an explicit collection, routes to the workspace owning the work from project names, paths/repos, docs/spec and task/memory references, not just the session folder; cross-workspace creation is allowed, and an unreadable target keeps surfaced likely overlaps in the new task notes when allow_duplicate is used.',
+    'Create a task with title, priority, due date, tags, and collection. New tasks start in intake with suggested value, acceptance and size_hint filled when omitted; review them in the task card and accept the task before working it. If an open task already covers the same work (normalized title or very close wording), returns that task instead of making a duplicate; pass allow_duplicate for genuinely separate work. When a reworded title may match existing open work, returns candidates and creates nothing; reuse one of those tasks or pass allow_duplicate only if this is genuinely separate work. Without an explicit collection, routes to the workspace owning the work from project names, paths/repos, docs/spec and task/memory references, not just the session folder; cross-workspace creation is allowed, and an unreadable target keeps surfaced likely overlaps in the new task notes when allow_duplicate is used.',
     {
       title: z.string().describe('Task title'),
-      status: z.enum(['proposed', 'pending']).optional().describe('proposed (default) is intake awaiting acceptance; pending is ready and requires value, acceptance and size_hint'),
+      status: z.string().optional().describe('Lifecycle stage: intake (default) is awaiting acceptance; ready requires value, acceptance and size_hint. Legacy proposed/pending are accepted'),
       priority: z.enum(['critical', 'high', 'medium', 'low']).optional().describe('Priority level (default: medium)'),
       due: z.string().optional().describe('Due date: "today", "tomorrow", "next Monday", "in 3 days", "May 27"'),
       tags: z.array(z.string()).optional().describe('Tags for categorization'),
@@ -810,6 +817,10 @@ export function registerTools(server: McpServer): void {
       allow_duplicate: z.boolean().optional().describe('Create a separate task even when an open task looks like the same work (the default returns that task instead of creating a near-copy)'),
     },
     async ({ title, status, priority, due, tags, notes, value, acceptance, non_goals, size_hint, task_type, program, hypothesis, discard_criteria, customer, project, collection, is_recurring, recurrence_pattern, recurrence_interval, lead_days, claim_scope, allow_duplicate }) => {
+      const createStage = taskStageFromInput(status ?? 'intake');
+      if (!createStage || (createStage !== 'intake' && createStage !== 'ready')) {
+        return { content: [{ type: 'text' as const, text: 'status must be intake or ready (legacy proposed/pending are accepted).' }], isError: true };
+      }
       const due_date = due ? parseRelativeDate(due) ?? undefined : undefined;
       let route: Awaited<ReturnType<typeof routeTaskWorkspace>> | undefined;
       let chosen = collection;
@@ -867,7 +878,7 @@ export function registerTools(server: McpServer): void {
       let made;
       try {
         made = await createTaskWithMetadata(title, {
-          status: status ?? 'proposed',
+          status: (createStage === 'intake' ? 'proposed' : 'pending') as any,
           priority, due_date, tags, notes: [notes, overlapNote].filter(Boolean).join('\n\n') || undefined, value, acceptance, non_goals, size_hint, task_type, program, hypothesis, discard_criteria,
           customer, project, is_recurring, recurrence_pattern, recurrence_interval, lead_days, claim_scope,
           ...(session ? { created_by_session: session } : {}),
@@ -885,12 +896,12 @@ export function registerTools(server: McpServer): void {
           : '';
         return { content: [{ type: 'text' as const, text: `Task ${existing.id} already exists: "${existing.title}" (${existing.match} match) in workspace ${target.collection}. Use it instead of creating a duplicate; pass allow_duplicate: true only if this is genuinely separate work.${unreadable}` }] };
       }
-      let text = `Created task ${id}: "${title}" [${m.status}] in workspace ${target.collection}${route?.routed ? ' (routed from the request)' : ''}`;
+      let text = `Created task ${id}: "${title}" [${taskStageOf(m)}] in workspace ${target.collection}${route?.routed ? ' (routed from the request)' : ''}`;
       if (m.due_date) text += ` (due: ${formatTaskDate(m.due_date)})`;
       if (recurrenceNote(m)) text += `\n${recurrenceLine(m)}`;
       if (target.redirectedFrom) text += `\n${redirectNote(target)}`;
       if (overlapNote) text += `\n${overlapNote}`;
-      if (m.status === 'proposed') text += '\nProposed intake: review the suggested value, acceptance and size_hint, then accept it into ready (status pending) before working it.';
+      if (taskStageOf(m) === 'intake') text += '\nIntake: review the suggested value, acceptance and size_hint, then accept it into ready (status ready) before working it.';
       return { content: [{ type: 'text' as const, text }] };
     },
   );
@@ -900,7 +911,7 @@ export function registerTools(server: McpServer): void {
     'List tasks with optional filters (status, priority, collection, due) — or pass `id` to fetch one task with full detail (notes, dependencies)',
     {
       id: z.string().optional().describe('Fetch a single task by ID (e.g., user-1) with full detail instead of listing'),
-      status: z.enum(['proposed', 'pending', 'in_progress', 'verifying', 'blocked', 'complete']).optional(),
+      status: z.string().optional().describe('Only this lifecycle stage: intake, ready, in_progress, verifying or closed (legacy status names accepted; blocked is a pause attribute)'),
       priority: z.enum(['critical', 'high', 'medium', 'low']).optional(),
       customer: z.string().optional(),
       project: z.string().optional(),
@@ -910,6 +921,9 @@ export function registerTools(server: McpServer): void {
     },
     async ({ id, status, priority, customer, project, collection, include_complete, include_upcoming }) => {
       const within = await readScope();
+      if (status !== undefined && !taskStageFromInput(status)) {
+        return { content: [{ type: 'text' as const, text: 'status must be one of intake, ready, in_progress, verifying or closed (legacy status names accepted).' }], isError: true };
+      }
       if (id) {
         const task = await getTask(id);
         if (!task) {
@@ -921,8 +935,11 @@ export function registerTools(server: McpServer): void {
         const specView = taskSpecSurfaceView(task.metadata, activeSpec, { headCreatedAt: specHead?.createdAt });
         const lines = [
           `**${task.id}**: ${task.title}`,
-          `Status: ${taskStatusText(task.metadata.status, task.metadata.resolution)} | Priority: ${task.metadata.priority}`,
+          `Status: ${taskStatusLabel(task.metadata)} | Priority: ${task.metadata.priority}`,
           `Collection: ${task.collection}`,
+          ...(isTaskPaused(task.metadata) || task.metadata.blockedReason || task.metadata.blockedNextActor
+            ? [`Paused/blocked${task.metadata.blockedReason ? `: ${task.metadata.blockedReason}` : ''}${task.metadata.blockedNextActor ? `; next actor: ${task.metadata.blockedNextActor}` : ''}`]
+            : []),
           ...taskSpecDetailLines(specView),
           ...taskSpecChangeRequestLines(task.metadata, task.collection),
         ];
@@ -974,8 +991,9 @@ export function registerTools(server: McpServer): void {
         if (blocks.length) lines.push(`Blocks: ${blocks.join(', ')}`);
         return { content: [{ type: 'text' as const, text: lines.join('\n') }] };
       }
+      const statusStage = status ? taskStageFromInput(status) : undefined;
       const { tasks, upcomingHidden: hidden } = await listTasksCounted({
-        status, priority, customer, project, collection,
+        status: (statusStage ? storedStatusForStage(statusStage) : undefined) as any, priority, customer, project, collection,
         includeComplete: include_complete, includeUpcoming: include_upcoming, within,
       });
       const hiddenLine = hiddenUpcomingLine(hidden);
@@ -999,7 +1017,7 @@ export function registerTools(server: McpServer): void {
         const specView = taskSpecSurfaceView(t.metadata, specByCollection.get(t.collection), {
           headCreatedAt: specHeadByCollection.get(t.collection)?.createdAt,
         });
-        let line = `- **${t.id}** [${taskStatusText(t.metadata.status, t.metadata.resolution)}] ${t.metadata.priority} | ${t.title}`;
+        let line = `- **${t.id}** [${taskStatusLabel(t.metadata)}] ${t.metadata.priority} | ${t.title}`;
         line += taskSpecBrief(specView);
         if (t.metadata.task_type === 'experiment') line += ' (experiment)';
         const held = t.metadata.status === 'complete' ? '' : claimNote(t, claims.get(t.collection));
@@ -1020,7 +1038,7 @@ export function registerTools(server: McpServer): void {
 
   server.tool(
     'task_audit',
-    'Read-only task-accuracy audit for a collection: proposed intake age, overdue review, tasks missing definition-of-ready fields, duplicate open titles, missing dependency references, and decision-like task titles. Lists the ids that need reconciliation; it never changes a task.',
+    'Read-only task-accuracy audit for a collection: intake age, overdue review, tasks missing definition-of-ready fields, duplicate open titles, missing dependency references, and decision-like task titles. Lists the ids that need reconciliation; it never changes a task.',
     {
       collection: z.string().describe('Collection to audit'),
     },
@@ -1032,11 +1050,11 @@ export function registerTools(server: McpServer): void {
 
   server.tool(
     'task_update',
-    'Update task fields (title, status, priority, notes, definition-of-ready fields, due, tags), or set, change or stop recurrence. Accept a proposed task by setting status pending with value, acceptance and size_hint. On a project with an active spec, accepting a proposed task whose check is missing or stale (or whose content the call changes), and claiming a pending task whose check is missing, stale or non-conforming, run a fresh check first; the update is refused when it cannot admit the task. Move finished work to status verifying (claims it and counts as WIP), then include evidence to complete. status complete completes the task as task_complete does (a recurring one gets its next occurrence); setting status pending/in_progress/blocked on a closed task reopens it',
+    'Update task fields (title, lifecycle stage, priority, notes, definition-of-ready fields, due, tags, pause reason), or set, change or stop recurrence. Stages are intake, ready, in_progress, verifying and closed; pause a task with paused: true (a reason and blocked_next_actor, agent or human, default human) without changing its stage, and resume at that stage with paused: false. Accept an intake task by setting status ready with value, acceptance and size_hint. On a project with an active spec, accepting an intake task whose check is missing or stale (or whose content the call changes), and claiming a ready task whose check is missing, stale or not admitting, run a fresh check first; the update is refused when it cannot admit the task. Move finished work to status verifying (claims it and counts as WIP), then include evidence to complete. status closed completes the task as task_complete does (a recurring one gets its next occurrence); reopening a closed task is allowed only into intake or ready',
     {
       id: z.string().describe('Task ID'),
       title: z.string().trim().min(1).optional().describe('New task title (rename)'),
-      status: z.enum(['proposed', 'pending', 'in_progress', 'verifying', 'blocked', 'complete']).optional(),
+      status: z.string().optional().describe('Lifecycle stage: intake, ready, in_progress, verifying or closed. Legacy status names accepted; pause with paused: true instead of a blocked status'),
       priority: z.enum(['critical', 'high', 'medium', 'low']).optional(),
       notes: z.string().optional().describe('Notes (on a recurring task, this occurrence only)'),
       due: z.string().optional().describe('Due date phrase, or "none"/"clear" to remove the due date (refused on a recurring task: stop the series first)'),
@@ -1053,7 +1071,9 @@ export function registerTools(server: McpServer): void {
       program: z.boolean().optional().describe('Mark/unmark this task as a program/flow parent tracker (not work; never offered by task_next)'),
       hypothesis: z.string().optional().describe('Experiment: what the spike tests'),
       discard_criteria: z.string().optional().describe('Experiment: when to stop or reject it'),
-      blocked_reason: z.string().optional(),
+      paused: z.boolean().optional().describe('Pause the task at its current stage (true) or resume there (false). A paused task keeps its stage and shows as blocked'),
+      blocked_reason: z.string().optional().describe('Why the task is paused or blocked; a non-empty reason with no paused flag pauses it'),
+      blocked_next_actor: z.enum(['agent', 'human']).optional().describe('Who resumes the paused task next (default: human)'),
       duration: z.string().optional().describe('Revise hands-on effort to complete, e.g. "90m", "2h", "1.5d"'),
       reclaim: z.boolean().optional().describe('With status in_progress: take over a claim held by another session of your own user (e.g. after --resume). Confirm with the user first.'),
       claim_scope: z.array(z.string()).optional().describe('Soft scope: what the task touches (e.g. "repo:infra", "res:staging-cluster"); task_next ranks tasks near live claims last'),
@@ -1063,13 +1083,23 @@ export function registerTools(server: McpServer): void {
         recommendation: z.string().optional().describe('What you recommend, and why'),
         owner: z.string().optional().describe('Who decides (YAPA user name); omit for anyone'),
         context: z.string().optional().describe('Background the person needs'),
-      }).optional().describe('A choice only a person can make: records it as a decision that is needed, and the task waits on it (pending; task_next skips it until the decision is recorded with memory_update). Then take other work. Do not combine with a status other than pending.'),
+      }).optional().describe('A choice only a person can make: records it as a decision that is needed; the task keeps its stage and waits on it until the decision is recorded with memory_update (a ready task is offered again then). Do not combine with a status.'),
       ...CLOSE_PARAMS,
     },
-    async ({ id, title, status, priority, notes, value, acceptance, non_goals, size_hint, task_type, program, hypothesis, discard_criteria, outcome, due, recurrence_pattern, recurrence_interval, lead_days, series_notes, tags, blocked_reason, duration, reclaim, claim_scope, decision_needed, evidence, learned, follow_ups }) => {
+    async ({ id, title, status, priority, notes, value, acceptance, non_goals, size_hint, task_type, program, hypothesis, discard_criteria, outcome, due, recurrence_pattern, recurrence_interval, lead_days, series_notes, tags, paused, blocked_reason, blocked_next_actor, duration, reclaim, claim_scope, decision_needed, evidence, learned, follow_ups }) => {
       const changesSeries = seriesChanged({ recurrence_pattern, recurrence_interval, lead_days, series_notes });
-      if (decision_needed && status && status !== 'pending') {
-        return { content: [{ type: 'text' as const, text: 'decision_needed sets the task to pending (waiting on the decision); leave status out or pass pending.' }], isError: true };
+      const argsStage = status ? taskStageFromInput(status) : undefined;
+      if (status !== undefined && !argsStage) {
+        return { content: [{ type: 'text' as const, text: 'status must be one of intake, ready, in_progress, verifying or closed (legacy status names accepted).' }], isError: true };
+      }
+      if (decision_needed && argsStage) {
+        return { content: [{ type: 'text' as const, text: 'decision_needed keeps the task at its current stage; leave status out and change the stage separately.' }], isError: true };
+      }
+      if (decision_needed && (paused !== undefined || blocked_reason !== undefined || blocked_next_actor !== undefined)) {
+        return { content: [{ type: 'text' as const, text: 'decision_needed keeps the task at its stage and claim; leave pause fields out and pause it separately.' }], isError: true };
+      }
+      if (argsStage === 'closed' && (paused === true || Boolean(blocked_reason?.trim()) || blocked_next_actor !== undefined)) {
+        return { content: [{ type: 'text' as const, text: 'A closing task cannot be paused; leave out paused, blocked_reason and blocked_next_actor.' }], isError: true };
       }
       await checkFollowUps(follow_ups);
       const updates: Record<string, any> = {};
@@ -1089,7 +1119,15 @@ export function registerTools(server: McpServer): void {
       if (outcome !== undefined) updates.outcome = outcome;
       if (evidence !== undefined) updates.evidence = evidence;
       if (tags) updates.tags = tags;
-      if (blocked_reason) updates.blockedReason = blocked_reason;
+      if (paused !== undefined) updates.paused = paused;
+      if (blocked_reason !== undefined) {
+        updates.blockedReason = blocked_reason;
+        if (paused === undefined && blocked_reason.trim()) updates.paused = true;
+      }
+      if (blocked_next_actor !== undefined) {
+        updates.blockedNextActor = blocked_next_actor;
+        if (paused === undefined && !blocked_reason?.trim()) updates.paused = true;
+      }
       if (recurrence_pattern) updates.recurrence_pattern = recurrence_pattern;
       if (recurrence_interval !== undefined) updates.recurrence_interval = recurrence_interval;
       if (lead_days !== undefined) updates.lead_days = lead_days;
@@ -1122,9 +1160,9 @@ export function registerTools(server: McpServer): void {
           const d = await requestDecision(id, decision_needed, actionCtx, rest);
           decision = d.decision;
           r = d;
-        } else if (status === 'complete') {
+        } else if (argsStage === 'closed') {
           // A completion, the other fields written with it: a recurring task's series goes on.
-          const { status: _s, duration_minutes: minutes, ...rest } = updates;
+          const { status: _s, duration_minutes: minutes, paused: _paused, blockedReason: _blockedReason, blockedNextActor: _blockedNextActor, ...rest } = updates;
           const c = await completeTask(id, minutes, actionCtx, { learned, follow_ups }, rest);
           recordLastWrite(c.collection);
           const parentLines = await describeChildClosure(c.parentCompletions, actionCtx.session).catch(() => [] as string[]);
@@ -1139,7 +1177,7 @@ export function registerTools(server: McpServer): void {
           : undefined;
         let text = r.id === id ? `Updated task ${id}` : `Updated task ${id} (now ${r.id}: the shared remote re-keyed it)`;
         if (r.metadata && changesSeries) text += `\n${recurrenceLine(r.metadata)}`;
-        if (decision) text += `\nRecorded decision ${decision} (needed${decision_needed!.owner ? `, for ${decision_needed!.owner}` : ''}); ${r.id} is pending and waits on it. Tell the user, then take other work.`;
+        if (decision) text += `\nRecorded decision ${decision} (needed${decision_needed!.owner ? `, for ${decision_needed!.owner}` : ''}); ${r.id} waits on it at its current stage. Tell the user, then take other work.`;
         const claim = r.claim ? describeClaim(r.claim) : '';
         if (claim) text += `\n${claim}`;
         for (const f of r.dependencyClaimFailures ?? []) {
@@ -1243,7 +1281,7 @@ export function registerTools(server: McpServer): void {
 
   server.tool(
     'task_close',
-    'Close a task without completing it: resolution cancelled, duplicate or superseded. The task stays in history (unlike task_delete) with its reason and, for duplicate/superseded, a link to the canonical task (duplicate_of/superseded_by). Closing releases the claim. Use this for redundant or abandoned work; use task_complete when the work was done. Refuse a proposed intake task by closing it as cancelled with a reason.',
+    'Close a task without completing it: resolution cancelled, duplicate or superseded. The task stays in history (unlike task_delete) with its reason and, for duplicate/superseded, a link to the canonical task (duplicate_of/superseded_by). Closing releases the claim. Use this for redundant or abandoned work; use task_complete when the work was done. Refuse an intake task by closing it as cancelled with a reason.',
     {
       id: z.string().describe('Task ID to close'),
       resolution: z.enum(['cancelled', 'duplicate', 'superseded']).describe('How the task closed; done is task_complete'),
@@ -1273,7 +1311,7 @@ export function registerTools(server: McpServer): void {
 
   server.tool(
     'task_next',
-    'The ready queue for a collection: pending tasks whose dependencies are complete, that wait on no open decision, need no person (needs-human) and that nobody has claimed, best first (priority, due date, how many tasks each unblocks, age; tasks near live claims last), with the reason each other open task was skipped. Pending tasks whose spec check is missing, stale or non-conforming are offered and the claim runs a fresh check; tasks behind a human-next spec gate are skipped. A configured WIP cap omits work from a full stage and says why. queue: "verification" reads the separate verification queue of unclaimed verifying tasks. claim: true also claims the first task, trying the next one if someone else got it first. parent scopes the queue to one parent task (a program or flow parent): only its open, workable children that no other session holds; parents themselves are never claimed, and several sessions may share one parent.',
+    'The ready queue for a collection: ready tasks whose dependencies are complete, that wait on no open decision, need no person (needs-human) and that nobody has claimed, best first (priority, due date, how many tasks each unblocks, age; tasks near live claims last), with the reason each other open task was skipped. Ready tasks whose spec check is missing, stale or non-conforming are offered and the claim runs a fresh check; tasks behind a human-next spec gate are skipped. A configured WIP cap omits work from a full stage and says why. queue: "verification" reads the separate verification queue of unclaimed verifying tasks. claim: true also claims the first task, trying the next one if someone else got it first. parent scopes the queue to one parent task (a program or flow parent): only its open, workable children that no other session holds; parents themselves are never claimed, and several sessions may share one parent.',
     {
       collection: z.string().describe('Collection to pick from'),
       parent: z.string().optional().describe('Only this parent task\'s children: select a parent as the session\'s scope and claim its children one at a time'),
@@ -1361,7 +1399,7 @@ export function registerTools(server: McpServer): void {
         return { content: [{ type: 'text' as const, text: 'No matching tasks found.' }] };
       }
       const text = results.map(r =>
-        `- **${r.id}** [${taskStatusText(r.metadata.status, r.metadata.resolution)}] ${r.title} (similarity: ${r.similarity.toFixed(3)}) [${r.collection}]`
+        `- **${r.id}** [${taskStatusLabel(r.metadata)}] ${r.title} (similarity: ${r.similarity.toFixed(3)}) [${r.collection}]`
       ).join('\n');
       return { content: [{ type: 'text' as const, text }] };
     },

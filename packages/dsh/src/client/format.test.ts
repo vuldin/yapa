@@ -29,7 +29,7 @@ const t = (key: string, params?: Record<string, string | number>): string => {
 const now = 2_000_000_000_000;
 const claim = (over: Partial<YapaTaskClaim>): YapaTaskClaim => ({ kind: 'mine', shared: true, ...over });
 const task = (over: Partial<YapaTaskView>): YapaTaskView => ({
-  id: 'user-7', title: 'A task', status: 'pending', priority: 'medium', ...over,
+  id: 'user-7', title: 'A task', status: 'ready', priority: 'medium', ...over,
 });
 
 describe('relative and absolute time', () => {
@@ -89,7 +89,7 @@ describe('task parent nesting', () => {
     const linked = task({
       id: 'child',
       parentId: 'parent',
-      linkedTasks: [{ id: 'parent', title: 'Linked parent', status: 'pending', relation: 'blocks' }],
+      linkedTasks: [{ id: 'parent', title: 'Linked parent', status: 'ready', relation: 'blocks' }],
     });
     expect(taskParentReference(linked, new Map())).toBe('parent: Linked parent');
     expect(taskParentReference(task({ id: 'child', parentId: 'parent' }), new Map())).toBe('parent');
@@ -210,11 +210,15 @@ describe('claims and task metadata', () => {
       includePriority: false,
       includeId: false,
     })).toMatch(/^verifying · since /);
-    expect(taskMeta(task({ status: 'pending' }), 'claimed', now, 'en', t, {
+    expect(taskMeta(task({ status: 'ready' }), 'claimed', now, 'en', t, {
       includePriority: false,
       includeId: false,
       includePendingStatus: true,
-    })).toBe('pending');
+    })).toBe('ready');
+    expect(taskMeta(task({ status: 'ready', paused: true }), 'claimed', now, 'en', t, {
+      includePriority: false,
+      includeId: false,
+    })).toBe('ready (blocked)');
   });
 });
 

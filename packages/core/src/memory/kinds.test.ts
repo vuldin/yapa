@@ -148,7 +148,7 @@ describe('waitingOn', () => {
     await storeMemory('Closed question', { collection: W, typed: { kind: 'question', status: 'answered' } });
     const act = await createTask('Push the release tag', { tags: ['needs-human', 'needs:josh'] }, W);
     const anyone = await createTask('Approve the spend', { tags: ['needs-human'] }, W);
-    const blocked = await createTask('Wait for the vendor', { status: 'blocked' }, W);
+    const blocked = await createTask('Wait for the vendor', { paused: true, blockedReason: 'waiting on vendor' }, W);
     const waiter = await createTask('Do the release', { }, W);
     const { updateTask } = await import('../tasks/update.js');
     await updateTask(waiter, { waits_on: [dec] } as any);

@@ -6,6 +6,13 @@ Phase 4 (learn) are implemented; the rollout is complete. The weekly flow
 review continues as a recurring practice. Keep the [Status](#status) table and
 phase notes current when a lean-flow task completes.
 
+> **Historical lifecycle naming.** This note records the original lean-flow rollout. Its
+> `proposed`, `pending` and `complete` labels and the separate `blocked` stage predate
+> the current five-stage task model. Current task stages are `intake`, `ready`,
+> `in_progress`, `verifying` and `closed`, with blocked/paused as an attribute of the
+> stage it keeps ([Tasks](tasks.md#lifecycle-stages-and-pause)). The phase IDs and
+> rollout history below remain as written.
+
 The [software factory](https://tomtunguz.com/dan-shiebler-office-hours-debrief/)
 approach (Dan Shiebler, via Tomasz Tunguz) is best read as lean flow at agent
 scale: production-like tests, telemetry, and one pipeline make building cheap,
@@ -84,7 +91,7 @@ design targets — not a shortage of agent speed.
 Work moves through gates. Each gate has entry criteria, exit criteria and a
 visible queue; only the constrained stages are WIP-limited.
 
-| Stage | Meaning | Proposed representation | Pullable | Counts as WIP |
+| Stage | Meaning | Original representation | Pullable | Counts as WIP |
 |---|---|---|---|---|
 | Intake | A request or proposal, not yet accepted | `proposed` | no (triage only) | no |
 | Ready | Accepted and specified; meets definition of ready | `pending` | yes (`task_next`) | no |

@@ -26,7 +26,7 @@ import { describeWaits, openWaits } from './close.js';
 import { taskNeedsPeople } from './waiting.js';
 import { isUpcoming } from './recurrence.js';
 import { metadataList } from '../metadata-adapter.js';
-import { isFinalFlowRole, isProgramTask, isTaskClosed, missingDefinitionOfReady, TaskDefinitionOfReadyError, TaskFlowError } from './status.js';
+import { isFinalFlowRole, isProgramTask, isTaskClosed, isTaskPaused, missingDefinitionOfReady, TaskDefinitionOfReadyError, TaskFlowError } from './status.js';
 import { isWorkstreamFlowParent } from '../flows/workstream.js';
 import { wipCapFor, wipCapSkipReason, wipUsage } from './wip.js';
 import { evaluateTaskSpecAdmission, isSpecExemptTask, TaskSpecAdmissionError } from '../specs/admission.js';
@@ -249,6 +249,10 @@ async function nextTasksHere(opts: NextOptions): Promise<NextResult> {
       continue;
     }
     const status = d.metadata.status ?? 'pending';
+    if (isTaskPaused(d.metadata)) {
+      skipped.push({ id: d.id, reason: `blocked${d.metadata.blockedReason ? `: ${d.metadata.blockedReason}` : ''}` });
+      continue;
+    }
     if (specError && !isSpecExemptTask(d.metadata) && !verificationQueue && (status === 'pending' || status === 'proposed')) {
       skipped.push({ id: d.id, reason: `project spec is unavailable: ${specError}` });
       continue;
@@ -282,10 +286,6 @@ async function nextTasksHere(opts: NextOptions): Promise<NextResult> {
     }
     if (status === 'verifying' && !verificationQueue) {
       skipped.push({ id: d.id, reason: 'verifying (awaiting acceptance evidence)' });
-      continue;
-    }
-    if (status === 'blocked') {
-      skipped.push({ id: d.id, reason: `blocked${d.metadata.blockedReason ? `: ${d.metadata.blockedReason}` : ''}` });
       continue;
     }
     if (verificationQueue && !claims) {

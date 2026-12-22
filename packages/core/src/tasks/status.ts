@@ -24,6 +24,69 @@ export const CLOSE_RESOLUTIONS: readonly CloseResolution[] = ['cancelled', 'dupl
 export const TASK_TYPES = ['task', 'experiment'] as const;
 export type TaskType = (typeof TASK_TYPES)[number];
 
+/** The five lifecycle stages a task can be in. Blocking or pausing is an attribute, never a stage. */
+export const TASK_STAGES = ['intake', 'ready', 'in_progress', 'verifying', 'closed'] as const;
+export type TaskStage = (typeof TASK_STAGES)[number];
+
+export const TASK_STAGE_LABELS: Record<TaskStage, string> = {
+  intake: 'intake',
+  ready: 'ready',
+  in_progress: 'in progress',
+  verifying: 'verifying',
+  closed: 'closed',
+};
+
+const STAGE_BY_STATUS: Record<string, TaskStage> = {
+  proposed: 'intake',
+  pending: 'ready',
+  in_progress: 'in_progress',
+  verifying: 'verifying',
+  complete: 'closed',
+};
+
+const STATUS_BY_STAGE: Record<TaskStage, string> = {
+  intake: 'proposed',
+  ready: 'pending',
+  in_progress: 'in_progress',
+  verifying: 'verifying',
+  closed: 'complete',
+};
+
+/** Read a stage from a stored (possibly legacy) task status plus its pause/gate metadata. */
+export function taskStageOf(metadata: Record<string, any> | undefined | null): TaskStage {
+  if (metadata?.status === 'blocked') {
+    if (metadata?.verifying_at) return 'verifying';
+    if (metadata?.started_at) return 'in_progress';
+    // Blocked rows that never had a complete definition of ready were not
+    // accepted ready work; migration and display keep them in intake.
+    return missingDefinitionOfReady(metadata).length ? 'intake' : 'ready';
+  }
+  if ((TASK_STAGES as readonly string[]).includes(String(metadata?.status))) return metadata?.status as TaskStage;
+  return STAGE_BY_STATUS[String(metadata?.status ?? 'pending')] ?? 'ready';
+}
+
+/** Parse a stage from user/API input, accepting the legacy status aliases. */
+export function taskStageFromInput(value: unknown): TaskStage | undefined {
+  if (typeof value !== 'string') return undefined;
+  const normalized = value.trim().toLowerCase().replace(/\s+/g, '_');
+  if ((TASK_STAGES as readonly string[]).includes(normalized)) return normalized as TaskStage;
+  if (normalized === 'proposed') return 'intake';
+  if (normalized === 'pending') return 'ready';
+  if (normalized === 'complete') return 'closed';
+  return undefined;
+}
+
+/** The stored status used during the compatibility migration. */
+export function storedStatusForStage(stage: TaskStage): string {
+  return STATUS_BY_STAGE[stage];
+}
+
+/** Whether a task is explicitly paused (or carries the legacy blocked status). */
+export function isTaskPaused(metadata: Record<string, any> | undefined | null): boolean {
+  if (!metadata) return false;
+  return metadata.paused === true || metadata.status === 'blocked';
+}
+
 /** A system-enforced workstream flow and the role a task plays in it. */
 export const TASK_FLOW_KINDS = ['workstream', 'change'] as const;
 export type TaskFlowKind = (typeof TASK_FLOW_KINDS)[number];
@@ -73,6 +136,33 @@ export class TaskIntakeError extends Error {
   constructor(message = 'This task is still proposed. Accept it into ready (status pending) with value, acceptance and size_hint before working it; or refuse it by closing it as cancelled with a reason.') {
     super(message);
     this.name = 'TaskIntakeError';
+  }
+}
+
+/** A status was not one of the five lifecycle stages (blocked is an attribute, not a stage). */
+export class TaskStageError extends Error {
+  readonly code = 'task_stage';
+  constructor(message = 'status must be one of the lifecycle stages: intake, ready, in_progress, verifying, closed; pause a task with paused: true and a blocked reason instead of a blocked status') {
+    super(message);
+    this.name = 'TaskStageError';
+  }
+}
+
+/** Work cannot start while the task is paused; clear the pause first. */
+export class TaskPausedError extends Error {
+  readonly code = 'task_paused';
+  constructor(message = 'This task is paused. Clear paused (with paused: false) before moving it to another stage or starting it.') {
+    super(message);
+    this.name = 'TaskPausedError';
+  }
+}
+
+/** A closed task was reopened into anything but intake or ready. */
+export class TaskReopenError extends Error {
+  readonly code = 'task_reopen';
+  constructor(message = 'A closed task reopens to intake or ready; reopen it there first, then follow the normal stage rules.') {
+    super(message);
+    this.name = 'TaskReopenError';
   }
 }
 
@@ -175,13 +265,21 @@ export function isTaskDone(metadata: Record<string, any> | undefined | null): bo
   return isTaskClosed(metadata) && taskResolution(metadata) === 'done';
 }
 
-/** Human-readable status: `closed (duplicate)` for a non-done closure, otherwise the stored status. */
+/** Human-readable lifecycle stage: `closed (duplicate)` for a non-done closure. */
 export function taskStatusText(status: unknown, resolution?: unknown): string {
   const s = typeof status === 'string' && status ? status : 'pending';
-  if (s !== 'complete') return s;
-  return typeof resolution === 'string' && resolution && resolution !== 'done' ? `closed (${resolution})` : 'complete';
+  if (s === 'blocked') return 'blocked';
+  const stage = taskStageFromInput(s);
+  if (!stage) return s;
+  if (stage !== 'closed') return TASK_STAGE_LABELS[stage];
+  return typeof resolution === 'string' && resolution && resolution !== 'done' ? `closed (${resolution})` : 'closed';
 }
 
 export function taskStatusLabel(metadata: Record<string, any> | undefined | null): string {
-  return taskStatusText(metadata?.status, metadata?.resolution);
+  const stage = taskStageOf(metadata);
+  if (stage === 'closed') return taskStatusText('complete', metadata?.resolution);
+  const next = metadata?.blockedNextActor === 'agent' || metadata?.blockedNextActor === 'human'
+    ? `, next ${metadata.blockedNextActor}`
+    : '';
+  return `${TASK_STAGE_LABELS[stage]}${isTaskPaused(metadata) ? ` (blocked${next})` : ''}`;
 }

@@ -8,7 +8,7 @@ import { withDocLock } from '../doc-lock.js';
 import { assertWritable } from '../sync/syncable.js';
 import { existsSync } from 'node:fs';
 
-import type { TaskOptions } from './create.js';
+import type { TaskOptions, TaskStatus } from './create.js';
 import { createTaskWithMetadata, freshTaskId, localFreeTaskId, resolveTaskAdmission } from './create.js';
 import { resolveWriteCollection } from '../sync/sentinel.js';
 import { coordinatedLocally } from '../sync/coordination.js';
@@ -24,7 +24,8 @@ import { readSessionWorktreeRecord } from '../worktrees/registry.js';
 import { worktreeHasChangesSinceBase } from '../worktrees/git.js';
 import {
   CLOSE_RESOLUTIONS, EXPERIMENT_OUTCOMES, TASK_RESOLUTIONS, TASK_TYPES, TaskDefinitionOfDoneError, TaskDefinitionOfReadyError,
-  TaskExperimentError, TaskIntakeError, TaskResolutionError, isExperimentTask, isTaskClosed, missingDefinitionOfReady,
+  TaskExperimentError, TaskIntakeError, TaskResolutionError, TaskPausedError, TaskStageError, TaskReopenError,
+  isExperimentTask, isTaskClosed, isTaskPaused, missingDefinitionOfReady, storedStatusForStage, taskStageFromInput, taskStageOf,
   missingExperimentDefinition, taskResolution, TASK_FLOW_KINDS, TASK_FLOW_PHASES, TASK_FLOW_ROLES, TaskFlowError,
   isProgramTask, TASK_DOR_FIELDS,
   TaskDependencyError, TaskParentClaimError,
@@ -136,6 +137,10 @@ const CLOSURE_FIELDS = ['resolution', 'closed_at', 'closed_by_session', 'closed_
  */
 export type TaskUpdates = Omit<Partial<TaskOptions>, (typeof RECURRENCE_KEYS)[number]> & {
   title?: string; blockedReason?: string; waits_on?: string[]; memory_ids?: string[];
+  /** Pause attribute of the current lifecycle stage; never a stage itself. */
+  paused?: boolean;
+  /** Who resumes this paused task next. */
+  blockedNextActor?: 'agent' | 'human';
   /** Why work closed; recorded by the supervisor or an explicit close. */
   close_reason?: string;
   /** false stops the series (as recurrence_pattern "none"). */
@@ -222,15 +227,12 @@ async function preparePendingTaskForClaim(task: TaskResult, updates: TaskUpdates
   };
 
   const admitted = await resolveTaskAdmission(updates.title ?? task.title, options, task.collection, 'pending', undefined, task.id);
-  // A claim-time check that is unavailable or does not admit the task must not
-  // demote an already accepted task. It stays pending with its gate, and the
-  // admission check below still refuses the claim; only an admitting check
-  // moves a proposed task into ready. A definition-of-ready failure is a task
-  // state defect, not a spec-assessment failure, so it still sends the task
-  // back to intake.
+  // A claim-time check or definition-of-ready failure must not demote an
+  // already accepted task: it stays ready with its gate, and the admission
+  // check below (or the definition-of-ready guard) still refuses the claim.
+  // Acceptance is not changed by the check.
   const preservePending = task.metadata.status === 'pending'
-    && admitted.status !== 'pending'
-    && admitted.spec_gate?.kind !== 'definition-of-ready';
+    && admitted.status !== 'pending';
   const patch: TaskUpdates = {
     status: admitted.status === 'pending' || preservePending ? 'pending' : admitted.status ?? 'pending',
     spec_gate: admitted.spec_gate,
@@ -243,7 +245,8 @@ async function preparePendingTaskForClaim(task: TaskResult, updates: TaskUpdates
 
   const fresh = await getTask(task.id);
   if (!fresh) throw new Error(`Task ${task.id} not found after writing its spec admission`);
-  if (fresh.metadata.status !== 'pending') {
+  if (fresh.metadata.status !== 'pending'
+    || (fresh.metadata.spec_gate as TaskAdmissionGate | undefined)?.kind === 'definition-of-ready') {
     throw admissionFailure(fresh.metadata.spec_gate as TaskAdmissionGate | undefined, fresh.metadata);
   }
   return fresh;
@@ -432,6 +435,24 @@ async function updateTaskHere(
   let task = await getTask(id);
   if (!task) throw new Error(`Task ${id} not found`);
   assertWritable(id, task.metadata);
+  if (updates.status !== undefined) {
+    const stage = taskStageFromInput(updates.status);
+    if (!stage) throw new TaskStageError();
+    updates = { ...updates, status: storedStatusForStage(stage) as TaskStatus };
+  }
+  if (updates.paused !== undefined && typeof updates.paused !== 'boolean') {
+    throw new Error('paused must be a boolean');
+  }
+  if (updates.blockedNextActor !== undefined && updates.blockedNextActor !== 'agent' && updates.blockedNextActor !== 'human') {
+    throw new Error('blockedNextActor must be agent or human');
+  }
+  if (task.metadata.status === 'complete') {
+    if (updates.paused === true) throw new TaskReopenError('A closed task cannot be paused; reopen it to intake or ready first.');
+    if (updates.status !== undefined && updates.status !== 'complete'
+      && updates.status !== 'proposed' && updates.status !== 'pending') {
+      throw new TaskReopenError();
+    }
+  }
   if (updates.task_type !== undefined && !TASK_TYPES.includes(updates.task_type)) {
     throw new TaskExperimentError(`task_type must be one of ${TASK_TYPES.join(', ')}`);
   }
@@ -466,6 +487,20 @@ async function updateTaskHere(
     }
   }
   const prevStatus = task.metadata.status;
+  const currentPaused = isTaskPaused(task.metadata);
+  const legacyBlocked = task.metadata.status === 'blocked';
+  let resultingPaused = updates.paused !== undefined ? updates.paused === true : currentPaused;
+  if (legacyBlocked && updates.paused === undefined && updates.status !== undefined) resultingPaused = false;
+  if (updates.status === 'complete') resultingPaused = false;
+  if (legacyBlocked && updates.paused === false && updates.status === undefined) {
+    // Clearing the legacy blocked status resumes the inferred lifecycle stage.
+    updates = { ...updates, status: storedStatusForStage(taskStageOf(task.metadata)) as TaskStatus };
+  }
+  // A paused task stays at its stage; it cannot move to another stage (or
+  // start) until the pause is explicitly cleared.
+  if (resultingPaused && updates.status !== undefined && updates.status !== task.metadata.status && updates.status !== 'complete') {
+    throw new TaskPausedError();
+  }
   const result: TaskUpdateResult = { id, collection: task.collection };
   // A parent task is a tracker, never a work item: it is selected as a
   // session's scope and its children are claimed instead (YAPA-FLOW-1).
@@ -571,7 +606,7 @@ async function updateTaskHere(
   }
 
   // Structural fields that should trigger re-sync (not salience/accessed_at)
-  const structuralKeys = ['status', 'priority', 'title', 'notes', 'value', 'acceptance', 'non_goals', 'size_hint', 'task_type', 'program', 'flow_kind', 'flow_key', 'flow_role', 'flow_phase', 'flow_brief', 'hypothesis', 'discard_criteria', 'tags', 'due_date', 'reviewed_at', 'verified_commit', 'customer', 'project', 'depends_on', 'blocks', ...SERIES_PARAMS, 'completed_at', 'duration_minutes', 'claim_scope', 'blockedReason', 'waits_on', 'memory_ids', 'started_at', 'blocked_at', 'evidence', 'verifying_at', 'verified_at', 'verified_by_actor', 'verified_by_session', 'spec_check', 'spec_gate', 'spec_change_request', 'spec_change_batch', 'integration', 'required_steps', ...CLOSURE_FIELDS];
+  const structuralKeys = ['status', 'priority', 'title', 'notes', 'value', 'acceptance', 'non_goals', 'size_hint', 'task_type', 'program', 'flow_kind', 'flow_key', 'flow_role', 'flow_phase', 'flow_brief', 'hypothesis', 'discard_criteria', 'tags', 'due_date', 'reviewed_at', 'verified_commit', 'customer', 'project', 'depends_on', 'blocks', ...SERIES_PARAMS, 'completed_at', 'duration_minutes', 'claim_scope', 'blockedReason', 'blockedNextActor', 'paused', 'waits_on', 'memory_ids', 'started_at', 'blocked_at', 'evidence', 'verifying_at', 'verified_at', 'verified_by_actor', 'verified_by_session', 'spec_check', 'spec_gate', 'spec_change_request', 'spec_change_batch', 'integration', 'required_steps', ...CLOSURE_FIELDS];
   const hasStructuralChange = getConfig().SYNC_ENABLED && Object.keys(updates).some(k => structuralKeys.includes(k));
 
   // The write itself, under the task's lock and over the task as it is now:
@@ -600,9 +635,21 @@ async function updateTaskHere(
     // completing it at once keep the earlier close time).
     if (updates.completed_at != null && cur.metadata.completed_at != null) updatedMetadata.completed_at = cur.metadata.completed_at;
     if (hasStructuralChange) updatedMetadata.is_synced = false;
-    // A reason belongs to the block: leaving blocked clears it ('' because a store update merges keys).
-    if (updates.status !== undefined && updates.status !== 'blocked' && updates.blockedReason === undefined && cur.metadata.blockedReason) {
+    // Pause is an attribute of the lifecycle stage, never a status of its own.
+    // It keeps its reason and timestamp; clearing it resumes at the same stage.
+    const pausedBefore = isTaskPaused(cur.metadata);
+    let pausedNow = updates.paused !== undefined ? updates.paused === true : pausedBefore;
+    if (cur.metadata.status === 'blocked' && updates.status !== undefined && updates.paused === undefined) pausedNow = false;
+    if (updates.status === 'complete') pausedNow = false;
+    if (pausedNow) {
+      updatedMetadata.paused = true;
+      if (!updatedMetadata.blocked_at) updatedMetadata.blocked_at = writeAt;
+      if (updates.blockedNextActor !== undefined) updatedMetadata.blockedNextActor = updates.blockedNextActor;
+      else if (!updatedMetadata.blockedNextActor) updatedMetadata.blockedNextActor = 'human';
+    } else {
+      delete updatedMetadata.paused;
       updatedMetadata.blockedReason = '';
+      delete updatedMetadata.blockedNextActor;
     }
     // Leaving the terminal status reopens the task: its closure no longer applies.
     if (updates.status !== undefined && updates.status !== 'complete' && cur.metadata.status === 'complete') {
@@ -672,9 +719,9 @@ async function updateTaskHere(
     if (firstStart) updatedMetadata.started_at = writeAt;
     const enteredVerifying = transitionTo === 'verifying' && transitionFrom !== 'verifying';
     if (enteredVerifying) updatedMetadata.verifying_at = writeAt;
-    const enteredBlocked = transitionTo === 'blocked' && transitionFrom !== 'blocked';
+    const enteredBlocked = !pausedBefore && isTaskPaused(updatedMetadata);
     if (enteredBlocked) updatedMetadata.blocked_at = writeAt;
-    const leftBlocked = transitionFrom === 'blocked' && transitionTo !== 'blocked';
+    const leftBlocked = pausedBefore && !isTaskPaused(updatedMetadata);
     const blockedAt = Number(updatedMetadata.blocked_at);
     const blockedSeconds = leftBlocked && Number.isFinite(blockedAt) && blockedAt > 0 && writeAt >= blockedAt
       ? writeAt - blockedAt
@@ -913,7 +960,9 @@ async function updateTaskHere(
     await pushDocsNow(task.collection, [task.id]).catch(() => undefined);
   }
 
-  const outcome = updates.status !== undefined ? RELEASE_OUTCOME[updates.status] : undefined;
+  const outcome = prev.enteredBlocked
+    ? 'blocked'
+    : updates.status !== undefined ? RELEASE_OUTCOME[updates.status] : undefined;
   if (outcome && (prevStatus === 'in_progress' || prevStatus === 'verifying')) {
     result.release = await releaseTaskClaim(task.id, task.collection, outcome, ctx.session).catch(() => undefined);
     // A closed task keeps no live lease: one your other (finished) session
@@ -975,7 +1024,7 @@ async function claimDirectDependencies(
       || isTaskClosed(dependency.metadata)
       || isProgramTask(dependency.metadata)
       || dependency.metadata.status === 'in_progress'
-      || dependency.metadata.status === 'blocked'
+      || isTaskPaused(dependency.metadata)
       || dependency.metadata.status === 'proposed'
     ) continue;
     try {
@@ -1143,8 +1192,9 @@ function heldByThisSession(metadata: Record<string, any>, session: string): bool
  */
 async function claimForCompletion(task: TaskResult, ctx: TaskUpdateContext): Promise<{ note: string; claimed: boolean } | undefined> {
   if (ctx.actor !== 'agent' || isProgramTask(task.metadata) || isTaskClosed(task.metadata)) return undefined;
+  if (isTaskPaused(task.metadata)) return undefined;
   const status = String(task.metadata.status ?? 'pending');
-  if (status !== 'pending' && status !== 'blocked') return undefined;
+  if (status !== 'pending') return undefined;
   try {
     await updateTask(task.id, { status: 'in_progress' }, { ...ctx, claimDependencies: false });
     return { note: `${task.id} was not claimed while it was worked: YAPA claimed it for this session before completing it.`, claimed: true };

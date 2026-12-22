@@ -206,7 +206,9 @@ describe('task start route', () => {
       code: 'task_definition_of_ready',
       missing: expect.arrayContaining(['value']),
     });
-    expect((await getTask('task-spec-dor'))?.metadata.status).toBe('proposed');
+    expect((await getTask('task-spec-dor'))?.metadata).toMatchObject({
+      status: 'pending', spec_gate: { kind: 'definition-of-ready' },
+    });
   });
 
   it('refuses a proposed task with the intake reason and leaves it untouched', async () => {

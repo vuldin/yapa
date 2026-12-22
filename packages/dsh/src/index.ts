@@ -24,7 +24,7 @@ import type {} from '@deepseek-ai/dsh-tools';
 import type {} from '@deepseek-ai/dsh-llm';
 import type {} from '@deepseek-ai/dsh-skill';
 import type {} from '@deepseek-ai/dsh-user-approval';
-import { getConfig, setConfig, readScopeSettings, remoteUrlEnv, setRemoteUrlSecret, setStore, createLocalStore, isSyncConfigured, recordImpact, refreshSyncHealthNames } from '@yapa/core';
+import { getConfig, setConfig, readScopeSettings, remoteUrlEnv, setRemoteUrlSecret, setStore, createLocalStore, isSyncConfigured, recordImpact, refreshSyncHealthNames, migrateLegacyTaskStages } from '@yapa/core';
 import { Config, recordActiveSettings, resolveConfig } from './config.js';
 import { SETTING_FIELDS } from './client/settings-model.js';
 import { registerTools } from './tools.js';
@@ -74,7 +74,7 @@ function safeRemotes(): Array<{ name: string; username: string }> {
   }
 }
 
-export function apply(ctx: Context, config: Config): void {
+export async function apply(ctx: Context, config: Config): Promise<void> {
   // --- Config resolution: env → cordis row ------------------------------------
   // The row config is static for this activation; the native configuration
   // form restarts the plugin for ordinary fields, which re-runs apply.
@@ -93,6 +93,18 @@ export function apply(ctx: Context, config: Config): void {
 
   // --- Storage: the embedded local store is the only path --------------------
   setStore(createLocalStore(resolved.core.LOCAL_STORE_PATH));
+  // One-time compatibility conversion for pre-stage `blocked` rows. Idempotent;
+  // paused rows keep their reason and stage, and nothing runs on a timer.
+  if (resolved.tasksEnabled) {
+    try {
+      const migrated = await migrateLegacyTaskStages({ apply: true });
+      if (migrated.entries.length) {
+        (ctx as any).logger?.('yapa')?.info?.(`Migrated ${migrated.entries.length} legacy blocked task row(s) to stage + pause`);
+      }
+    } catch (error) {
+      (ctx as any).logger?.('yapa')?.warn?.(`Legacy task migration failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
 
   // --- Model-facing surface ---------------------------------------------------
   registerTools(ctx, resolved.tasksEnabled, name => toolNames.add(name));

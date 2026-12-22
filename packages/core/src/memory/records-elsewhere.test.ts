@@ -133,7 +133,7 @@ describe('storing in a records-elsewhere collection', () => {
     expect(rec.kept_as_notes).toEqual([rec.memories[0]]);
     expect(keptAsNotesLine(rec)).toMatch(/^Kept .* as a note, without a kind: this collection keeps its records/);
     expect((await meta(rec.memories[0])).task_ids).toEqual([t]);
-    await expect(requestDecision(t, { question: 'Ship Friday?', options: ['yes', 'no'] })).rejects.toThrow(/set the task to blocked/);
+    await expect(requestDecision(t, { question: 'Ship Friday?', options: ['yes', 'no'] })).rejects.toThrow(/pause the task/);
     expect((await getDocumentsByFilter(C, { type: 'memory', kind: 'decision' }, 10))).toEqual([]);
   });
 });

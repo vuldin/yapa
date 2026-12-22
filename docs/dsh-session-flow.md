@@ -36,7 +36,7 @@ flowchart LR
             direction TB
             C6["yapa_memory_store<br/><i>conflicts → supersede<br/>or coexist</i>"]
             C8["yapa_task_create"]
-            C9["yapa_task_update<br/><i>status / blocked+reason</i>"]
+            C9["yapa_task_update<br/><i>stage / paused+reason</i>"]
             C10["yapa_task_complete<br/><i>regenerates if recurring</i>"]
             C15["yapa_task_close<br/><i>cancelled / duplicate /<br/>superseded, keeps history</i>"]
             C12["yapa_task_add_dependency /<br/>yapa_task_remove_dependency"]

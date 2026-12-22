@@ -13,6 +13,7 @@ import {
   TaskDefinitionOfDoneError,
   TaskDefinitionOfReadyError,
   TaskIntakeError,
+  TaskReopenError,
 } from './status.js';
 import { closeTask, completeTask, getTask, updateTask } from './update.js';
 
@@ -137,11 +138,11 @@ describe('task state transitions', () => {
     await updateTask(inProgressId, { status: 'in_progress' }, { session: 'sess-open', actor: 'agent' });
     const verifyingId = await ready(C, 'open: verifying');
     await updateTask(verifyingId, { status: 'verifying' }, { session: 'sess-open', actor: 'agent' });
-    const blockedId = await ready(C, 'open: blocked');
-    await updateTask(blockedId, { status: 'blocked', blockedReason: 'paused for the test' }, { actor: 'agent' });
+    const blockedId = await ready(C, 'open: paused at ready');
+    await updateTask(blockedId, { paused: true, blockedReason: 'paused for the test' }, { actor: 'agent' });
     expect((await metadata(inProgressId)).status).toBe('in_progress');
     expect((await metadata(verifyingId)).status).toBe('verifying');
-    expect((await metadata(blockedId)).status).toBe('blocked');
+    expect((await metadata(blockedId))).toMatchObject({ status: 'pending', paused: true });
     const completeId = await ready(C, 'open: complete');
     await closeTask(completeId, { resolution: 'cancelled', reason: 'closed for the test' }, { actor: 'agent' });
 
@@ -156,7 +157,7 @@ describe('task state transitions', () => {
     expect((await nextTasks({ collection: C })).ready.map(t => t.id)).toEqual([pendingId]);
   });
 
-  it('claims pending work and releases the claim on return to pending or entering blocked', async () => {
+  it('releases the claim on pausing, keeps the stage, and resumes where it was paused', async () => {
     const C = 'private-state-pause';
     const id = await ready(C, 'pause and resume');
     const started = await updateTask(id, { status: 'in_progress' }, { session: 'sess-pause', actor: 'agent' });
@@ -171,11 +172,11 @@ describe('task state transitions', () => {
     const restarted = await updateTask(id, { status: 'in_progress' }, { session: 'sess-pause', actor: 'agent' });
     expect(restarted.claim?.kind).toBe('granted');
     const blocked = await updateTask(id, {
-      status: 'blocked',
+      paused: true,
       blockedReason: 'vendor maintenance',
     }, { session: 'sess-pause', actor: 'agent' });
     expect(blocked.release?.kind).toBe('released');
-    expect(blocked.metadata).toMatchObject({ status: 'blocked', blockedReason: 'vendor maintenance' });
+    expect(blocked.metadata).toMatchObject({ status: 'in_progress', paused: true, blockedReason: 'vendor maintenance' });
     expect(typeof blocked.metadata.blocked_at).toBe('number');
     expect((await claimsFor(C))?.get(id)).toBeUndefined();
 
@@ -183,13 +184,46 @@ describe('task state transitions', () => {
     expect(queued.ready.map(t => t.id)).not.toContain(id);
     expect(queued.skipped.find(t => t.id === id)?.reason).toBe('blocked: vendor maintenance');
 
-    const resumed = await updateTask(id, { status: 'pending' }, { session: 'sess-pause', actor: 'agent' });
-    expect(resumed.metadata).toMatchObject({ status: 'pending', blockedReason: '' });
+    const resumed = await updateTask(id, { paused: false }, { session: 'sess-pause', actor: 'agent' });
+    expect(resumed.metadata).toMatchObject({ status: 'in_progress', blockedReason: '' });
     expect(resumed.metadata.blocked_at).toBe(0);
+    expect(resumed.metadata.paused).toBeUndefined();
+    const reclaimed = await updateTask(id, { status: 'in_progress' }, { session: 'sess-pause', actor: 'agent' });
+    expect(reclaimed.claim?.kind).toBe('granted');
+    expect(reclaimed.metadata.status).toBe('in_progress');
+    const readyAgain = await updateTask(id, { status: 'pending' }, { session: 'sess-pause', actor: 'agent' });
+    expect(readyAgain.metadata.status).toBe('pending');
     expect((await nextTasks({ collection: C })).ready.map(t => t.id)).toContain(id);
   });
 
-  it('keeps the claim through verifying and rework, and releases it on return to pending or blocked', async () => {
+  it('clears pause attributes when a task is closed', async () => {
+    const C = 'private-state-close-paused';
+    const id = await ready(C, 'close while pausing');
+    await updateTask(id, { status: 'in_progress' }, { session: 'sess-close-pause', actor: 'agent' });
+    await updateTask(id, { status: 'verifying' }, { session: 'sess-close-pause', actor: 'agent' });
+    const closed = await updateTask(id, {
+      status: 'complete', paused: true, blockedReason: 'not now', evidence: 'closed with evidence',
+    }, { session: 'sess-close-pause', actor: 'agent' });
+    expect(closed.metadata).toMatchObject({ status: 'complete' });
+    expect(closed.metadata.paused).toBeUndefined();
+    expect(closed.metadata.blockedReason).toBe('');
+    expect(closed.metadata.blockedNextActor).toBeUndefined();
+  });
+
+  it('records who resumes a pause next, defaults to a person, and clears it on resume', async () => {
+    const C = 'private-state-pause-next';
+    const id = await ready(C, 'pause next actor');
+    const paused = await updateTask(id, { paused: true, blockedReason: 'waiting on access' }, { actor: 'agent' });
+    expect(paused.metadata).toMatchObject({ paused: true, blockedNextActor: 'human' });
+    const forAgent = await updateTask(id, { blockedNextActor: 'agent' }, { actor: 'agent' });
+    expect(forAgent.metadata.blockedNextActor).toBe('agent');
+    await expect(updateTask(id, { blockedNextActor: 'someone' as any })).rejects.toThrow(/agent or human/);
+    const resumed = await updateTask(id, { paused: false }, { actor: 'agent' });
+    expect(resumed.metadata.blockedNextActor).toBeUndefined();
+    expect(resumed.metadata.status).toBe('pending');
+  });
+
+  it('keeps the claim through verifying and rework, releases it on pause, and resumes at the stage', async () => {
     const C = 'private-state-verifying';
     const id = await ready(C, 'verification transitions');
     await updateTask(id, { status: 'in_progress' }, { session: 'sess-verifying', actor: 'agent' });
@@ -210,17 +244,18 @@ describe('task state transitions', () => {
 
     await updateTask(id, { status: 'verifying' }, { session: 'sess-verifying-2', actor: 'agent' });
     const blocked = await updateTask(id, {
-      status: 'blocked',
+      paused: true,
       blockedReason: 'awaiting reviewer',
     }, { session: 'sess-verifying-2', actor: 'agent' });
     expect(blocked.release?.kind).toBe('released');
-    expect(blocked.metadata.status).toBe('blocked');
+    expect(blocked.metadata).toMatchObject({ status: 'verifying', paused: true });
 
     const closed = await closeTask(id, { resolution: 'cancelled', reason: 'no longer needed' }, { actor: 'agent' });
     expect(closed.metadata).toMatchObject({ status: 'complete', resolution: 'cancelled' });
     expect(closed.metadata.verifying_at).toBeUndefined();
     expect(closed.metadata.evidence).toBeUndefined();
     expect(closed.metadata.verified_at).toBeUndefined();
+    expect(closed.metadata.paused).toBeUndefined();
   });
 
   it('refuses another session’s claim and leaves the holder’s lease when a non-holder moves the task', async () => {
@@ -270,16 +305,14 @@ describe('task state transitions', () => {
     });
   });
 
-  it('closes an open task as cancelled from every open status and reopens it to pending', async () => {
+  it('closes an open task as cancelled from every open stage and from a pause, and reopens it to ready', async () => {
     const C = 'private-state-close';
-    for (const status of ['proposed', 'pending', 'in_progress', 'verifying', 'blocked'] as const) {
+    for (const status of ['proposed', 'pending', 'in_progress', 'verifying'] as const) {
       const id = status === 'proposed' ? await proposed(C, `close ${status}`) : await ready(C, `close ${status}`);
       if (status === 'in_progress') {
         await updateTask(id, { status: 'in_progress' }, { session: `sess-${status}`, actor: 'agent' });
       } else if (status === 'verifying') {
         await updateTask(id, { status: 'verifying' }, { session: `sess-${status}`, actor: 'agent' });
-      } else if (status === 'blocked') {
-        await updateTask(id, { status: 'blocked', blockedReason: 'paused for close' }, { actor: 'agent' });
       }
       expect((await metadata(id)).status).toBe(status);
 
@@ -303,26 +336,37 @@ describe('task state transitions', () => {
       expect(reopened.metadata.completed_at ?? null).toBeNull();
       expect(isTaskClosed(reopened.metadata)).toBe(false);
     }
+    const pausedId = await ready(C, 'close paused');
+    await updateTask(pausedId, { paused: true, blockedReason: 'paused for close' }, { actor: 'agent' });
+    expect((await metadata(pausedId))).toMatchObject({ status: 'pending', paused: true });
+    const closed = await closeTask(pausedId, { resolution: 'cancelled', reason: 'no longer needed' }, { actor: 'agent' });
+    expect(closed.metadata).toMatchObject({ status: 'complete', resolution: 'cancelled' });
+    expect(closed.metadata.paused).toBeUndefined();
+    expect(closed.metadata.blockedReason).toBe('');
+    const reopened = await updateTask(pausedId, { status: 'pending' }, { actor: 'agent' });
+    expect(reopened.metadata.status).toBe('pending');
+    expect(reopened.metadata.paused).toBeUndefined();
   });
 
-  it('reopens a closed task into each documented open status with its closure cleared', async () => {
+  it('reopens a closed task only to intake or ready, with its closure cleared', async () => {
     const C = 'private-state-reopen';
-    for (const target of ['pending', 'in_progress', 'verifying', 'blocked'] as const) {
-      const id = await ready(C, `reopen to ${target}`);
+    for (const [stage, stored] of [['intake', 'proposed'], ['ready', 'pending']] as const) {
+      const id = await ready(C, `reopen to ${stage}`);
       await closeTask(id, { resolution: 'cancelled', reason: 'closed before reopen' }, { actor: 'agent' });
-      const reopened = await updateTask(id, {
-        status: target,
-        ...(target === 'blocked' ? { blockedReason: 'reopened paused' } : {}),
-      }, { session: `sess-reopen-${target}`, actor: 'agent' });
-      expect(reopened.metadata).toMatchObject({ status: target });
+      const reopened = await updateTask(id, { status: stage as any }, { session: `sess-reopen-${stage}`, actor: 'agent' });
+      expect(reopened.metadata).toMatchObject({ status: stored });
       for (const key of CLOSURE_KEYS) expect(key in reopened.metadata, key).toBe(false);
-      if (target === 'verifying') {
-        expect(typeof reopened.metadata.verifying_at).toBe('number');
-      } else {
-        expect('verifying_at' in reopened.metadata).toBe(false);
-      }
+      expect('verifying_at' in reopened.metadata).toBe(false);
+      expect(reopened.metadata.paused).toBeUndefined();
       expect(reopened.metadata.completed_at ?? null).toBeNull();
       expect(isTaskClosed(reopened.metadata)).toBe(false);
+    }
+    for (const target of ['in_progress', 'verifying'] as const) {
+      const id = await ready(C, `reopen to ${target} is refused`);
+      await closeTask(id, { resolution: 'cancelled', reason: 'closed before reopen' }, { actor: 'agent' });
+      await expect(updateTask(id, { status: target }, { actor: 'agent' }))
+        .rejects.toBeInstanceOf(TaskReopenError);
+      expect((await metadata(id)).status).toBe('complete');
     }
   });
 });

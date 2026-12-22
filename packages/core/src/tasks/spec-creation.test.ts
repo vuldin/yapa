@@ -7,7 +7,7 @@ import { createLocalStore, getDocumentsByIds, getDocumentsByFilter, resetStore, 
 import { installBaselineProjectSpec, publishProjectSpecRevision, recordHumanSpecApproval, type ProjectSpecRevision } from '../specs/store.js';
 import type { TaskSpecCheck, TaskSpecCheckOutcome } from '../specs/admission.js';
 import { createTask, createTaskWithMetadata } from './create.js';
-import { completeTask, getTask } from './update.js';
+import { completeTask, getTask, updateTask } from './update.js';
 import { nextTasks } from './next.js';
 import { applyWorkItems } from './supervise.js';
 import { ensureWorkstreamFlow } from '../flows/workstream.js';
@@ -92,7 +92,7 @@ async function installWithClause(
 }
 
 describe('task creation spec admission', () => {
-  it('auto-readies a task with a conforming automatic check and records the check', async () => {
+  it('records a conforming automatic check without accepting intake work', async () => {
     const project = 'private-spec-create-auto';
     const revision = await install(project);
     let seen: any;
@@ -104,7 +104,7 @@ describe('task creation spec admission', () => {
     });
     const made = await getTask(id);
     expect(made?.metadata).toMatchObject({
-      status: 'pending',
+      status: 'proposed',
       spec_check: {
         revision: revision.id,
         outcome: 'conforms',
@@ -115,7 +115,34 @@ describe('task creation spec admission', () => {
     expect(made?.metadata.spec_gate).toBeUndefined();
     expect(seen.purpose).toBe('task_spec_check');
     expect(seen.messages[1].content).toContain('Add an optional flag to an existing command');
+    expect((await nextTasks({ collection: project })).ready.map(task => task.id)).not.toContain(id);
+    await updateTask(id, { status: 'pending' });
+    expect((await getTask(id))?.metadata.status).toBe('pending');
     expect((await nextTasks({ collection: project })).ready.map(task => task.id)).toContain(id);
+  });
+
+  it('keeps intake work in intake when an edit records a conforming check', async () => {
+    const project = 'private-spec-intake-edit';
+    const revision = await install(project);
+    const id = await createTask('Draft an optional flag', { ...dor }, project, {
+      specAssessmentCall: model('conforms'),
+    });
+    expect((await getTask(id))?.metadata).toMatchObject({
+      status: 'proposed', spec_check: { revision: revision.id, outcome: 'conforms' },
+    });
+    setHostLLMCaller(async request => request.purpose === 'task_spec_check'
+      ? model('conforms')()
+      : '');
+    try {
+      await updateTask(id, { notes: 'More detail for the spec check.' });
+    } finally {
+      setHostLLMCaller(undefined);
+    }
+    expect((await getTask(id))?.metadata).toMatchObject({
+      status: 'proposed', spec_check: { revision: revision.id, outcome: 'conforms' },
+    });
+    await updateTask(id, { status: 'pending' });
+    expect((await getTask(id))?.metadata.status).toBe('pending');
   });
 
   it('uses a supplied current check without calling the model', async () => {
@@ -140,6 +167,7 @@ describe('task creation spec admission', () => {
     const project = 'private-spec-create-defect-fix';
     const revision = await installWithClause(project, 'DEMO-CATEGORY-1', 'Category', 'A project category.');
     const fix = await createTaskWithMetadata('Restore behavior an existing clause already requires', {
+      status: 'pending',
       ...dor,
       spec_check: check(revision, 'defect-fix', ['SCOPE-2']),
     }, project);
@@ -257,7 +285,7 @@ describe('task creation spec admission', () => {
   it('admits a defect-fix produced by the assessor without a gate', async () => {
     const project = 'private-spec-create-defect-fix-model';
     const revision = await install(project);
-    const id = await createTask('Fix behavior that contradicts an existing clause', { ...dor }, project, {
+    const id = await createTask('Fix behavior that contradicts an existing clause', { status: 'pending', ...dor }, project, {
       specAssessmentCall: async () => JSON.stringify({
         outcome: 'defect-fix',
         clauses: ['SCOPE-2'],
@@ -494,7 +522,7 @@ describe('task creation spec admission', () => {
       expect(captured.tasks).toHaveLength(1);
       const task = await getTask(captured.tasks![0].id);
       expect(task?.metadata).toMatchObject({
-        status: 'pending',
+        status: 'proposed',
         spec_check: { revision: revision.id, outcome: 'conforms' },
       });
     } finally {
@@ -527,7 +555,7 @@ describe('task creation spec admission', () => {
       });
       const followUp = await getTask(completed.recorded!.follow_ups[0]);
       expect(followUp?.metadata).toMatchObject({
-        status: 'pending',
+        status: 'proposed',
         spec_check: { revision: revision.id, outcome: 'conforms' },
       });
 
@@ -539,7 +567,7 @@ describe('task creation spec admission', () => {
       }]);
       expect(supervised.created).toHaveLength(1);
       expect((await getTask(supervised.created[0]))?.metadata).toMatchObject({
-        status: 'pending',
+        status: 'proposed',
         spec_check: { revision: revision.id, outcome: 'conforms' },
       });
 

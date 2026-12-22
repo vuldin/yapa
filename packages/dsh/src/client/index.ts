@@ -760,7 +760,7 @@ export function YapaTaskDock(props: any): any {
   const [activeSpec, setActiveSpec] = React.useState(null as ActiveSpecView | null);
   const [manualSpecForm, setManualSpecForm] = React.useState(false);
   const specApprovalAvailable = !!card?.task.specChangeRequest
-    && card.task.status !== 'complete'
+    && card.task.status !== 'closed'
     && !card.task.specChangeRequest.publishedRevisionId;
   const savedSpecChangeText = card?.task.specChangeRequest?.proposedChange?.trim()
     || card?.task.specChangeBatch?.briefText?.trim()

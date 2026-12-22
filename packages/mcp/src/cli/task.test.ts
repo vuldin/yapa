@@ -173,7 +173,7 @@ describe('yapa task', () => {
     expect((list.json.tasks as any[]).map(x => x.id).sort()).toEqual([a, b].sort());
   });
 
-  it('list hides upcoming recurring occurrences unless --include-upcoming; release complete reports the next one', async () => {
+  it('list hides upcoming recurring occurrences unless --include-upcoming; release closed reports the next one', async () => {
     const C = 'project-cli-recurring';
     const soon = await createTask('send the weekly digest', { recurrence_pattern: 'weekly' }, C);
     const later = await createTask('renew the certificate', { recurrence_pattern: 'yearly', due_date: Math.floor(Date.now() / 1000) + 200 * 86400 }, C);
@@ -186,18 +186,18 @@ describe('yapa task', () => {
     expect(all.find(t => t.id === later).recurrence).toMatchObject({ pattern: 'yearly', interval: 1, lead_days: 30, series: later, previous: null, upcoming: true });
     expect(all.find(t => t.id === soon).recurrence.upcoming).toBe(false);
 
-    const done = await runTask('release', [soon, '--status', 'complete']);
+    const done = await runTask('release', [soon, '--status', 'closed']);
     const next = (done.json.regenerated as any);
     expect(next).toMatchObject({ id: expect.stringMatching(/^josh-\d+$/) });
     expect(next.due_date - (await getTask(soon))!.metadata.due_date).toBeGreaterThanOrEqual(7 * 86400 - 3600);
-    expect(done.text.split('\n')[0]).toBe(`${soon} -> complete`);
+    expect(done.text.split('\n')[0]).toBe(`${soon} -> closed`);
     expect(done.text.split('\n')[1]).toMatch(new RegExp(`^regenerated as ${next.id} \\(recurring\\), due .*, opens `));
     expect((all.find(t => t.id === soon).recurrence)).toMatchObject({ series: soon, next: null });
     const after = ((await runTask('show', [soon])).json.task as any).recurrence;
     expect(after).toMatchObject({ series: soon, next: next.id });
     expect(done.json.existing_next).toBeNull();
-    await runTask('release', [soon, '--status', 'pending']);
-    const again = await runTask('release', [soon, '--status', 'complete']);
+    await runTask('release', [soon, '--status', 'ready']);
+    const again = await runTask('release', [soon, '--status', 'closed']);
     expect(again.json).toMatchObject({ regenerated: null, existing_next: next.id });
     expect(again.text.split('\n')[1]).toBe(`next occurrence ${next.id} (already created)`);
   });
@@ -207,6 +207,49 @@ describe('yapa task', () => {
     expect((await runTask('next', [])).exit).toBe(2);
     expect((await runTask('bogus', [])).exit).toBe(2);
     expect((await runTask('close', ['josh-1'])).exit).toBe(2);
+  });
+
+  it('migrate-stages dry-runs and applies legacy blocked rows once', async () => {
+    const C = 'project-cli-migrate';
+    const id = await createTask('legacy blocked row', {}, C);
+    await patchDocument(C, id, { status: 'blocked', blockedReason: 'vendor' });
+    const dry = await runTask('migrate-stages', ['--collection', C]);
+    expect(dry.exit).toBe(0);
+    expect(dry.json).toMatchObject({ applied: false, scanned: 1 });
+    expect((await getTask(id))?.metadata.status).toBe('blocked');
+    const applied = await runTask('migrate-stages', ['--collection', C, '--apply']);
+    expect(applied.exit).toBe(0);
+    expect(applied.json).toMatchObject({ applied: true, scanned: 1 });
+    expect((await getTask(id))?.metadata).toMatchObject({ status: 'pending', paused: true, blockedReason: 'vendor' });
+    expect((await runTask('migrate-stages', ['--collection', C, '--apply'])).json).toMatchObject({ scanned: 0 });
+  });
+
+  it('pauses with --blocked-next-actor alone and resumes with a stage', async () => {
+    const C = 'project-cli-pause';
+    const id = await createTask('pause via CLI', {}, C);
+    const paused = await runTask('release', [id, '--blocked-next-actor', 'agent']);
+    expect(paused.exit).toBe(0);
+    expect(paused.json).toMatchObject({ status: 'ready', paused: true, blocked_next_actor: 'agent' });
+    expect(paused.text).toContain(`${id} -> ready (paused)`);
+    expect(paused.json).toMatchObject({ blocked_next_actor: 'agent' });
+    expect((await getTask(id))?.metadata).toMatchObject({
+      status: 'pending', paused: true, blockedNextActor: 'agent',
+    });
+    const shown = await runTask('show', [id]);
+    expect(shown.text).toContain('[ready (blocked, next agent)]');
+    expect(shown.text).toContain('next actor: agent');
+    const resumed = await runTask('release', [id, '--status', 'ready']);
+    expect(resumed.exit).toBe(0);
+    expect(resumed.json).toMatchObject({ status: 'ready', paused: false });
+    expect((await getTask(id))?.metadata.paused).toBeUndefined();
+    expect((await getTask(id))?.metadata.blockedNextActor).toBeUndefined();
+    expect((await runTask('release', [id, '--paused'])).json).toMatchObject({ paused: true });
+    expect((await runTask('release', [id, '--status', 'ready'])).json).toMatchObject({ paused: false });
+    expect((await runTask('release', [id, '--reason', 'needs review'])).json).toMatchObject({ paused: true });
+    expect((await getTask(id))?.metadata.blockedReason).toBe('needs review');
+    expect((await runTask('release', [id, '--status', 'ready'])).json).toMatchObject({ paused: false });
+    expect((await runTask('release', [id, '--status', 'closed', '--paused'])).exit).toBe(2);
+    expect((await getTask(id))?.metadata.status).toBe('pending');
   });
 
   it('close keeps a duplicate or cancelled task in history and reports its resolution', async () => {
@@ -237,7 +280,7 @@ describe('yapa task capture at close', () => {
     const id = await createTask('choose the cache', { tags: ['auto'] }, 'project-cap');
     const dn = join(dir, 'dn.json');
     writeFileSync(dn, JSON.stringify({ question: 'Shared cache or per user?', options: ['shared', 'per user'], owner: 'alex' }));
-    const rel = await runTask('release', [id, '--status', 'pending', '--decision-needed-file', dn]);
+    const rel = await runTask('release', [id, '--decision-needed-file', dn]);
     expect(rel.exit).toBe(0);
     const decision = rel.json.decision as string;
     expect(decision).toMatch(/^mem-/);
@@ -246,7 +289,8 @@ describe('yapa task capture at close', () => {
     const next = await runTask('next', ['--collection', 'project-cap', '--auto-only']);
     expect((next.json.skipped as any[]).find(s => s.id === id).reason).toBe(`waiting on decision ${decision} (needed, for alex)`);
 
-    expect((await runTask('release', [id, '--status', 'blocked', '--decision-needed-file', dn])).exit).toBe(2);
+    expect((await runTask('release', [id, '--status', 'ready', '--decision-needed-file', dn])).exit).toBe(2);
+    expect((await runTask('release', [id, '--paused', '--decision-needed-file', dn])).exit).toBe(2);
 
     const learned = join(dir, 'learned.json');
     writeFileSync(learned, JSON.stringify([{ kind: 'finding', content: 'A shared cache halves the cold starts.' }]));

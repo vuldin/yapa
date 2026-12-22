@@ -330,7 +330,7 @@ describe('the DSH injector', () => {
     const blockedId = await createTask('Blocked waiting step', {
       status: 'pending', value: 'test', acceptance: 'test', size_hint: '<= 1 day',
     }, collection);
-    await updateTask(blockedId, { status: 'blocked', blockedReason: 'vendor' });
+    await updateTask(blockedId, { paused: true, blockedReason: 'vendor' });
 
     const prompt = createUserMessage({ content: [{ type: 'text', text: 'what is waiting?' }], source: { kind: 'user' } as any });
     const decision = await preStep(
@@ -390,7 +390,7 @@ describe('the DSH injector', () => {
       const blockedId = await createTask('Blocked task waiting step', {
         status: 'pending', value: 'test', acceptance: 'test', size_hint: '<= 1 day',
       }, collection);
-      await updateTask(blockedId, { status: 'blocked', blockedReason: 'vendor' });
+      await updateTask(blockedId, { paused: true, blockedReason: 'vendor' });
 
       const prompt = createUserMessage({ content: [{ type: 'text', text: 'what is waiting on us?' }], source: { kind: 'user' } as any });
       const decision = await preStep(

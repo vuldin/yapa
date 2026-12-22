@@ -58,7 +58,7 @@ import {
   currentSession,
   claimNote,
   localClaimsFor,
-  taskStatusText,
+  taskStatusLabel,
   takeClaimNotices,
   heartbeatIfDue,
   requireCoordination,
@@ -1115,7 +1115,7 @@ export function userText(prompt: string): string {
 
 function activeTaskLines(task: NonNullable<Awaited<ReturnType<typeof supervisorActiveTask>>>, input: BaseHookInput): string[] {
   const claims = localClaimsFor([task], Math.floor(Date.now() / 1000));
-  const status = taskStatusText(task.metadata.status, task.metadata.resolution);
+  const status = taskStatusLabel(task.metadata);
   const prio = task.metadata.priority ? `, ${task.metadata.priority}` : '';
   const claim = claimNote(task, claims, [input.session_id, currentSession()]);
   return ['', '## Active task', `- **${task.id}** [${status}${prio}${claim ? `; ${claim}` : ''}] ${task.title}`];

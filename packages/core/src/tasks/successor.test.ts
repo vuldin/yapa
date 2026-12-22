@@ -135,10 +135,10 @@ describe('the next occurrence', () => {
     expect(`${get('year')}-${String(get('month')).padStart(2, '0')}-${String(get('day')).padStart(2, '0')}`).toBe(today);
   });
 
-  it('a refused series change through decision_needed stores no decision', async () => {
+  it('a closed task refuses a decision without storing one', async () => {
     const id = await createTask('pick the review day', { recurrence_pattern: 'weekly' }, C);
     await completeTask(id);
-    await expect(requestDecision(id, { question: 'Move it to Fridays?', options: ['yes', 'no'] }, {}, { lead_days: 1 })).rejects.toThrow(/change the series on/);
+    await expect(requestDecision(id, { question: 'Move it to Fridays?', options: ['yes', 'no'] }, {}, { lead_days: 1 })).rejects.toThrow(/closed task cannot wait on a decision/);
     expect(await getDocumentsByFilter(C, { type: 'memory' }, 100)).toHaveLength(0);
   });
 

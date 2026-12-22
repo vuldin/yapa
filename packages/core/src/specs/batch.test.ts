@@ -567,12 +567,12 @@ describe('single-batch spec-change model', () => {
     const project = 'private-spec-batch-repoint';
     const active = await projectWithClause(project);
     const legacyRequest = await createTaskWithMetadata('Legacy request', {
-      status: 'blocked', ...dor, depends_on: ['legacy-request-id'],
+      status: 'pending', paused: true, blockedReason: 'waiting on the legacy request', ...dor, depends_on: ['legacy-request-id'],
       spec_gate: { kind: 'spec-change', reason: 'Legacy gate', next_actor: 'agent', target: 'legacy-request-id' },
       spec_change_request: { revisionId: active.id, clauses: ['DEMO-PROJECT-1'], target: `project:${project}` },
       spec_change_batch: undefined,
     }, project, { allowDuplicate: true, exactCollection: true }).catch(() => null);
-    // blocked creation is allowed with the fields above; if the helper rejected it, build it below
+    // A waiting task can be paused at ready with the fields above.
     let waiting = legacyRequest;
     if (!waiting) throw new Error('test setup: legacy waiting task was not created');
     const batch = await addSpecChangeItem({ project, clauses: ['DEMO-PROJECT-1'], goal: 'Batch need', source: 'task:legacy' });
@@ -582,7 +582,7 @@ describe('single-batch spec-change model', () => {
     expect(after?.metadata.spec_gate).toMatchObject({ kind: 'spec-change', target: batch.batchId });
     expect(after?.metadata.depends_on).toContain(batch.batchId);
     expect(after?.metadata.depends_on).not.toContain('legacy-request-id');
-    expect(after?.metadata.status).toBe('blocked');
+    expect(after?.metadata).toMatchObject({ status: 'pending', paused: true });
 
     // Attaching to a published batch changes nothing: closed items stay closed.
     const content = setBody(active.content, 'DEMO-PROJECT-1', 'Approved wording.');

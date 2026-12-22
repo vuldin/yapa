@@ -122,4 +122,28 @@ describe('buildFlowReport', () => {
     expect(scoped.intake).toEqual({ accepted: 0, refused: 0, acceptance_rate: null });
     expect(scoped.events.total).toBe(0);
   });
+
+  it('excludes paused tasks from WIP and counts them as blocked', async () => {
+    const collection = 'private-flow-paused';
+    const activeId = await createTask('active work', {}, collection);
+    const pausedId = await createTask('paused work', {}, collection);
+    for (const [id, extra] of [
+      [activeId, {}],
+      [pausedId, { paused: true, blocked_at: NOW - 1_800, blockedReason: 'waiting on a person' }],
+    ] as const) {
+      const [doc] = await getDocumentsByIds(collection, [id]);
+      await updateDocument(collection, id, {
+        ...doc.metadata,
+        status: 'in_progress',
+        started_at: NOW - 3_600,
+        updated_at: NOW - 1_800,
+        ...extra,
+      });
+    }
+    const report = await buildFlowReport({
+      dir: impactDir, since: SINCE, until: NOW, now: NOW, collection,
+    });
+    expect(report.wip).toMatchObject({ total: 1, by_collection: { [collection]: 1 } });
+    expect(report.blocked).toMatchObject({ total: 1, by_collection: { [collection]: 1 } });
+  });
 });

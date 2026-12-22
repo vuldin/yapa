@@ -10,7 +10,7 @@
  */
 import { getConfig } from '../config.js';
 import { getDocumentsByFilter, getDocumentsByIds, queryDocuments } from '../store/index.js';
-import { isTaskClosed } from './status.js';
+import { isTaskClosed, isTaskPaused } from './status.js';
 
 export interface DuplicateTaskNeighbor {
   id: string;
@@ -271,7 +271,7 @@ export async function matchOpenTask(
   }
   const open = near
     .filter(n => n.metadata?.archived !== true && !isTaskClosed(n.metadata)
-      && typeof n.distance === 'number' && n.metadata?.status !== 'blocked')
+      && typeof n.distance === 'number' && !isTaskPaused(n.metadata))
     .sort((a, b) => Number(a.distance) - Number(b.distance));
   const best = open[0];
   if (!best || Number(best.distance) >= maxDistance) return undefined;

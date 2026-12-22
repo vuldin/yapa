@@ -24,18 +24,18 @@ show flow rows.
 
 ## What the report shows
 
-- **WIP:** open tasks with status `in_progress` or `verifying`, total and per
-  collection, with the split by stage. Experiments/spikes count here because
-  they use the same capacity. Blocked tasks are reported separately, as in the
+- **WIP:** open, unpaused tasks at stage `in_progress` or `verifying`, total and
+  per collection, with the split by stage. Experiments/spikes count here because
+  they use the same capacity. Paused tasks are reported separately, as in the
   [lean flow design](lean-flow.md).
 - **Aging:** time since `started_at` for in-progress WIP, since `verifying_at`
-  for verification WIP, and since `blocked_at` for blocked tasks, as p50/p85
+  for verification WIP, and since `blocked_at` for paused tasks, as p50/p85
   and count. Tasks created before these timestamps were recorded fall back to
   `updated_at` (then `created_at`).
-- **Blocked:** open tasks with status `blocked`, total and per collection.
-- **Intake:** proposed tasks accepted into ready (or accepted directly by the
+- **Blocked:** open tasks paused with a reason, total and per collection.
+- **Intake:** intake tasks accepted into ready (or accepted directly by the
   session supervisor when recording work already underway or done) and
-  proposed tasks refused (closed as cancelled) in the window.
+  intake tasks refused (closed as cancelled) in the window.
   `acceptance_rate = accepted / (accepted + refused)`; `n/a` when there were
   no intake outcomes.
 - **Throughput:** tasks closed with resolution `done` in the window, by the
@@ -47,7 +47,7 @@ show flow rows.
 - **Cycle time:** first start → close for non-experiment `done` closures in the
   window.
 - **Start wait:** created → first start, from `task.started` events.
-- **Blocked time:** blocked → unblocked, from `task.unblocked` events.
+- **Paused time:** paused → resumed, from `task.unblocked` events.
 - **Rework:** `done`, `reopened`, `duplicate` and `superseded` counts,
   excluding experiments/spikes.
   `rate = (reopened + duplicate + superseded) / (done + duplicate + superseded)`;
@@ -74,7 +74,7 @@ share a report outside the machine, remove collection names first.
 ## Reading the baseline
 
 Use the report as a baseline before changing claims, WIP caps or the intake
-flow. A high p85 lead time with a low blocked count points at queue wait; a
+flow. A high p85 lead time with a low paused count points at queue wait; a
 high cycle p85 with low throughput points at work in progress; a rework rate
 above zero shows completed work that came back or was replaced. Compare
 windows, not single days: the default window is 30 days.

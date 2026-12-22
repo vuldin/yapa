@@ -48,11 +48,13 @@ describe('DSH recurring tasks', () => {
     expect(tools.get('yapa_task_next').parameters.properties.cleanup_key).toBeDefined();
     expect(tools.get('yapa_task_next').parameters.properties.limit).toBeDefined();
     expect(tools.get('yapa_task_next').parameters.properties.queue.enum).toEqual(['ready', 'verification']);
-    expect(create.status.enum).toEqual(['proposed', 'pending']);
+    expect(create.status.description).toContain('intake');
+    expect(create.status.description).toContain('ready');
     expect(create.value).toBeDefined();
     expect(create.acceptance).toBeDefined();
     expect(create.size_hint).toBeDefined();
-    expect(update.status.enum).toContain('proposed');
+    expect(update.status.description).toContain('intake');
+    expect(update.status.description).toContain('ready');
     expect(update.acceptance).toBeDefined();
   });
 
@@ -326,16 +328,16 @@ describe('DSH task creation dedupe', () => {
 });
 
 describe('DSH task intake', () => {
-  it('starts tasks proposed and accepts only with the definition of ready', async () => {
+  it('starts tasks in intake and accepts only with the definition of ready', async () => {
     const C = 'private-intake-dsh';
     const made = await run('yapa_task_create', { title: 'unready idea', collection: C });
-    expect(made.value.status).toBe('proposed');
-    expect(made.text).toContain('[proposed]');
-    expect(made.text).toContain('Proposed intake');
+    expect(made.value.status).toBe('intake');
+    expect(made.text).toContain('[intake]');
+    expect(made.text).toContain('Intake:');
     const created = await getTask(made.value.id);
     expect(created?.metadata).toMatchObject({ status: 'proposed' });
     for (const key of ['value', 'acceptance', 'size_hint']) expect(String(created?.metadata[key])).toBeTruthy();
-    const accepted = await run('yapa_task_update', { id: made.value.id, status: 'pending' });
+    const accepted = await run('yapa_task_update', { id: made.value.id, status: 'ready' });
     expect(accepted.text).toContain('Updated task');
     expect((await getTask(made.value.id))?.metadata.status).toBe('pending');
 
@@ -364,6 +366,47 @@ describe('DSH task intake', () => {
     expect(fetched.text).toContain('Acceptance: the review flow completes');
     expect(fetched.text).toContain('Non-goals: no automatic acceptance');
     expect(fetched.text).toContain('Size hint: one hour');
+  });
+
+  it('pauses at the current stage with a reason and next actor, then resumes', async () => {
+    const C = 'private-stage-pause-dsh';
+    const made = await createReady({ title: 'pause at ready', collection: C });
+    const id = made.value.id;
+    await run('yapa_task_update', {
+      id, paused: true, blocked_reason: 'waiting on access', blocked_next_actor: 'agent',
+    });
+    expect((await getTask(id))?.metadata).toMatchObject({
+      status: 'pending', paused: true, blockedReason: 'waiting on access', blockedNextActor: 'agent',
+    });
+    const detail = await run('yapa_task_list', { id });
+    expect(detail.text).toContain('Status: ready (blocked, next agent)');
+    expect(detail.text).toContain('Paused/blocked: waiting on access; next actor: agent');
+    await expect(run('yapa_task_update', { id, status: 'in_progress' })).rejects.toThrow(/paused/i);
+    await run('yapa_task_update', { id, paused: false });
+    expect((await getTask(id))?.metadata).toMatchObject({ status: 'pending', blockedReason: '' });
+    expect((await getTask(id))?.metadata.paused).toBeUndefined();
+    expect((await getTask(id))?.metadata.blockedNextActor).toBeUndefined();
+    expect((await run('yapa_task_list', { id })).text).toContain('Status: ready |');
+
+    await expect(run('yapa_task_update', { id, status: 'blocked' })).rejects.toThrow(/status must be one of/);
+    await expect(run('yapa_task_update', { id, status: '' })).rejects.toThrow(/status must be one of/);
+    await expect(run('yapa_task_update', { id, status: 'closed', blocked_reason: 'not now' }))
+      .rejects.toThrow(/closing task cannot be paused/);
+    expect((await getTask(id))?.metadata.status).toBe('pending');
+
+    await run('yapa_task_update', { id, blocked_next_actor: 'agent', blocked_reason: '  ' });
+    expect((await getTask(id))?.metadata).toMatchObject({ paused: true, blockedNextActor: 'agent' });
+    await run('yapa_task_update', { id, paused: false });
+
+    await expect(run('yapa_task_update', {
+      id, decision_needed: { question: 'Ship it?', options: ['yes', 'no'] }, paused: true,
+    })).rejects.toThrow(/leave pause fields out/);
+    const decision = await run('yapa_task_update', {
+      id, decision_needed: { question: 'Ship it?', options: ['yes', 'no'] },
+    });
+    expect(decision.text).toContain('waits on it');
+    expect((await getTask(id))?.metadata).toMatchObject({ status: 'pending' });
+    expect((await getTask(id))?.metadata.waits_on?.length).toBe(1);
   });
 });
 

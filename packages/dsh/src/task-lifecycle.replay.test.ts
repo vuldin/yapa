@@ -183,7 +183,7 @@ describe('session-1cc9ea30 task-lifecycle replay (redacted, scripted extractor)'
     await supervisor.whenIdle();
     const afterUmbrella = await getTask(umbrella.id);
     expect(afterUmbrella?.metadata.status).toBe('pending');
-    expect(String(afterUmbrella?.metadata.notes)).toContain('returned this task to pending');
+    expect(String(afterUmbrella?.metadata.notes)).toContain('returned this task to ready');
     expect((await getTask(bootstrap!.id))?.metadata.status).toBe('pending');
     expect((await getTask(uncertain!.id))?.metadata.status).toBe('pending');
     expect((await claimsFor(COLLECTION))?.get(umbrella.id)).toBeUndefined();
