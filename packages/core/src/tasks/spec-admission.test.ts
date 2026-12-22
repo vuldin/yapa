@@ -21,7 +21,7 @@ import { createTaskWithMetadata } from './create.js';
 import { closeTask, getTask, updateTask } from './update.js';
 import { nextTasks } from './next.js';
 import { applyWorkItems } from './supervise.js';
-import { TaskDefinitionOfReadyError } from './status.js';
+import { TaskDefinitionOfReadyError, TaskIntakeError } from './status.js';
 
 let root: string;
 
@@ -335,16 +335,19 @@ describe('task spec admission enforcement', () => {
   describe('re-checks a task edited after its check (vuldin-743)', () => {
     const gateOf = (m: Record<string, any>) => (typeof m.spec_gate === 'string' ? JSON.parse(m.spec_gate) : m.spec_gate);
 
-    it('accepting re-checks a task whose text an earlier call changed', async () => {
+    it('editing a task re-checks it immediately, and acceptance uses the fresh check', async () => {
       const project = 'private-spec-recheck-edit';
       const revision = await install(project);
       setHostLLMCaller(model('needs-spec-change'));
       const task = await propose(project, 'Add an override flag for personal reads');
       expect(gateOf((await getTask(task.id))!.metadata)).toMatchObject({ kind: 'human-decision' });
 
-      // The owner drops the override: the text changes in one call, acceptance comes later.
-      await updateTask(task.id, { acceptance: 'Personal reads are refused; there is no override.' });
+      // The owner drops the override: the edit itself is judged against the active spec.
       setHostLLMCaller(model('conforms'));
+      await updateTask(task.id, { acceptance: 'Personal reads are refused; there is no override.' });
+      expect((await getTask(task.id))!.metadata).toMatchObject({
+        spec_check: { revision: revision.id, outcome: 'conforms' },
+      });
       await updateTask(task.id, { status: 'pending' });
       expect((await getTask(task.id))!.metadata).toMatchObject({
         status: 'pending', spec_check: { revision: revision.id, outcome: 'conforms' },
@@ -359,8 +362,11 @@ describe('task spec admission enforcement', () => {
       setHostLLMCaller(async () => { throw new Error('the model must not be called before the edit'); });
       await expect(updateTask(task.id, { status: 'pending' })).rejects.toMatchObject({ gate: 'spec-clarity' });
 
-      await updateTask(task.id, { value: 'Re-check a task edited after its check, restoring ADMISSION-1.' });
       setHostLLMCaller(model('conforms'));
+      await updateTask(task.id, { value: 'Re-check a task edited after its check, restoring ADMISSION-1.' });
+      expect((await getTask(task.id))!.metadata).toMatchObject({
+        spec_check: { outcome: 'conforms' },
+      });
       await updateTask(task.id, { status: 'pending' });
       expect((await getTask(task.id))!.metadata.status).toBe('pending');
     });
@@ -439,18 +445,19 @@ describe('task spec admission enforcement', () => {
       expect((await getTask(task.id))!.metadata).toMatchObject({ status: 'pending', spec_check: { revision: v2.id } });
     });
 
-    it('claiming re-checks a pending task edited since its check, but not an unchanged one', async () => {
+    it('editing a pending task re-checks it immediately, and claiming does not ask again', async () => {
       const project = 'private-spec-recheck-claim';
       const revision = await install(project);
       const edited = await createTaskWithMetadata('Pending task edited later', { status: 'pending', ...dor, spec_check: check(revision) }, project);
-      await updateTask(edited.id, { notes: 'Scope widened after the check.' });
       let calls = 0;
       setHostLLMCaller(async () => { calls++; return model('conforms')(); });
-      await updateTask(edited.id, { status: 'in_progress' }, { session: 'recheck-claim' });
+      await updateTask(edited.id, { notes: 'Scope widened after the check.' });
       expect(calls).toBe(1);
       expect((await getTask(edited.id))!.metadata.spec_check.assessed_at).not.toBe(1_800_000_000);
 
       // Fingerprinted by that check: a second claim cycle does not ask again.
+      await updateTask(edited.id, { status: 'in_progress' }, { session: 'recheck-claim' });
+      expect(calls).toBe(1);
       await updateTask(edited.id, { status: 'pending' }, { session: 'recheck-claim' });
       await updateTask(edited.id, { status: 'in_progress' }, { session: 'recheck-claim' });
       expect(calls).toBe(1);
@@ -708,5 +715,180 @@ describe('task spec admission enforcement', () => {
     const queue = await nextTasks({ collection: project });
     expect(queue.ready.map(t => t.id)).not.toContain(task.id);
     expect(queue.skipped.find(s => s.id === task.id)?.reason).toContain('project spec is unavailable');
+  });
+
+  describe('admission on every entry to ready or active work, edits and reopens', () => {
+    it('validates blocked creation and keeps a conforming blocked task blocked', async () => {
+      const project = 'private-spec-blocked-create';
+      const revision = await install(project);
+      setHostLLMCaller(model('conforms'));
+      const blocked = await createTaskWithMetadata('Blocked task with ready fields', { status: 'blocked', ...dor }, project, { allowDuplicate: true });
+      expect(blocked.metadata).toMatchObject({
+        status: 'blocked',
+        spec_check: { revision: revision.id, outcome: 'conforms' },
+      });
+      const withoutReady = await createTaskWithMetadata('Blocked task without ready fields', { status: 'blocked' }, project, { allowDuplicate: true });
+      expect(withoutReady.metadata).toMatchObject({
+        status: 'proposed',
+        spec_gate: { kind: 'definition-of-ready' },
+      });
+    });
+
+    it('requires the definition of ready when leaving blocked for pending', async () => {
+      const project = 'private-spec-blocked-pending';
+      await install(project);
+      setHostLLMCaller(model('conforms'));
+      const task = await createTaskWithMetadata('Blocked then resumed', { status: 'proposed', ...dor }, project, { allowDuplicate: true });
+      await updateTask(task.id, { status: 'blocked' });
+      await patchDocument(project, task.id, { value: null, acceptance: null, size_hint: null });
+      await expect(updateTask(task.id, { status: 'pending' })).rejects.toBeInstanceOf(TaskDefinitionOfReadyError);
+      expect((await getTask(task.id))?.metadata.status).toBe('blocked');
+
+      const ready = await createTaskWithMetadata('Blocked work ready to resume', { ...dor }, project, { allowDuplicate: true });
+      await updateTask(ready.id, { status: 'blocked' });
+      await updateTask(ready.id, { status: 'pending' });
+      expect((await getTask(ready.id))?.metadata.status).toBe('pending');
+    });
+
+    it('refreshes and enforces admission for blocked work entering in_progress or verifying', async () => {
+      const project = 'private-spec-blocked-active';
+      const revision = await install(project);
+      setHostLLMCaller(model('conforms'));
+      const blocked = await createTaskWithMetadata('Blocked task ready to start', { status: 'blocked', ...dor }, project, { allowDuplicate: true });
+      await updateTask(blocked.id, { status: 'in_progress' }, { session: 'blocked-start', actor: 'agent' });
+      expect((await getTask(blocked.id))?.metadata).toMatchObject({
+        status: 'in_progress',
+        spec_check: { revision: revision.id, outcome: 'conforms' },
+      });
+
+      const refused = await createTaskWithMetadata('Blocked task with unclear work', { status: 'blocked', ...dor }, project, { allowDuplicate: true });
+      await patchDocument(project, refused.id, { spec_check: check(revision, 'unclear') });
+      setHostLLMCaller(model('unclear'));
+      await expect(updateTask(refused.id, { status: 'verifying' }, { session: 'blocked-verify', actor: 'agent' }))
+        .rejects.toMatchObject({ code: 'task_spec_admission', gate: 'spec-clarity' });
+      expect((await getTask(refused.id))?.metadata).toMatchObject({
+        status: 'blocked',
+        spec_check: { outcome: 'unclear' },
+      });
+    });
+
+    it('revalidates on reopen from complete and refuses an unadmitted reopen', async () => {
+      const project = 'private-spec-reopen-guard';
+      const revision = await install(project);
+      setHostLLMCaller(model('conforms'));
+      const task = await createTaskWithMetadata('Closed task to reopen', { status: 'pending', ...dor }, project, { allowDuplicate: true });
+      await closeTask(task.id, { resolution: 'cancelled', reason: 'paused' }, { actor: 'agent' });
+      let calls = 0;
+      setHostLLMCaller(async () => { calls++; return model('conforms')(); });
+      await updateTask(task.id, { status: 'pending' }, { actor: 'agent' });
+      expect(calls).toBe(1);
+      expect((await getTask(task.id))?.metadata).toMatchObject({
+        status: 'pending',
+        spec_check: { revision: revision.id, outcome: 'conforms' },
+      });
+
+      const refused = await createTaskWithMetadata('Closed task to reopen badly', { status: 'pending', ...dor }, project, { allowDuplicate: true });
+      await closeTask(refused.id, { resolution: 'cancelled', reason: 'paused' }, { actor: 'agent' });
+      setHostLLMCaller(model('unclear'));
+      await expect(updateTask(refused.id, { status: 'pending' }, { actor: 'agent' }))
+        .rejects.toMatchObject({ code: 'task_spec_admission', gate: 'spec-clarity' });
+      expect((await getTask(refused.id))?.metadata.status).toBe('complete');
+    });
+
+    it('revalidates a task edit immediately and records the gate without changing its state', async () => {
+      const project = 'private-spec-edit-immediate';
+      const revision = await install(project);
+      setHostLLMCaller(model('conforms'));
+      const task = await createTaskWithMetadata('Task whose scope will change', { status: 'pending', ...dor }, project, { allowDuplicate: true });
+      setHostLLMCaller(model('unclear'));
+      await updateTask(task.id, { notes: 'Scope widened after the check.' });
+      expect((await getTask(task.id))?.metadata).toMatchObject({
+        status: 'pending',
+        spec_check: { revision: revision.id, outcome: 'unclear' },
+        spec_gate: { kind: 'spec-clarity', next_actor: 'agent' },
+      });
+    });
+
+    it('revalidates edits on active work without changing its state', async () => {
+      const project = 'private-spec-edit-active';
+      const revision = await install(project);
+      setHostLLMCaller(model('conforms'));
+      const task = await createTaskWithMetadata('Active task whose scope will change', { status: 'pending', ...dor }, project, { allowDuplicate: true });
+      await updateTask(task.id, { status: 'in_progress' }, { session: 'edit-active', actor: 'agent' });
+      setHostLLMCaller(model('unclear'));
+      await updateTask(task.id, { notes: 'Scope widened while active.' });
+      expect((await getTask(task.id))?.metadata).toMatchObject({
+        status: 'in_progress',
+        spec_check: { revision: revision.id, outcome: 'unclear' },
+        spec_gate: { kind: 'spec-clarity', next_actor: 'agent' },
+      });
+    });
+
+    it('refreshes a stale blocked task check when it enters verifying', async () => {
+      const project = 'private-spec-blocked-stale';
+      const v1 = await install(project);
+      setHostLLMCaller(model('conforms'));
+      const blocked = await createTaskWithMetadata('Blocked task with a stale check', { status: 'blocked', ...dor }, project, { allowDuplicate: true });
+      const v2 = await installHumanRevision(
+        project,
+        v1.id,
+        `${DEFAULT_PROJECT_SPEC.content}\n### TEST-EXTRA-BLOCKED — Stale check rule {authority=human-only}\nKeep this rule.\n`,
+      );
+      setHostLLMCaller(model('conforms'));
+      await updateTask(blocked.id, { status: 'verifying' }, { session: 'blocked-stale', actor: 'agent' });
+      expect((await getTask(blocked.id))?.metadata).toMatchObject({
+        status: 'verifying',
+        spec_check: { revision: v2.id, outcome: 'conforms' },
+      });
+    });
+
+    it('validates a caller-supplied check on an ordinary update', async () => {
+      const project = 'private-spec-supplied-check';
+      const v1 = await install(project);
+      setHostLLMCaller(model('conforms'));
+      const task = await createTaskWithMetadata('Task with caller-supplied check', { status: 'pending', ...dor }, project, { allowDuplicate: true });
+      await installHumanRevision(
+        project,
+        v1.id,
+        `${DEFAULT_PROJECT_SPEC.content}\n### TEST-EXTRA-SUPPLIED — Supplied check rule {authority=human-only}\nKeep this rule.\n`,
+      );
+      await expect(updateTask(task.id, { notes: 'edited', spec_check: check(v1) }))
+        .rejects.toMatchObject({ code: 'task_spec_admission', gate: 'spec-check' });
+      const after = (await getTask(task.id))?.metadata;
+      expect(after?.status).toBe('pending');
+      expect(after?.spec_check).toMatchObject({ revision: v1.id });
+      expect(after?.notes ?? '').not.toBe('edited');
+    });
+
+    it('refuses every entry into pending, in_progress or verifying for an unadmitted task', async () => {
+      const project = 'private-spec-transition-matrix';
+      const revision = await install(project);
+      const sources = ['proposed', 'pending', 'blocked', 'in_progress', 'verifying', 'complete'] as const;
+      const targets = ['pending', 'in_progress', 'verifying'] as const;
+      for (const source of sources) {
+        for (const target of targets) {
+          if (source === target) continue;
+          const id = `task-${source}-to-${target}`;
+          await addDocument(project, id, `Move ${source} to ${target}`, {
+            type: 'task',
+            status: source,
+            priority: 'medium',
+            tags: [],
+            notes: '',
+            ...dor,
+            ...(source === 'complete' ? { resolution: 'cancelled', close_reason: 'test' } : {}),
+            spec_check: check(revision, 'conflict'),
+          });
+          const error = await updateTask(id, { status: target }, { session: `sess-${id}`, actor: 'agent' })
+            .catch((e: unknown) => e);
+          if (source === 'proposed' && target !== 'pending') {
+            expect(error).toBeInstanceOf(TaskIntakeError);
+          } else {
+            expect(error).toMatchObject({ code: 'task_spec_admission', gate: 'human-decision' });
+          }
+          expect((await getTask(id))?.metadata.status).toBe(source);
+        }
+      }
+    });
   });
 });

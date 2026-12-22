@@ -307,21 +307,30 @@ outcomes name different gates and next actors:
 
 A check describes the task as it was worded when it was recorded: its title,
 value, acceptance, non-goals, notes, priority, type and tags. When any of
-them changes afterwards, in that call or a later one, the next accept or
-claim judges the task again. The same happens when the spec-change request a
-task waits on is closed without a revision (cancelled, duplicate or
-superseded), for example because the owner reshaped the task. A task that
-changed in neither way keeps its recorded check, and the model is not asked
-again.
+them changes on an open task, that edit revalidates the task immediately
+against the active spec and records the new check and gate; the task keeps its
+status. The same happens when the spec-change request a task waits on is closed
+without a revision (cancelled, duplicate or superseded), for example because
+the owner reshaped the task, and when a closed task is reopened. An open
+person's decision or an open spec-change batch keeps its gate and is judged
+again once settled or published. A task whose assessed content did not change
+keeps its recorded check, and the model is not asked again.
 
 Program parents and spec-change batch/request tasks are internal gates, so they are
 exempt from spec admission. Creation as a ready task goes through the same
 check: if the check does not admit, the task is stored as proposed with its
-gate. Moving a proposed task to ready requires a current admitting check.
+gate. Creating a task as `blocked` also runs the check: a conforming task with
+a complete definition of ready stays blocked, while one that does not admit is
+stored as proposed with its gate. Every entry into `pending`, `in_progress` or
+`verifying` validates admission for the task as it will be written: a proposed
+task needs a complete definition of ready and a current admitting check, and a
+blocked, reopened or returned task gets a fresh assessment when its check is
+missing or stale and is refused (left in its prior status with the recorded
+gate) when it still does not admit.
 
-Claiming a pending task is the second admission checkpoint. When a task is
-about to be claimed (through `task_next`, a direct task update/claim, the DSH
-start card, or a supervisor claim), YAPA first checks whether it has a current
+Claiming a pending task (through `task_next`, a direct task update/claim, the
+DSH start card, or a supervisor claim) is the second admission checkpoint.
+When a task is about to be claimed, YAPA first checks whether it has a current
 admitting check. If the check is missing, stale or non-admitting, YAPA runs
 a fresh assessment against the active revision and the current task text,
 records the resulting check and gate, and proceeds with the claim only if the
@@ -329,7 +338,8 @@ result admits and the definition of ready is complete. A non-admitting or
 unavailable result refuses the claim and leaves the task proposed with its
 typed gate. A current admitting check is not assessed again. A pending task
 already waiting on an open spec-change batch is not reassessed and creates no
-new change item; it stays gated on that batch.
+new change item; it stays gated on that batch; the same holds for entry to
+active work from `blocked` or a reopened `complete` task.
 
 Publishing a revision makes earlier checks stale. Waiting tasks attached to
 the resolving request are rechecked immediately: a task whose check now
@@ -355,7 +365,9 @@ is refined in the accepting call. A current, valid check stands as recorded:
 a non-admitting one refuses with its own gate without calling the model. A
 check supplied by the caller is validated, not re-run. A task already waiting
 on an open spec-change batch is not reassessed on acceptance and receives no
-new change item.
+new change item. Leaving `blocked`, returning to ready from active work, and
+reopening a completed task use the same admission rules; a move that does not
+admit is refused and the task keeps its prior status with the gate recorded.
 
 ### Spec-change requests
 
