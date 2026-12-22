@@ -61,6 +61,7 @@ import {
   specChangeTargetPlainText,
   withdrawSpecChangeItem,
   type SpecChangeTarget,
+  type SpecRevalidationProgress,
 } from '@yapa/core';
 import { effectivePolicy } from './approval-gate.js';
 import { SPEC_APPROVAL_CHANNEL } from './spec-route.js';
@@ -119,38 +120,47 @@ export interface SpecProposalView {
   after: string;
   /** The session that made the proposal; a task card can show and act on it from any session. */
   sessionId?: string;
+  /** Live revalidation progress while this proposal is being approved. */
+  progress?: SpecRevalidationProgress;
 }
 
-function proposalView(p: SpecProposal): SpecProposalView {
+/** Live progress entries for approvals currently running, keyed by proposal id. */
+export type SpecRevalidationProgressMap = Map<string, SpecRevalidationProgress>;
+
+function proposalView(p: SpecProposal, progress?: SpecRevalidationProgress): SpecProposalView {
   return {
     id: p.id, requestId: p.requestId, collection: p.collection, target: p.target, parentRevisionId: p.parentRevisionId,
     changeLine: p.changeLine, before: p.before, after: p.content,
     ...(p.sessionId ? { sessionId: p.sessionId } : {}),
+    ...(progress ? { progress } : {}),
   };
 }
 
 /** Pending proposals for one session, newest first. */
-export function proposalsForSession(proposals: SpecProposals, sessionId: string): SpecProposalView[] {
-  return [...proposals.values()].filter(p => p.sessionId === sessionId).reverse().map(proposalView);
+export function proposalsForSession(proposals: SpecProposals, sessionId: string, progress?: SpecRevalidationProgressMap): SpecProposalView[] {
+  return [...proposals.values()].filter(p => p.sessionId === sessionId).reverse()
+    .map(p => proposalView(p, progress?.get(p.id)));
 }
 
 /** Pending proposals for one spec-change request, whichever session made them, newest first. */
-export function proposalsForRequest(proposals: SpecProposals, requestId: string): SpecProposalView[] {
-  return [...proposals.values()].filter(p => p.requestId === requestId).reverse().map(proposalView);
+export function proposalsForRequest(proposals: SpecProposals, requestId: string, progress?: SpecRevalidationProgressMap): SpecProposalView[] {
+  return [...proposals.values()].filter(p => p.requestId === requestId).reverse()
+    .map(p => proposalView(p, progress?.get(p.id)));
 }
 
 /** Resolve a proposals listing query: request-scoped, session-scoped, or both narrowed to their intersection. */
 export function proposalsForQuery(
   proposals: SpecProposals,
   query: { session?: string; request?: string },
+  progress?: SpecRevalidationProgressMap,
 ): SpecProposalView[] {
   const session = query.session?.trim();
   const requestId = query.request?.trim();
   if (requestId && session) {
-    return proposalsForRequest(proposals, requestId).filter(p => p.sessionId === session);
+    return proposalsForRequest(proposals, requestId, progress).filter(p => p.sessionId === session);
   }
-  if (requestId) return proposalsForRequest(proposals, requestId);
-  return session ? proposalsForSession(proposals, session) : [];
+  if (requestId) return proposalsForRequest(proposals, requestId, progress);
+  return session ? proposalsForSession(proposals, session, progress) : [];
 }
 
 export type SpecProposals = Map<string, SpecProposal>;
@@ -360,6 +370,8 @@ export function registerSpecPublish(
   decisions: SpecProposalDecisions = new Map(),
 ): () => void {
   const disposers: Array<() => void> = [];
+  /** Live progress while a proposal's revision is being published and tasks revalidated. */
+  const revalidationProgress: SpecRevalidationProgressMap = new Map();
   /** Publish call id -> the proposal its approval prompt asks about. */
   const asking = new Map<string, string>();
 
@@ -486,19 +498,29 @@ export function registerSpecPublish(
       const described = await describeSpecPublish(args, proposals, decisions);
       if (!described.ok) throw new Error(`YAPA spec approval refused: ${described.reason}`);
       const p = described.proposal;
-      const result = await publishHumanSpecChange(p.requestId, {
-        content: p.content,
-        evidence: p.evidence,
-        approvedBy: getConfig().USERNAME,
-        channel: SPEC_PUBLISH_CHANNEL,
-      });
-      proposals.delete(p.id);
-      const rechecked = Array.isArray(result.rechecked) ? result.rechecked.length : 0;
-      return {
-        summary: `Published revision ${result.revision.id} (sequence ${result.revision.sequence}) of ${p.collection}'s spec for ${p.batch ? 'batch' : 'request'} ${p.requestId}, approved by ${getConfig().USERNAME} in the approval prompt. `
-          + `${p.batch ? 'Batch' : 'Request'} completed: ${result.requestCompleted ? 'yes' : 'no'}; open tasks revalidated: ${rechecked}.`,
-        revision: result.revision.id,
-      };
+      revalidationProgress.set(p.id, { completed: 0, total: 0 });
+      try {
+        const result = await publishHumanSpecChange(p.requestId, {
+          content: p.content,
+          evidence: p.evidence,
+          approvedBy: getConfig().USERNAME,
+          channel: SPEC_PUBLISH_CHANNEL,
+        }, {
+          onRevalidationProgress: value => revalidationProgress.set(p.id, {
+            completed: value.completed,
+            total: value.total,
+          }),
+        });
+        proposals.delete(p.id);
+        const rechecked = Array.isArray(result.rechecked) ? result.rechecked.length : 0;
+        return {
+          summary: `Published revision ${result.revision.id} (sequence ${result.revision.sequence}) of ${p.collection}'s spec for ${p.batch ? 'batch' : 'request'} ${p.requestId}, approved by ${getConfig().USERNAME} in the approval prompt. `
+            + `${p.batch ? 'Batch' : 'Request'} completed: ${result.requestCompleted ? 'yes' : 'no'}; open tasks revalidated: ${rechecked}.`,
+          revision: result.revision.id,
+        };
+      } finally {
+        revalidationProgress.delete(p.id);
+      }
     },
     presentCall: args => ({ card: 'generic', title: `Publish spec change ${args.proposal_id}`, kind: 'edit' }),
   });
@@ -644,7 +666,7 @@ export function registerSpecPublish(
   onRegister?.(withdraw.name);
   disposers.push(ctx.tools.register(withSyncOnWrite(withdraw)));
 
-  registerProposalsRoute(ctx, proposals, decisions);
+  registerProposalsRoute(ctx, proposals, decisions, revalidationProgress);
   registerSpecDiffRoute(ctx, proposals);
 
   return () => { for (const d of disposers.reverse()) d(); };
@@ -710,6 +732,7 @@ function registerSpecDiffRoute(ctx: Context, proposals: SpecProposals): void {
 export async function decideSpecProposal(
   proposals: SpecProposals, decisions: SpecProposalDecisions,
   input: { session?: unknown; id?: unknown; action?: unknown },
+  progress?: SpecRevalidationProgressMap,
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const id = typeof input.id === 'string' ? input.id : '';
   const p = id ? proposals.get(id) : undefined;
@@ -735,12 +758,16 @@ export async function decideSpecProposal(
   }
   const approvedBy = getConfig().USERNAME;
   if (!approvedBy.trim()) return { status: 409, body: { error: 'A YAPA user identity is required to approve a spec change.' } };
+  progress?.set(p.id, { completed: 0, total: 0 });
+  const onRevalidationProgress = (value: SpecRevalidationProgress): void => {
+    progress?.set(p.id, { completed: value.completed, total: value.total });
+  };
   try {
     if (p.target === 'baseline') {
       const result = await approveBaselineSpecChange(p.requestId, {
         content: p.content, evidence: p.evidence, approvedBy, channel: SPEC_APPROVAL_CHANNEL,
         rollout: 'not-offered',
-      });
+      }, { onRevalidationProgress });
       proposals.delete(p.id);
       decisions.set(p.id, { action: 'approved', revision: result.approvalId });
       return {
@@ -753,7 +780,11 @@ export async function decideSpecProposal(
         },
       };
     }
-    const result = await publishHumanSpecChange(p.requestId, { content: p.content, evidence: p.evidence, approvedBy, channel: SPEC_APPROVAL_CHANNEL });
+    const result = await publishHumanSpecChange(
+      p.requestId,
+      { content: p.content, evidence: p.evidence, approvedBy, channel: SPEC_APPROVAL_CHANNEL },
+      { onRevalidationProgress },
+    );
     proposals.delete(p.id);
     decisions.set(p.id, { action: 'approved', revision: result.revision.id });
     return {
@@ -765,11 +796,18 @@ export async function decideSpecProposal(
     };
   } catch (error) {
     return { status: 409, body: { error: error instanceof Error ? error.message : 'Could not publish the revision.' } };
+  } finally {
+    progress?.delete(p.id);
   }
 }
 
 /** The composer card's route: list a session's pending proposals, or decide one. */
-function registerProposalsRoute(ctx: Context, proposals: SpecProposals, decisions: SpecProposalDecisions): void {
+function registerProposalsRoute(
+  ctx: Context,
+  proposals: SpecProposals,
+  decisions: SpecProposalDecisions,
+  progress: SpecRevalidationProgressMap,
+): void {
   const inject = (ctx as unknown as { inject?: (deps: string[], fn: (c: unknown) => void) => void }).inject;
   if (typeof inject !== 'function') return;
   inject.call(ctx, ['connection'], (connectionCtx) => {
@@ -785,14 +823,18 @@ function registerProposalsRoute(ctx: Context, proposals: SpecProposals, decision
         if (request.method === 'POST') {
           let body: { session?: unknown; id?: unknown; action?: unknown } = {};
           try { body = await request.json() as typeof body; } catch { /* empty */ }
-          const decided = await decideSpecProposal(proposals, decisions, body);
+          const decided = await decideSpecProposal(proposals, decisions, body, progress);
           return Response.json(decided.body, { status: decided.status, headers });
         }
         const params = new URL(request.url, 'http://localhost').searchParams;
         const session = params.get('session')?.trim().slice(0, 256);
         const requestId = params.get('request')?.trim().slice(0, 256);
         return Response.json({
-          proposals: proposalsForQuery(proposals, { ...(session ? { session } : {}), ...(requestId ? { request: requestId } : {}) }),
+          proposals: proposalsForQuery(
+            proposals,
+            { ...(session ? { session } : {}), ...(requestId ? { request: requestId } : {}) },
+            progress,
+          ),
         }, { headers });
       },
     });

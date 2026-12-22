@@ -193,6 +193,8 @@ export interface PendingSpecProposal {
   id: string; requestId: string; collection: string; target?: string; parentRevisionId: string; changeLine: string; before: string; after: string;
   /** Session that proposed it, when known; a request task card can act on it from another session. */
   sessionId?: string;
+  /** Live task revalidation progress while this proposal is being approved. */
+  progress?: { completed: number; total: number };
 }
 
 /** The message the card sends to the session's agent after the person decides, so it continues without being told. */

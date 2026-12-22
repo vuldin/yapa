@@ -401,6 +401,7 @@ describe('spec-change requests and publication', () => {
       spec_check: oldCheck,
     });
     let calls = 0;
+    const progress: Array<{ completed: number; total: number }> = [];
     const content = setClauseBody(active.content, 'AGENT-RELEASE-1',
       'Agents may update release-note wording within the recorded facts.');
     const result = await publishAgentSpecChange(requestId, {
@@ -421,6 +422,7 @@ describe('spec-change requests and publication', () => {
           rationale: 'Checked after publication.',
         });
       },
+      onRevalidationProgress: value => progress.push(value),
     });
     for (const [id, status] of stages) {
       const meta = (await getTask(id))!.metadata;
@@ -441,6 +443,9 @@ describe('spec-change requests and publication', () => {
     expect(result.rechecked.map(entry => entry.taskId)).not.toContain('task-revalidate-closed');
     expect(result.rechecked.map(entry => entry.taskId)).not.toContain('task-revalidate-program');
     expect(calls).toBe(stages.length + 1);
+    expect(progress[0]).toEqual({ completed: 0, total: stages.length + 1 });
+    expect(progress[1]).toEqual({ completed: 1, total: stages.length + 1 });
+    expect(progress[progress.length - 1]).toEqual({ completed: stages.length + 1, total: stages.length + 1 });
     const again = await revalidateOpenTasks(project, result.revision, {
       assessmentCall: async () => { throw new Error('a current check must not be assessed again'); },
     });

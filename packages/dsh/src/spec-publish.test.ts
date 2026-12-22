@@ -586,6 +586,42 @@ describe('spec publication through the harness approval prompt', () => {
     await h.execute(publish, 'call-1');
     await expect(h.execute(publish, 'call-1')).rejects.toThrow(/not approved/);
   });
+
+  it('exposes live revalidation progress on the pending proposal and clears it after approval', async () => {
+    const { args, project } = await openRequest('project-progress');
+    const h = harness();
+    const { proposal } = await proposed(h, args);
+    let release: (() => void) | undefined;
+    setHostLLMCaller(async () => {
+      await new Promise<void>(resolve => { release = resolve; });
+      return JSON.stringify({ outcome: 'conforms', clauses: ['DEMO-RELEASE-1'], rationale: 'Fits now.' });
+    });
+    const progress = new Map<string, { completed: number; total: number }>();
+    const decision = decideSpecProposal(h.proposals, h.decisions, {
+      session: 'session-1', id: proposal.proposal_id, action: 'approve',
+    }, progress);
+    let observed: { completed: number; total: number } | undefined;
+    for (let i = 0; i < 200; i++) {
+      observed = progress.get(proposal.proposal_id);
+      if (observed?.total) break;
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    expect(observed).toBeTruthy();
+    expect(observed!.total).toBeGreaterThan(0);
+    expect(observed!.completed).toBe(0);
+    expect(proposalsForQuery(h.proposals, { session: 'session-1' }, progress)
+      .find(p => p.id === proposal.proposal_id)?.progress).toEqual(observed);
+    for (let i = 0; i < 200 && !release; i++) {
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    expect(typeof release).toBe('function');
+
+    release?.();
+    const decided = await decision;
+    expect(decided.status).toBe(200);
+    expect(progress.has(proposal.proposal_id)).toBe(false);
+    expect((await getActiveProjectSpec(project))?.id).toBeTruthy();
+  });
 });
 
 describe('baseline batches and change-item withdrawal through DSH tools', () => {
