@@ -690,6 +690,17 @@ Collections without an active project spec still require verification (and
 an outcome for experiments). Program parents and spec-change requests keep
 their existing dedicated child/spec gates.
 
+The code lifecycle, review and project-rule steps apply to a task that changes
+tracked repository files. A task that changes none is recognised from its
+session worktree: the worktree must exist, record a base commit, have no
+tracked or untracked changes, and have existed when the task was first started
+(or the task has no recorded start). When such a task enters `verifying` (or
+is completed as done) and has no integration record, those code steps are
+recorded as **waived** with the evidence that no tracked repository files
+changed; verification (and an experiment's outcome) still apply. A task with
+a changed session worktree, an earlier-session start, or an integration record
+keeps the full step set, and completion still refuses unintegrated changes.
+
 Step status is reconciled from recorded facts, not agent prose: verification
 becomes done from the verifying lane and evidence; lifecycle and rule steps
 become done from the task's merged `integration` state and its recorded rule

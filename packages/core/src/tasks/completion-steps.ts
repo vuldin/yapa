@@ -184,6 +184,31 @@ export function incompleteRequiredSteps(steps: readonly CompletionStep[]): Compl
   return steps.filter(step => step.required && step.status !== 'done' && step.status !== 'waived');
 }
 
+export const NO_TRACKED_CHANGE_EVIDENCE =
+  'No tracked repository files changed by this task; code lifecycle, review and project-rule steps do not apply.';
+
+/** Steps that exist only for a tracked repository change. */
+function isCodeChangeStep(id: string): boolean {
+  return id === 'review' || id.startsWith('lifecycle:') || id.startsWith('rule:');
+}
+
+/**
+ * Mark code lifecycle, review and project-rule steps not applicable for a task
+ * that changed no tracked repository files. Verification (and the experiment
+ * outcome) still apply, and steps already done or waived keep their state.
+ */
+export function waiveCodeCompletionSteps(
+  steps: readonly CompletionStep[],
+  evidence: string = NO_TRACKED_CHANGE_EVIDENCE,
+): CompletionStep[] {
+  return steps.map(original => {
+    if (original.status === 'done' || original.status === 'waived' || !isCodeChangeStep(original.id)) {
+      return { ...original };
+    }
+    return { ...original, status: 'waived' as const, evidence: original.evidence ?? evidence };
+  });
+}
+
 /** Record observed evidence for one step (used by the host supervisor, not by prose in the task). */
 export function recordCompletionStep(
   steps: readonly CompletionStep[],
