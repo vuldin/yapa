@@ -476,7 +476,7 @@ async function admitNewTask(
   call: SpecAssessmentOptions['call'] | undefined,
   triggerTaskId?: string,
 ): Promise<TaskOptions> {
-  if (isSpecExemptTask(options) || requestedStatus === 'blocked' || requestedStatus === 'complete') return options;
+  if (isSpecExemptTask(options) || requestedStatus === 'complete') return options;
 
   let assessment;
   try {

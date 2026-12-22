@@ -151,4 +151,23 @@ describe('intake gate', () => {
     const viaCreate = await createTask('status omitted via createTask', {}, C);
     expect((await getTask(viaCreate))?.metadata.status).toBe('proposed');
   });
+
+  it('gates a DoR-less blocked create and a proposed→blocked→pending attempt at the transition', async () => {
+    const C = 'private-intake-blocked-gate';
+    const blocked = await createTaskWithMetadata('blocked without ready fields', { status: 'blocked' }, C);
+    expect(blocked.metadata.status).toBe('blocked');
+    await expect(updateTask(blocked.id, { status: 'pending' }, { actor: 'agent' }))
+      .rejects.toBeInstanceOf(TaskDefinitionOfReadyError);
+    expect((await getTask(blocked.id))?.metadata.status).toBe('blocked');
+    await expect(updateTask(blocked.id, { status: 'in_progress' }, { actor: 'agent' }))
+      .rejects.toBeInstanceOf(TaskDefinitionOfReadyError);
+    expect((await getTask(blocked.id))?.metadata.status).toBe('blocked');
+
+    const proposed = await createTask('proposed then blocked', { status: 'proposed' }, C, { allowDuplicate: true });
+    await patchDocument(C, proposed, { value: null, acceptance: null, size_hint: null });
+    await updateTask(proposed, { status: 'blocked' }, { actor: 'agent' });
+    await expect(updateTask(proposed, { status: 'pending' }, { actor: 'agent' }))
+      .rejects.toBeInstanceOf(TaskDefinitionOfReadyError);
+    expect((await getTask(proposed))?.metadata.status).toBe('blocked');
+  });
 });

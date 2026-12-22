@@ -116,6 +116,8 @@ export type TaskUpdateContext = ClaimOptions & {
   claimDependencies?: boolean;
   /** Internal: the session supervisor is completing this task with evidence; count it as verified through the lane. */
   verifiedBySupervisor?: boolean;
+  /** Internal: this write is the spec admission result itself; do not re-enter edit revalidation. */
+  specAdmissionWrite?: boolean;
 };
 
 const RELEASE_OUTCOME: Record<string, string> = { complete: 'done', blocked: 'blocked', pending: 'pending', proposed: 'pending' };
@@ -236,7 +238,7 @@ async function preparePendingTaskForClaim(task: TaskResult, updates: TaskUpdates
     ...(admitted.depends_on ? { depends_on: admitted.depends_on } : {}),
     ...(admitted.waits_on ? { waits_on: admitted.waits_on } : {}),
   };
-  await updateTask(task.id, patch, { actor: 'agent', claimDependencies: false });
+  await updateTask(task.id, patch, { actor: 'agent', claimDependencies: false, specAdmissionWrite: true });
   await syncSpecChangeLink(task.id, oldGate, admitted.spec_gate);
 
   const fresh = await getTask(task.id);
@@ -271,6 +273,79 @@ async function needsAcceptanceAssessment(task: TaskResult, updates: TaskUpdates)
   // reshape or revise): the recorded check describes the task as it was, so
   // judge it again rather than refusing it forever.
   return humanGateSettled(task);
+}
+
+/** Whether an update changes a field the spec check describes (or a prior edit left the check behind). */
+function assessmentContentChanged(task: TaskResult, updates: TaskUpdates): boolean {
+  if (specContentDrifted(task.title, task.metadata)) return true;
+  const merged: Record<string, any> = { ...task.metadata, ...updates };
+  return specContentHash(updates.title ?? task.title, merged) !== specContentHash(task.title, task.metadata);
+}
+
+/**
+ * Re-run the spec check for a task as an update would leave it and record the
+ * resulting check and gate without changing the task's status. Edits and
+ * reopens use this directly; transitions into pending/in_progress/verifying
+ * use it when the target needs fresh admission. A person's open decision or an
+ * open spec-change batch is respected: the task keeps its gate and is judged
+ * again once that gate is settled or the revision is published.
+ */
+async function refreshTaskSpecAdmission(
+  task: TaskResult,
+  updates: TaskUpdates,
+  options: { force?: boolean; nonAdmitting?: boolean } = {},
+): Promise<{ task: TaskResult; checked: boolean }> {
+  if (isSpecExemptTask(task.metadata) || updates.spec_check !== undefined) return { task, checked: false };
+  const active = await getActiveProjectSpec(task.collection);
+  if (!active) return { task, checked: false };
+  const merged: Record<string, any> = { ...task.metadata, ...updates };
+  const title = updates.title ?? task.title;
+  const humanSettled = await humanGateSettled(task);
+  const admission = evaluateTaskSpecAdmission(task.metadata.spec_check, active);
+  const needsAssessment = options.force === true
+    || assessmentContentChanged(task, updates)
+    || !validateTaskSpecCheck(task.metadata.spec_check, active).valid
+    || (options.nonAdmitting === true && !admission.ready)
+    || await specChangeRequestWithdrawn(task)
+    || humanSettled;
+  if (!needsAssessment) return { task, checked: false };
+
+  const surface = taskSpecSurfaceView(task.metadata, active);
+  if (surface.gate?.next_actor === 'human' && !humanSettled) return { task, checked: false };
+  if (await openSpecChangeGate(task)) return { task, checked: false };
+
+  const oldGate = task.metadata.spec_gate as TaskAdmissionGate | undefined;
+  let dependsOn = metadataList(merged.depends_on);
+  let waitsOn = metadataList(merged.waits_on);
+  if (oldGate?.target) {
+    dependsOn = dependsOn.filter(id => id !== oldGate.target);
+    waitsOn = waitsOn.filter(id => id !== oldGate.target);
+  }
+  const assessmentOptions: TaskOptions = {
+    status: 'pending',
+    priority: merged.priority,
+    task_type: merged.task_type,
+    due_date: merged.due_date,
+    tags: metadataList(merged.tags),
+    notes: merged.notes,
+    value: merged.value,
+    acceptance: merged.acceptance,
+    non_goals: merged.non_goals,
+    size_hint: merged.size_hint,
+    depends_on: dependsOn,
+    waits_on: waitsOn,
+  };
+  const admitted = await resolveTaskAdmission(title, assessmentOptions, task.collection, 'pending', undefined, task.id);
+  await updateTask(task.id, {
+    spec_gate: admitted.spec_gate,
+    spec_check: admitted.spec_check,
+    ...(admitted.depends_on ? { depends_on: admitted.depends_on } : {}),
+    ...(admitted.waits_on ? { waits_on: admitted.waits_on } : {}),
+  }, { actor: 'agent', claimDependencies: false, specAdmissionWrite: true });
+  await syncSpecChangeLink(task.id, oldGate, admitted.spec_gate);
+  const fresh = await getTask(task.id);
+  if (!fresh) throw new Error(`Task ${task.id} not found after writing its spec admission`);
+  return { task: fresh, checked: true };
 }
 
 /**
@@ -381,6 +456,15 @@ async function updateTaskHere(
       throw new Error('a merged integration needs its branch and mergeCommit evidence');
     }
   }
+  if (updates.spec_check !== undefined && !isSpecExemptTask(task.metadata)) {
+    const active = await getActiveProjectSpec(task.collection);
+    if (active) {
+      const valid = validateTaskSpecCheck(updates.spec_check, active);
+      if (!valid.valid) {
+        throw new TaskSpecAdmissionError('spec-check', `supplied spec check is not valid for the active revision: ${valid.reason}`);
+      }
+    }
+  }
   const prevStatus = task.metadata.status;
   const result: TaskUpdateResult = { id, collection: task.collection };
   // A parent task is a tracker, never a work item: it is selected as a
@@ -449,6 +533,35 @@ async function updateTaskHere(
       task = await preparePendingTaskForClaim(task, updates);
       if (task.metadata.spec_check !== before) checkedThisCall = true;
       await assertTaskSpecAdmissionForWork(task.collection, { ...task.metadata, ...updates });
+    } catch (e) {
+      if (result.claim?.kind === 'granted' && !result.claim.renewed) {
+        await releaseTaskClaim(task.id, task.collection, 'pending', ctx.session).catch(() => undefined);
+      }
+      throw e;
+    }
+  }
+
+  // Task edits and reopens revalidate against the active spec immediately;
+  // transitions from states that did not run the acceptance/claim preflight
+  // refresh their admission before the target-state guard validates it.
+  const sourceStatus = prevStatus;
+  const targetStatus = updates.status ?? sourceStatus;
+  const reopening = sourceStatus === 'complete' && updates.status !== undefined && updates.status !== 'complete';
+  const closedEdit = sourceStatus === 'complete' && (updates.status === undefined || updates.status === 'complete');
+  const handledByPreflight = (sourceStatus === 'proposed' && targetStatus === 'pending')
+    || (sourceStatus === 'pending' && (targetStatus === 'in_progress' || targetStatus === 'verifying'));
+  const enteringAdmissionTarget = sourceStatus !== targetStatus
+    && (targetStatus === 'pending' || targetStatus === 'in_progress' || targetStatus === 'verifying');
+  if (!ctx.specAdmissionWrite && !closedEdit && updates.spec_check === undefined && !handledByPreflight
+      && (reopening || assessmentContentChanged(task, updates) || enteringAdmissionTarget)) {
+    try {
+      const refreshed = await refreshTaskSpecAdmission(task, updates, {
+        force: reopening,
+        nonAdmitting: (targetStatus === 'in_progress' || targetStatus === 'verifying')
+          && sourceStatus !== 'pending' && sourceStatus !== 'proposed',
+      });
+      if (refreshed.checked) checkedThisCall = true;
+      task = refreshed.task;
     } catch (e) {
       if (result.claim?.kind === 'granted' && !result.claim.renewed) {
         await releaseTaskClaim(task.id, task.collection, 'pending', ctx.session).catch(() => undefined);
@@ -542,6 +655,17 @@ async function updateTaskHere(
       }
     }
     if (transitionFrom === 'pending' && (transitionTo === 'in_progress' || transitionTo === 'verifying')) {
+      await assertTaskSpecAdmissionForWork(t.collection, updatedMetadata);
+    }
+    if (transitionTo === 'pending' && transitionFrom !== transitionTo && transitionFrom !== 'proposed') {
+      const missing = missingDefinitionOfReady(updatedMetadata);
+      if (missing.length) throw new TaskDefinitionOfReadyError(missing);
+      await assertTaskSpecAdmission(t.collection, updatedMetadata);
+    }
+    if ((transitionTo === 'in_progress' || transitionTo === 'verifying')
+        && transitionFrom !== transitionTo && transitionFrom !== 'pending' && transitionFrom !== 'proposed') {
+      const missing = missingDefinitionOfReady(updatedMetadata);
+      if (missing.length) throw new TaskDefinitionOfReadyError(missing);
       await assertTaskSpecAdmissionForWork(t.collection, updatedMetadata);
     }
     const firstStart = transitionTo === 'in_progress' && transitionFrom !== 'in_progress' && updatedMetadata.started_at == null;
