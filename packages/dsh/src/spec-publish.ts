@@ -496,7 +496,7 @@ export function registerSpecPublish(
       const rechecked = Array.isArray(result.rechecked) ? result.rechecked.length : 0;
       return {
         summary: `Published revision ${result.revision.id} (sequence ${result.revision.sequence}) of ${p.collection}'s spec for ${p.batch ? 'batch' : 'request'} ${p.requestId}, approved by ${getConfig().USERNAME} in the approval prompt. `
-          + `${p.batch ? 'Batch' : 'Request'} completed: ${result.requestCompleted ? 'yes' : 'no'}; waiting tasks re-checked: ${rechecked}.`,
+          + `${p.batch ? 'Batch' : 'Request'} completed: ${result.requestCompleted ? 'yes' : 'no'}; open tasks revalidated: ${rechecked}.`,
         revision: result.revision.id,
       };
     },

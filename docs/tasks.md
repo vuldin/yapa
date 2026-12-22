@@ -341,15 +341,22 @@ already waiting on an open spec-change batch is not reassessed and creates no
 new change item; it stays gated on that batch; the same holds for entry to
 active work from `blocked` or a reopened `complete` task.
 
-Publishing a revision makes earlier checks stale. Waiting tasks attached to
-the resolving request are rechecked immediately: a task whose check now
-admits and whose definition of ready is complete is admitted; otherwise it
-stays or returns to proposed with a fresh check and gate. Other tasks holding
-checks against an older revision remain blocked by a spec-check gate until
-they are checked against the current revision. A pending task with a stale
-check is therefore reachable through the ready queue: its claim attempt runs
-the assessment before deciding whether it can start, except a task already
-waiting on an open spec-change batch.
+Publishing a revision makes earlier checks stale. As part of activation,
+YAPA revalidates every open task subject to spec admission in that project
+against the new revision (YAPA-SPEC-REVALIDATION-1): each task keeps its
+lifecycle stage and acceptance, its recorded check and gate are updated to
+the new revision, and a task that no longer conforms stays at its stage with
+the failing gate and next actor. A task whose check admits is left at its
+stage and unblocked by the revision; a proposed waiting task therefore stays
+proposed with its fresh check and still needs acceptance to become ready.
+An open human decision keeps its target when the new judgment still needs
+that decision, and an open spec-change gate keeps its target unless it was
+waiting on the request being resolved. Completed tasks, internal gate tasks
+and program parents are not revalidated. An unavailable assessment records a
+spec-check gate without changing the task's stage; accepting, claiming,
+editing, reopening or a later revision activation retries it. Revalidation
+is event-driven and idempotent per revision: it runs on publication and is
+not kept current by a periodic sweep or maintenance task.
 
 Pending tasks created before the project spec was first provisioned are no
 longer grandfathered. The first claim attempt checks them; if no claim is
@@ -375,7 +382,7 @@ The active spec (`YAPA-SPECS-1`) defines the single-batch model for a project
 target: YAPA keeps at most one open spec-change batch task, new needs add
 change items to it, the batch has one drafting owner at a time with versioned
 review-brief writes, the change set is frozen while a proposal is pending, and
-approving publishes one revision and re-checks the batch's waiting tasks.
+approving publishes one revision and revalidates the project's open tasks.
 Baseline changes stay separate. This model is implemented (workstream
 `vuldin-1231`); the inventory of legacy open requests, the closure pass, the
 migration plan and the migration dry-run report are in
@@ -422,7 +429,8 @@ there is no agent fallback.
 
 A task already waiting on an open spec-change batch is gated on that batch.
 Accepting or claiming it does not run another spec assessment or add another
-change item for the same need; the publication re-checks its waiting tasks.
+change item for the same need; publication revalidates every open task
+against the new revision without changing acceptance.
 
 The batch's **proposed-change text is the review brief** for everything it
 collects. Until someone edits it, the brief is generated deterministically
@@ -448,8 +456,9 @@ updated batch. A different proposal replaces the pending one and invalidates
 it; moving the spec forward re-bases the batch and invalidates any frozen
 proposal when a proposal is generated. Approving publishes **one** revision
 that names the batch, closes the batch, marks its open items `published` and
-re-checks the batch's waiting tasks once against the new revision, admitting
-those whose fresh check conforms. Rejecting or withdrawing publishes nothing
+revalidates every open task subject to spec admission against the new
+revision, leaving each at its stage with an updated check and gate. Rejecting
+or withdrawing publishes nothing
 and leaves its waiting tasks blocked with a gate that says the request was
 withdrawn or rejected and what is needed next.
 
@@ -486,7 +495,7 @@ exempt from spec admission and can be claimed and worked like other work,
 but it can complete as done only after a revision that names it is published.
 
 Publication records the batch (or legacy request) on the revision, completes
-that task with the publication evidence and rechecks the waiting tasks. The
+that task with the publication evidence and revalidates the open tasks. The
 store also requires an open batch/request whose base revision and clause
 scope (the union of its change items' clauses) cover the changed clauses for
 agent publications, so a direct store call cannot skip the workflow. Every
@@ -650,7 +659,7 @@ that content: the Host's human-only route (`POST /api/yapa.spec-edit`, not an
 agent tool) opens or reuses the spec-change request for the clauses the edit
 touches and publishes a new human-approved revision whose parent is the
 revision the edit started from, recorded as approved by the local YAPA user
-via `dsh-web`. The earlier revision is kept, and waiting tasks are re-checked
+via `dsh-web`. The earlier revision is kept, and open tasks are revalidated
 as with any revision. If the spec changed after editing began, the save is
 refused and the edit stays in the editor. **Discard changes**, **Close** and
 **Hide** ask before dropping an unsaved edit, and the page warns before it

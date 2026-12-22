@@ -28,6 +28,7 @@ import {
   inferSpecChangeTarget,
   baselineTargetRefusal,
   isSpecChangeTarget,
+  YAPA_SELF_COLLECTION,
   projectSpecChangeTarget,
   projectTargetClauseViolation,
   recordedSpecChangeTarget,
@@ -36,13 +37,16 @@ import {
 } from './target.js';
 import { BASELINE_SPEC_APPROVAL_TYPE, DEFAULT_PROJECT_SPEC, baselineSpecRevisionId, type BaselineRollout } from './baseline.js';
 import {
-  evaluateTaskSpecAdmission, isAdmittingTaskSpecOutcome, isSpecChangeRequestTask,
+  evaluateTaskSpecAdmission, isAdmittingTaskSpecOutcome, isSpecChangeRequestTask, isSpecExemptTask,
+  isTaskSpecCheck, validateTaskSpecCheck,
   type SpecChangeRequest, type TaskAdmissionGate, type TaskSpecCheck,
 } from './admission.js';
 import { createBaselineChangeDecision, ensureSpecChangeTask, revisedBaselineClauseIds } from '../tasks/create.js';
-import { addDependency } from '../tasks/dependencies.js';
+import { addDependency, removeDependency } from '../tasks/dependencies.js';
 import { closeTask, completeTask, getTask, updateTask, type TaskUpdateContext } from '../tasks/update.js';
 import { isTaskClosed, missingDefinitionOfReady } from '../tasks/status.js';
+import { isMemorySettled } from '../tasks/close.js';
+import { specContentHash } from '../tasks/spec-content.js';
 import {
   addSpecChangeItem,
   attachWaitingTaskToBatch,
@@ -115,7 +119,7 @@ export interface HumanSpecChangeInput {
 }
 
 export interface SpecChangePublishOptions {
-  /** Injectable aux-model route used to re-check waiting tasks in tests or a host. */
+  /** Injectable aux-model route used to revalidate open tasks in tests or a host. */
   assessmentCall?: SpecAssessmentOptions['call'];
   assessmentTimeoutMs?: number;
   /** Task context used when the request task is completed (a claim session when it is claimed). */
@@ -124,6 +128,7 @@ export interface SpecChangePublishOptions {
 
 export interface RecheckedTask {
   taskId: string;
+  /** The refreshed check admits the task; the task's lifecycle stage is not changed by revalidation. */
   admitted: boolean;
   outcome?: string;
   reason?: string;
@@ -528,6 +533,200 @@ async function recheckWaitingTasks(
   return out;
 }
 
+function storedSpecGate(value: unknown): TaskAdmissionGate | undefined {
+  let gate = value;
+  if (typeof gate === 'string') {
+    try { gate = JSON.parse(gate); } catch { return undefined; }
+  }
+  if (!gate || typeof gate !== 'object' || Array.isArray(gate)) return undefined;
+  const candidate = gate as Partial<TaskAdmissionGate>;
+  if (candidate.kind !== 'human-decision' && candidate.kind !== 'spec-change') return undefined;
+  return candidate as TaskAdmissionGate;
+}
+
+function isBaselineHumanGate(gate: TaskAdmissionGate | undefined): boolean {
+  return !!gate && gate.kind === 'human-decision' && /baseline change/i.test(gate.reason ?? '');
+}
+
+async function reusableHumanTarget(project: string, gate: TaskAdmissionGate | undefined): Promise<string | undefined> {
+  if (!gate || gate.kind !== 'human-decision' || !gate.target) return undefined;
+  const [decision] = await getDocumentsByIds(project, [gate.target]);
+  if (!decision) return undefined;
+  return (await isMemorySettled(gate.target, project)) ? undefined : gate.target;
+}
+
+async function reusableSpecChangeTarget(
+  project: string,
+  gate: TaskAdmissionGate | undefined,
+  resolvedRequestId: string | undefined,
+  expectedTarget: SpecChangeTarget | undefined,
+): Promise<string | undefined> {
+  if (!gate || gate.kind !== 'spec-change' || !gate.target || gate.target === resolvedRequestId) return undefined;
+  const target = await getTask(gate.target).catch(() => null);
+  if (!target || isTaskClosed(target.metadata) || !isSpecChangeRequestTask(target.metadata)) return undefined;
+  if (expectedTarget && recordedSpecChangeTarget(target.metadata.spec_change_request, project) !== expectedTarget) return undefined;
+  return gate.target;
+}
+
+/**
+ * Revalidate every open task subject to spec admission when a new project
+ * spec revision becomes active (YAPA-SPEC-REVALIDATION-1). The task keeps its
+ * lifecycle stage: its recorded check and gate are refreshed, its acceptance
+ * is untouched, and a task that no longer conforms stays at its stage with
+ * the failing gate. Open human decisions and open spec-change gates keep
+ * their targets when the new judgment still needs the same gate; the task
+ * being resolved is never reused as a gate target. No periodic sweep or
+ * background job is involved.
+ */
+export async function revalidateOpenTasks(
+  project: string,
+  revision: ProjectSpecRevision,
+  options: SpecChangePublishOptions & { resolvedRequestId?: string } = {},
+): Promise<RecheckedTask[]> {
+  const docs = (await getDocumentsByFilter(project, { type: 'task' }, 5000))
+    .filter(doc => doc.metadata.archived !== true
+      && !isTaskClosed(doc.metadata)
+      && !isSpecExemptTask(doc.metadata));
+  const baselineIds = await baselineDerivedClauseIds(project);
+  const out: RecheckedTask[] = [];
+  for (const doc of docs) {
+    const current = doc.metadata;
+    if (isTaskSpecCheck(current.spec_check) && validateTaskSpecCheck(current.spec_check, revision).valid) continue;
+    const title = String(current.title ?? doc.content ?? '');
+    const contentBefore = specContentHash(String(doc.content ?? current.title ?? ''), current);
+    let assessed: Awaited<ReturnType<typeof assessTaskSpec>> | undefined;
+    let assessmentError: string | undefined;
+    try {
+      assessed = await assessTaskSpec({
+        collection: project,
+        title,
+        notes: current.notes,
+        value: current.value,
+        acceptance: current.acceptance,
+        non_goals: current.non_goals,
+        tags: metadataList(current.tags),
+        priority: current.priority,
+        task_type: current.task_type,
+      }, {
+        ...(options.assessmentCall ? { call: options.assessmentCall } : {}),
+        ...(options.assessmentTimeoutMs ? { timeoutMs: options.assessmentTimeoutMs } : {}),
+      });
+    } catch (error) {
+      assessmentError = error instanceof Error ? error.message : String(error);
+    }
+    if (assessed && !assessed.applicable) continue;
+
+    const check = assessed?.check;
+    const missing = missingDefinitionOfReady(current);
+    const oldGate = storedSpecGate(current.spec_gate);
+    let gate: TaskAdmissionGate | undefined;
+    let desiredSpecTarget: SpecChangeTarget | undefined;
+    if (assessmentError) {
+      gate = {
+        kind: 'spec-check',
+        reason: `the project spec could not be checked after publication: ${assessmentError}`,
+        next_actor: 'agent',
+      };
+    } else if (check && isAdmittingTaskSpecOutcome(check.outcome)) {
+      if (missing.length) {
+        gate = {
+          kind: 'definition-of-ready',
+          reason: `missing definition of ready: ${missing.join(', ')}`,
+          next_actor: 'agent',
+        };
+      }
+    } else {
+      let nextGate = gateFromAssessment(check, revision, { gate: assessed?.gate, reason: assessed?.reason });
+      if (check && nextGate.kind === 'spec-change') {
+        const baselineClauses = revisedBaselineClauseIds(check, baselineIds);
+        const otherClauses = (check.revise ?? []).filter(id => !baselineClauses.includes(id));
+        if (baselineClauses.length && (project !== YAPA_SELF_COLLECTION || otherClauses.length > 0)) {
+          const reusable = isBaselineHumanGate(oldGate) ? await reusableHumanTarget(project, oldGate) : undefined;
+          let target = reusable;
+          if (!target) {
+            try {
+              target = await createBaselineChangeDecision(project, title, check.revision, baselineClauses, check.rationale, otherClauses);
+            } catch { target = undefined; }
+          }
+          nextGate = {
+            kind: 'human-decision',
+            reason: `baseline change to clause(s) ${baselineClauses.join(', ')} needs a person's decision — target: ${specChangeTargetPlainText(project, 'baseline')}`,
+            next_actor: 'human',
+            ...(target ? { target } : {}),
+          };
+        } else if (baselineClauses.length) {
+          desiredSpecTarget = 'baseline';
+          nextGate = {
+            ...nextGate,
+            reason: `${nextGate.reason} — target: ${specChangeTargetPlainText(project, 'baseline')}`,
+          };
+        } else {
+          const reviseClauses = Array.isArray(check.revise) ? check.revise : [];
+          if (reviseClauses.length) {
+            try {
+              const target = inferSpecChangeTarget(project, reviseClauses, baselineIds);
+              desiredSpecTarget = target;
+              nextGate = {
+                ...nextGate,
+                reason: `${nextGate.reason} — target: ${specChangeTargetPlainText(project, target)}`,
+              };
+            } catch { /* the target description is optional */ }
+          }
+        }
+      }
+      gate = nextGate;
+    }
+
+    if (gate?.kind === 'human-decision' && !gate.target) {
+      const reusable = oldGate?.kind === 'human-decision' ? await reusableHumanTarget(project, oldGate) : undefined;
+      if (reusable && isBaselineHumanGate(gate) === isBaselineHumanGate(oldGate)) {
+        gate = { ...gate, target: reusable };
+      }
+    } else if (gate?.kind === 'spec-change' && !gate.target) {
+      const reusable = await reusableSpecChangeTarget(project, oldGate, options.resolvedRequestId, desiredSpecTarget);
+      if (reusable) gate = { ...gate, target: reusable };
+    }
+
+    const activeNow = await getActiveProjectSpec(project);
+    if (!activeNow || activeNow.id !== revision.id) break;
+    const fresh = await getTask(doc.id);
+    if (!fresh || isTaskClosed(fresh.metadata)) continue;
+    if (specContentHash(fresh.title, fresh.metadata) !== contentBefore) continue;
+    if (isTaskSpecCheck(fresh.metadata.spec_check) && validateTaskSpecCheck(fresh.metadata.spec_check, revision).valid) continue;
+
+    const oldTarget = oldGate?.target;
+    const newTarget = gate?.target;
+    const dependsOn = metadataList(fresh.metadata.depends_on).filter(id => id !== oldTarget);
+    const waitsOn = metadataList(fresh.metadata.waits_on).filter(id => id !== oldTarget);
+    if (gate?.kind === 'spec-change' && gate.target) dependsOn.push(gate.target);
+    if (gate?.kind === 'human-decision' && gate.target) waitsOn.push(gate.target);
+    const nextDepends = [...new Set(dependsOn)];
+    const nextWaits = [...new Set(waitsOn)];
+    try {
+      await updateTask(doc.id, {
+        spec_check: check,
+        spec_gate: gate,
+        ...(nextDepends.length || metadataList(fresh.metadata.depends_on).length ? { depends_on: nextDepends } : {}),
+        ...(nextWaits.length || metadataList(fresh.metadata.waits_on).length ? { waits_on: nextWaits } : {}),
+      }, { ...(options.ctx ?? {}), specAdmissionWrite: true });
+      if (oldTarget && oldTarget !== newTarget) {
+        if (oldGate?.kind === 'spec-change') await removeDependency(doc.id, oldTarget).catch(() => undefined);
+      }
+      if (gate?.kind === 'spec-change' && newTarget) await addDependency(doc.id, newTarget).catch(() => undefined);
+      out.push({
+        taskId: doc.id,
+        admitted: !assessmentError && !!check && isAdmittingTaskSpecOutcome(check.outcome) && !missing.length,
+        ...(check ? { outcome: check.outcome } : {}),
+        ...(gate ? { reason: gate.reason } : assessmentError ? { reason: assessmentError } : {}),
+      });
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      out.push({ taskId: doc.id, admitted: false, reason: `could not update the task after publication: ${reason}` });
+    }
+  }
+  return out;
+}
+
 /** Mark the request task complete only after its exact revision was published. */
 async function completeRequestAfterPublish(
   requestId: string,
@@ -598,7 +797,7 @@ export async function publishAgentSpecChange(
       throw new SpecChangeError(`request ${requestId} was already published as revision ${resolved.id} with different content`);
     }
     const ctx = options.ctx ?? { actor: 'agent' as const, reclaim: true };
-    const rechecked = await recheckWaitingTasks(task.collection, requestId, resolved, options);
+    const rechecked = await revalidateOpenTasks(task.collection, resolved, { ...options, resolvedRequestId: requestId });
     await completeRequestAfterPublish(requestId, resolved, ctx);
     return { requestId, revision: resolved, requestCompleted: true, rechecked };
   }
@@ -624,10 +823,10 @@ export async function publishAgentSpecChange(
     requestId,
     createdBy: input.createdBy ?? 'agent',
   });
-  // Recheck before this becomes an unrecoverable completed gate: if the
-  // process stops here, the active revision's requestId still lets a retry
-  // recover. The waiting tasks stay blocked by the still-open request task.
-  const rechecked = await recheckWaitingTasks(task.collection, requestId, revision, options);
+  // Revalidate while this request is still open: if the process stops here,
+  // the active revision's requestId still lets a retry recover; complete the
+  // request only after every open task has its check and gate updated.
+  const rechecked = await revalidateOpenTasks(task.collection, revision, { ...options, resolvedRequestId: requestId });
   await completeRequestAfterPublish(requestId, revision, ctx);
   return { requestId, revision, requestCompleted: true, rechecked };
 }
@@ -657,7 +856,7 @@ export async function publishHumanSpecChange(
       throw new SpecChangeError(`request ${requestId} was already published as revision ${resolved.id} with different content`);
     }
     const ctx = options.ctx ?? { actor: 'user' as const, reclaim: true };
-    const rechecked = await recheckWaitingTasks(task.collection, requestId, resolved, options);
+    const rechecked = await revalidateOpenTasks(task.collection, resolved, { ...options, resolvedRequestId: requestId });
     await completeRequestAfterPublish(requestId, resolved, ctx);
     return { requestId, revision: resolved, ...(resolved.approvalId ? { approvalId: resolved.approvalId } : {}), requestCompleted: true, rechecked };
   }
@@ -683,7 +882,7 @@ export async function publishHumanSpecChange(
     requestId,
     createdBy: input.createdBy ?? approval.approvedBy,
   });
-  const rechecked = await recheckWaitingTasks(task.collection, requestId, revision, options);
+  const rechecked = await revalidateOpenTasks(task.collection, revision, { ...options, resolvedRequestId: requestId });
   await completeRequestAfterPublish(requestId, revision, ctx);
   return { requestId, revision, approvalId: approval.id, requestCompleted: true, rechecked };
 }

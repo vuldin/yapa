@@ -202,7 +202,11 @@ export function specDecisionMessage(p: PendingSpecProposal, action: 'approve' | 
       ? `[YAPA spec card] I rejected baseline spec proposal ${p.id} for request ${p.requestId}. Nothing was approved or published.`
       : `[YAPA spec card] I rejected spec proposal ${p.id} for request ${p.requestId} (${p.collection}'s own spec). Nothing was published.`;
   }
-  const rechecked = typeof body?.rechecked === 'number' ? `; ${body.rechecked} waiting task${body.rechecked === 1 ? '' : 's'} re-checked` : '';
+  const rechecked = typeof body?.rechecked === 'number'
+    ? (p.target === 'baseline' || body?.baseline === true
+      ? `; ${body.rechecked} waiting task${body.rechecked === 1 ? '' : 's'} re-checked`
+      : `; ${body.rechecked} open task${body.rechecked === 1 ? '' : 's'} revalidated`)
+    : '';
   const completed = body?.requestCompleted === true ? `; request ${p.requestId} completed` : '';
   if (p.target === 'baseline' || body?.baseline === true) {
     return `[YAPA spec card] I approved baseline spec proposal ${p.id}: approval ${body?.approvalId ?? body?.revision ?? '?'} recorded for ${p.collection}'s baseline spec change${completed}${rechecked}.`;

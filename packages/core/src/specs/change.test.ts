@@ -19,7 +19,7 @@ import {
 } from './store.js';
 import {
   createSpecChangeRequest, publishAgentSpecChange, publishHumanSpecChange, publishHumanSpecEdit,
-  rejectSpecChangeRequest, SpecChangeError, withdrawSpecChangeRequest,
+  rejectSpecChangeRequest, revalidateOpenTasks, SpecChangeError, withdrawSpecChangeRequest,
 } from './change.js';
 import { specChangeBatchClauses } from './batch.js';
 import { checkProjectRevisionContent, checkSpecOverrides } from './change-policy.js';
@@ -27,6 +27,7 @@ import type { TaskSpecCheck, TaskSpecCheckOutcome } from './admission.js';
 import { createTaskWithMetadata } from '../tasks/create.js';
 import { completeTask, getTask, updateTask } from '../tasks/update.js';
 import { nextTasks } from '../tasks/next.js';
+import { waitingOn } from '../tasks/waiting.js';
 
 let root: string;
 
@@ -170,7 +171,7 @@ function checkOptions(revision: ProjectSpecRevision, outcome: TaskSpecCheckOutco
 }
 
 describe('spec-change requests and publication', () => {
-  it('human lane publishes an approved revision, records the approval, re-admits the waiting task and invalidates old checks', async () => {
+  it('human lane publishes an approved revision, records the approval, revalidates open tasks and preserves acceptance', async () => {
     const project = 'private-spec-change-human';
     const base = await install(project);
     const seeded = await publishHumanRevision(project, base,
@@ -230,21 +231,25 @@ describe('spec-change requests and publication', () => {
 
     const admitted = await getTask(waiting.id);
     expect(admitted?.metadata).toMatchObject({
-      status: 'pending',
+      status: 'proposed',
       spec_check: { revision: result.revision.id, outcome: 'conforms' },
     });
     expect(admitted?.metadata.spec_gate).toBeUndefined();
+    expect((await getTask(bystander.id))?.metadata).toMatchObject({
+      status: 'pending',
+      spec_check: { revision: result.revision.id, outcome: 'conforms' },
+    });
     const queue = await nextTasks({ collection: project });
-    expect(queue.ready.map(t => t.id)).toContain(waiting.id);
+    expect(queue.ready.map(t => t.id)).not.toContain(waiting.id);
+    expect(queue.ready.map(t => t.id)).toContain(bystander.id);
     expect(queue.ready.find(t => t.id === bystander.id)?.spec).toMatchObject({
       applicable: true,
-      ready: false,
-      check: { revision: seeded.id, outcome: 'conforms' },
-      gate: { kind: 'spec-check', next_actor: 'agent' },
+      ready: true,
+      check: { revision: result.revision.id, outcome: 'conforms' },
     });
   });
 
-  it('reuses one request for several waiting tasks and re-admits them through a claimed request and a delegated revision', async () => {
+  it('reuses one request for several waiting tasks and revalidates them through a claimed request and a delegated revision', async () => {
     const project = 'private-spec-change-multi';
     const active = await installLanes(project);
     const first = await waitingTask(project, 'Clarify release notes', active, 'auto-amendable', ['AGENT-RELEASE-1']);
@@ -276,16 +281,17 @@ describe('spec-change requests and publication', () => {
     expect(result.revision.authorityBasis).toContain('AGENT-RELEASE-1');
     for (const waiting of [first, second]) {
       expect((await getTask(waiting.id))?.metadata).toMatchObject({
-        status: 'pending',
+        status: 'proposed',
         spec_check: { revision: result.revision.id, outcome: 'conforms' },
       });
     }
     expect((await getTask(requestId))?.metadata.status).toBe('complete');
     const queue = await nextTasks({ collection: project });
-    expect(queue.ready.map(t => t.id)).toEqual(expect.arrayContaining([first.id, second.id]));
+    expect(queue.ready.map(t => t.id)).not.toContain(first.id);
+    expect(queue.ready.map(t => t.id)).not.toContain(second.id);
   });
 
-  it('re-admits only waiting tasks whose post-publication check conforms', async () => {
+  it('updates each waiting task gate after publication without changing its acceptance', async () => {
     const project = 'private-spec-change-recheck';
     const active = await installLanes(project);
     const conformingTask = await waitingTask(project, 'Release wording fits the grant', active, 'auto-amendable', ['AGENT-RELEASE-1']);
@@ -304,7 +310,7 @@ describe('spec-change requests and publication', () => {
       },
     });
     expect((await getTask(conformingTask.id))?.metadata).toMatchObject({
-      status: 'pending', spec_check: { outcome: 'conforms' },
+      status: 'proposed', spec_check: { outcome: 'conforms' },
     });
     expect((await getTask(failingTask.id))?.metadata).toMatchObject({
       status: 'proposed',
@@ -313,11 +319,11 @@ describe('spec-change requests and publication', () => {
     });
     expect((await getTask(failingTask.id))?.metadata.spec_gate.target).toBeUndefined();
     const queue = await nextTasks({ collection: project });
-    expect(queue.ready.map(t => t.id)).toContain(conformingTask.id);
+    expect(queue.ready.map(t => t.id)).not.toContain(conformingTask.id);
     expect(queue.ready.map(t => t.id)).not.toContain(failingTask.id);
   });
 
-  it('re-admits a waiting task whose post-publication check is defect-fix', async () => {
+  it('revalidates a waiting task whose post-publication check is defect-fix without accepting it', async () => {
     const project = 'private-spec-change-recheck-defect-fix';
     const active = await installLanes(project);
     const fix = await waitingTask(project, 'Restore release wording behavior', active, 'auto-amendable', ['AGENT-RELEASE-1']);
@@ -329,13 +335,13 @@ describe('spec-change requests and publication', () => {
     }, { assessmentCall: assessment('defect-fix', ['AGENT-RELEASE-1']) });
     expect(result.rechecked).toEqual([{ taskId: fix.id, admitted: true, outcome: 'defect-fix' }]);
     expect((await getTask(fix.id))?.metadata).toMatchObject({
-      status: 'pending',
+      status: 'proposed',
       spec_check: { revision: result.revision.id, outcome: 'defect-fix' },
     });
-    expect((await nextTasks({ collection: project })).ready.map(t => t.id)).toContain(fix.id);
+    expect((await nextTasks({ collection: project })).ready.map(t => t.id)).not.toContain(fix.id);
   });
 
-  it('publishes generated and editorial agent lanes with evidence and re-admits their waiting tasks', async () => {
+  it('publishes generated and editorial agent lanes with evidence and revalidates their waiting tasks', async () => {
     const cases = [
       { lane: 'generated' as const, clause: 'GENERATED-INVENTORY-1', title: 'Refresh generated inventory', outcome: 'needs-spec-change' as const },
       { lane: 'editorial' as const, clause: 'EDITORIAL-HELP-1', title: 'Tidy help text', outcome: 'needs-spec-change' as const },
@@ -359,11 +365,254 @@ describe('spec-change requests and publication', () => {
       expect(result.revision.delegationClauses).toBeUndefined();
       expect(result.revision.authorityBasis).toContain(entry.lane);
       expect((await getTask(waiting.id))?.metadata).toMatchObject({
-        status: 'pending',
+        status: 'proposed',
         spec_check: { revision: result.revision.id, outcome: 'conforms' },
       });
       expect((await getTask(requestId))?.metadata.status).toBe('complete');
     }
+  });
+
+  it('revalidates every open task on publication without changing its stage', async () => {
+    const project = 'private-spec-revalidate-all';
+    const active = await installLanes(project);
+    const trigger = await waitingTask(project, 'Trigger the new revision', active, 'auto-amendable', ['AGENT-RELEASE-1']);
+    const requestId = trigger.metadata.spec_gate.target as string;
+    const oldCheck = check(active, 'conforms', ['AGENT-RELEASE-1']);
+    const stages: Array<[string, string]> = [
+      ['task-revalidate-proposed', 'proposed'],
+      ['task-revalidate-pending', 'pending'],
+      ['task-revalidate-progress', 'in_progress'],
+      ['task-revalidate-verifying', 'verifying'],
+      ['task-revalidate-blocked', 'blocked'],
+    ];
+    for (const [id, status] of stages) {
+      await addDocument(project, id, `Open task in ${status}`, {
+        type: 'task', status, priority: 'medium', tags: [], notes: '', ...dor,
+        spec_check: oldCheck,
+        ...(status === 'blocked' ? { blockedReason: 'paused for test' } : {}),
+      });
+    }
+    await addDocument(project, 'task-revalidate-closed', 'Closed task with old check', {
+      type: 'task', status: 'complete', resolution: 'cancelled', close_reason: 'test', priority: 'medium',
+      tags: [], notes: '', ...dor, spec_check: oldCheck,
+    });
+    await addDocument(project, 'task-revalidate-program', 'Program parent with old check', {
+      type: 'task', status: 'in_progress', program: true, priority: 'medium', tags: [], notes: '', ...dor,
+      spec_check: oldCheck,
+    });
+    let calls = 0;
+    const content = setClauseBody(active.content, 'AGENT-RELEASE-1',
+      'Agents may update release-note wording within the recorded facts.');
+    const result = await publishAgentSpecChange(requestId, {
+      content, lane: 'agent-delegated', evidence: 'Revalidate all open tasks.',
+    }, {
+      assessmentCall: async (request) => {
+        calls++;
+        const prompt = String(request.messages?.find(message => message.role === 'user')?.content ?? '');
+        const outcome = prompt.includes('Open task in pending') || prompt.includes('Open task in in_progress')
+          ? 'needs-spec-change' : 'conforms';
+        return JSON.stringify({
+          outcome,
+          clauses: ['AGENT-RELEASE-1'],
+          ...(outcome === 'needs-spec-change' ? {
+            revise: ['AGENT-RELEASE-1'],
+            edits: [{ clause_id: 'AGENT-RELEASE-1', action: 'replace', content: 'Agents may update release-note wording.' }],
+          } : {}),
+          rationale: 'Checked after publication.',
+        });
+      },
+    });
+    for (const [id, status] of stages) {
+      const meta = (await getTask(id))!.metadata;
+      expect(meta.status).toBe(status);
+      expect(meta.spec_check).toMatchObject({ revision: result.revision.id });
+      if (status === 'pending' || status === 'in_progress') {
+        expect(meta.spec_check).toMatchObject({ outcome: 'needs-spec-change' });
+        expect(meta.spec_gate).toMatchObject({ kind: 'spec-change', next_actor: 'agent' });
+        expect(meta.spec_gate.target).toBeUndefined();
+      } else {
+        expect(meta.spec_check).toMatchObject({ outcome: 'conforms' });
+        expect(meta.spec_gate).toBeUndefined();
+      }
+    }
+    expect((await getTask('task-revalidate-closed'))?.metadata.spec_check).toEqual(oldCheck);
+    expect((await getTask('task-revalidate-program'))?.metadata.spec_check).toEqual(oldCheck);
+    expect(result.rechecked.map(entry => entry.taskId)).toEqual(expect.arrayContaining([...stages.map(([id]) => id), trigger.id]));
+    expect(result.rechecked.map(entry => entry.taskId)).not.toContain('task-revalidate-closed');
+    expect(result.rechecked.map(entry => entry.taskId)).not.toContain('task-revalidate-program');
+    expect(calls).toBe(stages.length + 1);
+    const again = await revalidateOpenTasks(project, result.revision, {
+      assessmentCall: async () => { throw new Error('a current check must not be assessed again'); },
+    });
+    expect(again).toEqual([]);
+  });
+
+  it('preserves an open human-decision gate when the new revision still conflicts', async () => {
+    const project = 'private-spec-revalidate-human-gate';
+    const active = await installLanes(project);
+    const conflict = await createTaskWithMetadata('Conflicting task', {
+      status: 'proposed', ...dor, spec_check: check(active, 'conflict', ['SCOPE-2']),
+    }, project);
+    const gate = conflict.metadata.spec_gate;
+    expect(gate).toMatchObject({ kind: 'human-decision' });
+    expect(gate.target).toBeTruthy();
+    const trigger = await waitingTask(project, 'Trigger a revision beside a human gate', active, 'auto-amendable', ['AGENT-RELEASE-1']);
+    const requestId = trigger.metadata.spec_gate.target as string;
+    const content = setClauseBody(active.content, 'AGENT-RELEASE-1', 'Agents may update release-note wording.');
+    const result = await publishAgentSpecChange(requestId, {
+      content, lane: 'agent-delegated', evidence: 'Check the open human gate.',
+    }, {
+      assessmentCall: async (request) => {
+        const prompt = String(request.messages?.find(message => message.role === 'user')?.content ?? '');
+        return JSON.stringify({
+          outcome: prompt.includes('Conflicting task') ? 'conflict' : 'conforms',
+          clauses: ['SCOPE-2'],
+          rationale: 'Checked against the new revision.',
+        });
+      },
+    });
+    const after = await getTask(conflict.id);
+    expect(after?.metadata.status).toBe('proposed');
+    expect(after?.metadata.spec_check).toMatchObject({ revision: result.revision.id, outcome: 'conflict' });
+    expect(after?.metadata.spec_gate).toMatchObject({ kind: 'human-decision', target: gate.target });
+    expect(after?.metadata.waits_on).toContain(gate.target);
+  });
+
+  it('clears an open human-decision gate and its wait when the new revision admits the task', async () => {
+    const project = 'private-spec-revalidate-human-clear';
+    const active = await installLanes(project);
+    const conflict = await createTaskWithMetadata('A conflict the new revision resolves', {
+      status: 'proposed', ...dor, spec_check: check(active, 'conflict', ['SCOPE-2']),
+    }, project);
+    const gate = conflict.metadata.spec_gate;
+    expect(gate).toMatchObject({ kind: 'human-decision' });
+    expect(gate.target).toBeTruthy();
+    const trigger = await waitingTask(project, 'Trigger a revision that resolves a conflict', active, 'auto-amendable', ['AGENT-RELEASE-1']);
+    const requestId = trigger.metadata.spec_gate.target as string;
+    const content = setClauseBody(active.content, 'AGENT-RELEASE-1', 'Agents may update release-note wording.');
+    const result = await publishAgentSpecChange(requestId, {
+      content, lane: 'agent-delegated', evidence: 'Resolve a task that was waiting on a person.',
+    }, {
+      assessmentCall: async () => JSON.stringify({
+        outcome: 'conforms', clauses: ['AGENT-RELEASE-1'], rationale: 'The new revision resolves the conflict.',
+      }),
+    });
+    const after = (await getTask(conflict.id))!.metadata;
+    expect(after.status).toBe('proposed');
+    expect(after.spec_check).toMatchObject({ revision: result.revision.id, outcome: 'conforms' });
+    expect(after.spec_gate).toBeUndefined();
+    expect(after.waits_on ?? []).not.toContain(gate.target);
+    expect(after.depends_on ?? []).not.toContain(gate.target);
+    const waiting = await waitingOn({ collection: project });
+    const decision = waiting.decisions.find(entry => entry.id === gate.target);
+    expect(decision?.waiting_tasks ?? []).not.toContain(conflict.id);
+  });
+
+  it('keeps an open spec-change gate target that is not the request being resolved', async () => {
+    const project = 'private-spec-revalidate-spec-gate';
+    const active = await installLanes(project);
+    const trigger = await waitingTask(project, 'Trigger a revision while another spec request is open', active, 'auto-amendable', ['AGENT-RELEASE-1']);
+    const requestId = trigger.metadata.spec_gate.target as string;
+    const otherRequest = 'legacy-other-spec-request';
+    await addDocument(project, otherRequest, 'Another open spec request', {
+      type: 'task', status: 'pending', priority: 'medium', tags: [], notes: '', ...dor,
+      spec_change_request: { revisionId: active.id, clauses: ['AGENT-RELEASE-1'] },
+    });
+    await addDocument(project, 'task-revalidate-other-gate', 'Task waiting on another open spec change', {
+      type: 'task', status: 'proposed', priority: 'medium', tags: [], notes: '', ...dor,
+      spec_check: check(active, 'needs-spec-change', ['AGENT-RELEASE-1']),
+      spec_gate: { kind: 'spec-change', reason: 'Waiting on another open request.', next_actor: 'agent', target: otherRequest },
+      depends_on: [otherRequest],
+    });
+    const content = setClauseBody(active.content, 'AGENT-RELEASE-1', 'Agents may update release-note wording.');
+    const result = await publishAgentSpecChange(requestId, {
+      content, lane: 'agent-delegated', evidence: 'Revalidate while another request is open.',
+    }, {
+      assessmentCall: async (request) => {
+        const prompt = String(request.messages?.find(message => message.role === 'user')?.content ?? '');
+        const outcome = prompt.includes('Task waiting on another open spec change') ? 'needs-spec-change' : 'conforms';
+        return JSON.stringify({
+          outcome,
+          clauses: ['AGENT-RELEASE-1'],
+          ...(outcome === 'needs-spec-change' ? {
+            revise: ['AGENT-RELEASE-1'],
+            edits: [{ clause_id: 'AGENT-RELEASE-1', action: 'replace', content: 'Agents may update release-note wording.' }],
+          } : {}),
+          rationale: 'Checked against the new revision.',
+        });
+      },
+    });
+    const after = (await getTask('task-revalidate-other-gate'))!.metadata;
+    expect(after.status).toBe('proposed');
+    expect(after.spec_check).toMatchObject({ revision: result.revision.id, outcome: 'needs-spec-change' });
+    expect(after.spec_gate).toMatchObject({ kind: 'spec-change', target: otherRequest });
+    expect(after.depends_on).toContain(otherRequest);
+  });
+
+  it('retries an unavailable post-publication assessment without changing stage or acceptance', async () => {
+    const project = 'private-spec-revalidate-retry';
+    const active = await installLanes(project);
+    const trigger = await waitingTask(project, 'Trigger a revision for retry', active, 'auto-amendable', ['AGENT-RELEASE-1']);
+    const requestId = trigger.metadata.spec_gate.target as string;
+    const pending = await createTaskWithMetadata('Pending task whose check is unavailable', {
+      status: 'pending', ...dor, spec_check: check(active, 'conforms', ['AGENT-RELEASE-1']),
+    }, project);
+    let unavailable = true;
+    const assessmentCall: SpecAssessmentCall = async (request) => {
+      const prompt = String(request.messages?.find(message => message.role === 'user')?.content ?? '');
+      if (unavailable && prompt.includes('Pending task whose check is unavailable')) throw new Error('assessor down');
+      return JSON.stringify({ outcome: 'conforms', clauses: ['AGENT-RELEASE-1'], rationale: 'Now available.' });
+    };
+    const content = setClauseBody(active.content, 'AGENT-RELEASE-1', 'Agents may update release-note wording.');
+    const result = await publishAgentSpecChange(requestId, {
+      content, lane: 'agent-delegated', evidence: 'Retry a failed assessment.',
+    }, { assessmentCall });
+    const failed = await getTask(pending.id);
+    expect(failed?.metadata.status).toBe('pending');
+    expect(failed?.metadata.spec_check).toBeUndefined();
+    expect(failed?.metadata.spec_gate).toMatchObject({ kind: 'spec-check', next_actor: 'agent' });
+    unavailable = false;
+    const retried = await revalidateOpenTasks(project, result.revision, { assessmentCall });
+    expect(retried.map(entry => entry.taskId)).toContain(pending.id);
+    expect((await getTask(pending.id))?.metadata).toMatchObject({
+      status: 'pending',
+      spec_check: { revision: result.revision.id, outcome: 'conforms' },
+    });
+    expect((await getTask(pending.id))?.metadata.spec_gate).toBeUndefined();
+  });
+
+  it('does not re-assess already current tasks when a resolved publication is replayed', async () => {
+    const project = 'private-spec-revalidate-replay';
+    const active = await installLanes(project);
+    const trigger = await waitingTask(project, 'Trigger a revision before a publish replay', active, 'auto-amendable', ['AGENT-RELEASE-1']);
+    const requestId = trigger.metadata.spec_gate.target as string;
+    const pending = await createTaskWithMetadata('Pending task in a publish replay', {
+      status: 'pending', ...dor, spec_check: check(active, 'conforms', ['AGENT-RELEASE-1']),
+    }, project);
+    const content = setClauseBody(active.content, 'AGENT-RELEASE-1', 'Agents may update release-note wording.');
+    const published = await publishProjectSpecRevision({
+      project, parentRevisionId: active.id, content, origin: 'agent-delegated',
+      authorityBasis: 'agent-delegated clause(s): AGENT-RELEASE-1', evidence: 'Replay evidence.', requestId,
+    });
+    let calls = 0;
+    const assessmentCall: SpecAssessmentCall = async () => {
+      calls++;
+      return JSON.stringify({ outcome: 'conforms', clauses: ['AGENT-RELEASE-1'], rationale: 'Already current.' });
+    };
+    const first = await revalidateOpenTasks(project, published, { assessmentCall, resolvedRequestId: requestId });
+    expect(first.map(entry => entry.taskId)).toEqual(expect.arrayContaining([trigger.id, pending.id]));
+    expect(calls).toBe(2);
+    const replay = await publishAgentSpecChange(requestId, {
+      content, lane: 'agent-delegated', evidence: 'Replay evidence.',
+    }, {
+      assessmentCall: async () => { throw new Error('already-current checks must not be assessed again'); },
+    });
+    expect(replay.requestCompleted).toBe(true);
+    expect(calls).toBe(2);
+    expect((await getTask(requestId))?.metadata.status).toBe('complete');
+    expect((await getTask(pending.id))?.metadata).toMatchObject({
+      status: 'pending', spec_check: { revision: published.id, outcome: 'conforms' },
+    });
   });
 
   it('refuses agent changes to protected clauses even when they are marked agent-delegated', async () => {
@@ -633,7 +882,7 @@ describe('spec-change requests and publication', () => {
       spec_change_request: { publishedRevisionId: published.id },
     });
     expect((await getTask(waiting.id))?.metadata).toMatchObject({
-      status: 'pending',
+      status: 'proposed',
       spec_check: { revision: published.id, outcome: 'conforms' },
     });
   });
@@ -683,7 +932,7 @@ describe('spec-change requests and publication', () => {
     }, { assessmentCall: assessment('conforms', ['AGENT-RELEASE-1']) });
     expect(recovered.revision.id).toBe(published.id);
     expect((await getTask(requestId))?.metadata.status).toBe('complete');
-    expect((await getTask(waiting.id))?.metadata.status).toBe('pending');
+    expect((await getTask(waiting.id))?.metadata.status).toBe('proposed');
   });
 
   it('withdraws and rejects requests without publishing or unblocking their waiting tasks', async () => {
