@@ -122,8 +122,19 @@ export interface SpecChangePublishOptions {
   /** Injectable aux-model route used to revalidate open tasks in tests or a host. */
   assessmentCall?: SpecAssessmentOptions['call'];
   assessmentTimeoutMs?: number;
+  /**
+   * Receives the progress of a post-publication task revalidation sweep.
+   * Hosts use it to report live progress instead of leaving a static wait.
+   */
+  onRevalidationProgress?: (progress: SpecRevalidationProgress) => void;
   /** Task context used when the request task is completed (a claim session when it is claimed). */
   ctx?: TaskUpdateContext;
+}
+
+/** How many open tasks have been checked out of a revalidation sweep's total. */
+export interface SpecRevalidationProgress {
+  completed: number;
+  total: number;
 }
 
 export interface RecheckedTask {
@@ -431,7 +442,11 @@ async function recheckWaitingTasks(
         || metadataList(doc.metadata.depends_on).includes(requestId)
         || recordedWaiting.has(doc.id)));
   const out: RecheckedTask[] = [];
+  const total = docs.length;
+  let completed = 0;
+  options.onRevalidationProgress?.({ completed, total });
   for (const doc of docs) {
+    try {
     const title = String(doc.metadata.title ?? doc.content ?? '');
     let assessed: Awaited<ReturnType<typeof assessTaskSpec>>;
     try {
@@ -524,6 +539,10 @@ async function recheckWaitingTasks(
       const reason = error instanceof Error ? error.message : String(error);
       out.push({ taskId: doc.id, admitted: false, reason: `could not update the task after publication: ${reason}` });
     }
+    } finally {
+      completed += 1;
+      options.onRevalidationProgress?.({ completed, total });
+    }
   }
   return out;
 }
@@ -584,7 +603,11 @@ export async function revalidateOpenTasks(
       && !isSpecExemptTask(doc.metadata));
   const baselineIds = await baselineDerivedClauseIds(project);
   const out: RecheckedTask[] = [];
+  const total = docs.length;
+  let completed = 0;
+  options.onRevalidationProgress?.({ completed, total });
   for (const doc of docs) {
+    try {
     const current = doc.metadata;
     if (isTaskSpecCheck(current.spec_check) && validateTaskSpecCheck(current.spec_check, revision).valid) continue;
     const title = String(current.title ?? doc.content ?? '');
@@ -717,6 +740,10 @@ export async function revalidateOpenTasks(
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       out.push({ taskId: doc.id, admitted: false, reason: `could not update the task after publication: ${reason}` });
+    }
+    } finally {
+      completed += 1;
+      options.onRevalidationProgress?.({ completed, total });
     }
   }
   return out;

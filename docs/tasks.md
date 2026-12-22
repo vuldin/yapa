@@ -609,7 +609,10 @@ approval. In DSH a person approves a revision in one of two ways:
   agent learns it and continues without being told. Like the task card's form, no agent tool reaches that route. A
   proposal is bound to the revision it was diffed against, its content and its
   evidence: if the active spec moved since, or DSH restarted (proposals live in
-  the DSH process), Approve is refused and the agent proposes again. If the
+  the DSH process), Approve is refused and the agent proposes again. The
+  approval card shows live progress while it publishes and revalidates open
+  tasks — the number checked out of the total, with a progress bar —
+  instead of only an indeterminate Publishing label. If the
   person prefers DSH's approval prompt, the agent can instead call
   `yapa_spec_publish` with the proposal id; that prompt only asks for approval
   (target, proposal, clauses added, changed and removed) and points to the

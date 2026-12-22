@@ -771,11 +771,15 @@ export function YapaTaskDock(props: any): any {
   const [showSpecDiff, setShowSpecDiff] = React.useState(false);
   const [generatedProposal, setGeneratedProposal] = React.useState(null as PendingSpecProposal | null);
   const [awaitingSpecDiff, setAwaitingSpecDiff] = React.useState(null as string[] | null);
+  const matchingGenerated = generatedProposal
+    && cardAction === 'spec' && card
+    && generatedProposal.requestId === card.task.id
+    && generatedProposal.collection === card.collection
+    ? generatedProposal
+    : undefined;
   const specProposal = cardAction === 'spec' && card
-    ? (generatedProposal
-      && generatedProposal.requestId === card.task.id
-      && generatedProposal.collection === card.collection
-      ? generatedProposal
+    ? (matchingGenerated
+      ? pendingProposals.find(p => p.id === matchingGenerated.id) ?? matchingGenerated
       : pendingProposals.find(p => p.requestId === card.task.id && p.collection === card.collection))
     : undefined;
   const specProposalInDock = !!specProposal && dockProposalIds.has(specProposal.id);
@@ -1094,6 +1098,7 @@ export function YapaTaskDock(props: any): any {
   const requestedClauses = card.task.specChangeRequest?.clauses ?? [];
   if (specProposal && !specProposalInDock && showSpecDiff) {
     const footer = h(React.Fragment, null,
+      specProgressNode(specProposal.progress),
       error ? h('span', { className: 'yapa-spec-diff-error yapa-spec-foot-error', role: 'alert' }, error) : null,
       h('button', {
         type: 'button', className: 'yapa-spec-btn', disabled: !!busy, onClick: runSpecProposalClose,
@@ -1103,7 +1108,9 @@ export function YapaTaskDock(props: any): any {
       }, busy === 'reject' ? 'Rejecting…' : 'Reject'),
       h('button', {
         type: 'button', className: 'yapa-spec-btn yapa-spec-btn-primary', disabled: !!busy, onClick: () => runSpecProposalDecision('approve'),
-      }, busy === 'approve' ? 'Publishing…' : 'Approve'));
+      }, busy === 'approve'
+        ? specApproveLabel(specProposal.target === 'baseline' ? 'Approving…' : 'Publishing…', specProposal.progress)
+        : 'Approve'));
     const staleProposal = specProposal.target !== 'baseline' && activeSpec?.revision && specProposal.parentRevisionId !== activeSpec.revision
       ? translate('tasks.spec.staleProposal', {
         proposal: specProposal.parentRevisionId,
@@ -1462,6 +1469,9 @@ const SPEC_DIFF_CSS = `
 .yapa-spec-diff-meta { color: var(--dsw-alias-label-secondary); font-size: 12px; }
 .yapa-spec-diff-foot { display: flex; justify-content: flex-end; padding: 6px 10px; background: var(--dsw-alias-bg-layer-2); border-top: 1px solid var(--dsw-alias-border-l2); }
 .yapa-spec-diff-foot { gap: 8px; align-items: center; }
+.yapa-spec-progress { display: inline-flex; align-items: center; gap: 8px; margin-right: auto; color: var(--dsw-alias-label-secondary); font-size: 12px; white-space: nowrap; }
+.yapa-spec-progress-track { display: inline-block; width: 120px; height: 6px; overflow: hidden; border-radius: 999px; background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); }
+.yapa-spec-progress-fill { display: block; height: 100%; background: var(--dsw-alias-brand-primary); transition: width 240ms ease; }
 .yapa-spec-btn { border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm); background: transparent; color: var(--dsw-alias-label-primary); padding: 3px 14px; font: inherit; cursor: pointer; }
 .yapa-spec-btn:hover:not(:disabled) { background: var(--dsw-alias-bg-layer-1); }
 .yapa-spec-btn:disabled { opacity: .6; cursor: default; }
@@ -1614,6 +1624,24 @@ function YapaSpecProposalView(props: any): any {
 }
 
 
+/** Live task-revalidation progress shown while an approval is publishing. */
+function specProgressNode(progress?: { completed?: number; total?: number } | null): any {
+  const total = Number(progress?.total ?? 0);
+  if (!Number.isFinite(total) || total <= 0) return null;
+  const completed = Math.max(0, Math.min(total, Number(progress?.completed ?? 0)));
+  const percent = Math.round((completed / total) * 100);
+  return h('span', { className: 'yapa-spec-progress', role: 'status', 'aria-live': 'polite' },
+    h('span', null, `Revalidating open tasks ${completed}/${total}`),
+    h('span', { className: 'yapa-spec-progress-track', 'aria-hidden': 'true' },
+      h('span', { className: 'yapa-spec-progress-fill', style: { width: `${percent}%` } })));
+}
+
+function specApproveLabel(base: string, progress?: { completed?: number; total?: number } | null): string {
+  const total = Number(progress?.total ?? 0);
+  if (!Number.isFinite(total) || total <= 0) return base;
+  return `${base} ${Math.max(0, Math.min(total, Number(progress?.completed ?? 0)))}/${total}`;
+}
+
 /** Poll this session's pending spec proposals (cheap: an in-memory lookup on the Host). */
 function usePendingSpecProposals(sessionId: string | undefined, requestId?: string): [PendingSpecProposal[], (id: string) => void] {
   const [items, setItems] = React.useState([] as PendingSpecProposal[]);
@@ -1631,7 +1659,7 @@ function usePendingSpecProposals(sessionId: string | undefined, requestId?: stri
         .then((body: any) => {
           if (stopped || !body) return;
           const list: PendingSpecProposal[] = Array.isArray(body?.proposals) ? body.proposals : [];
-          const next = list.map(p => p.id).join(',');
+          const next = list.map(p => `${p.id}:${p.progress?.completed ?? ''}/${p.progress?.total ?? ''}`).join(',');
           if (next !== sig.current) { sig.current = next; setItems(list); }
         })
         .catch(() => undefined);
@@ -1760,6 +1788,7 @@ export function YapaSpecProposalDock(props: any): any {
     const cardBusy = busy[p.id];
     const cardError = errors[p.id];
     const footer = h(React.Fragment, null,
+      specProgressNode(p.progress),
       cardError ? h('span', { className: 'yapa-spec-diff-error yapa-spec-foot-error', role: 'alert' }, cardError) : null,
       h('button', {
         type: 'button', className: 'yapa-spec-btn', disabled: !!cardBusy, onClick: () => close(p),
@@ -1769,7 +1798,9 @@ export function YapaSpecProposalDock(props: any): any {
       }, cardBusy === 'reject' ? 'Rejecting…' : 'Reject'),
       h('button', {
         type: 'button', className: 'yapa-spec-btn yapa-spec-btn-primary', disabled: !!cardBusy, onClick: () => act(p, 'approve'),
-      }, cardBusy === 'approve' ? (p.target === 'baseline' ? 'Approving…' : 'Publishing…') : 'Approve'));
+      }, cardBusy === 'approve'
+        ? specApproveLabel(p.target === 'baseline' ? 'Approving…' : 'Publishing…', p.progress)
+        : 'Approve'));
     return h(React.Fragment, { key: p.id }, specDiffCardNode({
       title: p.target === 'baseline'
         ? 'Baseline spec change waiting for your approval'
