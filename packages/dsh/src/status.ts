@@ -724,6 +724,13 @@ export async function buildStatusSnapshot(
           ...(parentIds.size > 0 ? { parents: parentIds } : {}),
         };
         const grouped = classifyTasks(openTasks, claims, classifyOptions);
+        // A visible task may depend on an open task another session holds; use
+        // every open task's view when deciding whether a person blocks it.
+        const allOpenViews = classifyTasks(openTasks, claims, {
+          ...classifyOptions,
+          include: new Set(openTasks.map(task => task.id)),
+        });
+        const allOpenTasks = [...allOpenViews.claimed, ...allOpenViews.open];
         const batchTask = openSpecChangeBatchTask(openTasks, detection.collection);
         if (batchTask) {
           // The batch task is the Spec row's link target even while another
@@ -744,6 +751,7 @@ export async function buildStatusSnapshot(
           tasks: grouped.open,
           openTaskIds: new Set(openTasks.map(task => task.id)),
           openWaitIds,
+          allOpenTasks,
         }, { needsHumanPage: opts.needsHumanPage, othersPage: opts.othersPage, pageSize: opts.pageSize });
       }
     }

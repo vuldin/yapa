@@ -5,11 +5,17 @@
  * on which session created a task. The Host builds every entry and returns
  * one page per list, so the browser never receives the whole backlog.
  *
- * - Needs Human: blocked tasks, tasks tagged `needs-human` or `needs:<user>`,
- *   tasks waiting on an open decision or question, tasks whose spec gate
- *   waits on a person, and open spec-change requests (a person must approve
- *   and publish the revision before the request can complete).
- * - Others: every other open task this session may see.
+ * - Needs Human: tasks an agent cannot work because a person must act: paused
+ *   tasks whose recorded next actor is a person (a missing next actor defaults
+ *   to a person), tasks tagged `needs-human` or `needs:<user>`, tasks waiting
+ *   on an open decision or question, tasks whose spec gate waits on a person,
+ *   and open spec-change requests (a person must approve and publish the
+ *   revision before the request can complete). A task that cannot proceed
+ *   because an open dependency is itself in this list also belongs here,
+ *   transitively.
+ * - Others: every other open task this session may see; a task blocked only by
+ *   agent work (including open dependencies on agent-workable tasks) stays
+ *   here.
  *
  * A program (parent) task is not work: it appears as one entry in Others,
  * ranked by its own priority, while at least one of its children can be
@@ -35,6 +41,12 @@ export interface TaskListInputs {
   openTaskIds: ReadonlySet<string>;
   /** Ids from `waits_on` that are still open decisions or questions. */
   openWaitIds: ReadonlySet<string>;
+  /**
+   * Every open task in the collection when known, including tasks hidden from
+   * these lists by another session's claim. A dependency held elsewhere can
+   * still make visible work wait on a person.
+   */
+  allOpenTasks?: readonly YapaTaskView[];
 }
 
 export interface TaskListPaging {
@@ -52,12 +64,19 @@ export function needsHuman(
 ): boolean {
   if (seen.has(task.id)) return false;
   seen.add(task.id);
-  if (task.paused || task.status === 'blocked') return true;
+  // A missing (or malformed) next actor defaults to a person. An agent-next
+  // paused task is not automatically free of other human blocks: fall through
+  // so its tags, gates, decisions and dependencies still count.
+  if (task.paused && task.blockedNextActor !== 'agent') return true;
   const tags = task.tags ?? [];
   if (tags.includes('needs-human') || tags.some(tag => tag.startsWith('needs:'))) return true;
   if (task.specGate?.nextActor === 'human') return true;
   if (task.specChangeRequest && !task.specChangeRequest.publishedRevisionId) return true;
   if ((task.waitsOn ?? []).some(id => openWaitIds.has(id))) return true;
+  for (const id of task.dependsOn ?? []) {
+    const dependency = tasksById?.get(id);
+    if (dependency && needsHuman(dependency, openWaitIds, tasksById, seen)) return true;
+  }
   const target = task.specGate?.kind === 'spec-change' && task.specGate.target
     ? tasksById?.get(task.specGate.target)
     : undefined;
@@ -93,7 +112,9 @@ export function compareTasks(a: YapaTaskView, b: YapaTaskView): number {
 export function buildTaskEntries(inputs: TaskListInputs): { needsHuman: YapaTaskEntry[]; others: YapaTaskEntry[] } {
   const human: YapaTaskEntry[] = [];
   const others: YapaTaskEntry[] = [];
-  const byId = new Map(inputs.tasks.map(task => [task.id, task]));
+  const byId = new Map<string, YapaTaskView>();
+  for (const task of inputs.allOpenTasks ?? []) byId.set(task.id, task);
+  for (const task of inputs.tasks) byId.set(task.id, task);
   // Work children (not programs) of each visible program parent. A program
   // nested under another program is never a child row: it gets its own entry.
   const childrenOf = new Map<string, YapaTaskView[]>();

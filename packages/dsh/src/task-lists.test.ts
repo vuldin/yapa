@@ -3,16 +3,24 @@ import type { YapaTaskView } from './status-types.js';
 import { buildTaskEntries, buildTaskLists, compareTasks, needsHuman, pageEntries } from './task-lists.js';
 
 const t = (id: string, extra: Partial<YapaTaskView> = {}): YapaTaskView => ({ id, title: id, status: 'ready', priority: 'medium', createdAt: 1, ...extra });
-const inputs = (tasks: YapaTaskView[], extra: { openWaitIds?: string[]; closed?: string[] } = {}) => ({
+const inputs = (
+  tasks: YapaTaskView[],
+  extra: { allOpenTasks?: YapaTaskView[]; openWaitIds?: string[]; closed?: string[] } = {},
+) => ({
   tasks,
-  openTaskIds: new Set(tasks.map(x => x.id).filter(id => !(extra.closed ?? []).includes(id))),
+  ...(extra.allOpenTasks ? { allOpenTasks: extra.allOpenTasks } : {}),
+  openTaskIds: new Set([...tasks, ...(extra.allOpenTasks ?? [])]
+    .map(x => x.id)
+    .filter(id => !(extra.closed ?? []).includes(id))),
   openWaitIds: new Set(extra.openWaitIds ?? []),
 });
 
 describe('session panel task lists', () => {
-  it('puts blocked, needs-human/needs:<user>, open-decision and human-gated tasks under Needs Human', () => {
+  it('puts paused-for-a-person, needs-human/needs:<user>, open-decision and human-gated tasks under Needs Human', () => {
     const tasks = [
-      t('blocked', { paused: true }),
+      t('paused-missing-actor', { paused: true }),
+      t('paused-human', { paused: true, blockedNextActor: 'human' }),
+      t('paused-agent', { paused: true, blockedNextActor: 'agent' }),
       t('tagged', { tags: ['needs-human'] }),
       t('for-josh', { tags: ['needs:josh'] }),
       t('decision', { waitsOn: ['mem-d'] }),
@@ -26,9 +34,35 @@ describe('session panel task lists', () => {
       t('plain'),
     ];
     const { needsHuman: human, others } = buildTaskEntries(inputs(tasks, { openWaitIds: ['mem-d'] }));
-    expect(human.map(e => e.task.id).sort()).toEqual(['blocked', 'decision', 'for-josh', 'spec-human', 'spec-request', 'tagged']);
-    expect(others.map(e => e.task.id).sort()).toEqual(['plain', 'settled', 'spec-agent', 'spec-request-published']);
+    expect(human.map(e => e.task.id).sort()).toEqual([
+      'decision', 'for-josh', 'paused-human', 'paused-missing-actor', 'spec-human', 'spec-request', 'tagged',
+    ]);
+    expect(others.map(e => e.task.id).sort()).toEqual([
+      'paused-agent', 'plain', 'settled', 'spec-agent', 'spec-request-published',
+    ]);
     expect(needsHuman(t('x', { tags: ['auto'] }), new Set())).toBe(false);
+  });
+
+  it('puts a task blocked by a hidden human task, directly or transitively, under Needs Human', () => {
+    const visible = [
+      t('blocked-direct', { dependsOn: ['hidden-human'] }),
+      t('blocked-transitive', { dependsOn: ['hidden-middle'] }),
+      t('agent-dependency', { dependsOn: ['hidden-agent'] }),
+      t('paused-agent-with-tag', { paused: true, blockedNextActor: 'agent', tags: ['needs-human'] }),
+    ];
+    const allOpen = [
+      ...visible,
+      t('hidden-human', { tags: ['needs-human'] }),
+      t('hidden-middle', { dependsOn: ['hidden-human'] }),
+      t('hidden-agent', { paused: true, blockedNextActor: 'agent' }),
+    ];
+    const { needsHuman: human, others } = buildTaskEntries(inputs(visible, { allOpenTasks: allOpen }));
+    expect(human.map(e => e.task.id).sort()).toEqual([
+      'blocked-direct', 'blocked-transitive', 'paused-agent-with-tag',
+    ]);
+    expect(others.map(e => e.task.id).sort()).toEqual(['agent-dependency']);
+    // The direct function also accepts the full map for its dependency walk.
+    expect(needsHuman(visible[0], new Set(), new Map(allOpen.map(x => [x.id, x])))).toBe(true);
   });
 
   it('shows a parent as one entry with its agent children while one child is claimable, ranked by the parent priority', () => {
