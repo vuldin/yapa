@@ -6,6 +6,7 @@ import { getDocumentsByFilter, getDocumentsByIds, listCollections, addDocument, 
 import { fromChroma } from '../metadata-adapter.js';
 import { withDocLock } from '../doc-lock.js';
 import { assertWritable } from '../sync/syncable.js';
+import { existsSync } from 'node:fs';
 
 import type { TaskOptions } from './create.js';
 import { createTaskWithMetadata, freshTaskId, localFreeTaskId, resolveTaskAdmission } from './create.js';
@@ -39,7 +40,9 @@ import {
 import { getActiveProjectSpec } from '../specs/store.js';
 import { taskSpecSurfaceView } from '../specs/surface.js';
 import { assertSpecChangeRequestCompletionAllowed } from '../specs/change-guard.js';
-import { ensureRequiredSteps, incompleteRequiredSteps, reconcileCompletionSteps, TaskCompletionStepsError } from './completion-steps.js';
+import {
+  ensureRequiredSteps, incompleteRequiredSteps, reconcileCompletionSteps, TaskCompletionStepsError, waiveCodeCompletionSteps,
+} from './completion-steps.js';
 
 export interface TaskResult {
   id: string;
@@ -548,21 +551,25 @@ async function updateTaskHere(
         delete updatedMetadata[k];
       }
     }
+    let noTrackedFilesChanged = false;
     if (doneClose) {
       await assertSpecChangeRequestCompletionAllowed(t.collection, updatedMetadata);
       const integration = updatedMetadata.integration as TaskIntegrationState | undefined;
       if (integration && integration.status !== 'merged') {
         throw new TaskMergeRequiredError(t.id, integration);
       }
-      if (!integration && ctx.session) {
-        const worktree = readSessionWorktreeRecord(ctx.session);
-        if (worktree && await worktreeHasChangesSinceBase(worktree.path, worktree.baseCommit)) {
+      if (!integration) {
+        const state = await sessionWorktreeState(ctx, cur.metadata.started_at);
+        if (state === 'dirty') {
           throw new TaskMergeRequiredError(t.id, {
             status: 'required',
             reason: 'the session worktree has uncommitted or unintegrated changes',
           });
         }
+        noTrackedFilesChanged = state === 'clean';
       }
+    } else if (transitionTo === 'verifying' && transitionFrom !== 'verifying' && !updatedMetadata.integration) {
+      noTrackedFilesChanged = (await sessionWorktreeState(ctx, cur.metadata.started_at)) === 'clean';
     }
     const experiment = isExperimentTask(updatedMetadata);
     if (experiment && transitionTo !== 'proposed' && !nonDoneClose) {
@@ -615,9 +622,10 @@ async function updateTaskHere(
       || transitionTo === 'verifying'
       || doneClose
     )) {
-      const steps = Array.isArray(updatedMetadata.required_steps)
+      let steps = Array.isArray(updatedMetadata.required_steps)
         ? reconcileCompletionSteps(updatedMetadata.required_steps, updatedMetadata)
         : await ensureRequiredSteps(t.collection, doneClose ? { ...updatedMetadata, status: transitionFrom } : updatedMetadata);
+      if (noTrackedFilesChanged) steps = waiveCodeCompletionSteps(steps);
       if (steps.length) updatedMetadata.required_steps = steps;
       if (doneClose && getConfig().TASK_VERIFICATION_STRICT) {
         const missing = incompleteRequiredSteps(steps);
@@ -999,6 +1007,31 @@ async function claimForCompletion(task: TaskResult, ctx: TaskUpdateContext): Pro
   } catch (e) {
     return { note: `${task.id} was completed without a claim: claiming it was refused (${e instanceof Error ? e.message : String(e)}).`, claimed: false };
   }
+}
+
+/**
+ * Whether the session's worktree has tracked or untracked changes. `clean` requires an existing
+ * worktree and a recorded base commit: without both, committed changes cannot be ruled out.
+ */
+async function sessionWorktreeState(ctx: TaskUpdateContext, startedAt?: unknown): Promise<'clean' | 'dirty' | 'unknown'> {
+  if (!ctx.session) return 'unknown';
+  const worktree = readSessionWorktreeRecord(ctx.session);
+  if (!worktree) return 'unknown';
+  const components = worktree.repositories?.length
+    ? worktree.repositories.map(repo => ({ path: repo.path, baseCommit: repo.baseCommit }))
+    : [{ path: worktree.path, baseCommit: worktree.baseCommit }];
+  let unknown = false;
+  for (const component of components) {
+    const exists = existsSync(component.path);
+    if (exists && await worktreeHasChangesSinceBase(component.path, component.baseCommit)) return 'dirty';
+    if (!exists || typeof component.baseCommit !== 'string' || !component.baseCommit) unknown = true;
+  }
+  if (unknown || !(worktree.createdAt > 0)) return 'unknown';
+  // A task first started before this session's worktree existed may have work in another worktree.
+  if (typeof startedAt === 'number' && Number.isFinite(startedAt) && startedAt > 0 && startedAt < worktree.createdAt) {
+    return 'unknown';
+  }
+  return 'clean';
 }
 
 export interface CloseTaskOptions {
