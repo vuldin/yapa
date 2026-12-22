@@ -1309,14 +1309,54 @@ describe('spec proposal diff windows', () => {
     findAll(dock.tree, node => node.type === 'button' && textOf(node) === 'Approve')[0]
       .props.onClick();
     await until(() => typeof releaseApproval === 'function');
-    await until(() => textOf(dock.tree).includes('Publishing… 1/3'));
+    await until(() => findAll(dock.tree, node => node.type === 'button' && textOf(node) === 'Publishing…').length === 1);
+    expect(textOf(dock.tree)).not.toContain('Publishing… 1/3');
 
     hostProposals = [{ ...proposal, progress: { completed: 2, total: 3 } }];
     for (const poll of polls) poll();
     await until(() => textOf(dock.tree).includes('Revalidating open tasks 2/3'));
-    expect(textOf(dock.tree)).toContain('Publishing… 2/3');
+    expect(findAll(dock.tree, node => node.type === 'button' && textOf(node) === 'Publishing…')).toHaveLength(1);
+    expect(textOf(dock.tree)).not.toContain('Publishing… 2/3');
 
     releaseApproval?.();
     await until(() => textOf(dock.tree).includes('Approved: published revision spec-rev-2'));
+  });
+
+  it('keeps the baseline approval button plain while showing revalidation progress', async () => {
+    vi.stubGlobal('setInterval', () => 1);
+    const sessionId = 'session-baseline-progress';
+    const taskId = 'batch-baseline-progress';
+    const proposal = {
+      ...proposalFor(sessionId, taskId), target: 'baseline',
+      progress: { completed: 1, total: 3 },
+    };
+    let releaseApproval: (() => void) | undefined;
+    globalThis.fetch = vi.fn(async (url: any, init?: any) => {
+      const u = String(url);
+      if (u.startsWith('api/yapa.spec-proposals?') && !init?.method) {
+        return { ok: true, json: async () => ({ proposals: [proposal] }) };
+      }
+      if (u === 'api/yapa.spec-proposals' && init?.method === 'POST') {
+        return new Promise((resolve) => {
+          releaseApproval = () => resolve({
+            ok: true,
+            json: async () => ({ ok: true, action: 'approve', revision: 'baseline-v2', rechecked: 0 }),
+          });
+        });
+      }
+      return { ok: false, json: async () => ({}) };
+    }) as any;
+    const dock = new MiniRenderer(YapaSpecProposalDock, { sessionId, t });
+    await until(() => textOf(dock.tree).includes('Approve'));
+    expect(textOf(dock.tree)).toContain('Revalidating open tasks 1/3');
+
+    findAll(dock.tree, node => node.type === 'button' && textOf(node) === 'Approve')[0]
+      .props.onClick();
+    await until(() => typeof releaseApproval === 'function');
+    await until(() => findAll(dock.tree, node => node.type === 'button' && textOf(node) === 'Approving…').length === 1);
+    expect(textOf(dock.tree)).not.toContain('Approving… 1/3');
+
+    releaseApproval?.();
+    await until(() => textOf(dock.tree).includes('Approved: baseline change approval baseline-v2 recorded'));
   });
 });
