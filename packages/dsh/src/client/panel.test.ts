@@ -697,15 +697,25 @@ describe('client Session panel rendering', () => {
 });
 
 describe('task card for a spec-change request', () => {
-  it('shows the batch change items and posts the review-brief version with the save', async () => {
+  it('shows the batch change items and generates View Diff on the host without asking an agent', async () => {
     vi.stubGlobal('setInterval', () => 1);
     const briefText = 'Change goal: revise the batch.\n\nDetails: cover both clauses.';
+    const before = '# Spec\n\n### SCOPE-2 — Silence {authority=human-only}\nSilence.\n';
+    const after = '# Spec\n\n### SCOPE-2 — Silence {authority=human-only}\nNew silence.\n';
+    const generatedProposal = {
+      id: 'spec-proposal-batch', requestId: 'batch-card', collection: 'project-test',
+      target: 'project:project-test', parentRevisionId: 'spec-rev-1', changeLine: 'Changes: SCOPE-2.',
+      before, after, sessionId: 'session-batch-card',
+    };
     const fetchMock = vi.fn(async (url: any, init?: any) => {
       if (String(url).startsWith('api/yapa.spec-proposals?')) {
         return { ok: true, json: async () => ({ proposals: [] }) };
       }
       if (String(url) === 'api/yapa.task-spec-change' && init?.method === 'POST') {
         return { ok: true, json: async () => ({ ok: true, briefVersion: 4 }) };
+      }
+      if (String(url) === 'api/yapa.task-spec-diff' && init?.method === 'POST') {
+        return { ok: true, json: async () => ({ proposal: generatedProposal }) };
       }
       if (String(url).startsWith('api/yapa.spec?')) {
         return { ok: true, json: async () => ({ spec: { revision: 'spec-rev-1', content: '### SCOPE-2 — Silence {authority=human-only}\nSilence.' } }) };
@@ -769,7 +779,10 @@ describe('task card for a spec-change request', () => {
     const view = findAll(dock.tree, node =>
       node.type === 'button' && textOf(node) === t('tasks.spec.viewDiff'))[0];
     view.props.onClick();
-    await until(() => notify.mock.calls.length === 1);
+    await until(() => fetchMock.mock.calls.some(call =>
+      String(call[0]) === 'api/yapa.task-spec-diff' && (call[1] as any)?.method === 'POST'));
+    await until(() => textOf(dock.tree).includes('New silence.'));
+    expect(notify).not.toHaveBeenCalled();
     const saveCall = fetchMock.mock.calls.find(call =>
       String(call[0]) === 'api/yapa.task-spec-change' && (call[1] as any)?.method === 'POST');
     expect(JSON.parse(String((saveCall![1] as any).body))).toMatchObject({
@@ -778,7 +791,6 @@ describe('task card for a spec-change request', () => {
       proposedChange: 'Change goal: revise the batch.\n\nDetails: cover both clauses clearly.',
       expectedVersion: 3,
     });
-    expect(notify.mock.calls[0][1]).toContain('spec-change batch batch-card');
   });
 
   it('shows proposed-change details and reveals only the changed diff on View Diff', async () => {

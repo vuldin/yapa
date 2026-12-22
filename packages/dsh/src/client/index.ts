@@ -755,6 +755,7 @@ export function YapaTaskDock(props: any): any {
     || '';
   const [specChangeText, setSpecChangeText] = React.useState(savedSpecChangeText);
   const [showSpecDiff, setShowSpecDiff] = React.useState(false);
+  const [generatedProposal, setGeneratedProposal] = React.useState(null as PendingSpecProposal | null);
   const [awaitingSpecDiff, setAwaitingSpecDiff] = React.useState(null as string[] | null);
 
   React.useEffect(() => {
@@ -762,6 +763,7 @@ export function YapaTaskDock(props: any): any {
     setManualSpecForm(false);
     setActiveSpec(null);
     setShowSpecDiff(false);
+    setGeneratedProposal(null);
     setAwaitingSpecDiff(null);
     setSpecChangeText(card?.task.specChangeRequest?.proposedChange?.trim()
       || card?.task.specChangeBatch?.briefText?.trim()
@@ -834,7 +836,11 @@ export function YapaTaskDock(props: any): any {
   const now = Date.now();
   const action = taskCardAction(card.task);
   const specProposal = action === 'spec'
-    ? pendingProposals.find(p => p.requestId === card.task.id && p.collection === card.collection)
+    ? (generatedProposal
+      && generatedProposal.requestId === card.task.id
+      && generatedProposal.collection === card.collection
+      ? generatedProposal
+      : pendingProposals.find(p => p.requestId === card.task.id && p.collection === card.collection))
     : undefined;
   const specProposalInDock = !!specProposal && dockProposalIds.has(specProposal.id);
   const lines = taskDetailLines(card.task, card.collection, now, locale, translate, {
@@ -969,6 +975,23 @@ export function YapaTaskDock(props: any): any {
       ...(card.task.specChangeBatch ? { expectedVersion: card.task.specChangeBatch.briefVersion } : {}),
     })).then(() => {
       notifyTaskStatusChanged();
+      if (card.task.specChangeBatch) {
+        // Batch View Diff applies the batch's generated clause edits on the
+        // host and freezes that exact revision. No session agent is asked to
+        // generate it, and an older agent proposal is never reused.
+        const viewSpecDiff = props.taskActions?.viewSpecDiff;
+        if (typeof viewSpecDiff !== 'function' || !sessionId) {
+          throw new Error(translate('tasks.spec.proposeUnavailable'));
+        }
+        return Promise.resolve(viewSpecDiff({
+          taskId: card.task.id,
+          collection: card.collection,
+          currentSessionId: sessionId,
+        })).then((view) => {
+          setGeneratedProposal(view.proposal);
+          setShowSpecDiff(true);
+        });
+      }
       if (validProposal) {
         setShowSpecDiff(true);
         return;
@@ -1001,6 +1024,7 @@ export function YapaTaskDock(props: any): any {
     setError(null);
     const decisionSession = specProposal.sessionId ?? sessionId;
     decideProposal(decisionSession, specProposal.id, decision).then((body: any) => {
+      setGeneratedProposal(null);
       dropPendingProposal(specProposal.id);
       const notify = props.taskActions?.notify;
       if (typeof notify === 'function') {

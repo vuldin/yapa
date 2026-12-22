@@ -14,6 +14,7 @@ import {
   isSpecChangeBatchTask,
   listOpenSpecChangeBatches,
   prepareSpecChangeProposal,
+  materializeSpecChangeBatch,
   repairSpecChangeItems,
   repointWaitingTaskToBatch,
   specChangeBatchClauses,
@@ -82,6 +83,71 @@ async function projectWithClause(project: string, clause = 'DEMO-PROJECT-1'): Pr
   return publishHumanRevision(project, base,
     `${DEFAULT_PROJECT_SPEC.content}\n### ${clause} — Project wording {authority=human-only}\nOriginal wording.\n`);
 }
+
+describe('generated clause edits on batch items', () => {
+  it('stores generated edits and materializes them against the active revision', async () => {
+    const project = 'private-edit-materialize';
+    const base = await projectWithClause(project);
+    const created = await createSpecChangeRequest({
+      project,
+      clauses: ['DEMO-PROJECT-1'],
+      title: 'Clarify the project wording',
+      reason: 'The project wording should be explicit.',
+      generatedEdits: [{ clauseId: 'DEMO-PROJECT-1', action: 'replace', content: 'Clarified wording.' }],
+    });
+    const batch = (await getTask(created.batchId))!.metadata.spec_change_batch;
+    expect(batch.items[0].generatedEdits).toEqual([
+      { clauseId: 'DEMO-PROJECT-1', action: 'replace', content: 'Clarified wording.' },
+    ]);
+    expect(batch.items[0].generatedEditsRevisionId).toBe(base.id);
+
+    const active = await publishHumanRevision(project, base, `${base.content}\n### DEMO-PROJECT-2 — Added later {authority=human-only}\nAdded later.\n`);
+    const result = await materializeSpecChangeBatch(created.batchId);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.materialization.parentRevisionId).toBe(active.id);
+    expect(result.materialization.before).toBe(active.content);
+    expect(result.materialization.after).toContain('Clarified wording.');
+    expect(result.materialization.after).toContain('DEMO-PROJECT-2');
+    expect(result.materialization.after).not.toContain('Original wording.');
+  });
+
+  it('refuses materialization when a live item has no generated edits', async () => {
+    const project = 'private-edit-missing';
+    await projectWithClause(project);
+    const created = await createSpecChangeRequest({
+      project,
+      clauses: ['DEMO-PROJECT-1'],
+      title: 'Clarify the wording',
+      reason: 'No generated clause text was supplied.',
+    });
+    const result = await materializeSpecChangeBatch(created.batchId);
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.reason).toContain('no generated clause edits');
+  });
+
+  it('refuses a second live item that edits a clause another live item already edits', async () => {
+    const project = 'private-edit-duplicate-clause';
+    await projectWithClause(project);
+    await createSpecChangeRequest({
+      project,
+      clauses: ['DEMO-PROJECT-1'],
+      title: 'Clarify the wording',
+      reason: 'First need for this clause.',
+      source: 'test:duplicate-edit-1',
+      generatedEdits: [{ clauseId: 'DEMO-PROJECT-1', action: 'replace', content: 'First wording.' }],
+    });
+    await expect(createSpecChangeRequest({
+      project,
+      clauses: ['DEMO-PROJECT-1'],
+      title: 'Clarify the wording again',
+      reason: 'Second need for the same clause.',
+      source: 'test:duplicate-edit-2',
+      generatedEdits: [{ clauseId: 'DEMO-PROJECT-1', action: 'replace', content: 'Second wording.' }],
+    })).rejects.toThrow(/appear in both/);
+  });
+});
 
 let projectYapaSpec: ProjectSpecRevision | undefined;
 /** project-yapa is shared by the baseline-target tests; install its spec once. */

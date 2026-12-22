@@ -48,11 +48,13 @@ import {
   isSpecChangeBatchTask,
   isSpecChangeProposalCurrent,
   isTaskClosed,
+  materializeSpecChangeBatch,
   parseSpecClauses,
   prepareSpecChangeProposal,
   projectRevisionIssueMessage,
   publishHumanSpecChange,
   rebaseSpecChangeRequest,
+  readSpecClauseEdits,
   recordedSpecChangeTarget,
   specChangeReference,
   specChangeApprovalHeading,
@@ -103,6 +105,7 @@ export interface SpecProposal {
  * approver is the local YAPA user and the channel is fixed here.
  */
 export const SPEC_PROPOSALS_PATH = '/api/yapa.spec-proposals';
+export const SPEC_DIFF_PATH = '/api/yapa.task-spec-diff';
 
 /** What the session's composer card shows for one pending proposal. */
 export interface SpecProposalView {
@@ -172,7 +175,7 @@ function parseArgs<T extends object>(raw: unknown): Partial<T> {
 /** Validate a proposed revision and diff it against the active one, or say why not. */
 export async function buildSpecProposal(
   raw: unknown,
-  options: { freeze?: boolean; owner?: string } = {},
+  options: { freeze?: boolean; owner?: string; proposedBy?: string } = {},
 ): Promise<{ ok: true; proposal: SpecProposal } | { ok: false; reason: string }> {
   const args = parseArgs<ProposeArgs>(raw);
   const requestId = typeof args.request_id === 'string' ? args.request_id.trim() : '';
@@ -237,7 +240,7 @@ export async function buildSpecProposal(
         content,
         evidence,
         parentRevisionId: reference.revisionId,
-        proposedBy: 'agent',
+        proposedBy: options.proposedBy ?? 'agent',
         ...(options.owner ? { owner: options.owner } : {}),
       });
       if (!prepared.ok) return { ok: false, reason: prepared.reason ?? 'the proposal could not be frozen for the batch' };
@@ -300,6 +303,49 @@ export async function describeSpecPublish(
     'The before/after diff is shown above the message box in this session. Approve only if you have reviewed it there.',
   ].join('\n');
   return { ok: true, summary, proposal };
+}
+
+const DETERMINISTIC_DIFF_EVIDENCE = 'View Diff generated deterministically from the batch\'s generated clause edits.';
+
+export interface MaterializeBatchSpecProposalResult {
+  ok: boolean;
+  reason?: string;
+  proposal?: SpecProposal;
+}
+
+/**
+ * Build the pending proposal for a batch's View Diff without an agent: apply
+ * the batch's generated clause edits to the active revision (or baseline) and
+ * freeze that exact revision for the person's review.
+ */
+export async function materializeBatchSpecProposal(
+  raw: unknown,
+  options: { owner?: string } = {},
+): Promise<MaterializeBatchSpecProposalResult> {
+  const args = parseArgs<{ task_id?: unknown; request_id?: unknown; session?: unknown }>(raw);
+  const taskId = typeof args.task_id === 'string'
+    ? args.task_id.trim()
+    : typeof args.request_id === 'string' ? args.request_id.trim() : '';
+  const sessionId = options.owner?.trim()
+    || (typeof args.session === 'string' ? args.session.trim() : '');
+  if (!taskId) return { ok: false, reason: 'task_id is required' };
+  if (!sessionId) return { ok: false, reason: 'session is required to show a batch diff' };
+  const task = await getTask(taskId);
+  if (!task) return { ok: false, reason: `spec-change batch ${taskId} was not found` };
+  if (!isSpecChangeBatchTask(task.metadata)) {
+    return { ok: false, reason: `${taskId} is not a spec-change batch; only a batch has generated clause edits` };
+  }
+  const materialized = await materializeSpecChangeBatch(taskId);
+  if (!materialized.ok) return { ok: false, reason: materialized.reason };
+  const m = materialized.materialization;
+  const built = await buildSpecProposal({
+    request_id: taskId,
+    content: m.after,
+    evidence: DETERMINISTIC_DIFF_EVIDENCE,
+    expected_revision: m.parentRevisionId,
+  }, { freeze: true, owner: sessionId, proposedBy: 'yapa' });
+  if (!built.ok) return { ok: false, reason: built.reason };
+  return { ok: true, proposal: { ...built.proposal, sessionId } };
 }
 
 /**
@@ -465,8 +511,10 @@ export function registerSpecPublish(
       'Open a spec-change need for a project: appends a change item to the collection\'s single open spec-change batch '
       + '(creating the batch when none is open) instead of creating a separate spec-change request task. Use it to ask '
       + 'proactively for a change to the project\'s own spec — pass the target clause ids (existing clauses, or proposed '
-      + 'new clause ids that carry the project prefix such as YAPA-NEW-1), the change goal and enough detail for an agent '
-      + 'to generate the revision. Baseline-only clause needs create or join the separate baseline batch, but only when '
+      + 'new clause ids that carry the project prefix such as YAPA-NEW-1), the change goal, enough detail, and the exact '
+      + 'generated clause edits for every target clause: a complete replacement body for an existing clause, a full '
+      + 'clause definition for an added clause, or the id of a removed clause. View Diff later applies those edits to the '
+      + 'active revision with no agent run. Baseline-only clause needs create or join the separate baseline batch, but only when '
       + 'the collection is project-yapa; any other collection is refused and must use its human-decision path. Duplicate '
       + 'needs from the same source merge into one change item.',
     parameters: {
@@ -475,6 +523,19 @@ export function registerSpecPublish(
       title: { type: 'string', required: true, description: 'The change goal (short)' },
       reason: { type: 'string', required: true, description: 'Why the change is needed and enough detail for an agent to generate it (required)' },
       proposed_change: { type: 'string', description: 'Optional review text for the batch review brief' },
+      clause_edits: {
+        type: 'array',
+        description: 'Exact generated clause edits: one edit per target clause; replace carries its complete replacement body (no heading), add carries the full clause definition including heading, remove carries no content',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            clause_id: { type: 'string', required: true, description: 'Target clause id' },
+            action: { type: 'string', required: true, enum: ['replace', 'add', 'remove'] },
+            content: { type: 'string', description: 'Replacement body for replace; full clause definition for add' },
+          },
+        },
+      },
       waiting_task_ids: { type: 'array', items: { type: 'string' }, description: 'Existing proposed/pending tasks that wait on this change' },
       source: { type: 'string', description: 'Dedupe key of the trigger (defaults to the goal and clauses)' },
     },
@@ -498,12 +559,16 @@ export function registerSpecPublish(
       if (!args.title?.trim()) throw new Error('YAPA spec request refused: title (the change goal) is required');
       if (!args.reason?.trim()) throw new Error('YAPA spec request refused: reason (why the change is needed and enough detail for an agent to generate it) is required');
       if (!clauses.length) throw new Error('YAPA spec request refused: at least one target clause id is required');
+      const rawEdits = (args as any).clause_edits ?? (args as any).clauseEdits;
+      const edits = rawEdits !== undefined ? readSpecClauseEdits(rawEdits) : undefined;
+      if (edits && !edits.ok) throw new Error(`YAPA spec request refused: ${edits.reason}`);
       try {
         const created = await createSpecChangeRequest({
           project: args.collection.trim(),
           clauses,
           title: args.title.trim(),
           reason: args.reason.trim(),
+          ...(edits?.ok ? { generatedEdits: edits.edits } : {}),
           ...(args.proposed_change?.trim() ? { proposedChange: args.proposed_change.trim() } : {}),
           ...(Array.isArray(args.waiting_task_ids) && args.waiting_task_ids.length ? { waitingTaskIds: args.waiting_task_ids.map(String) } : {}),
           source: args.source?.trim() || `${sessionId ? `session:${sessionId}:` : ''}${args.title.trim()}:${clauses.join(',')}`,
@@ -573,8 +638,65 @@ export function registerSpecPublish(
   disposers.push(ctx.tools.register(withSyncOnWrite(withdraw)));
 
   registerProposalsRoute(ctx, proposals, decisions);
+  registerSpecDiffRoute(ctx, proposals);
 
   return () => { for (const d of disposers.reverse()) d(); };
+}
+
+/** POST /api/yapa.task-spec-diff: the deterministic View Diff for a spec-change batch. */
+function registerSpecDiffRoute(ctx: Context, proposals: SpecProposals): void {
+  const inject = (ctx as unknown as { inject?: (deps: string[], fn: (c: unknown) => void) => void }).inject;
+  if (typeof inject !== 'function') return;
+  inject.call(ctx, ['connection'], (connectionCtx) => {
+    const connection = (connectionCtx as {
+      connection: { fetch: { register(route: { path: string; methods: string[]; requestBody: 'buffered'; fetch(request: Request): Promise<Response> }): unknown } };
+    }).connection;
+    if (!connection?.fetch || typeof connection.fetch.register !== 'function') return;
+    connection.fetch.register({
+      path: SPEC_DIFF_PATH,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request: Request) => {
+        const headers = { 'cache-control': 'no-store' };
+        let body: { taskId?: unknown; collection?: unknown; session?: unknown; expectedVersion?: unknown } = {};
+        try { body = await request.json() as typeof body; } catch { /* empty */ }
+        const taskId = typeof body.taskId === 'string' ? body.taskId.trim().slice(0, 256) : '';
+        const collection = typeof body.collection === 'string' ? body.collection.trim() : '';
+        const session = typeof body.session === 'string' ? body.session.trim().slice(0, 256) : '';
+        if (!taskId || !session) {
+          return Response.json({
+            code: 'spec_diff_request_invalid',
+            error: 'taskId and session are required',
+            message: 'Could not generate the batch diff: taskId and session are required.',
+          }, { status: 400, headers });
+        }
+        const task = await getTask(taskId);
+        if (collection && task && task.collection !== collection) {
+          return Response.json({
+            code: 'spec_diff_request_invalid',
+            error: 'the task is not in this collection',
+            message: 'Could not generate the batch diff: the task is not in this collection.',
+          }, { status: 400, headers });
+        }
+        const generated = await materializeBatchSpecProposal({ task_id: taskId, session }, { owner: session });
+        if (!generated.ok || !generated.proposal) {
+          return Response.json({
+            code: 'spec_diff_unavailable',
+            error: generated.reason ?? 'the batch diff could not be generated',
+            message: generated.reason ?? 'The batch diff could not be generated.',
+          }, { status: 409, headers });
+        }
+        // One pending view for a batch: a fresh deterministic application of
+        // the generated edits replaces any older diff the person was shown.
+        for (const [id, p] of proposals) {
+          if (p.requestId === generated.proposal.requestId) proposals.delete(id);
+        }
+        proposals.set(generated.proposal.id, generated.proposal);
+        while (proposals.size > MAX_PROPOSALS) proposals.delete(proposals.keys().next().value as string);
+        return Response.json({ proposal: proposalView(generated.proposal) }, { headers });
+      },
+    });
+  });
 }
 
 /** Approve, reject or dismiss one proposal from the composer card. */
@@ -594,7 +716,16 @@ export async function decideSpecProposal(
     return { status: 200, body: { ok: true, action } };
   }
   const fresh = await buildSpecProposal({ request_id: p.requestId, content: p.content, evidence: p.evidence, expected_revision: p.parentRevisionId });
-  if (!fresh.ok) return { status: 409, body: { error: `Not published: ${fresh.reason}. Ask the agent to propose it again.` } };
+  if (!fresh.ok) {
+    return {
+      status: 409,
+      body: {
+        error: `Not published: ${fresh.reason}. ${p.batch
+          ? 'Generate a fresh View Diff from the batch.'
+          : 'Ask the agent to propose it again.'}`,
+      },
+    };
+  }
   const approvedBy = getConfig().USERNAME;
   if (!approvedBy.trim()) return { status: 409, body: { error: 'A YAPA user identity is required to approve a spec change.' } };
   try {

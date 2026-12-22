@@ -34,7 +34,8 @@ import {
   projectTargetClauseViolation,
   type SpecChangeTarget,
 } from '../specs/target.js';
-import { addSpecChangeItem, attachWaitingTaskToBatch, type SpecChangeBatch } from '../specs/batch.js';
+import { addSpecChangeItem, attachWaitingTaskToBatch, specChangeReference, type SpecChangeBatch } from '../specs/batch.js';
+import { applySpecClauseEdits, readSpecClauseEdits, type SpecClauseEdit } from '../specs/edit.js';
 import { storeMemory } from '../memory/store.js';
 
 /** Who is creating the task, for the impact ledger (never used for behavior). */
@@ -321,7 +322,13 @@ export async function ensureSpecChangeTask(
   rationale: string,
   target?: SpecChangeTarget,
   proposedChange?: string,
-  opts: { source?: string; triggerTaskId?: string; waitingTaskIds?: string[]; addedBy?: string } = {},
+  opts: {
+    source?: string;
+    triggerTaskId?: string;
+    waitingTaskIds?: string[];
+    addedBy?: string;
+    generatedEdits?: SpecClauseEdit[];
+  } = {},
 ): Promise<string> {
   const normalized = [...new Set(clauses.map(value => value.trim()).filter(Boolean))].sort();
   if (!normalized.length) {
@@ -341,6 +348,22 @@ export async function ensureSpecChangeTask(
   }
   const violation = projectTargetClauseViolation(resolvedTarget, normalized, baselineIds);
   if (violation) throw new Error(violation);
+  // Model-generated edits are optional and can be stale or targeted at another
+  // spec copy; never let an invalid suggestion block a real spec-change need.
+  let generatedEdits = opts.generatedEdits;
+  if (generatedEdits) {
+    const reference = await specChangeReference(collection, resolvedTarget);
+    const read = readSpecClauseEdits(generatedEdits);
+    const targets = new Set(normalized);
+    const covered = new Set(read.ok ? read.edits.map(edit => edit.clauseId) : []);
+    const applicable = reference
+      && read.ok
+      && read.edits.length === targets.size
+      && covered.size === targets.size
+      && [...targets].every(id => covered.has(id))
+      && applySpecClauseEdits(reference.content, read.edits).ok;
+    if (!applicable) generatedEdits = undefined;
+  }
   // Every target keeps one open batch: a need becomes a change item there
   // instead of a separate request task.
   const goal = triggerTitle.trim() || 'Revise the project spec';
@@ -360,6 +383,7 @@ export async function ensureSpecChangeTask(
       ...(opts.triggerTaskId ? [opts.triggerTaskId] : []),
     ])],
     ...(proposedChange?.trim() ? { briefText: proposedChange.trim() } : {}),
+    ...(generatedEdits ? { generatedEdits } : {}),
     originalRevisionId: revisionId,
     ...(opts.addedBy ? { addedBy: opts.addedBy } : {}),
   });
@@ -540,7 +564,10 @@ async function admitNewTask(
         try {
           const gateId = await ensureSpecChangeTask(
             collection, title, check.revision, baselineClauses, check.rationale, 'baseline', undefined,
-            { ...(triggerTaskId ? { triggerTaskId } : {}) },
+            {
+              ...(triggerTaskId ? { triggerTaskId } : {}),
+              ...(assessment.generatedEdits ? { generatedEdits: assessment.generatedEdits } : {}),
+            },
           );
           const reason = `${gateReason ?? check.rationale} — target: ${specChangeTargetPlainText(collection, 'baseline')}`;
           return {
@@ -593,7 +620,10 @@ async function admitNewTask(
       const requestTarget = inferSpecChangeTarget(collection, reviseClauses, baselineIds);
       const gateId = await ensureSpecChangeTask(
         collection, title, check.revision, reviseClauses, check.rationale, requestTarget, undefined,
-        { ...(triggerTaskId ? { triggerTaskId } : {}) },
+        {
+          ...(triggerTaskId ? { triggerTaskId } : {}),
+          ...(assessment.generatedEdits ? { generatedEdits: assessment.generatedEdits } : {}),
+        },
       );
       const reason = `${gateReason ?? check.rationale} — target: ${specChangeTargetPlainText(collection, requestTarget)}`;
       return {

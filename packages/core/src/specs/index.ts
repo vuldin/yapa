@@ -1,4 +1,5 @@
 export * from './format.js';
+export * from './edit.js';
 export * from './target.js';
 export * from './baseline.js';
 export * from './lifecycle.js';

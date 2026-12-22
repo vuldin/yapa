@@ -27,6 +27,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { getActiveProjectSpec, baselineDerivedClauseIds } from './store.js';
 import { DEFAULT_PROJECT_SPEC, baselineSpecRevisionId, type BaselineRollout } from './baseline.js';
 import { parseSpecClauses } from './format.js';
+import { applySpecClauseEdits, readSpecClauseEdits, type SpecClauseEdit } from './edit.js';
 import { analyzeSpecRevision } from './change-policy.js';
 import { isSpecChangeRequestTask, type SpecChangeRequest } from './admission.js';
 import { claimMetadataOf } from '../tasks/claim-meta.js';
@@ -141,6 +142,14 @@ export interface SpecChangeItem {
   goal: string;
   /** Enough detail for an agent to generate the change. */
   details?: string;
+  /**
+   * The exact clause edits generated for this item when it was added: one
+   * replacement body per changed clause, one full definition per added
+   * clause, or the id of each removed clause.
+   */
+  generatedEdits?: SpecClauseEdit[];
+  /** Active revision the generated edits were produced against (history). */
+  generatedEditsRevisionId?: string;
   /** Tasks blocked by this batch because of this item. */
   waitingTaskIds: string[];
   /** Revision the need was recorded against (history; the batch re-bases when the spec moves). */
@@ -244,6 +253,87 @@ export function specChangeBatchTitle(collection: string, target: SpecChangeTarge
 
 export function specChangeBatchClauses(batch: Pick<SpecChangeBatch, 'items'>): string[] {
   return [...new Set(batch.items.filter(isLiveSpecChangeItem).flatMap(item => item.clauses))].sort();
+}
+
+/** Materialized, review-time view of a batch's generated clause edits against the active spec. */
+export interface SpecChangeBatchMaterialization {
+  batchId: string;
+  collection: string;
+  target: SpecChangeTarget;
+  parentRevisionId: string;
+  before: string;
+  after: string;
+  liveItemCount: number;
+}
+
+export type SpecChangeBatchMaterializationResult =
+  | { ok: true; materialization: SpecChangeBatchMaterialization }
+  | { ok: false; reason: string };
+
+/**
+ * Apply every live change item's generated clause edits to the currently
+ * active spec (or active baseline for a baseline batch). Missing, duplicate
+ * or non-applicable edits are refused; this never calls an agent.
+ */
+export async function materializeSpecChangeBatch(batchId: string): Promise<SpecChangeBatchMaterializationResult> {
+  const task = await (await taskUpdate()).getTask(batchId);
+  if (!task) return { ok: false, reason: `spec-change batch ${batchId} was not found` };
+  if (!isSpecChangeBatchTask(task.metadata)) return { ok: false, reason: `${batchId} is not a spec-change batch` };
+  if (isTaskClosed(task.metadata) || task.metadata.resolution || task.metadata.closed_at) {
+    return { ok: false, reason: `spec-change batch ${batchId} is already closed` };
+  }
+  const batch = task.metadata.spec_change_batch as SpecChangeBatch;
+  const reference = await specChangeReference(task.collection, batch.target);
+  if (!reference) {
+    return {
+      ok: false,
+      reason: batch.target === 'baseline' ? 'the baseline spec is unavailable' : `project ${task.collection} has no active project spec`,
+    };
+  }
+  const live = batch.items.filter(isLiveSpecChangeItem);
+  if (!live.length) return { ok: false, reason: 'the batch has no open change items to diff' };
+
+  const combined: SpecClauseEdit[] = [];
+  const seen = new Map<string, string>();
+  for (const item of live) {
+    if (!item.generatedEdits?.length) {
+      return { ok: false, reason: `change item ${item.id} has no generated clause edits; regenerate that change item` };
+    }
+    const read = readSpecClauseEdits(item.generatedEdits);
+    if (!read.ok) return { ok: false, reason: `change item ${item.id} has invalid generated clause edits: ${read.reason}` };
+    const targets = new Set(item.clauses);
+    const covered = new Set(read.edits.map(edit => edit.clauseId));
+    if (read.edits.length !== targets.size || covered.size !== targets.size || [...targets].some(id => !covered.has(id))) {
+      return { ok: false, reason: `change item ${item.id}'s generated edits do not cover exactly its target clauses` };
+    }
+    for (const edit of read.edits) {
+      const previous = seen.get(edit.clauseId);
+      if (previous) {
+        return { ok: false, reason: `generated edits for clause ${edit.clauseId} appear in both ${previous} and ${item.id}` };
+      }
+      seen.set(edit.clauseId, item.id);
+      combined.push(edit);
+    }
+  }
+  const missing = [...new Set(live.flatMap(item => item.clauses))].filter(id => !seen.has(id));
+  if (missing.length) return { ok: false, reason: `missing generated clause edits for ${missing.join(', ')}` };
+  const applied = applySpecClauseEdits(reference.content, combined);
+  if (!applied.ok) return { ok: false, reason: `the generated clause edits cannot be applied: ${applied.reason}` };
+  if (applied.content === reference.content) {
+    return { ok: false, reason: 'the generated clause edits do not change the active spec' };
+  }
+  return {
+    ok: true,
+    materialization: {
+      batchId,
+      collection: task.collection,
+      target: batch.target,
+      parentRevisionId: reference.revisionId,
+      before: reference.content,
+      after: applied.content,
+      liveItemCount: live.length,
+    },
+  };
 }
 
 /** A live item is an open need the batch still has to address. */
@@ -399,6 +489,8 @@ export interface AddSpecChangeItemInput {
   goal: string;
   /** Enough detail for an agent to generate the change. */
   details?: string;
+  /** Exact clause edits generated for the item's target clauses. */
+  generatedEdits?: SpecClauseEdit[];
   /** Tasks blocked by the batch because of this item. */
   waitingTaskIds?: string[];
   /** Seed text for the review brief when the batch is created. */
@@ -425,6 +517,46 @@ export interface AddSpecChangeItemResult {
 }
 
 const SPEC_CHANGE_BATCH_LOCK = '__spec_change_batch__';
+
+/**
+ * Validate generated edits for one item's target clause set. The edits must
+ * cover exactly those clauses and must apply cleanly to the active reference.
+ */
+function validateGeneratedEdits(
+  reference: { content: string },
+  clauses: readonly string[],
+  raw: readonly SpecClauseEdit[],
+): SpecClauseEdit[] {
+  const read = readSpecClauseEdits(raw);
+  if (!read.ok) throw new SpecChangeBatchError(`generated clause edits are invalid: ${read.reason}`);
+  const targets = new Set(clauses);
+  const covered = new Set(read.edits.map(edit => edit.clauseId));
+  if (read.edits.length !== targets.size || covered.size !== targets.size || [...targets].some(id => !covered.has(id))) {
+    throw new SpecChangeBatchError(
+      `generated clause edits must carry exactly one edit for each target clause (${clauses.join(', ') || 'none'})`,
+    );
+  }
+  const applied = applySpecClauseEdits(reference.content, read.edits);
+  if (!applied.ok) throw new SpecChangeBatchError(`generated clause edits cannot be applied to the active spec: ${applied.reason}`);
+  return read.edits;
+}
+
+/** One generated edit per affected clause across the whole live batch. */
+function assertUniqueLiveGeneratedEdits(items: SpecChangeItem[]): void {
+  const seen = new Map<string, string>();
+  for (const item of items) {
+    if (!isLiveSpecChangeItem(item)) continue;
+    for (const edit of item.generatedEdits ?? []) {
+      const previous = seen.get(edit.clauseId);
+      if (previous) {
+        throw new SpecChangeBatchError(
+          `generated clause edits for ${edit.clauseId} appear in both ${previous} and ${item.id}`,
+        );
+      }
+      seen.set(edit.clauseId, item.id);
+    }
+  }
+}
 
 function mergeUnique(existing: readonly string[], incoming: readonly string[] | undefined): string[] {
   return [...new Set([...existing, ...(incoming ?? [])].map(v => String(v ?? '').trim()).filter(Boolean))].sort();
@@ -478,6 +610,9 @@ export async function addSpecChangeItem(input: AddSpecChangeItemInput): Promise<
     const now = Math.floor(Date.now() / 1000);
 
     if (!existing) {
+      const edits = input.generatedEdits
+        ? validateGeneratedEdits(reference, clauses, input.generatedEdits)
+        : undefined;
       const item: SpecChangeItem = {
         id: 'item-1',
         source,
@@ -486,6 +621,7 @@ export async function addSpecChangeItem(input: AddSpecChangeItemInput): Promise<
         clauses,
         goal,
         ...(details ? { details } : {}),
+        ...(edits ? { generatedEdits: edits, generatedEditsRevisionId: reference.revisionId } : {}),
         waitingTaskIds,
         originalRevisionId,
         disposition: nextItemDisposition(),
@@ -556,7 +692,13 @@ export async function addSpecChangeItem(input: AddSpecChangeItemInput): Promise<
     }
     const currentBatch = currentTask.metadata.spec_change_batch as SpecChangeBatch;
     const request = currentTask.metadata.spec_change_request as SpecChangeRequest;
-    const items = currentBatch.items.map(item => ({ ...item, clauses: [...item.clauses], sourceTaskIds: [...item.sourceTaskIds], waitingTaskIds: [...item.waitingTaskIds] }));
+    const items = currentBatch.items.map(item => ({
+      ...item,
+      clauses: [...item.clauses],
+      sourceTaskIds: [...item.sourceTaskIds],
+      waitingTaskIds: [...item.waitingTaskIds],
+      ...(item.generatedEdits ? { generatedEdits: item.generatedEdits.map(edit => ({ ...edit })) } : {}),
+    }));
     // Only live items absorb a need: a closed item (published, withdrawn,
     // rejected) must not be silently resurrected by a later need.
     const match = items.find(item => (item.disposition === 'open' || item.disposition === 'pending')
@@ -572,6 +714,10 @@ export async function addSpecChangeItem(input: AddSpecChangeItemInput): Promise<
         activeClauseIds,
       );
       match.clauses = mergedClauses;
+      if (input.generatedEdits) {
+        match.generatedEdits = validateGeneratedEdits(reference, mergedClauses, input.generatedEdits);
+        match.generatedEditsRevisionId = reference.revisionId;
+      }
       match.sourceTaskIds = mergeUnique(match.sourceTaskIds, sourceTaskIds);
       match.waitingTaskIds = mergeUnique(match.waitingTaskIds, waitingTaskIds);
       match.originalRevisionId = match.originalRevisionId || originalRevisionId;
@@ -589,6 +735,12 @@ export async function addSpecChangeItem(input: AddSpecChangeItemInput): Promise<
         clauses,
         goal,
         ...(details ? { details } : {}),
+        ...(input.generatedEdits
+          ? {
+            generatedEdits: validateGeneratedEdits(reference, clauses, input.generatedEdits),
+            generatedEditsRevisionId: reference.revisionId,
+          }
+          : {}),
         waitingTaskIds,
         originalRevisionId,
         disposition: nextItemDisposition(),
@@ -598,6 +750,7 @@ export async function addSpecChangeItem(input: AddSpecChangeItemInput): Promise<
       items.push(item);
     }
     const nextNumber = currentBatch.nextItemNumber + (merged ? 0 : 1);
+    assertUniqueLiveGeneratedEdits(items);
     const allClauses = specChangeBatchClauses({ items });
     let brief = { ...currentBatch.brief };
     if (!brief.edited) {

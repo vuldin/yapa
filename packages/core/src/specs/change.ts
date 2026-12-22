@@ -53,6 +53,7 @@ import {
   type SpecChangeBatch,
   type SpecChangeItem,
 } from './batch.js';
+import type { SpecClauseEdit } from './edit.js';
 
 export class SpecChangeError extends Error {
   readonly code: string = 'spec_change';
@@ -81,6 +82,8 @@ export interface CreateSpecChangeRequestInput {
   source?: string;
   /** Change goal plus generation detail for the requesting task; defaults from title and reason. */
   proposedChange?: string;
+  /** Exact clause edits generated for the need's target clauses. */
+  generatedEdits?: SpecClauseEdit[];
 }
 
 export interface SpecChangeRequestCreated {
@@ -260,6 +263,7 @@ export async function createSpecChangeRequest(input: CreateSpecChangeRequestInpu
     goal: String(trigger),
     details: reason,
     originalRevisionId: revisionId,
+    ...(input.generatedEdits ? { generatedEdits: input.generatedEdits } : {}),
     ...(input.proposedChange?.trim() ? { briefText: input.proposedChange.trim() } : {}),
     addedBy: 'agent',
   });

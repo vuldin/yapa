@@ -598,4 +598,26 @@ describe('task creation spec admission', () => {
     expect(assessed).toBe(1);
     expect((await getTask(made.id))?.metadata.spec_check).toMatchObject({ outcome: 'defect-fix' });
   });
+
+  it('records generated clause edits from an automatic spec-change check', async () => {
+    const project = 'private-spec-edits-auto';
+    const revision = await installWithClause(project, 'DEMO-AUTO-1', 'Auto rule', 'Existing auto rule.');
+    const id = await createTask('Change the automatic rule', { ...dor }, project, {
+      specAssessmentCall: async () => JSON.stringify({
+        outcome: 'needs-spec-change',
+        clauses: ['DEMO-AUTO-1'],
+        revise: ['DEMO-AUTO-1'],
+        edits: [{ clause_id: 'DEMO-AUTO-1', action: 'replace', content: 'Changed auto rule.' }],
+        rationale: 'The automatic rule needs a new wording.',
+      }),
+    });
+    const task = await getTask(id);
+    const batchId = task?.metadata.spec_gate?.target as string | undefined;
+    expect(batchId).toBeTruthy();
+    const batch = (await getTask(batchId!))?.metadata.spec_change_batch;
+    expect(batch.items[0].generatedEdits).toEqual([
+      { clauseId: 'DEMO-AUTO-1', action: 'replace', content: 'Changed auto rule.' },
+    ]);
+    expect(batch.items[0].generatedEditsRevisionId).toBe(revision.id);
+  });
 });

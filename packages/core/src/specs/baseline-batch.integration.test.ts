@@ -14,6 +14,7 @@ import {
 import {
   addSpecChangeItem,
   listOpenSpecChangeBatches,
+  materializeSpecChangeBatch,
   prepareSpecChangeProposal,
   withdrawSpecChangeItem,
 } from './batch.js';
@@ -215,5 +216,30 @@ describe('baseline and project-yapa spec-change batches together', () => {
       project: other, clauses: ['SCOPE-2'], reason: 'Try a baseline change outside project-yapa.',
     })).rejects.toThrow(/project-yapa/);
     expect(await listOpenSpecChangeBatches(other, 'baseline')).toHaveLength(0);
+  });
+
+  it('materializes generated baseline edits against the active baseline', async () => {
+    if (!(await getActiveProjectSpec('project-yapa'))) await projectYapaSpec();
+    const created = await createSpecChangeRequest({
+      project: 'project-yapa',
+      target: 'baseline',
+      clauses: ['SCOPE-2'],
+      title: 'Clarify the baseline scope rule',
+      reason: 'The baseline rule needs clearer wording.',
+      source: 'integration:materialize-baseline',
+      generatedEdits: [{
+        clauseId: 'SCOPE-2',
+        action: 'replace',
+        content: 'Clarified baseline scope rule from generated edits.',
+      }],
+    });
+    const materialized = await materializeSpecChangeBatch(created.batchId);
+    expect(materialized.ok).toBe(true);
+    if (materialized.ok) {
+      expect(materialized.materialization.parentRevisionId).toBe(baselineSpecRevisionId());
+      expect(materialized.materialization.before).toBe(DEFAULT_PROJECT_SPEC.content);
+      expect(materialized.materialization.after).toContain('Clarified baseline scope rule from generated edits.');
+    }
+    await withdrawSpecChangeRequest(created.batchId, 'test cleanup');
   });
 });

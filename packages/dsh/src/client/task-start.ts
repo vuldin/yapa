@@ -2,6 +2,7 @@
 import type { YapaTaskView } from '../status-types.js';
 import type { Translate } from './format.js';
 import { setTaskCard } from './task-card-store.js';
+import type { PendingSpecProposal } from './spec-diff.js';
 
 export interface TaskStartClaimInput {
   taskId: string;
@@ -63,6 +64,19 @@ export interface TaskSpecChangeTextRequest {
 
 export type TaskSpecChangeSave = (input: TaskSpecChangeTextRequest) => Promise<unknown>;
 
+export interface TaskSpecDiffRequest {
+  taskId: string;
+  collection: string;
+  currentSessionId: string;
+  expectedVersion?: number;
+}
+
+export interface TaskSpecDiffView {
+  proposal: PendingSpecProposal;
+}
+
+export type TaskSpecDiff = (input: TaskSpecDiffRequest) => Promise<TaskSpecDiffView>;
+
 export interface TaskReviewDecisionRequest {
   taskId: string;
   collection: string;
@@ -87,6 +101,8 @@ export interface TaskStartActions {
   approveSpec?(request: TaskSpecApprovalRequest): Promise<void>;
   /** Save the spec-change request's edited proposed-change text (goal + generation detail). */
   saveSpecChange?(request: TaskSpecChangeTextRequest): Promise<void>;
+  /** Generate and show the batch's deterministic View Diff (no agent runs). */
+  viewSpecDiff?(request: TaskSpecDiffRequest): Promise<TaskSpecDiffView>;
   /** Tell the session's agent what the person just decided (queued as their message, so an idle agent continues). */
   notify?(sessionId: string, text: string): Promise<void>;
 }
@@ -99,6 +115,7 @@ export interface TaskStartServices {
   loadSpec?: (collection: string) => Promise<ActiveSpecView | null>;
   approveSpec?: (request: TaskSpecApprovalRequest) => Promise<void>;
   saveSpecChange?: TaskSpecChangeSave;
+  viewSpecDiff?: TaskSpecDiff;
 }
 
 export interface SessionWorkspace {
@@ -214,6 +231,28 @@ async function saveSpecChangeText(input: TaskSpecChangeTextRequest): Promise<voi
   throw new TaskStartError(message, typeof body?.code === 'string' ? body.code : undefined);
 }
 
+async function viewSpecDiffRequest(input: TaskSpecDiffRequest): Promise<TaskSpecDiffView> {
+  const response = await fetch('api/yapa.task-spec-diff', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({
+      taskId: input.taskId,
+      collection: input.collection,
+      session: input.currentSessionId,
+      ...(input.expectedVersion !== undefined ? { expectedVersion: input.expectedVersion } : {}),
+    }),
+  });
+  const body = await response.json().catch(() => ({})) as { proposal?: PendingSpecProposal; message?: string; error?: string };
+  if (response.ok && body.proposal) return { proposal: body.proposal };
+  throw new TaskStartError(
+    typeof body?.message === 'string' && body.message
+      ? body.message
+      : typeof body?.error === 'string' && body.error
+        ? body.error
+        : 'Could not generate this batch\'s diff',
+  );
+}
+
 export async function loadActiveSpec(collection: string): Promise<ActiveSpecView | null> {
   const response = await fetch(`api/yapa.spec?collection=${encodeURIComponent(collection)}`, {
     headers: { accept: 'application/json' },
@@ -300,6 +339,7 @@ export function createTaskStartActions(services: TaskStartServices): TaskStartAc
   const readSpec = services.loadSpec ?? loadActiveSpec;
   const applySpecApproval = services.approveSpec ?? approveSpecRequest;
   const applySpecChange = services.saveSpecChange ?? saveSpecChangeText;
+  const applySpecDiff = services.viewSpecDiff ?? viewSpecDiffRequest;
   return {
     async open(request: TaskOpenRequest): Promise<void> {
       const collection = request.collection.trim();
@@ -377,6 +417,14 @@ export function createTaskStartActions(services: TaskStartServices): TaskStartAc
       if (!request.taskId) throw new Error('The spec-change request is unavailable');
       if (!proposedChange) throw new Error('The proposed change text is empty');
       await applySpecChange({ ...request, collection, proposedChange });
+    },
+
+    async viewSpecDiff(request: TaskSpecDiffRequest): Promise<TaskSpecDiffView> {
+      const collection = request.collection.trim();
+      if (!collection) throw new Error('The task collection is unavailable');
+      if (!request.taskId) throw new Error('The spec-change batch is unavailable');
+      if (!request.currentSessionId) throw new Error('The Session is unavailable');
+      return applySpecDiff({ ...request, collection });
     },
   };
 }

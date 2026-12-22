@@ -25,6 +25,11 @@ export class ProjectSpecFormatError extends Error {
 const CLAUSE_HEADING = /^#{2,6}\s+([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+)\s+[—–-]\s+(.+?)\s*\{authority=([a-z][a-z-]*)\}(?:\s+\{overrides=([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+)\})?\s*$/;
 const CLAUSE_LIKE_HEADING = /^#{2,6}\s+[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+\s+[—–-]/;
 
+/** The clause id on a valid clause heading line, if this line is one. */
+export function specClauseHeadingId(line: string): string | undefined {
+  return line.match(CLAUSE_HEADING)?.[1];
+}
+
 export interface SpecClauseBlock extends SpecClause {
   /** The text under the heading, up to the next heading or end of document. */
   body: string;
