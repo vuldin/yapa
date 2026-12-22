@@ -30,6 +30,7 @@ import { parseSpecClauses } from './format.js';
 import { applySpecClauseEdits, readSpecClauseEdits, type SpecClauseEdit } from './edit.js';
 import { analyzeSpecRevision } from './change-policy.js';
 import { isSpecChangeRequestTask, type SpecChangeRequest } from './admission.js';
+import { assertSpecChangeRequestMutable } from './change-guard.js';
 import { claimMetadataOf } from '../tasks/claim-meta.js';
 import { isCoordinationUnavailable, requireCoordination } from '../sync/coordination.js';
 import {
@@ -1192,6 +1193,7 @@ export async function repairSpecChangeItems(
     if (isTaskClosed(task.metadata) || task.metadata.resolution || task.metadata.closed_at) {
       throw new SpecChangeBatchError(`spec-change batch ${batchId} is already closed`);
     }
+    await assertSpecChangeRequestMutable(collection, batchId, task.metadata);
     const batch = task.metadata.spec_change_batch as SpecChangeBatch;
     const request = task.metadata.spec_change_request as SpecChangeRequest;
     const byId = new Map(repairs.map(repair => [repair.itemId, repair]));
@@ -1276,6 +1278,7 @@ export async function withdrawSpecChangeItem(
     if (isTaskClosed(task.metadata) || task.metadata.resolution || task.metadata.closed_at) {
       throw new SpecChangeBatchError(`spec-change batch ${batchId} is already closed`);
     }
+    await assertSpecChangeRequestMutable(collection, batchId, task.metadata);
     const batch = task.metadata.spec_change_batch as SpecChangeBatch;
     const request = task.metadata.spec_change_request as SpecChangeRequest;
     const item = batch.items.find(entry => entry.id === itemId);

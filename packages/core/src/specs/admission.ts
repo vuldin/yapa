@@ -54,6 +54,13 @@ export interface SpecChangeRequest {
   publishedRevisionId?: string;
   /** When that revision was published. */
   publishedAt?: number;
+  /** Set while a publication for this request is publishing/finalizing; mutations wait for it. */
+  approvalInProgressAt?: number;
+  /** Token of the publication attempt that owns the marker. */
+  approvalOwner?: string;
+  /** Process of the owner; ready liveness lets a retry recover after a crash. */
+  approvalOwnerPid?: number;
+  approvalOwnerHost?: string;
   /** Human approval record for an approved baseline batch (baseline target only). */
   baselineApprovalId?: string;
   /** Rollout choice a person approved for the baseline change. */
