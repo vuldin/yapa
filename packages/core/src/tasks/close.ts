@@ -6,9 +6,10 @@
  *                    questions, ideas), each linked to the task
  *   follow_ups       new tasks, noting the task they came from
  *   decision_needed  a choice only a person can make: recorded as a decision
- *                    that is needed, and the task waits on it (pending, with
- *                    `waits_on`), so the agent can take other work and the
- *                    task comes back by itself once the decision is recorded
+ *                    that is needed, and the task waits on it at its stage
+ *                    (`waits_on`), so the agent can take other work and a
+ *                    ready task comes back to the queue once the decision is
+ *                    recorded
  *
  * @module @yapa/core/tasks/close
  */
@@ -26,7 +27,7 @@ import { metadataList } from '../metadata-adapter.js';
 import { formatDuration, formatTaskDate, formatTaskDay } from './dates.js';
 import type { CompleteResult } from './update.js';
 import type { ReleaseResult } from './claim.js';
-import type { TaskResolution } from './status.js';
+import { isTaskClosed, TaskStageError, type TaskResolution } from './status.js';
 
 export interface LearnedItem extends TypedFields {
   content: string;
@@ -113,8 +114,8 @@ export async function recordForTask(
 }
 
 /**
- * Record a decision only a person can make, and set the task to wait on it:
- * pending with the decision in `waits_on` (a claim is released as pending).
+ * Record a decision only a person can make, and make the open task wait on it
+ * at its current stage (`waits_on`); the stage and any held claim are kept.
  */
 export async function requestDecision(
   taskId: string,
@@ -124,11 +125,19 @@ export async function requestDecision(
 ): Promise<TaskUpdateResult & { decision: string }> {
   const task = await getTask(taskId);
   if (!task) throw new Error(`Task ${taskId} not found`);
+  if (isTaskClosed(task.metadata)) {
+    throw new TaskStageError('A closed task cannot wait on a decision; reopen it to intake or ready first');
+  }
   if (!d.question?.trim()) throw new Error('decision_needed needs a question');
-  if (await keepsRecordsElsewhere(task.collection)) throw new RecordsElsewhereError(task.collection, 'decision_needed (a YAPA decision the task waits on)', 'set the task to blocked with a blocked_reason that names the record');
+  const forbidden = ['status', 'paused', 'blockedReason', 'blockedNextActor']
+    .filter(key => (extra as Record<string, unknown>)[key] !== undefined);
+  if (forbidden.length) {
+    throw new TaskStageError(`A decision request keeps the task's stage and claim; leave out ${forbidden.join(', ')} and update them separately`);
+  }
+  if (await keepsRecordsElsewhere(task.collection)) throw new RecordsElsewhereError(task.collection, 'decision_needed (a YAPA decision the task waits on)', 'pause the task (paused: true) with a blocked_reason that names the record');
   // An update that would be refused is refused before the decision is stored.
   recurrenceChanges(task.id, task.metadata, extra);
-  await checkSeriesUpdate(task, { ...extra, status: 'pending' });
+  await checkSeriesUpdate(task, extra);
   const content = [d.question.trim(), d.context?.trim()].filter(Boolean).join('\n\n');
   const typed = normalizeTyped({
     kind: 'decision', status: 'needed', options: d.options, task_ids: [task.id],
@@ -139,7 +148,7 @@ export async function requestDecision(
   const decision = r.ids.length > 1 ? String(r.ids[0]).replace(/-0$/, '') : r.ids[0];
   const waits = [...new Set([...metadataList(task.metadata.waits_on), decision])];
   try {
-    const u = await updateTask(task.id, { ...extra, status: 'pending', waits_on: waits }, ctx);
+    const u = await updateTask(task.id, { ...extra, waits_on: waits }, ctx);
     return { ...u, decision };
   } catch (e) {
     // Refused after all (the task changed since the check above): no decision without a task waiting on it,

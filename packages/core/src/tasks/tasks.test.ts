@@ -54,6 +54,18 @@ describe('updateTask title', () => {
   });
 });
 
+describe('create task stage validation', () => {
+  it('refuses to create a closed task paused or blocked', async () => {
+    const C = 'project-create-closed-paused';
+    await expect(createTask('closed and paused', {
+      status: 'complete', paused: true, resolution: 'done',
+    }, C)).rejects.toThrow(/closed task cannot be created paused/);
+    await expect(createTask('closed with a blocked reason', {
+      status: 'complete', blockedReason: 'not really', resolution: 'done',
+    }, C)).rejects.toThrow(/closed task cannot be created paused/);
+  });
+});
+
 describe('removeDependency', () => {
   it('removes the edge from both sides', async () => {
     const a = await createTask('task a', {}, 'project-acme');
@@ -123,18 +135,19 @@ describe('claiming a task', () => {
     expect((await getTask(umbrella))?.metadata.claim).toBeUndefined();
   });
 
-  it('leaves a blocked prerequisite blocked when claiming its dependent', async () => {
+  it('leaves a paused prerequisite paused at its stage when claiming its dependent', async () => {
     const C = 'project-claim-blocked';
     const root = await createTask('blocked prerequisite', {}, C);
     await updateTask(root, { status: 'in_progress' });
-    await updateTask(root, { status: 'blocked', blockedReason: 'waiting on access' });
+    await updateTask(root, { paused: true, blockedReason: 'waiting on access' });
     const top = await createTask('dependent top', {}, C);
     await addDependency(top, root);
 
     await updateTask(top, { status: 'in_progress' }, { session: 'sess-cascade' });
 
     const prerequisite = (await getTask(root))?.metadata;
-    expect(prerequisite?.status).toBe('blocked');
+    expect(prerequisite?.status).toBe('in_progress');
+    expect(prerequisite?.paused).toBe(true);
     expect(prerequisite?.blockedReason).toBe('waiting on access');
     expect((await getTask(top))?.metadata.status).toBe('in_progress');
   });

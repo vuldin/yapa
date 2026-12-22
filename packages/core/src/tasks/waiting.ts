@@ -25,7 +25,7 @@ import { knownUsers, usersIn } from '../memory/known-users.js';
 import { getConfig } from '../config.js';
 import { isUpcoming } from './recurrence.js';
 import { metadataList } from '../metadata-adapter.js';
-import { isTaskClosed } from './status.js';
+import { isTaskClosed, isTaskPaused } from './status.js';
 
 export interface WaitingItem {
   id: string;
@@ -45,6 +45,8 @@ export interface WaitingItem {
   options?: string[];
   recommendation?: string;
   reason?: string;
+  /** Who resumes a paused task next. */
+  next_actor?: string;
   /** Tasks that wait on this decision or question (`waits_on`). */
   waiting_tasks?: string[];
 }
@@ -134,11 +136,12 @@ export async function waitingOn(opts: WaitingOptions = {}): Promise<WaitingResul
           since: Number(m.updated_at ?? m.created_at ?? 0), status: m.status,
           ...(m.notes ? { reason: String(m.notes).slice(0, 300) } : {}),
         });
-      } else if (m.status === 'blocked') {
+      } else if (isTaskPaused(m)) {
         out.blocked.push({
           id: t.id, collection, what: 'blocked', title: t.content, for: owner ? [owner] : [], by: owner,
           since: Number(m.updated_at ?? m.created_at ?? 0), status: 'blocked',
           ...(m.blockedReason || m.blocked_reason ? { reason: String(m.blockedReason ?? m.blocked_reason) } : {}),
+          ...(typeof m.blockedNextActor === 'string' ? { next_actor: m.blockedNextActor } : {}),
         });
       }
     }
@@ -206,6 +209,7 @@ export function waitingLine(i: WaitingItem, opts: { collection?: boolean } = {})
   if (i.recommendation) extra.push(`recommended: ${i.recommendation}`);
   if (i.waiting_tasks?.length) extra.push(`waiting: ${i.waiting_tasks.join(', ')}`);
   if (i.reason && i.what === 'blocked') extra.push(`reason: ${i.reason}`);
+  if (i.next_actor && i.what === 'blocked') extra.push(`next: ${i.next_actor}`);
   return extra.length ? `${head}\n  ${extra.join('; ')}` : head;
 }
 

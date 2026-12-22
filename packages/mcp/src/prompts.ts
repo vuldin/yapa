@@ -8,7 +8,7 @@ export function registerPrompts(server: McpServer): void {
       const [due, inProgress, blocked] = await Promise.all([
         getDueTasks(true),
         listTasks({ status: 'in_progress' }),
-        listTasks({ status: 'blocked' }),
+        listTasks().then(tasks => tasks.filter(t => isTaskPaused(t.metadata))),
       ]);
 
       const overdue = due.filter(t => t.daysUntil < 0);
@@ -131,4 +131,5 @@ import {
   listCollectionsWithCounts,
   listMemories,
   listTasks,
+  isTaskPaused,
 } from '@yapa/core';

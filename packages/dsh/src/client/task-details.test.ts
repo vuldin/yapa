@@ -169,8 +169,8 @@ describe('task start details', () => {
     expect(prompt).toContain('definition-of-ready');
     expect(prompt).toContain('recommended answers in one pass');
     expect(prompt).toContain('override them');
-    expect(prompt).toContain('keeping status proposed');
-    expect(prompt).toContain('do not set its status to pending');
+    expect(prompt).toContain('keeping the task in intake');
+    expect(prompt).toContain('do not accept it into ready');
     expect(prompt).toContain('Do not create a new task or goal');
     expect(prompt).not.toContain('final confirmation');
   });

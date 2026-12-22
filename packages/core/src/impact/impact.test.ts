@@ -462,8 +462,8 @@ describe('lifecycle instrumentation', () => {
     const collection = 'project-impact-flow-events';
     const id = await createTask('start and finish with a blocker', {}, collection);
     await updateTask(id, { status: 'in_progress' }, { actor: 'agent' });
-    await updateTask(id, { status: 'blocked', blockedReason: 'waiting on vendor' }, { actor: 'agent' });
-    await updateTask(id, { status: 'in_progress' }, { actor: 'agent' });
+    await updateTask(id, { paused: true, blockedReason: 'waiting on vendor' }, { actor: 'agent' });
+    await updateTask(id, { paused: false }, { actor: 'agent' });
     const active = await getTask(id);
     expect(typeof active?.metadata.started_at).toBe('number');
     expect(active?.metadata.blocked_at).toBe(0);
@@ -490,16 +490,29 @@ describe('lifecycle instrumentation', () => {
     const collection = 'project-impact-flow-missing-blocked-at';
     const id = await createTask('blocked without a timestamp', {}, collection);
     await updateTask(id, { status: 'in_progress' }, { actor: 'agent' });
-    await updateTask(id, { status: 'blocked', blockedReason: 'waiting' }, { actor: 'agent' });
+    await updateTask(id, { paused: true, blockedReason: 'waiting' }, { actor: 'agent' });
     const [doc] = await getDocumentsByIds(collection, [id]);
     // Simulate a task written before blocked_at existed.
     await updateDocument(collection, id, { ...doc.metadata, blocked_at: 0 });
-    await updateTask(id, { status: 'in_progress' }, { actor: 'agent' });
+    await updateTask(id, { paused: false }, { actor: 'agent' });
 
     const events = readImpactEvents().filter(e => e.collection === collection) as any[];
     expect(events.map(e => e.kind)).toEqual(['task.created', 'task.started', 'task.blocked', 'task.unblocked']);
     const unblocked = events.find(e => e.kind === 'task.unblocked');
     expect(unblocked.to).toBe('in_progress');
     expect(unblocked.blocked_seconds).toBeUndefined();
+  });
+
+  it('records a block for a task created paused', async () => {
+    const collection = 'project-impact-created-paused';
+    const id = await createTask('created with a pause', {
+      paused: true, blockedReason: 'waiting on vendor',
+    }, collection);
+    await updateTask(id, { paused: false }, { actor: 'agent' });
+
+    const events = readImpactEvents().filter(e => e.collection === collection) as any[];
+    expect(events.map(e => e.kind)).toEqual(['task.created', 'task.blocked', 'task.unblocked']);
+    expect(events[1].from).toBe('new');
+    expect(events[2].blocked_seconds).toBeGreaterThanOrEqual(0);
   });
 });

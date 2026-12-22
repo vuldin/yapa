@@ -254,8 +254,8 @@ export function taskMeta(
   options: { includePriority?: boolean; includeId?: boolean; includePendingStatus?: boolean } = {},
 ): string {
   const parts: string[] = [];
-  if (task.status && (task.status !== 'pending' || options.includePendingStatus)) {
-    parts.push(label(t, `taskStatus.${task.status}`, task.status));
+  if (task.status && (task.status !== 'ready' || options.includePendingStatus || task.paused)) {
+    parts.push(`${label(t, `taskStatus.${task.status}`, task.status)}${task.paused ? label(t, 'tasks.detail.pausedSuffix', ' (blocked)') : ''}`);
   }
   // The claim is the part a glance most needs; keep it ahead of the id and
   // the date, which can consume a narrow line.

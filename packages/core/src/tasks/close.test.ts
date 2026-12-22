@@ -107,6 +107,25 @@ describe('a decision only a person can make', () => {
     expect(next.ready.map(t => t.id).sort()).toEqual([id, other].sort());
   });
 
+  it('keeps the task at its stage while it waits on a decision', async () => {
+    const D = 'project-decide-stage';
+    const id = await createTask('work in progress', { tags: ['auto'] }, D);
+    await updateTask(id, { status: 'in_progress' }, { session: 's-decide', actor: 'agent' });
+    const r = await requestDecision(id, {
+      question: 'Ship behind a flag?', options: ['yes', 'no'],
+    });
+    expect((await getTask(id))?.metadata).toMatchObject({ status: 'in_progress', waits_on: [r.decision] });
+    expect((await claimsFor(D))?.get(id)?.holder.session).toBe('s-decide');
+    await expect(requestDecision(id, { question: 'Change stage?', options: ['yes', 'no'] }, {}, { status: 'pending' }))
+      .rejects.toThrow(/stage and claim/);
+    await expect(requestDecision(id, { question: 'Pause?', options: ['yes', 'no'] }, {}, { paused: true }))
+      .rejects.toThrow(/stage and claim/);
+
+    const intake = await createTaskRaw('unaccepted idea', { status: 'proposed' }, D);
+    const r2 = await requestDecision(intake, { question: 'Do it at all?', options: ['yes', 'no'] });
+    expect((await getTask(intake))?.metadata).toMatchObject({ status: 'proposed', waits_on: [r2.decision] });
+  });
+
   it('follows a superseded decision to its replacement', async () => {
     const { ids: [old] } = await storeMemory('Pick a region', { collection: C, typed: { kind: 'decision', status: 'needed', options: ['east', 'west'] } });
     const id = await createTask('deploy', {}, C);
@@ -150,13 +169,13 @@ describe('triage and cleanup in the ready queue', () => {
     expect(next.cleanup).toEqual([]);
   });
 
-  it('clears a blocked reason when the task leaves blocked, and syncs a reason-only change', async () => {
+  it('clears a pause reason when the task resumes, and syncs a reason-only change', async () => {
     const id = await createTask('blocked one', {}, C);
-    await updateTask(id, { status: 'blocked', blockedReason: 'vendor' });
+    await updateTask(id, { paused: true, blockedReason: 'vendor' });
     await updateTask(id, { is_synced: true } as any);
     await updateTask(id, { blockedReason: 'vendor, again' });
     expect((await getTask(id))?.metadata.is_synced).toBe(false);
-    await updateTask(id, { status: 'pending' });
+    await updateTask(id, { paused: false });
     expect((await getTask(id))?.metadata.blockedReason).toBe('');
   });
 

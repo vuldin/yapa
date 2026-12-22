@@ -25,9 +25,11 @@ import {
   getWorkstreamFlow,
   isWorkToolCall,
   isTaskClosed,
+  isTaskPaused,
   isWorkstreamFlowParent,
   isProgramTask,
   listTasks,
+  taskStageOf,
   localClaimsFor,
   matchOpenTask,
   releaseActionBeforeWork,
@@ -412,7 +414,10 @@ export class TaskSupervisor {
     if (tasks.length) ctx.tasks = tasks.map(t => ({
       id: t.id,
       title: t.title,
-      status: String(t.metadata.status ?? 'pending'),
+      status: taskStageOf(t.metadata),
+      ...(isTaskPaused(t.metadata) ? { paused: true } : {}),
+      ...(typeof t.metadata.blockedReason === 'string' && t.metadata.blockedReason ? { blockedReason: t.metadata.blockedReason } : {}),
+      ...(typeof t.metadata.blockedNextActor === 'string' ? { blockedNextActor: t.metadata.blockedNextActor } : {}),
       ...(t.id === state.primaryTaskId ? { primary: true } : {}),
       ...(isTaskClosed(t.metadata) ? { closed: true } : {}),
       ...(freshIds?.has(t.id) ? { createdThisTurn: true } : {}),
@@ -598,7 +603,7 @@ export class TaskSupervisor {
       const filed = state.turn !== undefined ? state.createdByTurn.get(state.turn) : undefined;
       if (filed && filed.size > 1) {
         if (state.pendingAgentTaskId && filed.has(state.pendingAgentTaskId)) state.pendingAgentTaskId = undefined;
-      } else if (id && !state.primaryTaskId && value?.status !== 'proposed' && !state.pendingAgentTaskId) {
+      } else if (id && !state.primaryTaskId && value?.status !== 'proposed' && value?.status !== 'intake' && !state.pendingAgentTaskId) {
         state.pendingAgentTaskId = id;
       }
       return;
@@ -613,7 +618,7 @@ export class TaskSupervisor {
         if (!state.pendingAgentTaskId) state.pendingAgentTaskId = id;
         this.signal(state, 'adopt');
       }
-      if (state.primaryTaskId === id && args.status === 'complete') {
+      if (state.primaryTaskId === id && (args.status === 'complete' || args.status === 'closed')) {
         state.primaryTaskId = undefined;
         state.primarySource = undefined;
       }
@@ -1042,11 +1047,11 @@ export class TaskSupervisor {
       for (const task of open) {
         const claimedByUs = task.metadata.claim?.session === sessionId || task.metadata.claim_unshared === sessionId;
         const ours = task.metadata.created_by_session === sessionId || task.id === state.primaryTaskId || claimedByUs;
-        if (!ours || task.metadata.status !== 'in_progress') continue;
+        if (!ours || task.metadata.status !== 'in_progress' || isTaskPaused(task.metadata)) continue;
         const holder = task.metadata.claim?.session ?? task.metadata.claim_unshared;
         if (holder && holder !== sessionId) continue;
-        const note = `${task.metadata.notes ? `${task.metadata.notes}\n\n` : ''}Session ${sessionId.slice(0, 8)} ended; the task supervisor released the claim and returned this task to pending.`;
-        await updateTask(task.id, { status: 'pending', notes: note }, { session: sessionId, actor: 'supervisor' }).catch(e => log(`could not return ${task.id} to pending: ${e}`));
+        const note = `${task.metadata.notes ? `${task.metadata.notes}\n\n` : ''}Session ${sessionId.slice(0, 8)} ended; the task supervisor released the claim and returned this task to ready.`;
+        await updateTask(task.id, { status: 'pending', notes: note }, { session: sessionId, actor: 'supervisor' }).catch(e => log(`could not return ${task.id} to ready: ${e}`));
       }
     } catch (e) {
       log(`session-end cleanup failed for ${sessionId}: ${e}`);

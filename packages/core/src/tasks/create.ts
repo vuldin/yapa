@@ -11,6 +11,7 @@ import {
   EXPERIMENT_OUTCOMES, TASK_RESOLUTIONS, TASK_TYPES, TaskDefinitionOfReadyError, TaskExperimentError, TaskResolutionError,
   missingDefinitionOfReady, missingExperimentDefinition, isProgramTask, isTaskClosed, type ExperimentOutcome, type TaskResolution, type TaskType,
   TASK_FLOW_KINDS, TASK_FLOW_PHASES, TASK_FLOW_ROLES, TaskFlowError,
+  TaskStageError, storedStatusForStage, taskStageFromInput,
   type TaskFlowKind, type TaskFlowPhase, type TaskFlowRole,
 } from './status.js';
 import { findDuplicateTask } from './duplicates.js';
@@ -49,11 +50,17 @@ function taskSource(options: TaskOptions, opts: CreateTaskOptions): string {
 }
 
 
-export type TaskStatus = 'proposed' | 'pending' | 'in_progress' | 'verifying' | 'blocked' | 'complete';
+export type TaskStatus = 'proposed' | 'pending' | 'in_progress' | 'verifying' | 'complete';
 export type TaskPriority = 'critical' | 'high' | 'medium' | 'low';
 
 export interface TaskOptions {
   status?: TaskStatus;
+  /** A paused/blocked attribute of the task's lifecycle stage; never a stage itself. */
+  paused?: boolean;
+  /** Why the task is paused or cannot proceed. */
+  blockedReason?: string;
+  /** Who resumes a paused task next (defaults to a person when a task is paused). */
+  blockedNextActor?: 'agent' | 'human';
   priority?: TaskPriority;
   /** Ordinary delivery work (default) or a timeboxed experiment/spike. */
   task_type?: TaskType;
@@ -462,11 +469,12 @@ export async function createBaselineChangeDecision(
 }
 
 /**
- * Run the shared spec admission for one new task. A conforming check with a
- * complete definition of ready makes the task ready (unless it was explicitly
- * created already started); anything else is recorded as proposed with a
- * typed gate and its next actor. The caller supplies the already-collected
- * task description, so every creation path gets the same treatment.
+ * Run the shared spec admission for one new task. A task created ready stays
+ * ready only when its check admits it and its definition of ready is complete;
+ * an intake task stays intake because the check records admission, not
+ * acceptance; anything else is recorded as proposed with a typed gate and its
+ * next actor. The caller supplies the already-collected task description, so
+ * every creation path gets the same treatment.
  */
 async function admitNewTask(
   title: string,
@@ -517,7 +525,7 @@ async function admitNewTask(
       return {
         ...rest,
         spec_check: assessment.check,
-        status: requestedStatus === 'proposed' || requestedStatus === 'pending' ? 'pending' : requestedStatus,
+        status: requestedStatus,
       };
     }
     return {
@@ -744,10 +752,21 @@ async function createTaskWithMetadataHere(
   requested: string,
   opts: CreateTaskOptions,
 ): Promise<CreatedTaskResult> {
+  if (options.status !== undefined) {
+    const stage = taskStageFromInput(options.status);
+    if (!stage) throw new TaskStageError();
+    options = { ...options, status: storedStatusForStage(stage) as TaskStatus };
+  }
   // Omitting status is intake, not a way around it: every create that does not
   // explicitly ask for a status lands in proposed, with its definition of ready
   // filled below. Ready statuses must be asked for explicitly and pass the gate.
   if (options.status === undefined) options = { ...options, status: 'proposed' };
+  if (options.status === 'complete' && (options.paused || options.blockedReason || options.blockedNextActor !== undefined)) {
+    throw new TaskStageError('A closed task cannot be created paused or blocked; create it open and close it separately');
+  }
+  if (options.blockedNextActor !== undefined && options.blockedNextActor !== 'agent' && options.blockedNextActor !== 'human') {
+    throw new Error('blockedNextActor must be agent or human');
+  }
   if (options.is_recurring === false && options.recurrence_pattern !== undefined) {
     throw new RecurrenceError('is_recurring false contradicts recurrence_pattern: leave one of them out');
   }
@@ -915,7 +934,8 @@ async function createTaskWithMetadataHere(
         kind: 'task.started', collection, source: taskSource(options, opts), wait_seconds: 0,
         ...(isProgramTask(result.metadata) ? { program: true } : {}),
       });
-    } else if (options.status === 'blocked') {
+    }
+    if (options.paused) {
       recordImpact({
         kind: 'task.blocked', collection, source: taskSource(options, opts), from: 'new',
         ...(isProgramTask(result.metadata) ? { program: true } : {}),
@@ -975,6 +995,8 @@ async function writeTask(collection: string, id: string, title: string, options:
     notes: options.notes ?? '',
     tags: options.tags ?? [],
     status: options.status ?? 'proposed',
+    ...(options.paused ? { paused: true, blocked_at: now, blockedNextActor: options.blockedNextActor ?? 'human' } : {}),
+    ...(options.blockedReason ? { blockedReason: options.blockedReason } : {}),
     priority: options.priority ?? 'medium',
     ...(options.task_type !== undefined ? { task_type: options.task_type } : {}),
     ...(options.program ? { program: true } : {}),
@@ -1017,7 +1039,6 @@ async function writeTask(collection: string, id: string, title: string, options:
     updated_at: now,
     accessed_at: now,
     ...(options.status === 'in_progress' ? { started_at: now } : {}),
-    ...(options.status === 'blocked' ? { blocked_at: now } : {}),
     // A non-done closure is not a completion.
     completed_at: options.resolution && options.resolution !== 'done' ? null : options.completed_at ?? null,
     duration_minutes: options.duration_minutes ?? null,

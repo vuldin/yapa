@@ -123,7 +123,8 @@ export async function runTaskIntegration(input: RunTaskIntegrationInput): Promis
     };
     const tags = [...new Set([...metadataList(task.metadata.tags), 'needs-human'])];
     await updateTask(task.id, {
-      status: 'blocked',
+      paused: true,
+      blockedNextActor: 'human',
       tags,
       blockedReason: outcome.reason,
       integration,

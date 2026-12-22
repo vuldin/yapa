@@ -25,6 +25,8 @@ import {
   openWaits,
   isProgramTask,
   isTaskClosed,
+  isTaskPaused,
+  taskStageOf,
   listTasks,
   sessionMayAccessTaskWorkspace,
   localClaimsFor,
@@ -135,7 +137,7 @@ export function classifyTasks(
     localUser?: string;
     held?: ReadonlySet<string>;
     memories?: ReadonlyMap<string, YapaLinkedMemory>;
-    taskLinks?: ReadonlyMap<string, { title: string; status?: string }>;
+    taskLinks?: ReadonlyMap<string, { title: string; status?: string; paused?: boolean }>;
     /** Direct child id -> parent id for program/workstream parents. */
     parents?: ReadonlyMap<string, string>;
     /** The active project spec for the task's collection, when known. */
@@ -296,14 +298,20 @@ export function classifyTasks(
       ]
         .map(({ id, relation }) => {
           const link = opts.taskLinks!.get(id);
-          return link ? { id, title: link.title, ...(link.status ? { status: link.status } : {}), relation } : undefined;
+          return link ? {
+            id, title: link.title,
+            ...(link.status ? { status: taskStageOf({ status: link.status }) as string } : {}),
+            ...(link.paused ? { paused: true } : {}),
+            relation,
+          } : undefined;
         })
         .filter((link): link is YapaLinkedTask => !!link)
       : [];
     const view: YapaTaskView = {
       id: cleanText(task.id, 128) ?? task.id,
       title: cleanText(task.title, 300) ?? cleanText(meta.title, 300) ?? task.id,
-      status: typeof meta.status === 'string' ? meta.status : 'pending',
+      status: taskStageOf(meta),
+      ...(isTaskPaused(meta) ? { paused: true } : {}),
       ...(typeof meta.priority === 'string' ? { priority: meta.priority } : {}),
       ...(typeof meta.due_date === 'number' ? { dueDate: milliseconds(meta.due_date) } : {}),
       ...(claim ? { claim } : {}),
@@ -356,6 +364,7 @@ export function classifyTasks(
       ...(milliseconds(meta.closed_at ?? meta.completed_at) !== undefined ? { closedAt: milliseconds(meta.closed_at ?? meta.completed_at) } : {}),
       ...(cleanText(meta.resolution, 32) ? { resolution: cleanText(meta.resolution, 32) } : {}),
       ...(cleanText(meta.blockedReason, 300) ? { blockedReason: cleanText(meta.blockedReason, 300) } : {}),
+      ...(meta.blockedNextActor === 'agent' || meta.blockedNextActor === 'human' ? { blockedNextActor: meta.blockedNextActor } : {}),
       ...(recurrence ? { recurrence } : {}),
       ...(reviewedAt !== undefined && reviewedAt > 0 ? { reviewedAt } : {}),
       ...(cleanText(meta.verified_commit, 80) ? { verifiedCommit: cleanText(meta.verified_commit, 80) } : {}),
@@ -634,7 +643,7 @@ export async function buildStatusSnapshot(
         // Resolve linked memories and related tasks so the task card can show
         // readable context instead of raw ids.
         let linkedMemories: Map<string, YapaLinkedMemory> | undefined;
-        let linkedTasks: Map<string, { title: string; status?: string }> | undefined;
+        let linkedTasks: Map<string, { title: string; status?: string; paused?: boolean }> | undefined;
         try {
           const ids = new Set<string>();
           for (const task of openTasks) {
@@ -649,13 +658,14 @@ export async function buildStatusSnapshot(
           if (ids.size > 0) {
             const docs = await getDocumentsByIds(detection.collection, [...ids].slice(0, 60));
             const foundMemories = new Map<string, YapaLinkedMemory>();
-            const foundTasks = new Map<string, { title: string; status?: string }>();
+            const foundTasks = new Map<string, { title: string; status?: string; paused?: boolean }>();
             for (const doc of docs) {
               if (doc.metadata?.type === 'task') {
                 const status = cleanText(doc.metadata?.status, 24);
                 foundTasks.set(doc.id, {
                   title: cleanText(doc.content, 300) ?? doc.id,
                   ...(status ? { status } : {}),
+                  ...(isTaskPaused(doc.metadata) ? { paused: true } : {}),
                 });
                 continue;
               }

@@ -32,10 +32,10 @@ Run these steps in order, in parallel where possible, before drafting your respo
    Ownership Across Projects) BEFORE starting work when the prompt implies multi-step
    work, work that will take time, or work that will outlive the current turn
    (investigations, code changes, bug fixes, meeting prep, ongoing initiatives).
-   New tasks start \`proposed\`; when the user explicitly asked for this work
+   New tasks start in \`intake\`; when the user explicitly asked for this work
    and you can state \`value\`, \`acceptance\` and \`size_hint\`, create it with
-   \`status: pending\` (and those fields) so it is ready; otherwise leave it
-   proposed for acceptance. Skip for one-shot questions, lookups, or
+   \`status: ready\` (and those fields) so it is ready; otherwise leave it in
+   intake for acceptance. Skip for one-shot questions, lookups, or
    single-turn answers.
 
 ### Task Ownership Across Projects
@@ -83,10 +83,10 @@ Capture as soon as the trigger fires — do NOT batch to the end of the session.
 **Triggers that create a task (in addition to any memory):**
 - A follow-up action is identified ("we should also...", "TODO", "next time...")
 - The user asks for something that can't be finished this turn
-- A blocker is discovered (also: \`task_update\` the parent task to "blocked")
+- A blocker is discovered (also: \`task_update\` the parent task with \`paused: true\` and a reason)
 - An action item shows up in a customer meeting or Slack thread
 
-Follow-ups start \`proposed\`; pass \`status: pending\` only with \`value\`,
+Follow-ups start in \`intake\`; pass \`status: ready\` only with \`value\`,
 \`acceptance\` and \`size_hint\` for explicit work you are ready to do.
 
 **Contradiction check:** \`memory_store\` returns a \`potential_conflicts\` field
@@ -115,9 +115,15 @@ already captured in git history or in an existing memory.
   \`duplicate\` or \`superseded\` (with a \`reason\`, and \`duplicate_of\` /
   \`superseded_by\` for the linked resolutions). Closing keeps the task in
   history and releases its claim; do not use \`task_delete\` for a duplicate
-- On blocker: \`task_update\` with status \`blocked\` and a note explaining the block;
+- Lifecycle stages are \`intake\`, \`ready\`, \`in_progress\`, \`verifying\`,
+  and \`closed\`; acceptance is explicit. Pausing/blocking is an attribute:
+  \`paused: true\` with a \`blocked_reason\` and \`blocked_next_actor\` (agent or
+  human; default human) keeps the stage and releases the claim, and
+  \`paused: false\` resumes there. Reopen a closed task only to
+  intake or ready.
+- On a blocker: \`task_update\` with \`paused: true\` and a note explaining the block;
   when the blocker is a person's choice, \`decision_needed\` instead (the task
-  waits on the decision and comes back once it is recorded)
+  keeps its stage while it waits on the decision; a ready task is offered again once it is recorded)
 - On scope change: \`task_update\` to amend the description rather than creating
   a duplicate
 - Triage tags: \`auto\` (an unattended session may do all of it), \`needs-human\`

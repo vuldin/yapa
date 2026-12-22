@@ -138,11 +138,12 @@ export function workspaceForSession(snapshot: any, sessionId: string | undefined
 export type TaskCardAction = 'review' | 'start' | 'spec' | 'blocked' | 'none';
 
 /** What the session task card can offer, from the task's state and claim. */
-export function taskCardAction(task: Pick<YapaTaskView, 'status' | 'claim' | 'specChangeRequest' | 'specAdmission' | 'specGate'>): TaskCardAction {
-  if (task.status === 'complete') return 'none';
+export function taskCardAction(task: Pick<YapaTaskView, 'status' | 'claim' | 'specChangeRequest' | 'specAdmission' | 'specGate' | 'paused'>): TaskCardAction {
+  if (task.status === 'closed') return 'none';
+  if (task.paused) return 'blocked';
   if (task.specChangeRequest) return task.specChangeRequest.publishedRevisionId ? 'none' : 'spec';
-  if (task.status === 'proposed') return 'review';
-  if (task.status === 'pending' && task.specAdmission?.ready === false) {
+  if (task.status === 'intake') return 'review';
+  if (task.status === 'ready' && task.specAdmission?.ready === false) {
     // Claiming runs a fresh spec check; only a human-side gate still blocks start.
     return task.specGate?.nextActor === 'agent' ? 'start' : 'blocked';
   }

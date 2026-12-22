@@ -52,7 +52,7 @@ export function taskDetailLines(
     const link = task.linkedTasks?.find(item => item.id === id && item.relation === relation);
     if (!link) return id;
     const status = link.status
-      ? ` · ${translated(t, `taskStatus.${link.status}`, link.status)}`
+      ? ` · ${translated(t, `taskStatus.${link.status}`, link.status)}${link.paused ? translated(t, 'tasks.detail.pausedSuffix', ' (blocked)') : ''}`
       : '';
     return `${link.title} (${link.id}${status})`;
   };
@@ -61,7 +61,7 @@ export function taskDetailLines(
 
   add('id', 'tasks.detail.id', task.id);
   add('collection', 'tasks.detail.collection', collection);
-  add('status', 'tasks.detail.status', translated(t, `taskStatus.${task.status}`, task.status));
+  add('status', 'tasks.detail.status', `${translated(t, `taskStatus.${task.status}`, task.status)}${task.paused ? translated(t, 'tasks.detail.pausedSuffix', ' (blocked)') : ''}`);
   add('priority', 'tasks.detail.priority', task.priority
     ? translated(t, `priority.${task.priority}`, task.priority)
     : undefined);
@@ -149,6 +149,7 @@ export function taskDetailLines(
   add('waitsOn', 'tasks.detail.waitsOn',
     task.waitsOn?.filter(id => !linkedMemoryIds.has(id)).map(id => linkedTask(id, 'waitsOn')).join(', '));
   add('blockedReason', 'tasks.detail.blockedReason', task.blockedReason);
+  add('blockedNextActor', 'tasks.detail.blockedNextActor', task.blockedNextActor);
   if (task.recurrence) {
     const parts = [task.recurrence.pattern];
     if (task.recurrence.interval !== undefined) {
@@ -194,19 +195,19 @@ export function taskStartPrompt(
 }
 
 /**
- * The standalone prompt for reviewing a proposed task. It deliberately carries
+ * The standalone prompt for reviewing an intake task. It deliberately carries
  * no task title or notes (the agent reads those from YAPA) and avoids task
  * continuation wording that the supervisor would treat as a work prompt.
  */
 export function taskReviewPrompt(taskId: string): string {
   return [
-    `This is a refinement request for the proposed YAPA task ${taskId}. It is not a request to execute the task. Keep its status proposed and do not set in_progress, pending, or any other status; the user accepts or rejects proposed tasks from the task pop-up.`,
+    `This is a refinement request for the proposed YAPA task ${taskId}. It is not a request to execute the task. Keep it in intake and do not move it to ready, in_progress, or any other stage; the user accepts or rejects intake tasks from the task pop-up.`,
     '',
     'Use the YAPA tools to read the task (call yapa_task_list with its id). Then help the user edit the task details in this session: the definition-of-ready fields (value, acceptance, size_hint, and non_goals when relevant), experiment details (hypothesis and discard_criteria), notes, tags, dependencies, or any other field the user wants to change.',
     '',
-    'If required or requested fields are missing or unclear, present all recommended answers in one pass and ask the user to confirm or override them. Write confirmed edits with yapa_task_update while keeping status proposed. Show the updated task details, then stop.',
+    'If required or requested fields are missing or unclear, present all recommended answers in one pass and ask the user to confirm or override them. Write confirmed edits with yapa_task_update while keeping the task in intake. Show the updated task details, then stop.',
     '',
-    'Do not ask the user to accept or reject the task, and do not set its status to pending. Do not create a new task or goal for this review.',
+    'Do not ask the user to accept or reject the task, and do not accept it into ready. Do not create a new task or goal for this review.',
   ].join('\n');
 }
 

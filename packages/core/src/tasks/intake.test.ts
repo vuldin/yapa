@@ -7,7 +7,7 @@ import { readImpactEvents } from '../impact/index.js';
 import { createLocalStore, patchDocument, resetStore, setStore } from '../store/index.js';
 import { createTask, createTaskWithMetadata } from './create.js';
 import { nextTasks } from './next.js';
-import { TaskDefinitionOfReadyError, TaskIntakeError } from './status.js';
+import { TaskDefinitionOfReadyError, TaskIntakeError, TaskPausedError } from './status.js';
 import { closeTask, completeTask, getTask, updateTask } from './update.js';
 import { applyWorkItems } from './supervise.js';
 
@@ -152,22 +152,29 @@ describe('intake gate', () => {
     expect((await getTask(viaCreate))?.metadata.status).toBe('proposed');
   });
 
-  it('gates a DoR-less blocked create and a proposed→blocked→pending attempt at the transition', async () => {
+  it('keeps pause as an attribute and still gates intake with the definition of ready', async () => {
     const C = 'private-intake-blocked-gate';
-    const blocked = await createTaskWithMetadata('blocked without ready fields', { status: 'blocked' }, C);
-    expect(blocked.metadata.status).toBe('blocked');
-    await expect(updateTask(blocked.id, { status: 'pending' }, { actor: 'agent' }))
+    const paused = await createTaskWithMetadata('paused without ready fields', { status: 'proposed', paused: true, blockedReason: 'waiting' }, C);
+    expect(paused.metadata).toMatchObject({ status: 'proposed', paused: true });
+    await patchDocument(C, paused.id, { value: null, acceptance: null, size_hint: null });
+    await expect(updateTask(paused.id, { status: 'pending' }, { actor: 'agent' }))
+      .rejects.toBeInstanceOf(TaskPausedError);
+    await updateTask(paused.id, { paused: false }, { actor: 'agent' });
+    await expect(updateTask(paused.id, { status: 'pending' }, { actor: 'agent' }))
       .rejects.toBeInstanceOf(TaskDefinitionOfReadyError);
-    expect((await getTask(blocked.id))?.metadata.status).toBe('blocked');
-    await expect(updateTask(blocked.id, { status: 'in_progress' }, { actor: 'agent' }))
-      .rejects.toBeInstanceOf(TaskDefinitionOfReadyError);
-    expect((await getTask(blocked.id))?.metadata.status).toBe('blocked');
+    expect((await getTask(paused.id))?.metadata.status).toBe('proposed');
+    await expect(updateTask(paused.id, { status: 'in_progress' }, { actor: 'agent' }))
+      .rejects.toBeInstanceOf(TaskIntakeError);
+    expect((await getTask(paused.id))?.metadata.status).toBe('proposed');
 
-    const proposed = await createTask('proposed then blocked', { status: 'proposed' }, C, { allowDuplicate: true });
+    const proposed = await createTask('proposed then paused', { status: 'proposed' }, C, { allowDuplicate: true });
     await patchDocument(C, proposed, { value: null, acceptance: null, size_hint: null });
-    await updateTask(proposed, { status: 'blocked' }, { actor: 'agent' });
+    await updateTask(proposed, { paused: true, blockedReason: 'waiting' }, { actor: 'agent' });
+    await expect(updateTask(proposed, { status: 'pending' }, { actor: 'agent' }))
+      .rejects.toBeInstanceOf(TaskPausedError);
+    expect((await getTask(proposed))?.metadata).toMatchObject({ status: 'proposed', paused: true });
+    await updateTask(proposed, { paused: false }, { actor: 'agent' });
     await expect(updateTask(proposed, { status: 'pending' }, { actor: 'agent' }))
       .rejects.toBeInstanceOf(TaskDefinitionOfReadyError);
-    expect((await getTask(proposed))?.metadata.status).toBe('blocked');
   });
 });

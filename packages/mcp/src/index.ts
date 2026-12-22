@@ -29,6 +29,7 @@ import {
   recordSessionStart,
   removeSessionRecord,
   setImpactContext,
+  migrateLegacyTaskStages,
 } from '@yapa/core';
 
 const server = new McpServer({
@@ -68,6 +69,14 @@ async function main(): Promise<void> {
   // Which YAPA this session runs, for the status line (sessions/<id>.json).
   recordSessionStart(YAPA_VERSION);
   process.stderr.write(`✅ YAPA started with the embedded local store at ${getConfig().LOCAL_STORE_PATH} (embeddings: in-process MiniLM)\n`);
+  // One-time compatibility conversion for pre-stage `blocked` rows (idempotent,
+  // no timer): migrated rows keep the inferred stage, pause reason and next actor.
+  try {
+    const migrated = await migrateLegacyTaskStages({ apply: true });
+    if (migrated.entries.length) process.stderr.write(`[yapa] Migrated ${migrated.entries.length} legacy blocked task row(s) to stage + pause\n`);
+  } catch (e) {
+    process.stderr.write(`[yapa] Legacy task migration failed: ${e}\n`);
+  }
   
   // Run decay in background, don't block startup — and keep checking hourly,
   // since a server can stay up for days (decay is wall-clock, so checking

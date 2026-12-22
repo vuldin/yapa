@@ -7,7 +7,7 @@
  */
 import { getConfig } from '../config.js';
 import { listTasks } from '../tasks/list.js';
-import { isProgramTask } from '../tasks/status.js';
+import { isProgramTask, isTaskPaused } from '../tasks/status.js';
 import { readImpactEvents } from './ledger.js';
 
 export interface FlowPercentiles {
@@ -158,7 +158,12 @@ export async function buildFlowReport(options: FlowReportOptions = {}): Promise<
     // not distort WIP, throughput or lead/cycle metrics.
     if (isProgramTask(m)) continue;
     const status = m.status;
-    if (status === 'in_progress' || status === 'verifying') {
+    if (isTaskPaused(m)) {
+      report.blocked.total += 1;
+      bump(report.blocked.by_collection, task.collection);
+      const at = Number(m.blocked_at ?? m.updated_at ?? m.created_at ?? now);
+      blockedAges.push(Number.isFinite(at) ? Math.max(0, now - at) : 0);
+    } else if (status === 'in_progress' || status === 'verifying') {
       const stage = status === 'verifying' ? 'verifying' : 'in_progress';
       const snapshot = report.wip.by_stage[stage];
       report.wip.total += 1;
@@ -171,11 +176,6 @@ export async function buildFlowReport(options: FlowReportOptions = {}): Promise<
       const age = Number.isFinite(at) ? Math.max(0, now - at) : 0;
       wipAges.push(age);
       wipStageAges[stage].push(age);
-    } else if (status === 'blocked') {
-      report.blocked.total += 1;
-      bump(report.blocked.by_collection, task.collection);
-      const at = Number(m.blocked_at ?? m.updated_at ?? m.created_at ?? now);
-      blockedAges.push(Number.isFinite(at) ? Math.max(0, now - at) : 0);
     }
   }
   report.wip.age_seconds = percentiles(wipAges);

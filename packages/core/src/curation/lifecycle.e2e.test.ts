@@ -68,7 +68,9 @@ describe('typed memories are created and kept current by the work itself', () =>
   let decision: string;
 
   it('1. capture after an agent turn stores a typed finding linked to the held task', async () => {
-    task = await createTask('Pick the queue for order events', { tags: ['auto'] }, C);
+    task = await createTask('Pick the queue for order events', {
+      status: 'pending', tags: ['auto'], value: 'Choose the queue', acceptance: 'The queue is chosen', size_hint: 'small',
+    }, C);
     extractorReply = JSON.stringify([{
       content: 'Under load the current queue drops messages once its in-memory buffer passes 10k entries.',
       tags: ['queue'], sector: 'semantic', salience: 2, rationale: 'root cause', kind: 'finding', needs_action: true,

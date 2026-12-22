@@ -96,6 +96,8 @@ export interface YapaTaskView {
   id: string;
   title: string;
   status: string;
+  /** The task is paused/blocked at its lifecycle stage. */
+  paused?: boolean;
   /** A parent (program/flow) task: selected as a session's scope, never claimed. */
   program?: boolean;
   priority?: string;
@@ -133,6 +135,8 @@ export interface YapaTaskView {
   closedAt?: number;
   resolution?: string;
   blockedReason?: string;
+  /** Who resumes the paused task next. */
+  blockedNextActor?: 'agent' | 'human';
   /** Recurrence series details, when this task repeats. */
   recurrence?: { pattern: string; interval?: number; timezone?: string };
   reviewedAt?: number;
@@ -160,6 +164,7 @@ export interface YapaLinkedTask {
   id: string;
   title: string;
   status?: string;
+  paused?: boolean;
   relation: 'dependsOn' | 'blocks' | 'waitsOn';
 }
 

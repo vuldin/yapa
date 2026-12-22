@@ -289,8 +289,8 @@ describe('task classification', () => {
       ]),
     });
     expect(open[0].linkedTasks).toEqual([
-      { id: 'vuldin-1', title: 'Prerequisite', status: 'pending', relation: 'dependsOn' },
-      { id: 'vuldin-2', title: 'Dependent', status: 'pending', relation: 'blocks' },
+      { id: 'vuldin-1', title: 'Prerequisite', status: 'ready', relation: 'dependsOn' },
+      { id: 'vuldin-2', title: 'Dependent', status: 'ready', relation: 'blocks' },
       { id: 'vuldin-3', title: 'Waited-on task', relation: 'waitsOn' },
     ]);
   });
@@ -453,7 +453,7 @@ describe('status snapshot', () => {
     const COUNT = 300;
     for (let i = 0; i < COUNT; i++) {
       await store.addDocument('project-alpha', `t-${i}`, `Task ${i}`, {
-        type: 'task', status: i % 10 === 0 ? 'blocked' : 'pending', priority: i % 3 === 0 ? 'high' : 'low',
+        type: 'task', status: 'pending', ...(i % 10 === 0 ? { paused: true, blockedReason: 'waiting' } : {}), priority: i % 3 === 0 ? 'high' : 'low',
         created_at: 100 + i, created_by_session: i % 2 ? 'ds-a' : 'ds-other',
         ...(i % 25 === 1 ? { tags: ['needs-human'] } : {}),
       });
@@ -472,7 +472,7 @@ describe('status snapshot', () => {
     expect(a.lists).toEqual(b.lists);
     const lists = a.lists!;
     expect(lists.needsHuman.taskCount + lists.others.taskCount).toBe(COUNT + 1);
-    expect(lists.needsHuman.entries.every(e => e.task.status === 'blocked' || e.task.tags?.includes('needs-human'))).toBe(true);
+    expect(lists.needsHuman.entries.every(e => e.task.paused === true || e.task.tags?.includes('needs-human'))).toBe(true);
     expect(lists.others.entries[0]).toMatchObject({ task: { id: 'p-1' } });
     expect(lists.others.entries[0].children!.map(c => c.id)).toEqual(['t-3', 't-5']);
     expect(lists.others.pages).toBe(Math.ceil(lists.others.total / 20));
@@ -555,7 +555,7 @@ describe('status snapshot', () => {
       id: 'mem-1', kind: 'finding', status: 'open', content: 'The backlog had duplicate and stale tasks.',
     }]);
     expect(task?.linkedTasks).toEqual([{
-      id: 'task-other', title: 'Dependent work', status: 'pending', relation: 'blocks',
+      id: 'task-other', title: 'Dependent work', status: 'ready', relation: 'blocks',
     }]);
   });
 
@@ -635,7 +635,7 @@ describe('status snapshot', () => {
     expect(listTasks(snapshot).find(item => item.id === 'child-task')?.parentId).toBe('parent-task');
   });
 
-  it('lists open tasks in every lifecycle state, blocked ones under Needs Human', async () => {
+  it('lists open tasks in every lifecycle stage, paused ones under Needs Human', async () => {
     const now = 1_000_000_000;
     writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
     mkdirSync(join(dir, 'projects', 'states'), { recursive: true });
@@ -647,7 +647,7 @@ describe('status snapshot', () => {
     await add('state-ready-mine', 'pending', { created_by_session: 'ds-states' });
     await add('state-ready-other', 'pending');
     await add('state-progress', 'in_progress');
-    await add('state-blocked', 'blocked');
+    await add('state-paused', 'pending', { paused: true, blockedReason: 'waiting' });
     await add('state-verifying', 'verifying');
 
     const snapshot = await buildStatusSnapshot(
@@ -656,9 +656,9 @@ describe('status snapshot', () => {
       { sessionId: 'ds-states', cwd: join(dir, 'projects', 'states'), localUser: 'tester', now },
     );
     expect(snapshot.open.total).toBe(6);
-    expect(snapshot.lists?.needsHuman.entries.map(entry => entry.task.id)).toEqual(['state-blocked']);
+    expect(snapshot.lists?.needsHuman.entries.map(entry => entry.task.id)).toEqual(['state-paused']);
     expect(snapshot.lists?.others.entries.map(entry => entry.task.status).sort()).toEqual([
-      'in_progress', 'pending', 'pending', 'proposed', 'verifying',
+      'in_progress', 'intake', 'ready', 'ready', 'verifying',
     ]);
   });
 

@@ -47,7 +47,7 @@ function harness() {
 const task: YapaTaskView = {
   id: 'user-1',
   title: 'A task',
-  status: 'pending',
+  status: 'ready',
   priority: 'medium',
 };
 
@@ -86,10 +86,10 @@ describe('session task-card orchestration', () => {
   it('opens the task card in the current session even for a proposed task', async () => {
     const { calls, claim, sessions, uiWorkspace } = harness();
     const actions = createTaskStartActions({ sessions, uiWorkspace, claim });
-    await actions.open({ ...openBase, task: { ...task, status: 'proposed' } });
+    await actions.open({ ...openBase, task: { ...task, status: 'intake' } });
     expect(calls).toEqual([]);
     expect(getTaskCard('session-current')).toEqual({
-      task: { ...task, status: 'proposed' },
+      task: { ...task, status: 'intake' },
       collection: 'project-yapa',
     });
   });
@@ -252,39 +252,39 @@ describe('session task-card orchestration', () => {
 
 describe('task start gating and failure text', () => {
   it('decides which action a task card offers', () => {
-    expect(taskCardAction({ status: 'proposed' })).toBe('review');
+    expect(taskCardAction({ status: 'intake' })).toBe('review');
     expect(taskCardAction({
-      status: 'pending',
+      status: 'ready',
       specChangeRequest: { revisionId: 'spec-rev-1', clauses: ['SCOPE-2'] },
     })).toBe('spec');
     expect(taskCardAction({
-      status: 'pending',
+      status: 'ready',
       specChangeRequest: {
         revisionId: 'spec-rev-1', clauses: ['SCOPE-2'], publishedRevisionId: 'spec-rev-2',
       },
     })).toBe('none');
     expect(taskCardAction({ status: 'verifying' })).toBe('none');
-    expect(taskCardAction({ status: 'pending' })).toBe('start');
+    expect(taskCardAction({ status: 'ready' })).toBe('start');
     expect(taskCardAction({
-      status: 'pending',
+      status: 'ready',
       specAdmission: { applicable: true, ready: false, revision: 'spec-rev-1', reason: 'needs a spec check' },
     })).toBe('blocked');
     expect(taskCardAction({
-      status: 'pending',
+      status: 'ready',
       specAdmission: { applicable: true, ready: false, revision: 'spec-rev-1', reason: 'needs a spec check' },
       specGate: { kind: 'spec-check', reason: 'needs a spec check', nextActor: 'agent' },
     })).toBe('start');
     expect(taskCardAction({
-      status: 'pending',
+      status: 'ready',
       specAdmission: { applicable: true, ready: false, revision: 'spec-rev-1', reason: 'conflicts with the spec' },
       specGate: { kind: 'human-decision', reason: 'conflicts with the spec', nextActor: 'human' },
     })).toBe('blocked');
     expect(taskCardAction({
-      status: 'pending',
+      status: 'ready',
       specAdmission: { applicable: true, ready: true, revision: 'spec-rev-1' },
     })).toBe('start');
-    expect(taskCardAction({ status: 'complete' })).toBe('none');
-    expect(taskCardAction({ status: 'blocked' })).toBe('start');
+    expect(taskCardAction({ status: 'closed' })).toBe('none');
+    expect(taskCardAction({ status: 'ready', paused: true })).toBe('blocked');
     expect(taskCardAction({ status: 'in_progress', claim: { kind: 'none', shared: true } })).toBe('start');
     expect(taskCardAction({ status: 'in_progress', claim: { kind: 'mine', shared: true, mine: true } })).toBe('none');
     expect(taskCardAction({ status: 'in_progress', claim: { kind: 'unshared', shared: false, mine: true } })).toBe('none');

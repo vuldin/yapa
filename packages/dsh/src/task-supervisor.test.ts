@@ -743,7 +743,7 @@ ${JSON.stringify({ rules })}
     await supervisor.whenIdle();
     const after = await getTask(id);
     expect(after?.metadata.status).toBe('pending');
-    expect(String(after?.metadata.notes)).toContain('returned this task to pending');
+    expect(String(after?.metadata.notes)).toContain('returned this task to ready');
     expect((await claimsFor(after!.collection))?.get(id)).toBeUndefined();
   });
 
@@ -759,6 +759,28 @@ ${JSON.stringify({ rules })}
     await supervisor.whenIdle();
     expect((await getTask(task.id))?.metadata.status).toBe('pending');
     expect((await claimsFor('project-end-claimed'))?.get(task.id)).toBeUndefined();
+  });
+
+  it('leaves a paused in-progress task at its stage when the session ends', async () => {
+    const { supervisor, send, session, cwdOf, fire } = setup();
+    const sid = 'sess-end-paused';
+    const task = await createTaskWithMetadata('paused at in progress', {
+      status: 'pending',
+      value: 'worth doing',
+      acceptance: 'the check passes',
+      size_hint: 'small',
+      created_by_session: sid,
+    }, 'project-end-paused');
+    const started = await updateTask(task.id, { status: 'in_progress' }, { session: sid });
+    expect(started.claim?.kind).toBe('granted');
+    await updateTask(task.id, { paused: true, blockedReason: 'waiting on a person' }, { session: sid });
+    const s = session(sid, cwdOf('end-paused'));
+    send(s, 'turn/start', { turn: 1 });
+    fire('session/disposed', s);
+    await supervisor.whenIdle();
+    expect((await getTask(task.id))?.metadata).toMatchObject({
+      status: 'in_progress', paused: true,
+    });
   });
 
   it('starts a fresh umbrella when the previous primary was already closed', async () => {
@@ -1016,7 +1038,7 @@ ${JSON.stringify({ rules })}
     send(s, 'todo/write', { todos: [{ content: 'Continue the remaining work', status: 'in_progress' }] });
     await supervisor.whenIdle();
     const ctx = await supervisor.workContext(sid);
-    expect(ctx?.tasks?.some(t => t.id === closed.id && t.closed === true && t.status === 'complete')).toBe(true);
+    expect(ctx?.tasks?.some(t => t.id === closed.id && t.closed === true && t.status === 'closed')).toBe(true);
   });
 
   it('includes spec-change batch tasks and session-claimed tasks in the extractor context', async () => {

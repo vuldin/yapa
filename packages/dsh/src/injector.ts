@@ -44,7 +44,7 @@ import {
   getTask,
   ensureRequiredSteps,
   describeCompletionSteps,
-  taskStatusText,
+  taskStatusLabel,
   ensureProjectSpec,
   getProjectRules,
   projectRulesContextLines,
@@ -385,7 +385,7 @@ export function registerInjector(
 
       if (active) {
         const claims = localClaimsFor([active], Math.floor(Date.now() / 1000));
-        const status = taskStatusText(active.metadata.status, active.metadata.resolution);
+        const status = taskStatusLabel(active.metadata);
         const prio = active.metadata.priority ? `, ${active.metadata.priority}` : '';
         const claim = claimNote(active, claims, [agent.id, claimSession()]);
         lines.push('', '## Active task', `- **${active.id}** [${status}${prio}${claim ? `; ${claim}` : ''}] ${active.title}`);

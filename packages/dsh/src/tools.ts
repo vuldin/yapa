@@ -45,7 +45,11 @@ import {
   closedTaskText,
   completedText,
   closeTask,
-  taskStatusText,
+  taskStatusLabel,
+  taskStageOf,
+  taskStageFromInput,
+  storedStatusForStage,
+  isTaskPaused,
   hiddenUpcomingLine,
   listTasksCounted,
   type CompleteResult,
@@ -340,6 +344,9 @@ const taskItem = {
     id: { type: 'string', required: true },
     title: { type: 'string', required: true },
     status: { type: 'string', required: true },
+    paused: { type: 'boolean' },
+    blocked_reason: { type: 'string' },
+    blocked_next_actor: { type: 'string', enum: ['agent', 'human'] },
     priority: { type: 'string' },
     due_date: { type: 'number' },
     collection: { type: 'string', required: true },
@@ -421,7 +428,10 @@ function toTaskItem(t: { id: string; title: string; collection: string; metadata
   return {
     id: t.id,
     title: t.title,
-    status: t.metadata.status ?? 'pending',
+    status: taskStageOf(t.metadata),
+    ...(isTaskPaused(t.metadata) && { paused: true }),
+    ...(typeof t.metadata.blockedReason === 'string' && t.metadata.blockedReason && { blocked_reason: t.metadata.blockedReason }),
+    ...(typeof t.metadata.blockedNextActor === 'string' && { blocked_next_actor: t.metadata.blockedNextActor }),
     ...(t.metadata.priority !== undefined && { priority: t.metadata.priority }),
     ...(t.metadata.due_date !== undefined && { due_date: t.metadata.due_date }),
     collection: t.collection,
@@ -702,7 +712,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
     name: 'yapa_waiting',
     description: tasksEnabled
       ? 'Everything waiting on a person: decisions to make, questions to answer, task steps only a person '
-        + 'can take (tags needs-human, needs:<user>), and blocked tasks. Defaults to what waits on you (or anyone).'
+        + 'can take (tags needs-human, needs:<user>), and paused/blocked tasks. Defaults to what waits on you (or anyone).'
       : 'Everything waiting on a person: decisions to make and questions to answer. Defaults to what waits on you (or anyone).',
     parameters: {
       collection: { type: 'string', description: 'One collection (default: all)' },
@@ -1116,7 +1126,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
       'Create a DURABLE task with title, priority, due date, tags, and collection. Survives '
       + 'sessions and syncs across machines — use for commitments that outlive this '
       + 'conversation (vs. todo_write, which is this session\'s ephemeral checklist). '
-      + 'New tasks start proposed (intake) with suggested value, acceptance and size_hint filled when omitted; review them in the task card and accept the task before working it. '
+      + 'New tasks start in intake with suggested value, acceptance and size_hint filled when omitted; review them in the task card and accept the task before working it. '
       + 'Write notes so someone picking it up later understands why it exists and what done looks like. '
       + 'If an open task already covers the same work (normalized title or very close wording), returns that task with created: false '
       + 'instead of making a duplicate; pass allow_duplicate for genuinely separate work. '
@@ -1128,7 +1138,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
       + 'if the target workspace is not readable from this session and allow_duplicate is set, any surfaced likely overlap is recorded in the notes.',
     parameters: {
       title: { type: 'string', required: true, description: 'Task title' },
-      status: { type: 'string', enum: ['proposed', 'pending'], description: 'proposed (default) is intake awaiting acceptance; pending is ready and requires value, acceptance and size_hint' },
+      status: { type: 'string', description: 'Lifecycle stage: intake (default) is awaiting acceptance; ready requires value, acceptance and size_hint. Legacy proposed/pending are accepted.' },
       priority: { type: 'string', enum: ['critical', 'high', 'medium', 'low'], description: 'Priority (default: medium)' },
       due: { type: 'string', description: 'Due date: "today", "tomorrow", "next Monday", "in 3 days", "May 27"' },
       tags: { type: 'array', items: { type: 'string' } },
@@ -1202,10 +1212,14 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
         }
         return text(`Created task ${v.id}: "${v.title}"${v.status ? ` [${v.status}]` : ''}${workspace}${v.due_date ? ` (due: ${formatTaskDate(v.due_date)})` : ''}${v.recurrence ? `\n${v.recurrence}` : ''}${v.redirect ? `\n${v.redirect}` : ''}`
           + (v.overlap_note ? `\n${v.overlap_note}` : '')
-          + (v.status === 'proposed' ? '\nProposed intake: review the suggested value, acceptance and size_hint, then accept it into ready (status pending) before working it.' : ''));
+          + (v.status === 'intake' ? '\nIntake: review the suggested value, acceptance and size_hint, then accept it into ready (status ready) before working it.' : ''));
       },
     },
     async execute(args, exec) {
+      const createStage = taskStageFromInput(args.status ?? 'intake');
+      if (!createStage || (createStage !== 'intake' && createStage !== 'ready')) {
+        throw new Error('status must be intake or ready (legacy proposed/pending are accepted)');
+      }
       const due_date = args.due ? parseRelativeDate(args.due) ?? undefined : undefined;
       let route: Awaited<ReturnType<typeof routeTaskWorkspace>> | undefined;
       let chosen = args.collection as string | undefined;
@@ -1265,7 +1279,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
         }
       }
       const { id, metadata: m, created, existing } = await createTaskWithMetadata(args.title, {
-        status: args.status ?? 'proposed',
+        status: createStage === 'intake' ? 'proposed' : 'pending',
         priority: args.priority,
         due_date,
         tags: args.tags,
@@ -1289,7 +1303,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
       }, target.collection, { allowDuplicate });
       const due = m.due_date ?? due_date;
       return {
-        id, title: existing?.title ?? args.title, created, status: m.status,
+        id, title: existing?.title ?? args.title, created, status: taskStageOf(m),
         workspace: target.collection,
         ...(route?.routed ? { workspace_routed: true } : {}),
         ...(workspaceUnreadable ? { workspace_unreadable: true } : {}),
@@ -1305,7 +1319,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
   registerTool(defineTool({
     name: 'yapa_task_audit',
     description:
-      'Read-only task-accuracy audit for a collection: proposed intake age, overdue review, tasks missing '
+      'Read-only task-accuracy audit for a collection: intake age, overdue review, tasks missing '
       + 'their definition of ready, duplicate open titles, missing dependency references, and decision-like task '
       + 'titles. Lists the ids that need reconciliation; it never changes a task.',
     parameters: {
@@ -1334,7 +1348,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
     description: 'List durable tasks with optional filters (status, priority, collection, customer, project) — or pass `id` to fetch one task with full detail (notes, dependencies, definition-of-ready fields).',
     parameters: {
       id: { type: 'string', description: 'Fetch a single task by ID (e.g., user-1) with full detail instead of listing' },
-      status: { type: 'string', enum: ['proposed', 'pending', 'in_progress', 'verifying', 'blocked', 'complete'] },
+      status: { type: 'string', description: 'Only this lifecycle stage: intake, ready, in_progress, verifying or closed (legacy status names accepted; blocked is a pause attribute)' },
       priority: { type: 'string', enum: ['critical', 'high', 'medium', 'low'] },
       customer: { type: 'string' },
       project: { type: 'string' },
@@ -1354,8 +1368,11 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
           if (!t) return text('Task not found.');
           const lines = [
             `**${t.id}**: ${t.title}`,
-            `Status: ${taskStatusText(t.status, t.resolution)} | Priority: ${t.priority ?? 'medium'}`,
+            `Status: ${taskStatusLabel({ status: t.status, resolution: t.resolution, paused: t.paused, blockedNextActor: t.blocked_next_actor })} | Priority: ${t.priority ?? 'medium'}`,
             `Collection: ${t.collection}`,
+            ...(t.paused || t.blocked_reason || t.blocked_next_actor
+              ? [`Paused/blocked${t.blocked_reason ? `: ${t.blocked_reason}` : ''}${t.blocked_next_actor ? `; next actor: ${t.blocked_next_actor}` : ''}`]
+              : []),
             ...(t.spec_admission?.revision ? [`Spec revision: ${t.spec_admission.revision}`] : []),
             ...(t.spec_check
               ? [`Spec check: ${taskSpecOutcomeLabel(t.spec_check.outcome)} @ ${t.spec_check.revision}; clauses: ${taskSpecClausesText(t.spec_check.clauses, t.spec_admission?.overrides)}`
@@ -1404,7 +1421,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
         const hidden = hiddenUpcomingLine(v.upcoming_hidden ?? 0);
         if (v.tasks.length === 0) return text(hidden ? `No open tasks found.\n${hidden}` : 'No tasks found.');
         return text([...v.tasks.map(t => {
-          let line = `- **${t.id}** [${taskStatusText(t.status, t.resolution)}] ${t.priority ?? 'medium'} | ${t.title}`;
+          let line = `- **${t.id}** [${taskStatusLabel({ status: t.status, resolution: t.resolution, paused: t.paused, blockedNextActor: t.blocked_next_actor })}] ${t.priority ?? 'medium'} | ${t.title}`;
           if (t.task_type === 'experiment') line += ' (experiment)';
           if (t.upcoming) line += ` (${t.upcoming})`;
           else if (t.due_date) line += ` (due: ${formatTaskDate(t.due_date)})`;
@@ -1434,8 +1451,10 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
             : undefined)],
         };
       }
+      const statusStage = args.status !== undefined ? taskStageFromInput(args.status) : undefined;
+      if (args.status !== undefined && !statusStage) throw new Error('status must be one of intake, ready, in_progress, verifying or closed (legacy status names accepted)');
       const { tasks, upcomingHidden: hidden } = await listTasksCounted({
-        status: args.status,
+        status: (statusStage ? storedStatusForStage(statusStage) : undefined) as any,
         priority: args.priority,
         customer: args.customer,
         project: args.project,
@@ -1471,12 +1490,12 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
 
   registerTool(defineTool({
     name: 'yapa_task_update',
-    description: 'Update durable task fields (title, status, priority, notes, definition-of-ready fields, due, tags, blocked reason), or set, change or stop recurrence. '
-      + 'Accept a proposed task by setting status pending with value, acceptance and size_hint. On a project with an active spec, claiming a pending task whose check is missing, stale or non-conforming runs a fresh check first; the claim is refused when it cannot admit the task. status complete completes the task as yapa_task_complete does (a recurring one gets its next occurrence); setting status pending/in_progress/blocked on a closed task reopens it and clears its closure.',
+    description: 'Update durable task fields (title, lifecycle stage, priority, notes, definition-of-ready fields, due, tags, pause reason), or set, change or stop recurrence. '
+      + 'Accept an intake task by setting status ready with value, acceptance and size_hint. Stages are intake, ready, in_progress, verifying and closed; pause a task with paused: true (a reason and blocked_next_actor, agent or human, default human) without changing its stage, and resume at that stage with paused: false. On a project with an active spec, claiming a ready task whose check is missing, stale or not admitting runs a fresh check first; the claim is refused when it cannot admit the task. status closed completes the task as yapa_task_complete does (a recurring one gets its next occurrence); reopening a closed task is allowed only into intake or ready and clears its closure.',
     parameters: {
       id: { type: 'string', required: true },
       title: { type: 'string', description: 'New task title (rename)' },
-      status: { type: 'string', enum: ['proposed', 'pending', 'in_progress', 'verifying', 'blocked', 'complete'] },
+      status: { type: 'string', description: 'Lifecycle stage: intake, ready, in_progress, verifying or closed. Legacy status names accepted; pause with paused: true instead of a blocked status' },
       priority: { type: 'string', enum: ['critical', 'high', 'medium', 'low'] },
       notes: { type: 'string', description: 'Notes (on a recurring task, this occurrence only)' },
       value: { type: 'string', description: 'Definition of ready: the problem or why this is worth doing' },
@@ -1489,7 +1508,9 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
       discard_criteria: { type: 'string', description: 'Experiment: when to stop or reject it' },
       due: { type: 'string', description: 'Due date phrase; on a recurring task it moves this occurrence, not its slot' },
       tags: { type: 'array', items: { type: 'string' } },
-      blocked_reason: { type: 'string' },
+      paused: { type: 'boolean', description: 'Pause the task at its current stage (true) or resume there (false). A paused task keeps its stage and shows as blocked.' },
+      blocked_reason: { type: 'string', description: 'Why the task is paused or blocked; a non-empty reason with no paused flag pauses it' },
+      blocked_next_actor: { type: 'string', enum: ['agent', 'human'], description: 'Who resumes the paused task next (default: human)' },
       recurrence_pattern: { type: 'string', enum: [...RECURRENCE_PATTERNS, 'none'], description: 'Make the task recurring or change its period, re-anchoring the series at its due date (today if none); "none" stops the series' },
       recurrence_interval: { type: 'integer', description: 'Every N periods, at least 1 (re-anchors the series at the due date)' },
       lead_days: { type: 'integer', description: 'Days (0 or more) before its due day an occurrence opens' },
@@ -1501,7 +1522,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
       decision_needed: {
         type: 'object',
         additionalProperties: false,
-        description: 'A choice only a person can make: recorded as a needed decision; the task waits on it (pending) until it is recorded with yapa_memory_update. Then take other work.',
+        description: 'A choice only a person can make: recorded as a needed decision; the task keeps its stage and waits on it until it is recorded with yapa_memory_update. A ready task is offered again once it is recorded. Then take other work.',
         properties: {
           question: { type: 'string', required: true },
           options: { type: 'array', items: { type: 'string' }, required: true },
@@ -1526,6 +1547,8 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
     },
     async execute(args, exec) {
       const updates: Record<string, any> = {};
+      const argsStage = args.status ? taskStageFromInput(args.status) : undefined;
+      if (args.status !== undefined && !argsStage) throw new Error('status must be one of intake, ready, in_progress, verifying or closed (legacy status names accepted)');
       if (args.title?.trim()) updates.title = args.title.trim();
       if (args.status) updates.status = args.status;
       if (args.priority) updates.priority = args.priority;
@@ -1541,7 +1564,15 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
       if (args.outcome !== undefined) updates.outcome = args.outcome;
       if (args.evidence !== undefined) updates.evidence = args.evidence;
       if (args.tags) updates.tags = args.tags;
-      if (args.blocked_reason) updates.blockedReason = args.blocked_reason;
+      if (args.paused !== undefined) updates.paused = args.paused;
+      if (args.blocked_reason !== undefined) {
+        updates.blockedReason = args.blocked_reason;
+        if (args.paused === undefined && args.blocked_reason.trim()) updates.paused = true;
+      }
+      if (args.blocked_next_actor !== undefined) {
+        updates.blockedNextActor = args.blocked_next_actor;
+        if (args.paused === undefined && !args.blocked_reason?.trim()) updates.paused = true;
+      }
       if (args.recurrence_pattern) updates.recurrence_pattern = args.recurrence_pattern;
       if (args.recurrence_interval !== undefined) updates.recurrence_interval = args.recurrence_interval;
       if (args.lead_days !== undefined) updates.lead_days = args.lead_days;
@@ -1558,8 +1589,14 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
         if (ts) updates.due_date = ts;
       }
       validateLearned(args.learned);
-      if (args.decision_needed && args.status && args.status !== 'pending') {
-        throw new Error('decision_needed sets the task to pending; leave status out');
+      if (args.decision_needed && args.status) {
+        throw new Error('decision_needed keeps the task at its current stage; leave status out and change the stage separately');
+      }
+      if (args.decision_needed && (args.paused !== undefined || args.blocked_reason !== undefined || args.blocked_next_actor !== undefined)) {
+        throw new Error('decision_needed keeps the task at its stage and claim; leave pause fields out and pause it separately');
+      }
+      if (argsStage === 'closed' && (args.paused === true || Boolean(args.blocked_reason?.trim()) || args.blocked_next_actor !== undefined)) {
+        throw new Error('A closing task cannot be paused; leave out paused, blocked_reason and blocked_next_actor');
       }
       // A move to in_progress claims the task; someone else's claim throws
       // TaskClaimedError, whose message names the holder.
@@ -1572,9 +1609,9 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
         const d = await requestDecision(args.id, args.decision_needed, claimCtx, rest);
         decision = d.decision;
         r = d;
-      } else if (args.status === 'complete') {
+      } else if (argsStage === 'closed') {
         // A completion, the other fields written with it: a recurring task's series goes on.
-        const { status: _s, ...rest } = updates;
+        const { status: _s, paused: _paused, blockedReason: _blockedReason, blockedNextActor: _blockedNextActor, ...rest } = updates;
         const c = await completeTask(
           args.id,
           undefined,
@@ -1701,7 +1738,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
     description:
       'Close a task without completing it: resolution cancelled, duplicate or superseded. The task stays in history (unlike yapa_task_delete) '
       + 'with its reason and, for duplicate/superseded, a link to the canonical task (duplicate_of/superseded_by). Closing releases the claim. '
-      + 'Use this for redundant or abandoned work; use yapa_task_complete when the work was done. Refuse a proposed intake task by closing it as cancelled with a reason.',
+      + 'Use this for redundant or abandoned work; use yapa_task_complete when the work was done. Refuse an intake task by closing it as cancelled with a reason.',
     parameters: {
       id: { type: 'string', required: true },
       resolution: { type: 'string', enum: ['cancelled', 'duplicate', 'superseded'], required: true, description: 'How the task closed; done is yapa_task_complete' },
@@ -1743,9 +1780,9 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
   registerTool(defineTool({
     name: 'yapa_task_next',
     description:
-      'The ready queue for a collection: pending tasks whose dependencies are complete, that wait on no open decision, '
+      'The ready queue for a collection: ready tasks whose dependencies are complete, that wait on no open decision, '
       + 'need no person (needs-human) and that nobody has claimed, best first, with why others were skipped and cleanup '
-      + 'items when nothing is ready. Pending tasks whose spec check is missing, stale or non-conforming are offered and the claim runs a fresh check; tasks behind a human-next spec gate are skipped. queue: "verification" reads the separate verification queue of unclaimed verifying tasks. '
+      + 'items when nothing is ready. Ready tasks whose spec check is missing, stale or non-conforming are offered and the claim runs a fresh check; tasks behind a human-next spec gate are skipped. queue: "verification" reads the separate verification queue of unclaimed verifying tasks. '
       + 'claim: true claims the first task (or cleanup item). '
       + 'parent scopes the queue to one parent task: only its open, workable children that no other session holds. A session that selected a parent is scoped to it by default; pass parent: "" for the whole collection. Parents themselves are never claimed.',
     parameters: {
@@ -1858,6 +1895,9 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
                 id: { type: 'string', required: true },
                 title: { type: 'string', required: true },
                 status: { type: 'string', required: true },
+                paused: { type: 'boolean' },
+                blocked_reason: { type: 'string' },
+                blocked_next_actor: { type: 'string' },
                 resolution: { type: 'string' },
                 collection: { type: 'string', required: true },
                 similarity: { type: 'number', required: true },
@@ -1869,7 +1909,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
       render: (_args, v) => {
         if (v.results.length === 0) return text('No matching tasks found.');
         return text(v.results.map(r =>
-          `- **${r.id}** [${taskStatusText(r.status, r.resolution)}] ${r.title} (similarity: ${r.similarity.toFixed(3)}) [${r.collection}]`,
+          `- **${r.id}** [${taskStatusLabel({ status: r.status, resolution: r.resolution, paused: r.paused, blockedNextActor: r.blocked_next_actor })}] ${r.title} (similarity: ${r.similarity.toFixed(3)}) [${r.collection}]`,
         ).join('\n'));
       },
     },
@@ -1885,7 +1925,10 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
         results: results.map(r => ({
           id: r.id,
           title: r.title,
-          status: r.metadata.status ?? 'pending',
+          status: taskStageOf(r.metadata),
+          ...(isTaskPaused(r.metadata) && { paused: true }),
+          ...(typeof r.metadata.blockedReason === 'string' && r.metadata.blockedReason && { blocked_reason: r.metadata.blockedReason }),
+          ...(typeof r.metadata.blockedNextActor === 'string' && { blocked_next_actor: r.metadata.blockedNextActor }),
           ...(r.metadata.resolution !== undefined && { resolution: r.metadata.resolution }),
           collection: r.collection,
           similarity: r.similarity,

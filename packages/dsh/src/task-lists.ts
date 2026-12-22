@@ -52,7 +52,7 @@ export function needsHuman(
 ): boolean {
   if (seen.has(task.id)) return false;
   seen.add(task.id);
-  if (task.status === 'blocked') return true;
+  if (task.paused || task.status === 'blocked') return true;
   const tags = task.tags ?? [];
   if (tags.includes('needs-human') || tags.some(tag => tag.startsWith('needs:'))) return true;
   if (task.specGate?.nextActor === 'human') return true;
@@ -70,7 +70,7 @@ export function claimable(
   inputs: Pick<TaskListInputs, 'openTaskIds' | 'openWaitIds'>,
   byId?: ReadonlyMap<string, YapaTaskView>,
 ): boolean {
-  if (task.program || task.status !== 'pending' || task.claim?.kind === 'mine') return false;
+  if (task.program || task.status !== 'ready' || task.paused || task.claim?.kind === 'mine') return false;
   if (needsHuman(task, inputs.openWaitIds, byId)) return false;
   return !(task.dependsOn ?? []).some(id => inputs.openTaskIds.has(id));
 }

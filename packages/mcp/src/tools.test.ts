@@ -455,7 +455,7 @@ describe('registered tools over the local store', () => {
     const task = (await createReady({ title: 'recs rollout', collection: 'private-recs' })).content[0].text.match(/(tester-\d+)/)[1];
     const dec = await call('task_update', { id: task, decision_needed: { question: 'Ship?', options: ['yes', 'no'] } });
     expect(dec.isError).toBe(true);
-    expect(dec.content[0].text).toMatch(/set the task to blocked/);
+    expect(dec.content[0].text).toMatch(/pause the task/);
     const done = await call('task_complete', { id: task, learned: [{ content: 'recs needs TLS 1.3', kind: 'limitation' }] });
     expect(done.content[0].text).toMatch(/Kept mem-\S+ as a note, without a kind/);
     await call('scope', { action: 'remove_records_elsewhere', collection: 'private-recs' });
@@ -711,11 +711,11 @@ describe('registered tools over the local store', () => {
     expect(result.content[0].text).toMatch(/matches no known workspace/i);
   });
 
-  it('task_create starts proposed with filled ready fields and legacy proposals still need them', async () => {
+  it('task_create starts in intake with filled ready fields and legacy proposals still need them', async () => {
     const C = 'private-mcp-intake';
     const made = await call('task_create', { title: 'unready idea', collection: C });
-    expect(made.content[0].text).toContain('[proposed]');
-    expect(made.content[0].text).toContain('Proposed intake');
+    expect(made.content[0].text).toContain('[intake]');
+    expect(made.content[0].text).toContain('Intake:');
     const id = made.content[0].text.match(/(tester-\d+)/)[1];
     const created = await getTask(id);
     expect(created?.metadata).toMatchObject({ status: 'proposed' });
@@ -756,6 +756,81 @@ describe('registered tools over the local store', () => {
     await call('task_update', { id: secondId, status: 'verifying' });
     const warned = await call('task_complete', { id: secondId });
     expect(warned.content[0].text).toContain('Definition of done warning');
+  });
+
+  it('pauses at the current stage with a next actor and resumes', async () => {
+    const C = 'private-mcp-stage-pause';
+    const made = await createReady({ title: 'pause at ready', collection: C });
+    const id = made.content[0].text.match(/(tester-\d+)/)[1];
+    const paused = await call('task_update', {
+      id, paused: true, blocked_reason: 'waiting on access', blocked_next_actor: 'agent',
+    });
+    expect(paused.isError).not.toBe(true);
+    expect((await getTask(id))?.metadata).toMatchObject({
+      status: 'pending', paused: true, blockedReason: 'waiting on access', blockedNextActor: 'agent',
+    });
+    const detail = await call('task_list', { id });
+    expect(detail.content[0].text).toContain('Status: ready (blocked, next agent)');
+    expect(detail.content[0].text).toContain('Paused/blocked: waiting on access; next actor: agent');
+    const refused = await call('task_update', { id, status: 'in_progress' });
+    expect(refused.isError).toBe(true);
+    await call('task_update', { id, paused: false });
+    expect((await getTask(id))?.metadata).toMatchObject({ status: 'pending', blockedReason: '' });
+    expect((await getTask(id))?.metadata.paused).toBeUndefined();
+    expect((await getTask(id))?.metadata.blockedNextActor).toBeUndefined();
+  });
+
+  it('reopens a closed task only to intake or ready', async () => {
+    const C = 'private-mcp-reopen';
+    const made = await createReady({ title: 'reopen stages', collection: C });
+    const id = made.content[0].text.match(/(tester-\d+)/)[1];
+    const closed = await call('task_close', { id, resolution: 'cancelled', reason: 'finished for now' });
+    expect(closed.isError).not.toBe(true);
+    const refused = await call('task_update', { id, status: 'in_progress' });
+    expect(refused.isError).toBe(true);
+    expect((await getTask(id))?.metadata.status).toBe('complete');
+    const reopened = await call('task_update', { id, status: 'ready' });
+    expect(reopened.isError).not.toBe(true);
+    expect((await getTask(id))?.metadata.status).toBe('pending');
+    await call('task_close', { id, resolution: 'cancelled', reason: 'finished again' });
+    const intake = await call('task_update', { id, status: 'intake' });
+    expect(intake.isError).not.toBe(true);
+    expect((await getTask(id))?.metadata.status).toBe('proposed');
+  });
+
+  it('pauses from a next actor even when the reason is empty, and rejects an empty status', async () => {
+    const C = 'private-mcp-pause-edge';
+    const made = await createReady({ title: 'pause edge', collection: C });
+    const id = made.content[0].text.match(/(tester-\d+)/)[1];
+    const paused = await call('task_update', { id, blocked_next_actor: 'agent', blocked_reason: '   ' });
+    expect(paused.isError).not.toBe(true);
+    expect((await getTask(id))?.metadata).toMatchObject({
+      status: 'pending', paused: true, blockedNextActor: 'agent',
+    });
+    expect((await call('task_list', { status: '' })).isError).toBe(true);
+    expect((await call('task_update', { id, status: '' })).isError).toBe(true);
+    expect((await call('task_create', { title: 'empty status', status: '', collection: C })).isError).toBe(true);
+  });
+
+  it('keeps the stage for a decision wait and rejects pause fields on close and a blocked status', async () => {
+    const C = 'private-mcp-decision-stage';
+    const made = await createReady({ title: 'decision-stage', collection: C });
+    const id = made.content[0].text.match(/(tester-\d+)/)[1];
+    const combined = await call('task_update', {
+      id, decision_needed: { question: 'Ship?', options: ['yes', 'no'] }, paused: true,
+    });
+    expect(combined.isError).toBe(true);
+    const decision = await call('task_update', { id, decision_needed: { question: 'Ship?', options: ['yes', 'no'] } });
+    expect(decision.isError).not.toBe(true);
+    const waiting = (await getTask(id))?.metadata;
+    expect(waiting).toMatchObject({ status: 'pending' });
+    expect(waiting.waits_on?.length).toBe(1);
+    const refusedClose = await call('task_update', { id, status: 'closed', blocked_reason: 'not now' });
+    expect(refusedClose.isError).toBe(true);
+    expect((await getTask(id))?.metadata.status).toBe('pending');
+    const refusedBlocked = await call('task_update', { id, status: 'blocked' });
+    expect(refusedBlocked.isError).toBe(true);
+    expect((await getTask(id))?.metadata.status).toBe('pending');
   });
 
   it('task_audit reports drift classes with the task ids', async () => {

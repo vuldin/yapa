@@ -301,12 +301,12 @@ describe('recurring tasks over the store', () => {
       now(at(2027, 5, 3, 12));
       const later = await createTask('renew the domain', { recurrence_pattern: 'yearly', due_date: at(2027, 6, 30) }, L);
       const soon = await createTask('send the weekly digest', { recurrence_pattern: 'weekly', due_date: at(2027, 5, 5) }, L);
-      const blocked = await createTask('rotate the shared key', { recurrence_pattern: 'monthly', due_date: at(2027, 7, 1), status: 'blocked' }, L);
+      const blocked = await createTask('rotate the shared key', { recurrence_pattern: 'monthly', due_date: at(2027, 7, 1), paused: true, blockedReason: 'waiting on access' }, L);
       const plain = await createTask('plan the offsite', { due_date: at(2028, 1, 1) }, L);
       const person = await createTask('approve the monthly budget', { recurrence_pattern: 'monthly', due_date: at(2027, 6, 30), tags: ['needs-human'] }, L);
 
       const ids = async (f = {}) => (await listTasks({ collection: L, ...f })).map(t => t.id).sort();
-      expect(await ids()).toEqual([soon, blocked, plain].sort());
+      expect(await ids()).toEqual([soon, plain].sort());
       expect(await ids({ includeUpcoming: true })).toEqual([later, soon, blocked, plain, person].sort());
 
       const next = await nextTasks({ collection: L });
@@ -328,9 +328,9 @@ describe('recurring tasks over the store', () => {
     it('listTasksCounted says how many upcoming occurrences it left out', async () => {
       now(at(2027, 5, 3, 12));
       const { listTasksCounted } = await import('./list.js');
-      expect((await listTasksCounted({ collection: L })).upcomingHidden).toBe(2);
+      expect((await listTasksCounted({ collection: L })).upcomingHidden).toBe(3);
       expect((await listTasksCounted({ collection: L, includeUpcoming: true })).upcomingHidden).toBe(0);
-      expect((await listTasksCounted({ collection: L, status: 'blocked' })).upcomingHidden).toBe(0);
+      expect((await listTasksCounted({ collection: L, status: 'in_progress' })).upcomingHidden).toBe(0);
       const tagged = await listTasksCounted({ collection: L, tags: ['needs-human'] });
       expect(tagged).toMatchObject({ tasks: [], upcomingHidden: 1 });
     });

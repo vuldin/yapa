@@ -115,13 +115,13 @@ describe('WIP caps', () => {
     expect((await claimsFor(C))?.get(id)?.holder.session).toBe('sess-b');
   });
 
-  it('excludes blocked tasks from the stage count', async () => {
+  it('releases the WIP slot when a task is paused at its stage', async () => {
     const C = 'private-wip-blocked';
     configure({ [C]: { in_progress: 1 } }, 'hard');
     const a = await createTask('will block', ready, C);
     const b = await createTask('can start', ready, C);
     await updateTask(a, { status: 'in_progress' }, { session: 'sess-a' });
-    await updateTask(a, { status: 'blocked', blockedReason: 'waiting on access' }, { session: 'sess-a' });
+    await updateTask(a, { paused: true, blockedReason: 'waiting on access' }, { session: 'sess-a' });
 
     expect((await updateTask(b, { status: 'in_progress' }, { session: 'sess-a' })).claim)
       .toMatchObject({ kind: 'granted' });

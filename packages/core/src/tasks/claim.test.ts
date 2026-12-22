@@ -212,10 +212,10 @@ describe('task claims', () => {
     }
   });
 
-  it('blocked and pending release with that outcome; delete releases too', async () => {
+  it('pausing and pending release with that outcome; delete releases too', async () => {
     const a = await createTask('a', {}, 'project-acme');
     await updateTask(a, { status: 'in_progress' });
-    await updateTask(a, { status: 'blocked', blockedReason: 'waiting on access' });
+    await updateTask(a, { paused: true, blockedReason: 'waiting on access' });
     expect(releaseCalls.at(-1)).toMatchObject({ key: a, outcome: 'blocked' });
 
     const b = await createTask('b', {}, 'project-acme');
@@ -407,7 +407,7 @@ describe('nextTasks (ready queue)', () => {
     await addDependency(w1, med);
     await addDependency(w2, med);
     const blocked = await createTask('blocked one', { priority: 'critical' }, C);
-    await updateTask(blocked, { status: 'blocked', blockedReason: 'needs access' });
+    await updateTask(blocked, { paused: true, blockedReason: 'needs access' });
     const taken = await createTask('someone has it', { priority: 'critical' }, C);
     leases.set(`${C}/${taken}`, lease(C, taken, 'alex', 'sess-x'));
     const skipTag = await createTask('needs a person', { priority: 'critical', tags: ['needs-human'] }, C);

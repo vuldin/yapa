@@ -1,6 +1,6 @@
 ---
 name: ready-done
-description: Check a task against YAPA's definition of ready and definition of done, including intake acceptance, verification evidence and the meaning of WIP caps. Use when accepting a proposed task, starting ready work, or completing work through verifying.
+description: Check a task against YAPA's definition of ready and definition of done, including intake acceptance, verification evidence and the meaning of WIP caps. Use when accepting an intake task, starting ready work, or completing work through verifying.
 ---
 
 # YAPA definition of ready and done
@@ -19,27 +19,29 @@ A task is ready when it has:
   specification.
 
 The task's collection or project gives it an owner: a task belongs to the workspace whose work it is (`project-<name>`), not the session's workspace, so cross-project work is filed in its owning collection (ask when the owner is ambiguous). A task created or captured
-starts `proposed`; do not claim or complete a proposed task. Accept it with
-`task_update` to `pending` with the fields above, or refuse it by closing as
+starts `intake`; do not claim or complete an intake task. Accept it with
+`task_update` to `ready` with the fields above, or refuse it by closing as
 `cancelled` with a reason. If the scope needs a person's choice, record a
-needed decision instead of guessing.
+needed decision instead of guessing. Acceptance is separate from admission: a spec
+check or gate never accepts intake work, and a gate, pause or new revision never
+changes the acceptance of a task already accepted (it stays at its stage, gated
+or paused).
 
 When the collection has an active project spec, the task also needs a current
 spec check that conforms to its active revision and no unresolved gate. YAPA
-records the check at creation. If a pending task's check is missing, stale or
+records the check at creation. If a ready task's check is missing, stale or
 non-conforming, claiming it runs a fresh check (unless the task is already
 waiting on an open spec-change batch: it is not reassessed and receives no new
 change item); the claim proceeds only when the check conforms and the
-definition of ready is complete, and otherwise the task stays or returns to
-proposed with its gate. `task_next` surfaces pending tasks that need a check;
+definition of ready is complete, and otherwise the task stays at its stage with its gate. `task_next` surfaces ready tasks that need a check;
 a current conforming check is not re-run. `task_list`
 shows the check, gate and any spec-change request. A `spec-check` or
-`spec-clarity` gate on a pending task is retried by claiming it; on a proposed
-task, accepting it (`status: pending`) re-runs a missing or stale check, and
+`spec-clarity` gate on a ready task is retried by claiming it; on an intake
+task, accepting it (`status: ready`) re-runs a missing or stale check, and
 refining the task's content in that call re-runs an unclear one. A
 `human-decision` gate waits on its named decision; a spec-change gate waits on
 its spec-change batch (or legacy spec-change request; add a proactive need with
-`spec_request`, which requires `clause_edits` for every target clause). Do not bypass a gate by moving its task to ready. Do
+`spec_request`, which requires `clause_edits` for every target clause). Do not bypass a gate by accepting or starting its task. Do
 not mark a spec-change batch or request done to clear it; a human-approved revision
 must be approved and published by a person, which agent tools cannot submit.
 
@@ -69,7 +71,7 @@ WIP caps are opt-in per collection and per stage (`in_progress`, `verifying`)
 through `YAPA_WIP_CAPS` (JSON, for example
 `{"project-yapa":{"in_progress":2,"verifying":1}}`), default off. They count
 only the current user's live claims in that collection, never other users'
-claims or blocked/program tasks; renewing or reclaiming a held task does not
+claims or paused/program tasks; renewing or reclaiming a held task does not
 add a slot, and dependency cascade claims are refused when the stage is at
 cap. There is no
 cross-project in-progress cap. `task_next` omits work when a cap is full and

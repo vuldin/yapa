@@ -36,7 +36,7 @@ describe('waitingOn task opt-out', () => {
     const blockedId = await createTask('Blocked memory-only waiting work', {
       status: 'pending', value: 'test', acceptance: 'test', size_hint: '<= 1 day',
     }, C);
-    await updateTask(blockedId, { status: 'blocked', blockedReason: 'waiting on vendor' });
+    await updateTask(blockedId, { paused: true, blockedReason: 'waiting on vendor' });
 
     const all = await waitingOn({ collection: C, user: 'tester' });
     expect(all.decisions.map(i => i.id)).toContain(decisionId);

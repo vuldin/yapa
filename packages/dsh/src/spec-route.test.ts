@@ -223,7 +223,7 @@ describe('authenticated project spec routes', () => {
     });
     const after = await getTask(waiting.id);
     expect(after?.metadata).toMatchObject({
-      status: 'pending',
+      status: 'proposed',
       spec_check: { revision: active?.id, outcome: 'conforms' },
     });
   });
