@@ -1118,3 +1118,158 @@ describe('task card for a spec-change request', () => {
     expect(text).not.toContain(t('tasks.spec.requestTitle', { collection: 'project-test' }));
   });
 });
+
+describe('spec proposal diff windows', () => {
+  const before = '### SCOPE-2 — Silence {authority=human-only}\nSilence.';
+  const after = '### SCOPE-2 — Silence {authority=human-only}\nNew silence.';
+  const batchTask = (sessionId: string, taskId: string) => ({
+    id: taskId,
+    title: "Spec-change batch: project-test's own spec",
+    status: 'pending',
+    specChangeRequest: {
+      revisionId: 'spec-rev-1', clauses: ['SCOPE-2'],
+      proposedChange: 'Change goal: revise SCOPE-2.', target: 'project:project-test',
+    },
+    specChangeBatch: {
+      target: 'project:project-test', state: 'collecting', briefVersion: 3,
+      briefText: 'Change goal: revise SCOPE-2.',
+      items: [{
+        id: 'item-1', clauses: ['SCOPE-2'], goal: 'Clarify silence',
+        details: 'Say how silence is handled.', waitingTaskIds: [], disposition: 'open',
+      }],
+    },
+    sessionId,
+  });
+  const proposalFor = (sessionId: string, taskId: string) => ({
+    id: `spec-proposal-${sessionId}`, requestId: taskId, collection: 'project-test',
+    target: 'project:project-test', parentRevisionId: 'spec-rev-1',
+    changeLine: 'Changes: SCOPE-2.', before, after, sessionId,
+  });
+
+  it('keeps one window when the composer dock polls the task card\'s proposal, and closes it from the task card', async () => {
+    const polls: Array<() => void> = [];
+    vi.stubGlobal('setInterval', (fn: () => void) => {
+      polls.push(fn);
+      return polls.length;
+    });
+    const sessionId = 'session-one-diff-window';
+    const taskId = 'batch-one-diff-window';
+    const proposal = proposalFor(sessionId, taskId);
+    let hostProposals: any[] = [];
+    const fetchMock = vi.fn(async (url: any, init?: any) => {
+      const u = String(url);
+      if (u.startsWith('api/yapa.spec-proposals?') && !init?.method) {
+        return { ok: true, json: async () => ({ proposals: hostProposals }) };
+      }
+      if (u === 'api/yapa.spec-proposals' && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body));
+        if (body.action === 'dismiss') hostProposals = hostProposals.filter(p => p.id !== body.id);
+        return { ok: true, json: async () => ({ ok: true, action: body.action }) };
+      }
+      if (u === 'api/yapa.task-spec-change' && init?.method === 'POST') {
+        return { ok: true, json: async () => ({ ok: true, briefVersion: 4 }) };
+      }
+      if (u === 'api/yapa.task-spec-diff' && init?.method === 'POST') {
+        return { ok: true, json: async () => ({ proposal }) };
+      }
+      if (u.startsWith('api/yapa.spec?')) {
+        return { ok: true, json: async () => ({ spec: { revision: 'spec-rev-1', content: before } }) };
+      }
+      return { ok: false, json: async () => ({}) };
+    });
+    globalThis.fetch = fetchMock as any;
+    const baseActions = taskDockCall.options.inject().taskActions;
+    const taskActions = { ...baseActions, notify: vi.fn(async () => {}) };
+    await baseActions.open({ task: batchTask(sessionId, taskId), collection: 'project-test', currentSessionId: sessionId });
+    const taskDock = new MiniRenderer(YapaTaskDock, { sessionId, t, taskActions });
+    const proposalDock = new MiniRenderer(YapaSpecProposalDock, { sessionId, t });
+    await until(() => textOf(taskDock.tree).includes(t('tasks.spec.viewDiff')));
+
+    findAll(taskDock.tree, node => node.type === 'button' && textOf(node) === t('tasks.spec.viewDiff'))[0]
+      .props.onClick();
+    await until(() => textOf(taskDock.tree).includes('New silence.'));
+    hostProposals = [proposal];
+    for (const poll of polls) poll();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    expect(textOf(taskDock.tree)).toContain('New silence.');
+    expect(textOf(proposalDock.tree)).not.toContain('New silence.');
+    expect(findAll(proposalDock.tree, node => node.type === 'button' && textOf(node) === 'Approve')).toHaveLength(0);
+    expect(findAll(taskDock.tree, node => node.type === 'button' && textOf(node) === 'Approve')).toHaveLength(1);
+
+    findAll(taskDock.tree, node => node.type === 'button' && textOf(node) === t('tasks.spec.close'))[0]
+      .props.onClick();
+    await until(() => taskDock.tree === null);
+    expect(hostProposals).toEqual([]);
+    const dismissCall = fetchMock.mock.calls.find(call =>
+      String(call[0]) === 'api/yapa.spec-proposals' && (call[1] as any)?.method === 'POST');
+    expect(JSON.parse(String((dismissCall![1] as any).body))).toMatchObject({
+      session: sessionId, id: proposal.id, action: 'dismiss',
+    });
+  });
+
+  it('closes a composer proposal window the host no longer knows about', async () => {
+    vi.stubGlobal('setInterval', () => 1);
+    const sessionId = 'session-stale-proposal-window';
+    const taskId = 'request-stale-proposal-window';
+    const proposal = proposalFor(sessionId, taskId);
+    let hostProposals: any[] = [proposal];
+    const decisions: any[] = [];
+    globalThis.fetch = vi.fn(async (url: any, init?: any) => {
+      if (String(url).startsWith('api/yapa.spec-proposals?') && !init?.method) {
+        return { ok: true, json: async () => ({ proposals: hostProposals }) };
+      }
+      if (String(url) === 'api/yapa.spec-proposals' && init?.method === 'POST') {
+        decisions.push(JSON.parse(String(init.body)));
+        return { ok: false, status: 404, json: async () => ({ error: 'This spec proposal is no longer pending.' }) };
+      }
+      return { ok: false, json: async () => ({}) };
+    }) as any;
+    const dock = new MiniRenderer(YapaSpecProposalDock, { sessionId, t });
+    await until(() => textOf(dock.tree).includes('Approve'));
+    hostProposals = [];
+    findAll(dock.tree, node => node.type === 'button' && textOf(node) === 'Close')[0].props.onClick();
+    await until(() => dock.tree === null);
+    expect(decisions).toEqual([{ session: sessionId, id: proposal.id, action: 'dismiss' }]);
+  });
+
+  it('approves a composer proposal and closes its diff window', async () => {
+    vi.stubGlobal('setInterval', () => 1);
+    const sessionId = 'session-dock-approves';
+    const taskId = 'request-dock-approves';
+    const proposal = proposalFor(sessionId, taskId);
+    let hostProposals: any[] = [proposal];
+    const fetchMock = vi.fn(async (url: any, init?: any) => {
+      const u = String(url);
+      if (u.startsWith('api/yapa.spec-proposals?') && !init?.method) {
+        return { ok: true, json: async () => ({ proposals: hostProposals }) };
+      }
+      if (u === 'api/yapa.spec-proposals' && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body));
+        if (body.action === 'approve') hostProposals = [];
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true, action: body.action, revision: 'spec-rev-2', sequence: 2,
+            requestCompleted: true, rechecked: 0,
+          }),
+        };
+      }
+      return { ok: false, json: async () => ({}) };
+    });
+    globalThis.fetch = fetchMock as any;
+    const notify = vi.fn(async () => {});
+    const taskActions = { ...taskDockCall.options.inject().taskActions, notify };
+    const dock = new MiniRenderer(YapaSpecProposalDock, { sessionId, t, taskActions });
+    await until(() => textOf(dock.tree).includes('Approve'));
+    findAll(dock.tree, node => node.type === 'button' && textOf(node) === 'Approve')[0]
+      .props.onClick();
+    await until(() => textOf(dock.tree).includes('Approved: published revision spec-rev-2'));
+    expect(findAll(dock.tree, node => node.type === 'button' && textOf(node) === 'Approve')).toHaveLength(0);
+    expect(findAll(dock.tree, node => node.type === 'button' && textOf(node) === 'Reject')).toHaveLength(0);
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify.mock.calls[0][1]).toContain('published revision spec-rev-2');
+    expect(hostProposals).toEqual([]);
+  });
+});

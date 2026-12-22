@@ -171,11 +171,13 @@ a documentation preference.
   changes), with Approve and Reject and a stale-proposal warning when the
   active revision moved; a baseline proposal shows baseline-specific wording and
   Approve records a human baseline approval instead of publishing a project
-  revision. Cancel closes the pop-up without generating a diff.
+  revision. Close dismisses that pending proposal without publishing and closes
+  its diff window on every surface; a stale window whose proposal is no longer
+  pending closes the same way. Cancel closes the pop-up without generating a diff.
   **Edit spec manually** remains a secondary path for a project target with a live changed-hunk edit
   diff and the human-only approval form that loads the active spec and requires
-  the expected revision and evidence; baseline cards hide it. When the composer proposal dock already shows the same proposal, the
-  task card suppresses its duplicate diff. The card does
+  the expected revision and evidence; baseline cards hide it. A proposal is shown in only one diff window: when the composer proposal dock already shows the same
+  proposal, the task card suppresses its duplicate diff, and while the task card is showing it the composer dock hides it. The card does
   not offer an ordinary start action. An agent can instead propose the revision with `yapa_spec_propose`: the
   session shows its changed hunks in a card above the message box, with
   Approve and Reject buttons (or the agent calls `yapa_spec_publish`, which
