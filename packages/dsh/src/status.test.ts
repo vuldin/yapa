@@ -648,6 +648,9 @@ describe('status snapshot', () => {
     await add('state-ready-other', 'pending');
     await add('state-progress', 'in_progress');
     await add('state-paused', 'pending', { paused: true, blockedReason: 'waiting' });
+    await add('state-paused-agent', 'pending', {
+      paused: true, blockedNextActor: 'agent', blockedReason: 'waiting on an agent',
+    });
     await add('state-verifying', 'verifying');
 
     const snapshot = await buildStatusSnapshot(
@@ -655,11 +658,39 @@ describe('status snapshot', () => {
       () => resolveConfig({}),
       { sessionId: 'ds-states', cwd: join(dir, 'projects', 'states'), localUser: 'tester', now },
     );
-    expect(snapshot.open.total).toBe(6);
+    expect(snapshot.open.total).toBe(7);
     expect(snapshot.lists?.needsHuman.entries.map(entry => entry.task.id)).toEqual(['state-paused']);
     expect(snapshot.lists?.others.entries.map(entry => entry.task.status).sort()).toEqual([
-      'in_progress', 'intake', 'ready', 'ready', 'verifying',
+      'in_progress', 'intake', 'ready', 'ready', 'ready', 'verifying',
     ]);
+  });
+
+  it('puts a visible task behind a hidden human-blocked dependency under Needs Human', async () => {
+    const now = 1_000_000_000;
+    writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
+    mkdirSync(join(dir, 'projects', 'hidden-blockers'), { recursive: true });
+    const add = (id: string, extra: Record<string, unknown> = {}) =>
+      getStore().addDocument('project-hidden-blockers', id, id, {
+        type: 'task', status: 'pending', priority: 'medium', ...extra,
+      });
+    await add('hidden-human', {
+      status: 'in_progress',
+      tags: ['needs-human'],
+      claim: {
+        user: 'teammate', session: 'other-session', device: null,
+        acquired_at: now, heartbeat_at: now, expires_at: now + 3600, ttl_seconds: 7200, shared: true,
+      },
+    });
+    await add('visible-dependent', { depends_on: ['hidden-human'] });
+
+    const snapshot = await buildStatusSnapshot(
+      { sessions: { get: () => undefined } },
+      () => resolveConfig({}),
+      { sessionId: 'ds-hidden-blockers', cwd: join(dir, 'projects', 'hidden-blockers'), localUser: 'tester', now },
+    );
+    expect(snapshot.open.total).toBe(1);
+    expect(snapshot.lists?.needsHuman.entries.map(entry => entry.task.id)).toEqual(['visible-dependent']);
+    expect(snapshot.lists?.others.entries).toEqual([]);
   });
 
   it('puts open spec-change requests under Needs Human and hides a program parent with no open child', async () => {
