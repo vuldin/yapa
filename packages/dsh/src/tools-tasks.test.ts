@@ -58,6 +58,17 @@ describe('DSH recurring tasks', () => {
     expect(update.acceptance).toBeDefined();
   });
 
+  it('accepts live publication marker fields on a spec-change request result', () => {
+    const request = tools.get('yapa_task_list').output.schema
+      .properties.tasks.items.properties.spec_change_request.properties;
+    expect(request).toMatchObject({
+      approvalInProgressAt: { type: 'number' },
+      approvalOwner: { type: 'string' },
+      approvalOwnerPid: { type: 'number' },
+      approvalOwnerHost: { type: 'string' },
+    });
+  });
+
   it('creates, lists (upcoming hidden unless asked), updates and completes a series', async () => {
     const open = await createReady({ title: 'water the plants', collection: C, recurrence_pattern: 'daily' });
     expect(open.text).toMatch(/\nRepeats daily, opens on the day it is due; this occurrence is due .*, open now\.$/);

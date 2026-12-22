@@ -21,13 +21,14 @@ import {
   createSpecChangeRequest, publishAgentSpecChange, publishHumanSpecChange, publishHumanSpecEdit,
   rejectSpecChangeRequest, revalidateOpenTasks, SpecChangeError, withdrawSpecChangeRequest,
 } from './change.js';
-import { specChangeBatchClauses } from './batch.js';
+import { addSpecChangeItem, specChangeBatchClauses, withdrawSpecChangeItem } from './batch.js';
 import { checkProjectRevisionContent, checkSpecOverrides } from './change-policy.js';
 import type { TaskSpecCheck, TaskSpecCheckOutcome } from './admission.js';
 import { createTaskWithMetadata } from '../tasks/create.js';
-import { completeTask, getTask, updateTask } from '../tasks/update.js';
+import { closeTask, completeTask, getTask, updateTask } from '../tasks/update.js';
 import { nextTasks } from '../tasks/next.js';
 import { waitingOn } from '../tasks/waiting.js';
+import { LOCK_HOST } from '../fs-lock.js';
 
 let root: string;
 
@@ -247,6 +248,158 @@ describe('spec-change requests and publication', () => {
       ready: true,
       check: { revision: result.revision.id, outcome: 'conforms' },
     });
+  });
+
+  it('refuses to withdraw or close a spec-change batch while its approval is publishing', async () => {
+    const project = 'private-spec-approval-race';
+    const active = await installLanes(project);
+    const batch = await addSpecChangeItem({
+      project, clauses: ['AGENT-RELEASE-1'], goal: 'Change release wording during approval',
+      details: 'Refuse concurrent mutations while the approval is publishing.', source: 'task:approval-race',
+    });
+    await createTaskWithMetadata('Open task that needs revalidation', {
+      status: 'pending', ...dor,
+      spec_check: { ...check(active, 'conforms', ['AGENT-RELEASE-1']), revision: 'spec-rev-old' },
+    }, project);
+    const content = setClauseBody(active.content, 'AGENT-RELEASE-1', 'Agents may update release-note wording.');
+    let releaseAssessment: (() => void) | undefined;
+    let assessmentStarted = false;
+    const gate = new Promise<void>((resolve) => { releaseAssessment = resolve; });
+    const approval = publishHumanSpecChange(batch.batchId, {
+      content,
+      evidence: 'owner approved the release wording change',
+      approvedBy: 'owner',
+      channel: 'test-human',
+    }, {
+      assessmentCall: async () => {
+        assessmentStarted = true;
+        await gate;
+        return JSON.stringify({ outcome: 'conforms', clauses: ['AGENT-RELEASE-1'], rationale: 'Approved.' });
+      },
+    });
+    let marked = false;
+    for (let i = 0; i < 200 && !marked; i++) {
+      marked = typeof (await getTask(batch.batchId))?.metadata.spec_change_request?.approvalInProgressAt === 'number';
+      if (!marked) await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    expect(marked).toBe(true);
+    await expect(publishHumanSpecChange(batch.batchId, {
+      content,
+      evidence: 'second attempt while the first is publishing',
+      approvedBy: 'owner',
+      channel: 'test-human',
+    }, { assessmentCall: assessment('conforms', ['AGENT-RELEASE-1']) }))
+      .rejects.toThrow(/Another approval is already publishing/);
+    await expect(withdrawSpecChangeItem(batch.batchId, 'item-1', 'race withdrawal')).rejects.toThrow(/being published/);
+    await expect(closeTask(batch.batchId, { resolution: 'cancelled', reason: 'race close' })).rejects.toThrow(/being published/);
+
+    for (let i = 0; i < 200 && !assessmentStarted; i++) {
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    expect(assessmentStarted).toBe(true);
+    await expect(withdrawSpecChangeItem(batch.batchId, 'item-1', 'second race withdrawal')).rejects.toThrow(/being published/);
+    await expect(closeTask(batch.batchId, { resolution: 'cancelled', reason: 'race close after publication' })).rejects.toThrow(/being published/);
+
+    releaseAssessment!();
+    const result = await approval;
+    expect(result.requestCompleted).toBe(true);
+    const done = await getTask(batch.batchId);
+    expect(done?.metadata.status).toBe('complete');
+    expect(done?.metadata.spec_change_request.publishedRevisionId).toBe(result.revision.id);
+    expect(done?.metadata.spec_change_request.approvalInProgressAt).toBeUndefined();
+  });
+
+  it('takes over a publication marker whose owner process is gone', async () => {
+    const project = 'private-spec-approval-stale-marker';
+    const active = await installLanes(project);
+    const batch = await addSpecChangeItem({
+      project, clauses: ['AGENT-RELEASE-1'], goal: 'Recover an approval after its process died',
+      source: 'task:dead-approval',
+    });
+    const task = await getTask(batch.batchId);
+    await updateTask(batch.batchId, {
+      spec_change_request: {
+        ...task!.metadata.spec_change_request,
+        approvalInProgressAt: Math.floor(Date.now() / 1000),
+        approvalOwner: 'dead-attempt',
+        approvalOwnerPid: 2147483646,
+        approvalOwnerHost: LOCK_HOST,
+      },
+    }, { actor: 'agent' });
+    const content = setClauseBody(active.content, 'AGENT-RELEASE-1', 'Agents may update release-note wording.');
+    const result = await publishHumanSpecChange(batch.batchId, {
+      content,
+      evidence: 'owner approved after the earlier attempt died',
+      approvedBy: 'owner',
+      channel: 'test-human',
+    }, { assessmentCall: assessment('conforms', ['AGENT-RELEASE-1']) });
+    expect(result.requestCompleted).toBe(true);
+    const done = await getTask(batch.batchId);
+    expect(done?.metadata.status).toBe('complete');
+    expect(done?.metadata.spec_change_request).toMatchObject({ publishedRevisionId: result.revision.id });
+    expect(done?.metadata.spec_change_request.approvalOwner).toBeUndefined();
+  });
+
+  it('takes over a cross-host publication marker once its lease has expired', async () => {
+    const project = 'private-spec-approval-remote-stale-marker';
+    const active = await installLanes(project);
+    const batch = await addSpecChangeItem({
+      project, clauses: ['AGENT-RELEASE-1'], goal: 'Recover an approval left on another host',
+      source: 'task:remote-dead-approval',
+    });
+    const task = await getTask(batch.batchId);
+    await updateTask(batch.batchId, {
+      spec_change_request: {
+        ...task!.metadata.spec_change_request,
+        approvalInProgressAt: 1,
+        approvalOwner: 'remote-dead-attempt',
+        approvalOwnerPid: 1,
+        approvalOwnerHost: 'another-host',
+      },
+    }, { actor: 'agent' });
+    const content = setClauseBody(active.content, 'AGENT-RELEASE-1', 'Agents may update release-note wording.');
+    const result = await publishHumanSpecChange(batch.batchId, {
+      content,
+      evidence: 'owner approved after the remote marker lease expired',
+      approvedBy: 'owner',
+      channel: 'test-human',
+    }, { assessmentCall: assessment('conforms', ['AGENT-RELEASE-1']) });
+    expect(result.requestCompleted).toBe(true);
+    const done = await getTask(batch.batchId);
+    expect(done?.metadata.status).toBe('complete');
+    expect(done?.metadata.spec_change_request).toMatchObject({ publishedRevisionId: result.revision.id });
+    expect(done?.metadata.spec_change_request.approvalOwner).toBeUndefined();
+  });
+
+  it('completes and reopens a published request after partial finalization without publishing again', async () => {
+    const project = 'private-spec-normal-recovery';
+    const active = await installLanes(project);
+    const waiting = await waitingTask(project, 'Recover an already published request', active, 'auto-amendable', ['AGENT-RELEASE-1']);
+    const requestId = waiting.metadata.spec_gate.target as string;
+    const content = setClauseBody(active.content, 'AGENT-RELEASE-1', 'Agents may update release-note wording.');
+    const published = await publishProjectSpecRevision({
+      project, parentRevisionId: active.id, content, origin: 'agent-delegated',
+      authorityBasis: 'agent-delegated clause(s): AGENT-RELEASE-1', evidence: 'Recovery evidence.', requestId,
+    });
+    const request = await getTask(requestId);
+    await updateTask(requestId, {
+      spec_change_request: {
+        ...request!.metadata.spec_change_request,
+        publishedRevisionId: published.id,
+        publishedAt: published.createdAt,
+      },
+    }, { actor: 'agent', specChangeApprovalWrite: true });
+    const evidence = `Spec revision ${published.id} published for request ${requestId}.`;
+    await updateTask(requestId, { status: 'verifying', evidence }, { actor: 'agent', session: 'sess-normal-recovery' });
+    await expect(closeTask(requestId, { resolution: 'cancelled', reason: 'late cancel while finalizing' }))
+      .rejects.toThrow(/close it as done/);
+    await completeTask(requestId, undefined, { actor: 'agent', session: 'sess-normal-recovery' }, {}, { evidence });
+    expect((await getTask(requestId))?.metadata).toMatchObject({ status: 'complete', resolution: 'done' });
+
+    await updateTask(requestId, { status: 'pending' }, { actor: 'agent' });
+    await updateTask(requestId, { status: 'verifying', evidence }, { actor: 'agent', session: 'sess-reopen-recovery' });
+    await completeTask(requestId, undefined, { actor: 'agent', session: 'sess-reopen-recovery' }, {}, { evidence });
+    expect((await getTask(requestId))?.metadata).toMatchObject({ status: 'complete', resolution: 'done' });
   });
 
   it('reuses one request for several waiting tasks and revalidates them through a claimed request and a delegated revision', async () => {
@@ -930,7 +1083,7 @@ describe('spec-change requests and publication', () => {
         publishedRevisionId: published.id,
         publishedAt: published.createdAt,
       },
-    }, { actor: 'agent' });
+    }, { actor: 'agent', specChangeApprovalWrite: true });
     expect((await getTask(requestId))?.metadata.status).toBe('pending');
     const recovered = await publishAgentSpecChange(requestId, {
       content, lane: 'agent-delegated', evidence: 'Recovery evidence.',

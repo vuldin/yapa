@@ -40,7 +40,7 @@ import {
 } from '../specs/admission.js';
 import { getActiveProjectSpec } from '../specs/store.js';
 import { taskSpecSurfaceView } from '../specs/surface.js';
-import { assertSpecChangeRequestCompletionAllowed } from '../specs/change-guard.js';
+import { assertSpecChangeRequestCompletionAllowed, assertSpecChangeRequestMutable } from '../specs/change-guard.js';
 import {
   ensureRequiredSteps, incompleteRequiredSteps, reconcileCompletionSteps, TaskCompletionStepsError, waiveCodeCompletionSteps,
 } from './completion-steps.js';
@@ -119,6 +119,10 @@ export type TaskUpdateContext = ClaimOptions & {
   verifiedBySupervisor?: boolean;
   /** Internal: this write is the spec admission result itself; do not re-enter edit revalidation. */
   specAdmissionWrite?: boolean;
+  /** Internal: this write is part of publishing/finalizing a spec-change approval. */
+  specChangeApprovalWrite?: boolean;
+  /** Internal: this close is a non-done closure from closeTask, not a completion. */
+  specChangeNonDoneClose?: boolean;
 };
 
 const RELEASE_OUTCOME: Record<string, string> = { complete: 'done', blocked: 'blocked', pending: 'pending', proposed: 'pending' };
@@ -435,6 +439,9 @@ async function updateTaskHere(
   let task = await getTask(id);
   if (!task) throw new Error(`Task ${id} not found`);
   assertWritable(id, task.metadata);
+  if (!ctx.specChangeApprovalWrite) {
+    await assertSpecChangeRequestMutable(task.collection, task.id, task.metadata, updates, ctx);
+  }
   if (updates.status !== undefined) {
     const stage = taskStageFromInput(updates.status);
     if (!stage) throw new TaskStageError();
@@ -617,6 +624,11 @@ async function updateTaskHere(
   const prev = await withDocLock(t.collection, t.id, async () => {
     const cur = (await getDocumentsByIds(t.collection, [t.id]))[0];
     if (!cur) throw new Error(`Task ${t.id} not found`);
+    // Re-check on the task as it is now: a concurrent approval may have
+    // claimed the request after this update first read it.
+    if (!ctx.specChangeApprovalWrite) {
+      await assertSpecChangeRequestMutable(t.collection, t.id, cur.metadata, updates, ctx);
+    }
     const writeAt = Math.floor(Date.now() / 1000);
     // Again on the task as it is now: a series change refused before the lock is refused here too.
     await checkSeriesUpdate({ id: t.id, collection: t.collection, metadata: cur.metadata }, updates);
@@ -1295,7 +1307,7 @@ async function closeTaskHere(
   if (resolution === 'cancelled' && !reason) throw new TaskResolutionError('closing a task as cancelled needs a reason');
 
   const closedAt = Math.floor(Date.now() / 1000);
-  const u = await updateTask(id, { status: 'complete' }, ctx, {
+  const u = await updateTask(id, { status: 'complete' }, { ...ctx, specChangeNonDoneClose: true }, {
     beforeWrite: async ({ current }) => {
       const close: Record<string, any> = {
         resolution,

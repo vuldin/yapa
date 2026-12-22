@@ -10,7 +10,7 @@
  * approval record produced by a human-only surface; task status, task notes
  * and memories are not approvals.
  */
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { addDocument, getDocumentsByFilter, getDocumentsByIds } from '../store/index.js';
 import { metadataList } from '../metadata-adapter.js';
 import { baselineDerivedClauseIds, getActiveProjectSpec, publishProjectSpecRevision, recordHumanSpecApproval, type ProjectSpecRevision } from './store.js';
@@ -44,9 +44,12 @@ import {
 import { createBaselineChangeDecision, ensureSpecChangeTask, revisedBaselineClauseIds } from '../tasks/create.js';
 import { addDependency, removeDependency } from '../tasks/dependencies.js';
 import { closeTask, completeTask, getTask, updateTask, type TaskUpdateContext } from '../tasks/update.js';
+import { withDocLock } from '../doc-lock.js';
+import { LOCK_HOST } from '../fs-lock.js';
 import { isTaskClosed, missingDefinitionOfReady } from '../tasks/status.js';
 import { isMemorySettled } from '../tasks/close.js';
 import { specContentHash } from '../tasks/spec-content.js';
+import { publicationMarkerLive, SpecChangeRequestBusyError } from './change-guard.js';
 import {
   addSpecChangeItem,
   attachWaitingTaskToBatch,
@@ -64,6 +67,119 @@ export class SpecChangeError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'SpecChangeError';
+  }
+}
+
+/** A request without its publication marker, used when finalization records the published revision. */
+function withoutPublicationMarker(request: SpecChangeRequest): SpecChangeRequest {
+  const {
+    approvalInProgressAt: _approvalInProgressAt,
+    approvalOwner: _approvalOwner,
+    approvalOwnerPid: _approvalOwnerPid,
+    approvalOwnerHost: _approvalOwnerHost,
+    ...rest
+  } = request;
+  return rest;
+}
+
+/**
+ * Claim the publication marker for a request before its state is validated.
+ * The claim runs under the task lock: a concurrent mutation either completes
+ * before the claim (so publication reads its result) or sees the marker and is
+ * refused. A retry after a crash takes over a marker whose owning process is
+ * gone; a live owner's approval is not joined and cleared by a second caller.
+ */
+async function beginSpecChangePublication(
+  requestId: string,
+  collection: string,
+  ctx: TaskUpdateContext,
+): Promise<string> {
+  return withDocLock(collection, requestId, async () => {
+    const task = await getTask(requestId);
+    if (!task || !isSpecChangeRequestTask(task.metadata)) {
+      throw new SpecChangeError(`spec-change request ${requestId} is not open for publication`);
+    }
+    if (task.metadata.status === 'complete') {
+      throw new SpecChangeError(`spec-change request ${requestId} is already closed`);
+    }
+    const request = task.metadata.spec_change_request as SpecChangeRequest;
+    if (publicationMarkerLive(request)) {
+      throw new SpecChangeRequestBusyError(
+        'Another approval is already publishing this spec-change request; wait for it to finish.',
+      );
+    }
+    const token = randomUUID();
+    try {
+      await updateTask(requestId, {
+        spec_change_request: {
+          ...request,
+          approvalInProgressAt: Math.floor(Date.now() / 1000),
+          approvalOwner: token,
+          approvalOwnerPid: process.pid,
+          approvalOwnerHost: LOCK_HOST,
+        },
+      }, { ...ctx, specChangeApprovalWrite: true });
+    } catch (error) {
+      await clearSpecChangePublication(requestId, collection, token, ctx).catch(() => undefined);
+      throw error;
+    }
+    return token;
+  });
+}
+
+/** Refresh the publication lease while long revalidation is still running. */
+async function refreshSpecChangePublication(
+  requestId: string,
+  collection: string,
+  token: string,
+  ctx: TaskUpdateContext,
+): Promise<void> {
+  await withDocLock(collection, requestId, async () => {
+    const task = await getTask(requestId);
+    if (!task || !isSpecChangeRequestTask(task.metadata)) return;
+    const request = task.metadata.spec_change_request as SpecChangeRequest;
+    if (request.approvalOwner !== token) return;
+    await updateTask(requestId, {
+      spec_change_request: { ...request, approvalInProgressAt: Math.floor(Date.now() / 1000) },
+    }, { ...ctx, specChangeApprovalWrite: true });
+  });
+}
+
+/** Release only this attempt's marker; another attempt's marker is left alone. */
+async function clearSpecChangePublication(
+  requestId: string,
+  collection: string,
+  token: string,
+  ctx: TaskUpdateContext,
+): Promise<void> {
+  await withDocLock(collection, requestId, async () => {
+    const task = await getTask(requestId);
+    if (!task || !isSpecChangeRequestTask(task.metadata)) return;
+    const request = task.metadata.spec_change_request as SpecChangeRequest;
+    if (request.approvalOwner !== token) return;
+    await updateTask(requestId, { spec_change_request: withoutPublicationMarker(request) },
+      { ...ctx, specChangeApprovalWrite: true });
+  });
+}
+
+async function withSpecChangePublication<T>(
+  requestId: string,
+  collection: string,
+  ctx: TaskUpdateContext,
+  run: () => Promise<T>,
+): Promise<T> {
+  const token = await beginSpecChangePublication(requestId, collection, ctx);
+  const heartbeat = setInterval(() => {
+    void refreshSpecChangePublication(requestId, collection, token, ctx).catch(() => undefined);
+  }, 30_000);
+  heartbeat.unref?.();
+  try {
+    return await run();
+  } catch (error) {
+    await clearSpecChangePublication(requestId, collection, token, ctx).catch(() => undefined);
+    throw error;
+  } finally {
+    clearInterval(heartbeat);
   }
 }
 
@@ -767,6 +883,7 @@ async function completeRequestAfterPublish(
   if (request.publishedRevisionId && request.publishedRevisionId !== revision.id) {
     throw new SpecChangeError(`spec-change request ${requestId} is linked to a different published revision`);
   }
+  const requestToFinalize = withoutPublicationMarker(request);
   const evidence = `Spec revision ${revision.id} published for request ${requestId}.`;
   const isBatch = isSpecChangeBatchTask(task.metadata);
   const batch = isBatch ? (task.metadata.spec_change_batch as SpecChangeBatch) : undefined;
@@ -774,7 +891,7 @@ async function completeRequestAfterPublish(
     status: 'verifying',
     evidence,
     spec_change_request: {
-      ...request,
+      ...requestToFinalize,
       publishedRevisionId: revision.id,
       publishedAt: revision.createdAt,
     },
@@ -810,47 +927,53 @@ export async function publishAgentSpecChange(
     );
   }
   if (!input.evidence?.trim()) throw new SpecChangeError('a spec revision needs evidence');
-  const { task, active, resolved } = await loadOpenRequest(requestId);
-  if (resolved) {
-    if (resolved.origin !== input.lane) {
-      throw new SpecChangeError(`request ${requestId} was already published as a ${resolved.origin} revision, not ${input.lane}`);
+  const initial = await getTask(requestId);
+  if (!initial) throw new SpecChangeError(`spec-change request ${requestId} not found`);
+  const ctx: TaskUpdateContext = {
+    ...(options.ctx ?? { actor: 'agent' as const, reclaim: true }),
+    specChangeApprovalWrite: true,
+  };
+  return withSpecChangePublication(requestId, initial.collection, ctx, async () => {
+    const { task, active, resolved } = await loadOpenRequest(requestId);
+    if (resolved) {
+      if (resolved.origin !== input.lane) {
+        throw new SpecChangeError(`request ${requestId} was already published as a ${resolved.origin} revision, not ${input.lane}`);
+      }
+      if (resolved.content !== input.content) {
+        throw new SpecChangeError(`request ${requestId} was already published as revision ${resolved.id} with different content`);
+      }
+      const rechecked = await revalidateOpenTasks(task.collection, resolved, { ...options, resolvedRequestId: requestId });
+      await completeRequestAfterPublish(requestId, resolved, ctx);
+      return { requestId, revision: resolved, requestCompleted: true, rechecked };
     }
-    if (resolved.content !== input.content) {
-      throw new SpecChangeError(`request ${requestId} was already published as revision ${resolved.id} with different content`);
+    let changed: string[];
+    try {
+      changed = assertAgentSpecRevisionAllowed(active.content, input.content, input.lane);
+    } catch (error) {
+      if (error instanceof SpecChangeAuthorizationError) throw error;
+      throw error;
     }
-    const ctx = options.ctx ?? { actor: 'agent' as const, reclaim: true };
-    const rechecked = await revalidateOpenTasks(task.collection, resolved, { ...options, resolvedRequestId: requestId });
-    await completeRequestAfterPublish(requestId, resolved, ctx);
-    return { requestId, revision: resolved, requestCompleted: true, rechecked };
-  }
-  let changed: string[];
-  try {
-    changed = assertAgentSpecRevisionAllowed(active.content, input.content, input.lane);
-  } catch (error) {
-    if (error instanceof SpecChangeAuthorizationError) throw error;
-    throw error;
-  }
-  const authorityBasis = input.authorityBasis?.trim()
-    || (input.lane === 'agent-delegated'
-      ? `agent-delegated clause(s): ${changed.join(', ')}`
-      : `${input.lane} update to clause(s): ${changed.join(', ')}`);
-  const ctx = options.ctx ?? { actor: 'agent' as const, reclaim: true };
-  const revision = await publishProjectSpecRevision({
-    project: task.collection,
-    parentRevisionId: active.id,
-    content: input.content,
-    origin: input.lane,
-    authorityBasis,
-    evidence: input.evidence,
-    requestId,
-    createdBy: input.createdBy ?? 'agent',
+    const authorityBasis = input.authorityBasis?.trim()
+      || (input.lane === 'agent-delegated'
+        ? `agent-delegated clause(s): ${changed.join(', ')}`
+        : `${input.lane} update to clause(s): ${changed.join(', ')}`);
+    const revision = await publishProjectSpecRevision({
+      project: task.collection,
+      parentRevisionId: active.id,
+      content: input.content,
+      origin: input.lane,
+      authorityBasis,
+      evidence: input.evidence,
+      requestId,
+      createdBy: input.createdBy ?? 'agent',
+    });
+    // Revalidate while this request is still open: if the process stops here,
+    // the active revision's requestId still lets a retry recover; complete the
+    // request only after every open task has its check and gate updated.
+    const rechecked = await revalidateOpenTasks(task.collection, revision, { ...options, resolvedRequestId: requestId });
+    await completeRequestAfterPublish(requestId, revision, ctx);
+    return { requestId, revision, requestCompleted: true, rechecked };
   });
-  // Revalidate while this request is still open: if the process stops here,
-  // the active revision's requestId still lets a retry recover; complete the
-  // request only after every open task has its check and gate updated.
-  const rechecked = await revalidateOpenTasks(task.collection, revision, { ...options, resolvedRequestId: requestId });
-  await completeRequestAfterPublish(requestId, revision, ctx);
-  return { requestId, revision, requestCompleted: true, rechecked };
 }
 
 /**
@@ -869,44 +992,50 @@ export async function publishHumanSpecChange(
   if (!input.approvedBy?.trim() || !input.channel?.trim()) {
     throw new SpecChangeError('a human-approved revision needs an approver and a human channel');
   }
-  const { task, active, resolved } = await loadOpenRequest(requestId);
-  if (resolved) {
-    if (resolved.origin !== 'human-approved') {
-      throw new SpecChangeError(`request ${requestId} was already published as a ${resolved.origin} revision, not a human-approved revision`);
+  const initial = await getTask(requestId);
+  if (!initial) throw new SpecChangeError(`spec-change request ${requestId} not found`);
+  const ctx: TaskUpdateContext = {
+    ...(options.ctx ?? { actor: 'user' as const, reclaim: true }),
+    specChangeApprovalWrite: true,
+  };
+  return withSpecChangePublication(requestId, initial.collection, ctx, async () => {
+    const { task, active, resolved } = await loadOpenRequest(requestId);
+    if (resolved) {
+      if (resolved.origin !== 'human-approved') {
+        throw new SpecChangeError(`request ${requestId} was already published as a ${resolved.origin} revision, not a human-approved revision`);
+      }
+      if (resolved.content !== input.content) {
+        throw new SpecChangeError(`request ${requestId} was already published as revision ${resolved.id} with different content`);
+      }
+      const rechecked = await revalidateOpenTasks(task.collection, resolved, { ...options, resolvedRequestId: requestId });
+      await completeRequestAfterPublish(requestId, resolved, ctx);
+      return { requestId, revision: resolved, ...(resolved.approvalId ? { approvalId: resolved.approvalId } : {}), requestCompleted: true, rechecked };
     }
-    if (resolved.content !== input.content) {
-      throw new SpecChangeError(`request ${requestId} was already published as revision ${resolved.id} with different content`);
-    }
-    const ctx = options.ctx ?? { actor: 'user' as const, reclaim: true };
-    const rechecked = await revalidateOpenTasks(task.collection, resolved, { ...options, resolvedRequestId: requestId });
-    await completeRequestAfterPublish(requestId, resolved, ctx);
-    return { requestId, revision: resolved, ...(resolved.approvalId ? { approvalId: resolved.approvalId } : {}), requestCompleted: true, rechecked };
-  }
-  const approval = await recordHumanSpecApproval({
-    project: task.collection,
-    content: input.content,
-    parentRevisionId: active.id,
-    requestId,
-    evidence: input.evidence,
-    approvedBy: input.approvedBy,
-    channel: input.channel,
+    const approval = await recordHumanSpecApproval({
+      project: task.collection,
+      content: input.content,
+      parentRevisionId: active.id,
+      requestId,
+      evidence: input.evidence,
+      approvedBy: input.approvedBy,
+      channel: input.channel,
+    });
+    const revision = await publishProjectSpecRevision({
+      project: task.collection,
+      parentRevisionId: active.id,
+      content: input.content,
+      origin: 'human-approved',
+      authorityBasis: input.authorityBasis?.trim()
+        || `human approval ${approval.id} via ${approval.channel} by ${approval.approvedBy}`,
+      evidence: approval.evidence,
+      approvalId: approval.id,
+      requestId,
+      createdBy: input.createdBy ?? approval.approvedBy,
+    });
+    const rechecked = await revalidateOpenTasks(task.collection, revision, { ...options, resolvedRequestId: requestId });
+    await completeRequestAfterPublish(requestId, revision, ctx);
+    return { requestId, revision, approvalId: approval.id, requestCompleted: true, rechecked };
   });
-  const ctx = options.ctx ?? { actor: 'user' as const, reclaim: true };
-  const revision = await publishProjectSpecRevision({
-    project: task.collection,
-    parentRevisionId: active.id,
-    content: input.content,
-    origin: 'human-approved',
-    authorityBasis: input.authorityBasis?.trim()
-      || `human approval ${approval.id} via ${approval.channel} by ${approval.approvedBy}`,
-    evidence: approval.evidence,
-    approvalId: approval.id,
-    requestId,
-    createdBy: input.createdBy ?? approval.approvedBy,
-  });
-  const rechecked = await revalidateOpenTasks(task.collection, revision, { ...options, resolvedRequestId: requestId });
-  await completeRequestAfterPublish(requestId, revision, ctx);
-  return { requestId, revision, approvalId: approval.id, requestCompleted: true, rechecked };
 }
 
 export interface BaselineSpecApprovalInput {
@@ -940,6 +1069,28 @@ export async function approveBaselineSpecChange(
   batchId: string,
   input: BaselineSpecApprovalInput,
   options: SpecChangePublishOptions = {},
+): Promise<BaselineSpecApprovalResult> {
+  if (!input.content?.trim()) throw new SpecChangeError('a baseline approval needs the exact approved spec content');
+  if (!input.evidence?.trim()) throw new SpecChangeError('a human baseline approval needs evidence');
+  if (!input.approvedBy?.trim() || !input.channel?.trim()) {
+    throw new SpecChangeError('a human baseline approval needs an approver and a human channel');
+  }
+  const initial = await getTask(batchId);
+  if (!initial) throw new SpecChangeError(`spec-change batch ${batchId} not found`);
+  if (!isSpecChangeBatchTask(initial.metadata)) throw new SpecChangeError(`task ${batchId} is not a spec-change batch`);
+  const ctx: TaskUpdateContext = {
+    ...(options.ctx ?? { actor: 'user' as const, reclaim: true }),
+    specChangeApprovalWrite: true,
+  };
+  return withSpecChangePublication(batchId, initial.collection, ctx, () =>
+    approveBaselineSpecChangeAfterClaim(batchId, input, options, ctx));
+}
+
+async function approveBaselineSpecChangeAfterClaim(
+  batchId: string,
+  input: BaselineSpecApprovalInput,
+  options: SpecChangePublishOptions,
+  ctx: TaskUpdateContext,
 ): Promise<BaselineSpecApprovalResult> {
   if (!input.content?.trim()) throw new SpecChangeError('a baseline approval needs the exact approved spec content');
   if (!input.evidence?.trim()) throw new SpecChangeError('a human baseline approval needs evidence');
@@ -1022,13 +1173,13 @@ export async function approveBaselineSpecChange(
       ? { ...item, disposition: 'published' as const }
       : item)),
   };
-  const ctx = options.ctx ?? { actor: 'user' as const, reclaim: true };
+  const requestToFinalize = withoutPublicationMarker(request);
   await updateTask(batchId, {
     status: 'verifying',
     evidence,
     spec_change_batch: nextBatch,
     spec_change_request: {
-      ...request,
+      ...requestToFinalize,
       baselineApprovalId: approvalId,
       baselineRollout: rollout,
       baselineApprovedAt: now,

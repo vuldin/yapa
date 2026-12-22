@@ -334,6 +334,10 @@ const specChangeRequestSchema = {
     target: { type: 'string' },
     publishedRevisionId: { type: 'string' },
     publishedAt: { type: 'number' },
+    approvalInProgressAt: { type: 'number' },
+    approvalOwner: { type: 'string' },
+    approvalOwnerPid: { type: 'number' },
+    approvalOwnerHost: { type: 'string' },
   },
 } as const;
 
