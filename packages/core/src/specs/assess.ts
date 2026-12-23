@@ -17,6 +17,8 @@ import { applySpecClauseEdits, readSpecClauseEdits, type SpecClauseEdit } from '
 export const SPEC_ASSESSMENT_TIMEOUT_MS = 45_000;
 /** A structurally invalid or unknown-clause answer is retried once with the rejection as feedback. */
 export const SPEC_ASSESSMENT_MAX_ATTEMPTS = 2;
+/** Delay before a retried assessment; transient provider failures must not strand a task immediately. */
+export const SPEC_ASSESSMENT_RETRY_BASE_MS = 250;
 
 export const SPEC_ASSESSMENT_SYSTEM_PROMPT = `You perform YAPA's spec check for one proposed task. You do not approve the work or edit the spec; you report whether it fits the project's active specification revision. Return valid JSON only, no commentary or markdown fences.
 
@@ -77,6 +79,8 @@ export interface SpecAssessmentOptions {
   assessor?: string;
   /** Fixed time for deterministic tests. */
   now?: number;
+  /** Override the retry backoff base (tests use 0). */
+  retryDelayMs?: number;
 }
 
 export interface SpecAssessmentResult {
@@ -181,7 +185,11 @@ export async function assessTaskSpec(
     : SPEC_ASSESSMENT_TIMEOUT_MS;
   const clauseIds = spec.clauses.map(c => c.id).join(', ');
   let lastReason = 'automatic spec assessment returned no valid result';
+  const retryDelayMs = options.retryDelayMs ?? SPEC_ASSESSMENT_RETRY_BASE_MS;
   for (let attempt = 0; attempt < SPEC_ASSESSMENT_MAX_ATTEMPTS; attempt++) {
+    if (attempt > 0 && retryDelayMs > 0) {
+      await new Promise<void>(resolve => setTimeout(resolve, retryDelayMs * 2 ** (attempt - 1)));
+    }
     const retry = attempt === 0
       ? ''
       : `\n\nYour previous answer was rejected: ${clip(lastReason, 400)}. Return JSON again. Use only these clause IDs: ${clauseIds}. A markdown heading or section title is not a clause ID.`;
@@ -196,7 +204,10 @@ export async function assessTaskSpec(
         json_mode: true,
         purpose: 'task_spec_check',
       }), timeoutMs);
-      if (typeof raw !== 'string') return unavailable(spec, 'automatic spec assessment timed out or returned no text');
+      if (typeof raw !== 'string' || !raw.trim()) {
+        lastReason = 'automatic spec assessment timed out or returned no text';
+        continue;
+      }
 
       const obj = parseObject(raw);
       if (!obj) {
@@ -260,7 +271,11 @@ export async function assessTaskSpec(
         ...(generatedEdits ? { generatedEdits } : {}),
       };
     } catch (e) {
-      return unavailable(spec, `automatic spec assessment unavailable: ${clip(e instanceof Error ? e.message : String(e), 240)}`);
+      // Treat a thrown provider error as transient for one retry: timeouts,
+      // network failures and 429/5xx responses all arrive here, and the caller
+      // may not have exposed a status code.
+      lastReason = `automatic spec assessment unavailable: ${clip(e instanceof Error ? e.message : String(e), 240)}`;
+      continue;
     }
   }
   return unavailable(spec, `${lastReason} (after ${SPEC_ASSESSMENT_MAX_ATTEMPTS} attempts; the task was left unchanged and admission can be retried)`);

@@ -432,6 +432,31 @@ describe('task spec admission enforcement', () => {
       expect((await getTask(made.id))?.metadata.status).toBe('pending');
     });
 
+    it('does not offer a pending task behind an open spec-change batch even when its check admits', async () => {
+      const project = 'private-spec-queue-open-batch';
+      const revision = await install(project);
+      await addDocument(project, 'open-spec-batch', 'Open spec-change batch', {
+        type: 'task', status: 'proposed', priority: 'medium', tags: [], notes: '', ...dor,
+      });
+      await addDocument(project, 'task-queued-batch', 'Task waiting on the open batch', {
+        type: 'task', status: 'pending', priority: 'medium', tags: [], notes: '', ...dor,
+        spec_check: check(revision),
+        spec_gate: {
+          kind: 'spec-change',
+          reason: 'waiting on the open spec-change batch',
+          next_actor: 'agent',
+          target: 'open-spec-batch',
+        },
+      });
+      const queue = await nextTasks({ collection: project });
+      expect(queue.ready.map(t => t.id)).not.toContain('task-queued-batch');
+      expect(queue.skipped.find(s => s.id === 'task-queued-batch')?.reason).toContain('waiting on the open spec-change batch');
+      setHostLLMCaller(async () => { throw new Error('the model must not be called while the batch is open'); });
+      await expect(updateTask('task-queued-batch', { status: 'in_progress' }))
+        .rejects.toMatchObject({ code: 'task_spec_admission', gate: 'spec-change' });
+      expect((await getTask('task-queued-batch'))?.metadata.status).toBe('pending');
+    });
+
     it('accepting re-checks a check made against an older revision', async () => {
       const project = 'private-spec-recheck-stale';
       const v1 = await install(project);
@@ -607,10 +632,12 @@ describe('task spec admission enforcement', () => {
     });
     await expect(updateTask('task-human-pending', { status: 'in_progress' }))
       .rejects.toMatchObject({ code: 'task_spec_admission', gate: 'human-decision' });
-    expect((await getTask('task-human-pending'))?.metadata).toMatchObject({
+    const after = (await getTask('task-human-pending'))?.metadata;
+    expect(after).toMatchObject({
       status: 'proposed',
-      spec_gate: { kind: 'human-decision', next_actor: 'human' },
+      spec_gate: { kind: 'human-decision', next_actor: 'human', target: expect.any(String) },
     });
+    expect(after?.waits_on).toContain(after?.spec_gate.target);
   });
 
   it('normalizes a spec-read failure during accept or claim to proposed with a spec-check gate', async () => {
@@ -641,6 +668,47 @@ describe('task spec admission enforcement', () => {
         },
       });
     }
+  });
+
+  it('accepts and claims after a transient assessor failure, retrying automatically', async () => {
+    for (const [mode, status, target] of [
+      ['accept', 'proposed', 'pending'],
+      ['claim', 'pending', 'in_progress'],
+    ] as const) {
+      const project = `private-spec-retry-${mode}`;
+      const task = await createTaskWithMetadata(`Transient assessor failure during ${mode}`, { status, ...dor }, project);
+      const revision = await install(project);
+      let calls = 0;
+      setHostLLMCaller(async () => {
+        calls++;
+        if (calls === 1) throw new Error('assessor timed out');
+        return JSON.stringify({
+          outcome: 'conforms', clauses: ['SCOPE-2'], rationale: 'The task stays inside the specified behavior.',
+        });
+      });
+      await updateTask(task.id, { status: target }, { session: `retry-${mode}`, actor: 'agent' });
+      expect(calls, mode).toBe(2);
+      expect((await getTask(task.id))?.metadata, mode).toMatchObject({
+        status: target,
+        spec_check: { revision: revision.id, outcome: 'conforms' },
+      });
+    }
+  });
+
+  it('normalizes a claim-time conflict assessment to proposed with a target decision', async () => {
+    const project = 'private-spec-claim-conflict-target';
+    const task = await createTaskWithMetadata('Pending task that conflicts at assessment', { status: 'pending', ...dor }, project);
+    const revision = await install(project);
+    setHostLLMCaller(model('conflict'));
+    await expect(updateTask(task.id, { status: 'in_progress' }))
+      .rejects.toMatchObject({ code: 'task_spec_admission', gate: 'human-decision' });
+    const after = (await getTask(task.id))?.metadata;
+    expect(after).toMatchObject({
+      status: 'proposed',
+      spec_check: { revision: revision.id, outcome: 'conflict' },
+      spec_gate: { kind: 'human-decision', next_actor: 'human', target: expect.any(String) },
+    });
+    expect(after?.waits_on).toContain(after?.spec_gate.target);
   });
 
   it('keeps pending tasks behind unresolved agent spec gates out of the queue', async () => {

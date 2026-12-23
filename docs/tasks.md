@@ -398,9 +398,11 @@ in intake with its fresh check and still needs acceptance to become ready.
 An open human decision keeps its target when the new judgment still needs
 that decision, and an open spec-change gate keeps its target unless it was
 waiting on the request being resolved. Completed tasks, internal gate tasks
-and program parents are not revalidated. An unavailable assessment records a
-spec-check gate without changing the task's stage; accepting, claiming,
-editing, reopening or a later revision activation retries it. Revalidation
+and program parents are not revalidated. Before recording an unavailable
+assessment, a transient assessor failure (timeout, empty answer, or a 429/5xx
+response) is retried once after a short backoff. An unavailable assessment
+records a spec-check gate without changing the task's stage; accepting,
+claiming, editing, reopening or a later revision activation retries it. Revalidation
 is event-driven and idempotent per revision: it runs on publication and is
 not kept current by a periodic sweep or maintenance task.
 
