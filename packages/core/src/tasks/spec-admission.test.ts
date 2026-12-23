@@ -610,6 +610,42 @@ describe('task spec admission enforcement', () => {
     expect((await getTask('task-human-pending'))?.metadata.status).toBe('pending');
   });
 
+  it('keeps pending tasks behind unresolved agent spec gates out of the queue', async () => {
+    const project = 'private-spec-gate-agent-pending';
+    const revision = await install(project);
+    await addDocument(project, 'task-missing-check', 'Task whose check is missing', {
+      type: 'task', status: 'pending', priority: 'medium', tags: [], notes: '', ...dor,
+    });
+    await addDocument(project, 'task-agent-spec-change', 'Task needing a spec change', {
+      type: 'task', status: 'pending', priority: 'medium', tags: [], notes: '', ...dor,
+      spec_check: check(revision, 'needs-spec-change'),
+    });
+    await addDocument(project, 'task-agent-spec-clarity', 'Task whose spec fit is unclear', {
+      type: 'task', status: 'pending', priority: 'medium', tags: [], notes: '', ...dor,
+      spec_check: check(revision, 'unclear'),
+    });
+    const queue = await nextTasks({ collection: project });
+    expect(queue.ready.map(t => t.id)).toEqual(['task-missing-check']);
+    expect(queue.skipped.find(s => s.id === 'task-agent-spec-change')?.spec).toMatchObject({
+      gate: { kind: 'spec-change', next_actor: 'agent' },
+    });
+    expect(queue.skipped.find(s => s.id === 'task-agent-spec-clarity')?.spec).toMatchObject({
+      gate: { kind: 'spec-clarity', next_actor: 'agent' },
+    });
+  });
+
+  it('keeps complete pending work with a stale definition-of-ready gate in the queue', async () => {
+    const project = 'private-spec-gate-dor-stale';
+    const revision = await install(project);
+    await addDocument(project, 'task-dor-stale', 'Task whose readiness gate is stale', {
+      type: 'task', status: 'pending', priority: 'medium', tags: [], notes: '', ...dor,
+      spec_check: check(revision),
+      spec_gate: { kind: 'definition-of-ready', next_actor: 'agent', reason: 'definition of ready was incomplete' },
+    });
+    const queue = await nextTasks({ collection: project });
+    expect(queue.ready.map(t => t.id)).toContain('task-dor-stale');
+  });
+
   it('enforces the definition of ready after a fresh claim-time check', async () => {
     const project = 'private-spec-gate-dor';
     const revision = await install(project);
