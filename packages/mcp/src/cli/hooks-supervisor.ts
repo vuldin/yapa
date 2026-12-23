@@ -532,8 +532,8 @@ export async function recordHookToolUse(
 
 /**
  * PreToolUse claim gate (vuldin-780): before a file-changing tool, claim the
- * session's admissible task. Returns a deny reason only where the project
- * opted in (CLAIM_GATE_DENY); a warning is queued for the call's PostToolUse.
+ * session's admissible task. Returns a deny reason by default; in explicit
+ * YAPA_CLAIM_GATE=warn mode a warning is queued for the call's PostToolUse.
  */
 export async function hookClaimGate(
   sessionId: string,

@@ -72,8 +72,7 @@ Storage is always the embedded local store and embeddings always run in-process 
 | `YAPA_TASK_DEPENDENCY_STRICT` | Refuse completing an ordinary task while its `depends_on` dependencies are open; `false` warns instead. Program/flow parents always refuse while required children are open | `false` |
 | `YAPA_WIP_CAPS` | Opt-in per-collection, per-stage WIP caps as JSON, for example `{"project-yapa":{"in_progress":2,"verifying":1}}`. Caps count only the current user's live claims in that collection; `task_next` omits work at a full cap and says why | `{}` (off) |
 | `YAPA_WIP_CAP_MODE` | What an explicit claim past a configured WIP cap does: `warn` claims with a warning, `hard` refuses before taking a lease | `warn` |
-| `YAPA_CLAIM_GATE` | Claim before work: before a file-changing tool runs, claim the session's task. `warn` lets the tool run with a warning when no task can be claimed (only in projects with an active spec); `off` disables it | `warn` |
-| `YAPA_CLAIM_GATE_DENY` | Collections that opted into denying file changes no task claim covers, comma-separated (`*` for all spec-governed projects); others warn | (empty) |
+| `YAPA_CLAIM_GATE` | Claim before work: before a file-changing tool or state-changing git/gh command runs, claim the session's admissible task. `deny` (default) refuses the tool when no task can be claimed (only in projects with an active spec); `warn` lets the tool run with a warning instead; `off` disables the gate | `deny` |
 | `YAPA_SYNC_SESSION_SUMMARIES` | Push raw session summaries to the sync remote. Off: they stay on this machine and only their harvested facts sync | `false` |
 | `YAPA_SYNC_ENABLED` | Enable remote sync | `false` |
 | `YAPA_SYNC_DATABASE_URL` | Direct PostgreSQL+pgvector connection string for team sync | _(none)_ |

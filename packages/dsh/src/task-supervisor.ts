@@ -206,9 +206,9 @@ export class TaskSupervisor {
     });
 
     // Claim before work (vuldin-780): claim the session's admissible task
-    // before a file-changing tool runs; warn (or deny where a project opted in)
-    // when none can be claimed. The warning reaches the agent with that tool's
-    // result, not a turn later.
+    // before a file-changing tool runs; deny when none can be claimed, or warn
+    // in the explicit YAPA_CLAIM_GATE=warn mode. A warning reaches the agent
+    // with that tool's result, not a turn later.
     this.ctx.on('tools/pre-execute', async (exec, next) => {
       try {
         const decision = await this.claimGate(exec as any);
@@ -236,8 +236,8 @@ export class TaskSupervisor {
 
   /**
    * Before a file-changing tool: make sure the session holds a claim. Returns a
-   * deny decision when the project opted into denying, otherwise undefined
-   * (the tool proceeds; a warning may be queued for its result).
+   * deny decision by default when no claim can be made. In explicit warn mode
+   * it returns undefined and queues a warning for the tool result.
    */
   private async claimGate(exec: { name?: string; agent?: any; token?: unknown; callId?: unknown; arguments?: unknown }): Promise<{ kind: 'deny'; reason: string } | undefined> {
     if (!this.getResolved().tasksEnabled || !isWorkToolCall(String(exec.name ?? ''), exec.arguments)) return undefined;

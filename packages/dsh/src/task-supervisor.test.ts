@@ -134,29 +134,37 @@ ${JSON.stringify({ rules })}
       { id: 'no-changelog', kind: 'paths', mode: 'block', forbid: ['CHANGELOG.md'] },
       { id: 'warn-readme', kind: 'paths', mode: 'warn', forbid: ['README.md'] },
     ]);
-    const denied = await runTool('sess-rules-gate', cwd, 'Write', { file_path: join(cwd, 'CHANGELOG.md') });
-    expect(denied.pre).toMatchObject({ kind: 'deny' });
-    expect(denied.pre.reason).toContain('no-changelog');
+    // The project-rule gate is the subject here; turn the claim gate off so a
+    // missing claim does not preempt the rule verdicts.
+    const previous = getConfig();
+    setConfig({ ...previous, CLAIM_GATE: 'off' });
+    try {
+      const denied = await runTool('sess-rules-gate', cwd, 'Write', { file_path: join(cwd, 'CHANGELOG.md') });
+      expect(denied.pre).toMatchObject({ kind: 'deny' });
+      expect(denied.pre.reason).toContain('no-changelog');
 
-    const warned = await runTool('sess-rules-gate', cwd, 'Edit', { file_path: join(cwd, 'README.md') });
-    expect(warned.pre).toEqual({ kind: 'allow' });
-    const text = (warned.post.additionalContexts ?? [])
-      .flatMap((message: any) => message.content ?? [])
-      .map((block: any) => block.text ?? '')
-      .join('\n');
-    expect(text).toContain('warn-readme');
+      const warned = await runTool('sess-rules-gate', cwd, 'Edit', { file_path: join(cwd, 'README.md') });
+      expect(warned.pre).toEqual({ kind: 'allow' });
+      const text = (warned.post.additionalContexts ?? [])
+        .flatMap((message: any) => message.content ?? [])
+        .map((block: any) => block.text ?? '')
+        .join('\n');
+      expect(text).toContain('warn-readme');
 
-    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd });
-    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd });
-    execFileSync('git', ['config', 'user.name', 'Test'], { cwd });
-    writeFileSync(join(cwd, 'base.txt'), 'base\n');
-    execFileSync('git', ['add', 'base.txt'], { cwd });
-    execFileSync('git', ['commit', '-q', '-m', 'base'], { cwd });
-    writeFileSync(join(cwd, 'CHANGELOG.md'), 'change\n');
-    execFileSync('git', ['add', 'CHANGELOG.md'], { cwd });
-    const committed = await runTool('sess-rules-gate', cwd, 'Bash', { command: 'git commit -m "change"' });
-    expect(committed.pre).toMatchObject({ kind: 'deny' });
-    expect(committed.pre.reason).toContain('no-changelog');
+      execFileSync('git', ['init', '-q', '-b', 'main'], { cwd });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd });
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd });
+      writeFileSync(join(cwd, 'base.txt'), 'base\n');
+      execFileSync('git', ['add', 'base.txt'], { cwd });
+      execFileSync('git', ['commit', '-q', '-m', 'base'], { cwd });
+      writeFileSync(join(cwd, 'CHANGELOG.md'), 'change\n');
+      execFileSync('git', ['add', 'CHANGELOG.md'], { cwd });
+      const committed = await runTool('sess-rules-gate', cwd, 'Bash', { command: 'git commit -m "change"' });
+      expect(committed.pre).toMatchObject({ kind: 'deny' });
+      expect(committed.pre.reason).toContain('no-changelog');
+    } finally {
+      setConfig(previous);
+    }
   });
 
   it('denies a public release action when no release flow exists for its version', async () => {
@@ -545,26 +553,30 @@ ${JSON.stringify({ rules })}
     expect((await getTask(made.id))?.metadata.status).toBe('in_progress');
   });
 
-  it('warns with the tool result when a spec-governed project has no claimable task, and denies only where opted in', async () => {
+  it('denies file changes in a spec-governed project with no claimable task by default, and warns only in explicit warn mode', async () => {
     const { supervisor, send, session, cwdOf, runTool } = setup();
     const cwd = cwdOf('gate-spec');
     const sid = 'sess-gate';
     await installBaselineProjectSpec('project-gate-spec');
     send(session(sid, cwd), 'turn/start', { turn: 1 });
-    const first = await runTool(sid, cwd, 'edit');
-    expect(first.pre.kind).toBe('allow');
-    const warning = first.post.additionalContexts?.[0]?.content?.[0]?.text as string;
-    expect(warning).toMatch(/not covered by a task claim/);
-    // One warning per turn, not one per edit.
-    expect((await runTool(sid, cwd, 'write')).post.additionalContexts).toBeUndefined();
+    const denied = await runTool(sid, cwd, 'edit');
+    expect(denied.pre).toMatchObject({ kind: 'deny', reason: expect.stringMatching(/not covered by a task claim/) });
+    expect(denied.post.additionalContexts).toBeUndefined();
     // Read tools are never gated.
-    expect((await runTool(sid, cwd, 'read')).post.additionalContexts).toBeUndefined();
+    const read = await runTool(sid, cwd, 'read');
+    expect(read.pre.kind).toBe('allow');
+    expect(read.post.additionalContexts).toBeUndefined();
+    expect((await runTool(sid, cwd, 'bash', { command: 'git status --short' })).pre.kind).toBe('allow');
 
     const previous = getConfig();
-    setConfig({ ...previous, CLAIM_GATE_DENY: ['project-gate-spec'] });
+    setConfig({ ...previous, CLAIM_GATE: 'warn' });
     try {
-      const denied = await runTool(sid, cwd, 'edit');
-      expect(denied.pre).toMatchObject({ kind: 'deny', reason: expect.stringMatching(/not covered by a task claim/) });
+      const first = await runTool(sid, cwd, 'edit');
+      expect(first.pre.kind).toBe('allow');
+      const warning = first.post.additionalContexts?.[0]?.content?.[0]?.text as string;
+      expect(warning).toMatch(/not covered by a task claim/);
+      // One warning per turn, not one per edit.
+      expect((await runTool(sid, cwd, 'write')).post.additionalContexts).toBeUndefined();
     } finally {
       setConfig(previous);
     }

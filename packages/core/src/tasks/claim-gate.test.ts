@@ -30,12 +30,20 @@ const conforms = async () => JSON.stringify({ outcome: 'conforms', clauses: ['SC
 const conflict = async () => JSON.stringify({ outcome: 'conflict', clauses: ['SCOPE-2'], rationale: 'Conflicts.' });
 
 describe('claim before work (vuldin-780)', () => {
+  it('defaults to deny and treats unset, empty or unknown modes as deny', () => {
+    expect(base().CLAIM_GATE).toBe('deny');
+    expect(base({ YAPA_CLAIM_GATE: '' }).CLAIM_GATE).toBe('deny');
+    expect(base({ YAPA_CLAIM_GATE: 'denny' }).CLAIM_GATE).toBe('deny');
+    expect(base({ YAPA_CLAIM_GATE: 'warn' }).CLAIM_GATE).toBe('warn');
+    expect(base({ YAPA_CLAIM_GATE: 'off' }).CLAIM_GATE).toBe('off');
+  });
+
   it('classifies file-changing tools, not shell or read tools', () => {
     for (const t of ['edit', 'write', 'apply_patch', 'MultiEdit', 'NotebookEdit']) expect(isFileChangingTool(t)).toBe(true);
     for (const t of ['bash', 'read', 'grep', 'Glob', 'yapa_task_update']) expect(isFileChangingTool(t)).toBe(false);
   });
 
-  it('never warns in a project without a spec but still claims its candidate; does nothing when off', async () => {
+  it('never blocks in a project without a spec but still claims its candidate; does nothing when off', async () => {
     expect(await claimBeforeWork({ collection: 'private-gate-nospec', sessionId: 's', candidateIds: [] })).toMatchObject({ action: 'allow', inactive: true });
     const plain = await createTaskWithMetadata('Unspecced work', { status: 'pending', ...dor }, 'private-gate-nospec');
     expect(await claimBeforeWork({ collection: 'private-gate-nospec', sessionId: 's', candidateIds: [plain.id] }))
@@ -64,7 +72,7 @@ describe('claim before work (vuldin-780)', () => {
     const gated = await createTaskWithMetadata('Conflicting work', { status: 'proposed', ...dor }, project);
     setHostLLMCaller(async () => { throw new Error('the model must not be called while the decision is open'); });
     const r = await claimBeforeWork({ collection: project, sessionId: 'sess-b', candidateIds: [gated.id] });
-    expect(r).toMatchObject({ action: 'warn', reason: expect.stringContaining(`${gated.id} could not be claimed`) });
+    expect(r).toMatchObject({ action: 'deny', reason: expect.stringContaining(`${gated.id} could not be claimed`) });
     expect((await getTask(gated.id))?.metadata.status).toBe('proposed');
 
     setHostLLMCaller(conforms);
@@ -73,19 +81,18 @@ describe('claim before work (vuldin-780)', () => {
       .toMatchObject({ action: 'allow', claimed: true, holding: ok.id });
   });
 
-  it('warns with no candidate, names created tasks without claiming them, and denies only where opted in', async () => {
+  it('denies with no candidate by default, names created tasks without claiming them, and warns only in explicit warn mode', async () => {
     const project = 'private-gate-none';
     await installBaselineProjectSpec(project);
     setHostLLMCaller(conforms);
     const created = await createTaskWithMetadata('Backlog follow-up', { status: 'pending', ...dor }, project);
-    const warn = await claimBeforeWork({ collection: project, sessionId: 'sess-c', candidateIds: [], createdIds: [created.id] });
-    expect(warn).toMatchObject({ action: 'warn', reason: expect.stringContaining(`${created.id} (created this session)`) });
+    const denied = await claimBeforeWork({ collection: project, sessionId: 'sess-c', candidateIds: [], createdIds: [created.id] });
+    expect(denied).toMatchObject({ action: 'deny', reason: expect.stringContaining(`${created.id} (created this session)`) });
     expect((await getTask(created.id))?.metadata.status).toBe('pending');
 
-    setConfig(base({ YAPA_CLAIM_GATE_DENY: project }));
-    expect(await claimBeforeWork({ collection: project, sessionId: 'sess-c', candidateIds: [] })).toMatchObject({ action: 'deny' });
-    setConfig(base({ YAPA_CLAIM_GATE_DENY: 'some-other-project' }));
-    expect(await claimBeforeWork({ collection: project, sessionId: 'sess-c', candidateIds: [] })).toMatchObject({ action: 'warn' });
+    setConfig(base({ YAPA_CLAIM_GATE: 'warn' }));
+    expect(await claimBeforeWork({ collection: project, sessionId: 'sess-c', candidateIds: [] }))
+      .toMatchObject({ action: 'warn', reason: expect.stringContaining('not covered by a task claim') });
   });
 
   it('does not take a task another session holds', async () => {
@@ -95,6 +102,6 @@ describe('claim before work (vuldin-780)', () => {
     const task = await createTaskWithMetadata('Someone else is on it', { status: 'pending', ...dor }, project);
     await updateTask(task.id, { status: 'in_progress' }, { session: 'sess-other' });
     const r = await claimBeforeWork({ collection: project, sessionId: 'sess-d', candidateIds: [task.id] });
-    expect(r).toMatchObject({ action: 'warn', reason: expect.stringContaining('already in progress for another session') });
+    expect(r).toMatchObject({ action: 'deny', reason: expect.stringContaining('already in progress for another session') });
   });
 });
