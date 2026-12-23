@@ -3,10 +3,11 @@
  *
  * Before a file-changing tool runs in a project with an active spec, the
  * session's admissible task is claimed through the normal path (intake,
- * definition of ready, claim-time spec check; no bypass). When no task can be
- * claimed the tool still runs with a visible warning that says why, unless the
- * project opted into denying it (CLAIM_GATE_DENY). This follows YAPA-FLOW-1:
- * new constraints warn first and refusing work is opt-in.
+ * definition of ready, claim-time spec check; no bypass). When no admissible
+ * task can be claimed, the tool is denied by default and the reason says why;
+ * `YAPA_CLAIM_GATE=warn` restores the non-blocking warning and `off` disables
+ * the gate. This implements YAPA-FLOW-1's claimed-task guarantee, the explicit
+ * exception to its warn-first rule for new constraints.
  *
  * Host-neutral: DSH (tools/pre-execute) and Claude Code (PreToolUse) both call
  * claimBeforeWork with the session's candidate task ids.
@@ -85,15 +86,10 @@ function heldBy(meta: Record<string, any>, sessionId: string): boolean {
   return claim?.session === sessionId || meta.claim_unshared === sessionId;
 }
 
-function denies(collection: string): boolean {
-  const list = getConfig().CLAIM_GATE_DENY;
-  return list.includes('*') || list.includes(collection);
-}
-
 /**
  * Make sure the session holds a claim before a file-changing tool runs, or
  * say why it can't. Never throws: a store or spec read failure is reported as
- * a warning (or a denial where opted in), not swallowed.
+ * the configured denial or warning, not swallowed.
  */
 export async function claimBeforeWork(input: ClaimGateInput): Promise<ClaimGateResult> {
   const { collection, sessionId } = input;
@@ -103,7 +99,7 @@ export async function claimBeforeWork(input: ClaimGateInput): Promise<ClaimGateR
   // spec-governed projects.
   let governed = true;
   const blocked = (reason: string): ClaimGateResult => (governed
-    ? { action: denies(collection) ? 'deny' : 'warn', reason }
+    ? { action: getConfig().CLAIM_GATE === 'warn' ? 'warn' : 'deny', reason }
     : { action: 'allow', inactive: true });
   try {
     governed = !!await getActiveProjectSpec(collection);

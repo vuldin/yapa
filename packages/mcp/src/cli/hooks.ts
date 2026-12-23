@@ -1293,8 +1293,8 @@ export async function postToolUse(input: PostToolUseInput): Promise<void> {
 
 /**
  * Claim before work (vuldin-780): before a file-changing tool, claim the
- * session's admissible task. Denies only where the project opted in
- * (CLAIM_GATE_DENY); otherwise the tool runs and a warning follows its result.
+ * session's admissible task. Denies when no claim can be made; in explicit
+ * YAPA_CLAIM_GATE=warn mode the tool runs and a warning follows its result.
  * Never blocks on its own failure.
  */
 export async function preToolUse(input: PostToolUseInput): Promise<void> {

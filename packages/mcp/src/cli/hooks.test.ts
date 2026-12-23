@@ -1101,6 +1101,9 @@ describe('task supervisor in Claude Code hooks', () => {
       approvalId: approval.id,
     });
 
+    // The project-rule gate is the subject here; disable the claim gate so a
+    // missing claim does not preempt the rule verdict.
+    configure({ YAPA_SYNC_ENABLED: 'false', YAPA_CLAIM_GATE: 'off' });
     capture();
     await preToolUse({ session_id: sid, cwd, tool_name: 'Edit', tool_input: { file_path: join(cwd, 'CHANGELOG.md') } });
     expect(restore().hookSpecificOutput).toMatchObject({
@@ -1123,6 +1126,8 @@ describe('task supervisor in Claude Code hooks', () => {
     const context = restore().hookSpecificOutput.additionalContext as string;
     expect(context).toContain('## Project rules');
     expect(context).toContain('no-changelog');
+    // Restore the default claim-gate mode for the tests that follow.
+    configure({ YAPA_SYNC_ENABLED: 'false' });
   });
 
   it('denies a public release action when no release flow exists for its version', async () => {
@@ -1336,7 +1341,7 @@ describe('task supervisor in Claude Code hooks', () => {
     expect((await getTask(made.id))?.metadata.status).toBe('pending');
   });
 
-  it('warns through PostToolUse in a spec-governed project with no claimable task, and denies only where opted in (vuldin-780)', async () => {
+  it('denies in a spec-governed project with no claimable task by default, and warns only in explicit warn mode (vuldin-780)', async () => {
     configure({ YAPA_SYNC_ENABLED: 'false' });
     const cwd = cwdFor('sup-gate');
     const sid = 'sup-gate';
@@ -1346,16 +1351,19 @@ describe('task supervisor in Claude Code hooks', () => {
     restore();
     capture();
     await preToolUse({ session_id: sid, cwd, tool_name: 'Edit', tool_input: { file_path: '/repo/a.ts' } });
-    expect(restore()).toEqual({});
+    expect(restore().hookSpecificOutput).toMatchObject({ hookEventName: 'PreToolUse', permissionDecision: 'deny' });
     capture();
-    await postToolUse({ session_id: sid, cwd, tool_name: 'Edit', tool_input: { file_path: '/repo/a.ts' }, tool_response: {} });
-    const post = restore();
-    expect(post.hookSpecificOutput).toMatchObject({ hookEventName: 'PostToolUse', additionalContext: expect.stringMatching(/not covered by a task claim/) });
+    await preToolUse({ session_id: sid, cwd, tool_name: 'Bash', tool_input: { command: 'git status --short' } });
+    expect(restore()).toEqual({});
 
-    configure({ YAPA_SYNC_ENABLED: 'false', YAPA_CLAIM_GATE_DENY: 'project-sup-gate' });
+    configure({ YAPA_SYNC_ENABLED: 'false', YAPA_CLAIM_GATE: 'warn' });
     capture();
     await preToolUse({ session_id: sid, cwd, tool_name: 'Edit', tool_input: { file_path: '/repo/b.ts' } });
-    expect(restore().hookSpecificOutput).toMatchObject({ hookEventName: 'PreToolUse', permissionDecision: 'deny' });
+    expect(restore()).toEqual({});
+    capture();
+    await postToolUse({ session_id: sid, cwd, tool_name: 'Edit', tool_input: { file_path: '/repo/b.ts' }, tool_response: {} });
+    const post = restore();
+    expect(post.hookSpecificOutput).toMatchObject({ hookEventName: 'PostToolUse', additionalContext: expect.stringMatching(/not covered by a task claim/) });
   });
 
   it('adopts and claims a task named in a continuation prompt', async () => {
