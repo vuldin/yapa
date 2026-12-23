@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setConfig, getConfig, createConfig, resetConfig, setStore, resetStore, createLocalStore, createTask as createTaskRaw, getTask, patchDocument } from '@yapa/core';
+import { setConfig, getConfig, createConfig, resetConfig, setStore, resetStore, createLocalStore, createTask as createTaskRaw, getTask, installBaselineProjectSpec, patchDocument, projectSpecHeadDocumentId } from '@yapa/core';
 import { runTask, taskOutputIsText } from './task.js';
 
 let dir: string;
@@ -222,6 +222,39 @@ describe('yapa task', () => {
     expect(applied.json).toMatchObject({ applied: true, scanned: 1 });
     expect((await getTask(id))?.metadata).toMatchObject({ status: 'pending', paused: true, blockedReason: 'vendor' });
     expect((await runTask('migrate-stages', ['--collection', C, '--apply'])).json).toMatchObject({ scanned: 0 });
+  });
+
+  it('task views show pre-spec legacy state and name spec-read failures', async () => {
+    const C = 'project-cli-spec-view';
+    const id = await createTask('pre-spec CLI task', {}, C);
+    const before = await runTask('show', [id]);
+    expect((before.json.task as any).spec_unavailable).toBeUndefined();
+    expect((before.json.task as any).spec_admission).toBeUndefined();
+    expect(before.text).not.toContain('Spec unavailable');
+
+    const installed = await installBaselineProjectSpec(C);
+    await patchDocument(C, id, { created_at: installed.head.createdAt - 1 });
+    const legacy = await runTask('show', [id]);
+    expect(legacy.text).toContain('Legacy: pending task created before the project\'s first spec copy');
+    expect((legacy.json.task as any).spec_admission?.legacy).toBe(true);
+    const legacyList = await runTask('list', ['--collection', C]);
+    expect((legacyList.json.tasks[0] as any).spec_admission?.legacy).toBe(true);
+
+    await patchDocument(C, projectSpecHeadDocumentId(C), { type: 'not_project_spec_head' });
+    const head = await runTask('show', [id]);
+    expect(head.text).toContain('Spec unavailable (project spec head could not be read)');
+    expect((head.json.task as any).spec_unavailable?.source).toBe('spec-head');
+    const headList = await runTask('list', ['--collection', C]);
+    expect((headList.json.tasks[0] as any).spec_unavailable?.source).toBe('spec-head');
+
+    const activeFailure = 'project-cli-spec-active-failure';
+    const activeId = await createTask('active spec failure CLI task', {}, activeFailure);
+    await installBaselineProjectSpec(activeFailure);
+    await patchDocument(activeFailure, projectSpecHeadDocumentId(activeFailure), { active_revision_id: 'spec-rev-missing' });
+    const active = await runTask('show', [activeId]);
+    expect(active.text).toContain('Spec unavailable (active spec revision could not be read)');
+    expect((active.json.task as any).spec_unavailable?.source).toBe('active-spec');
+    expect((active.json.task as any).spec_admission).toMatchObject({ ready: false });
   });
 
   it('pauses with --blocked-next-actor alone and resumes with a stage', async () => {

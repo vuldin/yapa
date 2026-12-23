@@ -16,9 +16,9 @@ import {
   TaskWipCapError,
   closeText, nextOccurrenceText, releaseText, listTasksCounted, metadataList, seriesInfo,
   taskStatusLabel, taskStageOf, taskStageFromInput, storedStatusForStage, isTaskPaused,
-  auditTaskBacklog, formatTaskAudit, getActiveProjectSpec, getProjectSpecHead, recordedSpecChangeTarget, specChangeTargetPlainText, taskSpecClausesText, taskSpecOutcomeLabel, taskSpecSurfaceView,
+  auditTaskBacklog, formatTaskAudit, readProjectSpecForDisplay, recordedSpecChangeTarget, specChangeTargetPlainText, taskSpecClausesText, taskSpecOutcomeLabel, taskSpecSurfaceView,
   migrateLegacyTaskStages,
-  type ClaimResult, type DecisionNeeded, type FollowUp, type LearnedItem, type Lease, type TaskStatus,
+  type ClaimResult, type DecisionNeeded, type FollowUp, type LearnedItem, type Lease, type ProjectSpecDisplayRead, type TaskStatus,
 } from '@yapa/core';
 import { EXIT } from '../coord.js';
 
@@ -79,19 +79,23 @@ const STATUSES = ['intake', 'ready', 'in_progress', 'verifying', 'closed'];
 function taskJson(
   t: { id: string; title: string; collection: string; metadata: Record<string, any> },
   claims?: Map<string, Lease>,
-  activeSpec?: Awaited<ReturnType<typeof getActiveProjectSpec>>,
-  headCreatedAt?: number,
+  specRead?: ProjectSpecDisplayRead,
 ) {
   const m = t.metadata;
   const lease = claims?.get(t.id);
-  const spec = taskSpecSurfaceView(m, activeSpec, { headCreatedAt });
+  const spec = taskSpecSurfaceView(m, specRead?.activeSpec, {
+    ...(specRead?.head ? { headCreatedAt: specRead.head.createdAt } : {}),
+    ...(specRead?.unavailable ? { unavailable: specRead.unavailable } : {}),
+  });
   return {
-    ...(spec.applicable || spec.check || spec.gate ? {
+    ...(spec.unavailable ? { spec_unavailable: spec.unavailable } : {}),
+    ...(spec.applicable || spec.check || spec.gate || spec.unavailable || spec.legacy ? {
       spec_check: spec.check ?? null,
       spec_gate: spec.gate ?? null,
       spec_admission: {
         applicable: spec.applicable,
         ready: spec.ready,
+        ...(spec.legacy ? { legacy: true } : {}),
         ...(spec.revision ? { revision: spec.revision } : {}),
         ...(spec.reason ? { reason: spec.reason } : {}),
         ...(spec.overrides ? { overrides: spec.overrides } : {}),
@@ -191,18 +195,13 @@ async function dispatch(sub: string | undefined, args: string[]): Promise<TaskCl
       });
       const tasks = listed.tasks;
       const claims = collection ? await claimsFor(collection) : undefined;
-      const specs = new Map<string, Awaited<ReturnType<typeof getActiveProjectSpec>>>();
-      const heads = new Map<string, Awaited<ReturnType<typeof getProjectSpecHead>>>();
-      await Promise.all([...new Set(tasks.map(t => t.collection))].map(async (name) => {
-        const [spec, head] = await Promise.all([
-          getActiveProjectSpec(name).catch(() => null),
-          getProjectSpecHead(name).catch(() => null),
-        ]);
-        specs.set(name, spec);
-        heads.set(name, head);
+      const specReads = new Map<string, ProjectSpecDisplayRead>();
+      const specCollections = [...new Set(tasks.map(t => t.collection).filter((name): name is string => Boolean(name)))];
+      await Promise.all(specCollections.map(async (name) => {
+        specReads.set(name, await readProjectSpecForDisplay(name));
       }));
       return {
-        exit: EXIT.ok, json: { ok: true, tasks: tasks.map(t => taskJson(t, claims, specs.get(t.collection), heads.get(t.collection)?.createdAt)), upcoming_hidden: listed.upcomingHidden },
+        exit: EXIT.ok, json: { ok: true, tasks: tasks.map(t => taskJson(t, claims, specReads.get(t.collection))), upcoming_hidden: listed.upcomingHidden },
         text: `${tasks.length} task(s)${listed.upcomingHidden ? ` (${listed.upcomingHidden} upcoming hidden: --include-upcoming)` : ''}`,
       };
     }
@@ -210,9 +209,11 @@ async function dispatch(sub: string | undefined, args: string[]): Promise<TaskCl
       if (!positional) throw new UsageError('task id required');
       const t = await getTask(positional);
       if (!t) return { exit: EXIT.error, json: { ok: false, error: 'not_found' }, text: `${positional} not found` };
-      const activeSpec = await getActiveProjectSpec(t.collection).catch(() => null);
-      const head = activeSpec ? await getProjectSpecHead(t.collection).catch(() => null) : null;
-      const spec = taskSpecSurfaceView(t.metadata, activeSpec, { headCreatedAt: head?.createdAt });
+      const specRead = await readProjectSpecForDisplay(t.collection);
+      const spec = taskSpecSurfaceView(t.metadata, specRead.activeSpec, {
+        ...(specRead.head ? { headCreatedAt: specRead.head.createdAt } : {}),
+        ...(specRead.unavailable ? { unavailable: specRead.unavailable } : {}),
+      });
       const specRequest = t.metadata.spec_change_request && typeof t.metadata.spec_change_request === 'object'
         ? t.metadata.spec_change_request as Record<string, any>
         : undefined;
@@ -224,18 +225,22 @@ async function dispatch(sub: string | undefined, args: string[]): Promise<TaskCl
         ...(isTaskPaused(t.metadata) || t.metadata.blockedReason || t.metadata.blockedNextActor
           ? [`Paused/blocked${t.metadata.blockedReason ? `: ${t.metadata.blockedReason}` : ''}${t.metadata.blockedNextActor ? `; next actor: ${t.metadata.blockedNextActor}` : ''}`]
           : []),
+        ...(spec.unavailable
+          ? [`Spec unavailable (${spec.unavailable.source === 'spec-head' ? 'project spec head' : 'active spec revision'} could not be read): ${spec.unavailable.reason}`]
+          : []),
         ...(spec.revision ? [`Spec revision: ${spec.revision}`] : []),
         ...(spec.check ? [`Spec check: ${taskSpecOutcomeLabel(spec.check.outcome)} @ ${spec.check.revision}; clauses: ${taskSpecClausesText(spec.check.clauses, spec.overrides)}`
           + (spec.check.revise?.length ? `; revise: ${taskSpecClausesText(spec.check.revise, spec.overrides)}` : '')
           + (spec.check.rationale ? ` — ${spec.check.rationale}` : '')] : []),
-        ...(!spec.check && spec.applicable ? [`Spec check: none${spec.reason ? ` — ${spec.reason}` : ''}`] : []),
+        ...(!spec.check && spec.applicable && !spec.unavailable ? [`Spec check: none${spec.reason ? ` — ${spec.reason}` : ''}`] : []),
         ...(spec.gate ? [`Spec gate: ${spec.gate.kind} → ${spec.gate.next_actor}${spec.gate.target ? ` (${spec.gate.target})` : ''}: ${spec.gate.reason}`] : []),
+        ...(spec.legacy ? ["Legacy: pending task created before the project's first spec copy; it needs a spec check before work starts."] : []),
         ...(specRequest
           ? [`Spec change request — target: ${specChangeTargetPlainText(t.collection, recordedSpecChangeTarget(specRequest, t.collection))}; clauses ${requestClauses.join(', ') || '(none)'} against revision ${typeof specRequest.revisionId === 'string' ? specRequest.revisionId : '(unknown)'}`,
             ...(typeof specRequest.publishedRevisionId === 'string' ? [`Published as revision: ${specRequest.publishedRevisionId}`] : [])]
           : []),
       ];
-      return { exit: EXIT.ok, json: { ok: true, task: taskJson(t, await claimsFor(t.collection), activeSpec, head?.createdAt) }, text: text.join('\n') };
+      return { exit: EXIT.ok, json: { ok: true, task: taskJson(t, await claimsFor(t.collection), specRead) }, text: text.join('\n') };
     }
     case 'audit': {
       const collection = flag(args, '--collection');

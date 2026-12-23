@@ -3,9 +3,9 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createConfig, resetConfig, setConfig } from '../config.js';
-import { createLocalStore, resetStore, setStore } from '../store/index.js';
-import { installBaselineProjectSpec } from './store.js';
-import { projectSpecReadView, taskSpecClausesText, taskSpecOutcomeLabel, taskSpecSurfaceView } from './surface.js';
+import { createLocalStore, patchDocument, resetStore, setStore } from '../store/index.js';
+import { installBaselineProjectSpec, projectSpecHeadDocumentId } from './store.js';
+import { projectSpecReadView, readProjectSpecForDisplay, taskSpecClausesText, taskSpecOutcomeLabel, taskSpecSurfaceView } from './surface.js';
 import type { TaskSpecCheck } from './admission.js';
 
 let root: string;
@@ -176,6 +176,41 @@ describe('task spec surface view', () => {
       ready: false,
       gate: { kind: 'spec-check', next_actor: 'agent' },
     });
+  });
+
+  it('names a spec head read failure and an active-spec read failure', async () => {
+    const headFailure = 'private-spec-surface-head-failure';
+    await installBaselineProjectSpec(headFailure);
+    await patchDocument(headFailure, projectSpecHeadDocumentId(headFailure), { type: 'not_project_spec_head' });
+    expect(await readProjectSpecForDisplay(headFailure)).toMatchObject({
+      activeSpec: null,
+      unavailable: { source: 'spec-head', reason: expect.stringContaining('project spec head') },
+    });
+    expect(await readProjectSpecForDisplay('private-spec-surface-no-spec')).toEqual({ activeSpec: null, head: null });
+
+    const activeFailure = 'private-spec-surface-active-failure';
+    await installBaselineProjectSpec(activeFailure);
+    await patchDocument(activeFailure, projectSpecHeadDocumentId(activeFailure), { active_revision_id: 'spec-rev-missing' });
+    expect(await readProjectSpecForDisplay(activeFailure)).toMatchObject({
+      activeSpec: null,
+      unavailable: { source: 'active-spec', reason: expect.stringContaining('spec-rev-missing') },
+    });
+  });
+
+  it('fails a task view closed on an unavailable spec and keeps legacy information', () => {
+    const view = taskSpecSurfaceView({ status: 'pending', created_at: 50 }, null, {
+      headCreatedAt: 100,
+      unavailable: { source: 'active-spec', reason: 'head points at a missing revision' },
+    });
+    expect(view).toMatchObject({
+      applicable: true,
+      ready: false,
+      legacy: true,
+      unavailable: { source: 'active-spec', reason: 'head points at a missing revision' },
+      reason: expect.stringContaining('project spec is unavailable'),
+    });
+    expect(view.check).toBeUndefined();
+    expect(view.gate).toBeUndefined();
   });
 
   it('does not show a stale spec gate once the spec check admits the task', () => {

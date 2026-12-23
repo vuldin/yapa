@@ -16,7 +16,12 @@ import {
 } from './admission.js';
 import { parseSpecDocument } from './format.js';
 import { parseProjectRules, type ProjectRule } from './rules.js';
-import type { ProjectSpecRevision } from './store.js';
+import {
+  getActiveProjectSpec,
+  getProjectSpecHead,
+  type ProjectSpecHead,
+  type ProjectSpecRevision,
+} from './store.js';
 
 const TASK_GATE_KINDS: readonly TaskGateKind[] = [
   'spec-check', 'spec-change', 'human-decision', 'spec-clarity', 'definition-of-ready',
@@ -107,8 +112,26 @@ export interface TaskSpecSurfaceView {
   reason?: string;
   /** A pending task created before the project first got its spec copy. */
   legacy?: boolean;
+  /** A spec read failed; this is not the same as a project that has no spec. */
+  unavailable?: TaskSpecUnavailable;
   /** Overrides in the active spec that touch clauses this check cites. */
   overrides?: TaskSpecClauseOverride[];
+}
+
+/** Which project-spec read failed while building a task view. */
+export type TaskSpecUnavailableSource = 'spec-head' | 'active-spec';
+
+/** A named failure to read project-spec state for display. */
+export interface TaskSpecUnavailable {
+  source: TaskSpecUnavailableSource;
+  reason: string;
+}
+
+/** The spec facts read for a display surface, including a named read failure. */
+export interface ProjectSpecDisplayRead {
+  activeSpec: ProjectSpecRevision | null;
+  head: ProjectSpecHead | null;
+  unavailable?: TaskSpecUnavailable;
 }
 
 /** A local project clause overriding a baseline clause, for display next to checks. */
@@ -147,6 +170,41 @@ export function taskSpecClausesText(
 export interface TaskSpecSurfaceOptions {
   /** When the spec head was created; identifies pre-spec pending tasks for display. */
   headCreatedAt?: number;
+  /** A failed spec read to show instead of treating the project as having no spec. */
+  unavailable?: TaskSpecUnavailable;
+}
+
+function specReadReason(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Read the active spec and its head for a read-only task view. A project with
+ * no spec head is pre-spec; a head or active revision that cannot be read is
+ * reported as a named unavailable state, never as "no spec".
+ */
+export async function readProjectSpecForDisplay(project: string): Promise<ProjectSpecDisplayRead> {
+  let head: ProjectSpecHead | null;
+  try {
+    head = await getProjectSpecHead(project);
+  } catch (e) {
+    return { activeSpec: null, head: null, unavailable: { source: 'spec-head', reason: specReadReason(e) } };
+  }
+  if (!head) return { activeSpec: null, head: null };
+  let activeSpec: ProjectSpecRevision | null;
+  try {
+    activeSpec = await getActiveProjectSpec(project);
+  } catch (e) {
+    return { activeSpec: null, head, unavailable: { source: 'active-spec', reason: specReadReason(e) } };
+  }
+  if (!activeSpec) {
+    return {
+      activeSpec: null,
+      head,
+      unavailable: { source: 'active-spec', reason: 'the active spec revision was not readable' },
+    };
+  }
+  return { activeSpec, head };
 }
 
 function checkView(value: unknown): TaskSpecCheck | undefined {
@@ -192,15 +250,30 @@ export function taskSpecSurfaceView(
   options: TaskSpecSurfaceOptions = {},
 ): TaskSpecSurfaceView {
   const check = checkView(metadata?.spec_check);
-  let admission = isSpecExemptTask(metadata)
-    ? { applicable: false, ready: true }
-    : evaluateTaskSpecAdmission(metadata?.spec_check, activeSpec);
   const legacy = !isSpecExemptTask(metadata)
     && metadata?.status === 'pending'
     && metadata?.spec_check == null
     && options.headCreatedAt !== undefined
     && Number(metadata?.created_at ?? 0) < options.headCreatedAt;
   let gate = gateView(metadata?.spec_gate);
+  if (options.unavailable) {
+    // A failed read cannot prove admission. Keep any stored check/gate for
+    // context, but fail closed and name the failure instead of presenting the
+    // project as one with no spec.
+    const exempt = isSpecExemptTask(metadata);
+    return {
+      applicable: !exempt,
+      ready: exempt,
+      ...(check ? { check } : {}),
+      ...(gate ? { gate } : {}),
+      reason: `project spec is unavailable: ${options.unavailable.reason}`,
+      ...(legacy ? { legacy: true } : {}),
+      unavailable: options.unavailable,
+    };
+  }
+  let admission = isSpecExemptTask(metadata)
+    ? { applicable: false, ready: true }
+    : evaluateTaskSpecAdmission(metadata?.spec_check, activeSpec);
   if (gate && admission.applicable) {
     if (admission.ready) {
       // Only a definition-of-ready gate can still be live once the spec check

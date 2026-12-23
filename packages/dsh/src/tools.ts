@@ -55,7 +55,7 @@ import {
   type CompleteResult,
   getTask,
   getActiveProjectSpec,
-  getProjectSpecHead,
+  readProjectSpecForDisplay,
   projectSpecReadView,
   describeProjectRule,
   recordedSpecChangeTarget,
@@ -64,6 +64,7 @@ import {
   taskSpecOutcomeLabel,
   taskSpecClausesText,
   type TaskSpecSurfaceView,
+  type ProjectSpecDisplayRead,
   journalAppend,
   journalConsolidate,
   listCollections,
@@ -189,6 +190,11 @@ const sessionCollection = async (exec: ExecLike): Promise<string> => {
 /** Compact spec facts for a task row in the ready queue/list output. */
 function taskSpecBriefText(view: TaskSpecSurfaceView | undefined): string {
   if (!view) return '';
+  if (view.unavailable) {
+    const source = view.unavailable.source === 'spec-head' ? 'spec head' : 'active spec';
+    const reason = view.unavailable.reason.length > 160 ? `${view.unavailable.reason.slice(0, 159)}…` : view.unavailable.reason;
+    return ` [spec unavailable (${source}): ${reason}]`;
+  }
   const parts: string[] = [];
   if (view.check) parts.push(`spec check ${taskSpecOutcomeLabel(view.check.outcome)} @ ${view.check.revision} (${taskSpecClausesText(view.check.clauses, view.overrides)})`);
   else if (view.applicable && !view.ready) parts.push('spec check missing');
@@ -197,6 +203,7 @@ function taskSpecBriefText(view: TaskSpecSurfaceView | undefined): string {
     const reason = view.gate.reason.length > 160 ? `${view.gate.reason.slice(0, 159)}…` : view.gate.reason;
     parts.push(`gate ${view.gate.kind}→${view.gate.next_actor}${view.gate.target ? ` ${view.gate.target}` : ''}: ${reason}`);
   }
+  if (view.legacy) parts.push('legacy pre-spec task');
   return parts.length ? ` [${parts.join('; ')}]` : '';
 }
 
@@ -204,18 +211,32 @@ function taskSpecBriefText(view: TaskSpecSurfaceView | undefined): string {
 function taskSpecDetailTextLines(view: TaskSpecSurfaceView | undefined): string[] {
   if (!view) return [];
   const lines: string[] = [];
+  if (view.unavailable) {
+    const source = view.unavailable.source === 'spec-head' ? 'project spec head' : 'active spec revision';
+    lines.push(`Spec unavailable (${source} could not be read): ${view.unavailable.reason}`);
+  }
   if (view.revision) lines.push(`Spec revision: ${view.revision}`);
   if (view.check) {
     lines.push(`Spec check: ${taskSpecOutcomeLabel(view.check.outcome)} @ ${view.check.revision}; clauses: ${taskSpecClausesText(view.check.clauses, view.overrides)}`
       + (view.check.revise?.length ? `; revise: ${taskSpecClausesText(view.check.revise, view.overrides)}` : '')
       + (view.check.rationale ? ` — ${view.check.rationale}` : ''));
-  } else if (view.applicable) {
+  } else if (view.applicable && !view.unavailable) {
     lines.push(`Spec check: none${view.reason ? ` — ${view.reason}` : ''}`);
   }
   if (view.gate) {
     lines.push(`Spec gate: ${view.gate.kind} → ${view.gate.next_actor}${view.gate.target ? ` (${view.gate.target})` : ''}: ${view.gate.reason}`);
   }
+  if (view.legacy) {
+    lines.push("Legacy: pending task created before the project's first spec copy; it needs a spec check before work starts.");
+  }
   return lines;
+}
+
+function taskSpecViewFor(metadata: Record<string, any>, read: ProjectSpecDisplayRead): TaskSpecSurfaceView {
+  return taskSpecSurfaceView(metadata, read.activeSpec, {
+    ...(read.head ? { headCreatedAt: read.head.createdAt } : {}),
+    ...(read.unavailable ? { unavailable: read.unavailable } : {}),
+  });
 }
 
 function taskSpecRequestTextLines(metadata: Record<string, any>, collection: string): string[] {
@@ -308,6 +329,7 @@ const specAdmissionSchema = {
   properties: {
     applicable: { type: 'boolean' },
     ready: { type: 'boolean' },
+    legacy: { type: 'boolean' },
     revision: { type: 'string' },
     reason: { type: 'string' },
     overrides: {
@@ -321,6 +343,15 @@ const specAdmissionSchema = {
         },
       },
     },
+  },
+} as const;
+
+const specUnavailableSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    source: { type: 'string', enum: ['spec-head', 'active-spec'] },
+    reason: { type: 'string' },
   },
 } as const;
 
@@ -389,6 +420,7 @@ const taskItem = {
     spec_check: specCheckSchema,
     spec_gate: specGateSchema,
     spec_admission: specAdmissionSchema,
+    spec_unavailable: specUnavailableSchema,
     spec_change_request: specChangeRequestSchema,
     required_steps: {
       type: 'array',
@@ -463,11 +495,13 @@ function toTaskItem(t: { id: string; title: string; collection: string; metadata
     ...(t.metadata.duplicate_of && { duplicate_of: t.metadata.duplicate_of }),
     ...(t.metadata.superseded_by && { superseded_by: t.metadata.superseded_by }),
     ...(specView ? {
+      ...(specView.unavailable ? { spec_unavailable: specView.unavailable } : {}),
       ...(specView.check ? { spec_check: specView.check } : {}),
       ...(specView.gate ? { spec_gate: specView.gate } : {}),
       spec_admission: {
         applicable: specView.applicable,
         ready: specView.ready,
+        ...(specView.legacy ? { legacy: true } : {}),
         ...(specView.revision ? { revision: specView.revision } : {}),
         ...(specView.reason ? { reason: specView.reason } : {}),
         ...(specView.overrides ? { overrides: specView.overrides } : {}),
@@ -1377,16 +1411,22 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
             ...(t.paused || t.blocked_reason || t.blocked_next_actor
               ? [`Paused/blocked${t.blocked_reason ? `: ${t.blocked_reason}` : ''}${t.blocked_next_actor ? `; next actor: ${t.blocked_next_actor}` : ''}`]
               : []),
+            ...(t.spec_unavailable
+              ? [`Spec unavailable (${t.spec_unavailable.source === 'spec-head' ? 'project spec head' : 'active spec revision'} could not be read): ${t.spec_unavailable.reason}`]
+              : []),
             ...(t.spec_admission?.revision ? [`Spec revision: ${t.spec_admission.revision}`] : []),
             ...(t.spec_check
               ? [`Spec check: ${taskSpecOutcomeLabel(t.spec_check.outcome)} @ ${t.spec_check.revision}; clauses: ${taskSpecClausesText(t.spec_check.clauses, t.spec_admission?.overrides)}`
                 + (Array.isArray(t.spec_check.revise) && t.spec_check.revise.length ? `; revise: ${taskSpecClausesText(t.spec_check.revise, t.spec_admission?.overrides)}` : '')
                 + (t.spec_check.rationale ? ` — ${t.spec_check.rationale}` : '')]
-              : t.spec_admission?.applicable
+              : t.spec_admission?.applicable && !t.spec_unavailable
                 ? [`Spec check: none${t.spec_admission.reason ? ` — ${t.spec_admission.reason}` : ''}`]
                 : []),
             ...(t.spec_gate
               ? [`Spec gate: ${t.spec_gate.kind} → ${t.spec_gate.next_actor}${t.spec_gate.target ? ` (${t.spec_gate.target})` : ''}: ${t.spec_gate.reason}`]
+              : []),
+            ...(t.spec_admission?.legacy
+              ? ["Legacy: pending task created before the project's first spec copy; it needs a spec check before work starts."]
               : []),
             ...(t.spec_change_request
               ? [`Spec change request — target: ${specChangeTargetPlainText(t.collection, recordedSpecChangeTarget(t.spec_change_request, t.collection))}; clauses ${(t.spec_change_request.clauses ?? []).join(', ') || '(none)'} against revision ${t.spec_change_request.revisionId ?? '(unknown)'}`,
@@ -1430,10 +1470,12 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
           if (t.upcoming) line += ` (${t.upcoming})`;
           else if (t.due_date) line += ` (due: ${formatTaskDate(t.due_date)})`;
           const overrides = t.spec_admission?.overrides as Array<{ clause: string; by: string[] }> | undefined;
-          if (t.spec_check) line += ` [spec check ${taskSpecOutcomeLabel(t.spec_check.outcome)} @ ${t.spec_check.revision} (${taskSpecClausesText(t.spec_check.clauses, overrides)})]`;
+          if (t.spec_unavailable) line += ` [spec unavailable (${t.spec_unavailable.source === 'spec-head' ? 'spec head' : 'active spec'}): ${t.spec_unavailable.reason}]`;
+          else if (t.spec_check) line += ` [spec check ${taskSpecOutcomeLabel(t.spec_check.outcome)} @ ${t.spec_check.revision} (${taskSpecClausesText(t.spec_check.clauses, overrides)})]`;
           else if (t.spec_admission?.applicable && t.spec_admission.ready === false) line += ' [spec check missing]';
           else if (t.spec_admission?.applicable) line += ' [spec check none]';
           if (t.spec_gate) line += ` [gate ${t.spec_gate.kind}→${t.spec_gate.next_actor}${t.spec_gate.target ? ` ${t.spec_gate.target}` : ''}]`;
+          if (t.spec_admission?.legacy) line += ' [legacy pre-spec task]';
           return `${line} [${t.collection}]`;
         }), ...(hidden ? [hidden] : [])].join('\n'));
       },
@@ -1445,14 +1487,9 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
         const task = await getTask(args.id);
         if (!task) return { tasks: [] };
         assertSessionMayRead(within, task.collection);
-        const [activeSpec, head] = await Promise.all([
-          getActiveProjectSpec(task.collection).catch(() => null),
-          getProjectSpecHead(task.collection).catch(() => null),
-        ]);
+        const specRead = await readProjectSpecForDisplay(task.collection);
         return {
-          tasks: [toTaskDetail(task, activeSpec
-            ? taskSpecSurfaceView(task.metadata, activeSpec, { headCreatedAt: head?.createdAt })
-            : undefined)],
+          tasks: [toTaskDetail(task, taskSpecViewFor(task.metadata, specRead))],
         };
       }
       const statusStage = args.status !== undefined ? taskStageFromInput(args.status) : undefined;
@@ -1467,20 +1504,16 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
         includeUpcoming: args.include_upcoming,
         within,
       });
-      const specs = new Map<string, Awaited<ReturnType<typeof getActiveProjectSpec>>>();
-      const heads = new Map<string, Awaited<ReturnType<typeof getProjectSpecHead>>>();
-      await Promise.all([...new Set(tasks.map(t => t.collection))].map(async (name) => {
-        const [spec, head] = await Promise.all([
-          getActiveProjectSpec(name).catch(() => null),
-          getProjectSpecHead(name).catch(() => null),
-        ]);
-        specs.set(name, spec);
-        heads.set(name, head);
+      const specReads = new Map<string, ProjectSpecDisplayRead>();
+      const specCollections = [...new Set(tasks.map(t => t.collection).filter((name): name is string => Boolean(name)))];
+      await Promise.all(specCollections.map(async (name) => {
+        specReads.set(name, await readProjectSpecForDisplay(name));
       }));
       return {
-        tasks: tasks.map(t => toTaskItem(t, specs.get(t.collection)
-          ? taskSpecSurfaceView(t.metadata, specs.get(t.collection), { headCreatedAt: heads.get(t.collection)?.createdAt })
-          : undefined)),
+        tasks: tasks.map(t => toTaskItem(t, taskSpecViewFor(
+          t.metadata,
+          specReads.get(t.collection) ?? { activeSpec: null, head: null },
+        ))),
         ...(hidden && { upcoming_hidden: hidden }),
       };
     },

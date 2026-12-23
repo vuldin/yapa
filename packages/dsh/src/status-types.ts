@@ -53,8 +53,16 @@ export interface YapaTaskSpecGate {
 export interface YapaTaskSpecAdmission {
   applicable: boolean;
   ready: boolean;
+  /** A pending task created before the project's first spec copy. */
+  legacy?: boolean;
   revision?: string;
   reason?: string;
+}
+
+/** A named project-spec read failure for a task's collection. */
+export interface YapaTaskSpecUnavailable {
+  source: 'spec-head' | 'active-spec';
+  reason: string;
 }
 
 export interface YapaTaskSpecChangeRequest {
@@ -120,6 +128,8 @@ export interface YapaTaskView {
   specGate?: YapaTaskSpecGate;
   /** Whether the active spec admits the check, and against which revision. */
   specAdmission?: YapaTaskSpecAdmission;
+  /** The active spec or its head could not be read; this is not "no spec". */
+  specUnavailable?: YapaTaskSpecUnavailable;
   /** Internal gate request metadata, for the human approval card. */
   specChangeRequest?: YapaTaskSpecChangeRequest;
   /** Single-batch spec-change metadata (change items and the versioned review brief). */

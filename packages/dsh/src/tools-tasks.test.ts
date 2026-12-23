@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { addDependency, createConfig, createLocalStore, createTask, ensureWorkstreamFlow, getConfig, getTask, patchDocument, resetConfig, resetStore, setConfig, setStore, storeMemory, updateTask } from '@yapa/core';
+import { addDependency, createConfig, createLocalStore, createTask, ensureWorkstreamFlow, getConfig, getTask, installBaselineProjectSpec, patchDocument, projectSpecHeadDocumentId, resetConfig, resetStore, setConfig, setStore, storeMemory, updateTask } from '@yapa/core';
 import { registerTools } from './tools.js';
 
 let dir: string;
@@ -585,5 +585,47 @@ describe('DSH task create possible-match candidates', () => {
     });
     expect(forced.value.created).toBe(true);
     expect(forced.value.id).not.toBe(first.value.id);
+  });
+});
+
+describe('DSH task spec views', () => {
+  it('shows pre-spec legacy state and names spec-read failures', async () => {
+    const C = 'private-dsh-spec-view';
+    const id = await createTask('DSH spec view task', {
+      status: 'pending', value: 'value', acceptance: 'acceptance', size_hint: 'small',
+    }, C);
+    const before = await run('yapa_task_list', { collection: C });
+    expect(before.text).not.toContain('spec unavailable');
+    expect(before.value.tasks[0].spec_admission).toMatchObject({ applicable: false, ready: true });
+    expect(before.value.tasks[0].spec_unavailable).toBeUndefined();
+    expect((await run('yapa_task_list', { id })).text).not.toContain('Spec unavailable');
+
+    const installed = await installBaselineProjectSpec(C);
+    await patchDocument(C, id, { created_at: installed.head.createdAt - 1 });
+    const legacyList = await run('yapa_task_list', { collection: C });
+    expect(legacyList.text).toContain('legacy pre-spec task');
+    expect(legacyList.value.tasks[0].spec_admission?.legacy).toBe(true);
+    const legacyDetail = await run('yapa_task_list', { id });
+    expect(legacyDetail.text).toContain("Legacy: pending task created before the project's first spec copy");
+
+    await patchDocument(C, projectSpecHeadDocumentId(C), { type: 'not_project_spec_head' });
+    const headList = await run('yapa_task_list', { collection: C });
+    expect(headList.text).toContain('spec unavailable (spec head)');
+    expect(headList.value.tasks[0].spec_unavailable).toMatchObject({ source: 'spec-head' });
+    const headDetail = await run('yapa_task_list', { id });
+    expect(headDetail.text).toContain('Spec unavailable (project spec head could not be read)');
+    expect(headDetail.text).not.toContain('Spec check: none');
+
+    const activeFailure = 'private-dsh-spec-active-failure';
+    const activeId = await createTask('DSH active spec failure', {
+      status: 'pending', value: 'value', acceptance: 'acceptance', size_hint: 'small',
+    }, activeFailure);
+    await installBaselineProjectSpec(activeFailure);
+    await patchDocument(activeFailure, projectSpecHeadDocumentId(activeFailure), { active_revision_id: 'spec-rev-missing' });
+    const activeList = await run('yapa_task_list', { collection: activeFailure });
+    expect(activeList.text).toContain('spec unavailable (active spec)');
+    expect(activeList.value.tasks[0].spec_unavailable).toMatchObject({ source: 'active-spec' });
+    const activeDetail = await run('yapa_task_list', { id: activeId });
+    expect(activeDetail.text).toContain('Spec unavailable (active spec revision could not be read)');
   });
 });
