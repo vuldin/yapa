@@ -24,7 +24,12 @@ function store(initial: Record<string, string> = {}) {
   };
 }
 
-function harness(config: Record<string, unknown>, override: Record<string, unknown> = {}, credentials = store()) {
+function harness(
+  config: Record<string, unknown>,
+  override: Record<string, unknown> = {},
+  credentials = store(),
+  options: { failEdit?: boolean } = {},
+) {
   const entry = { id: 'include:yapa' };
   let current = { ...config };
   let user = { ...override };
@@ -34,6 +39,7 @@ function harness(config: Record<string, unknown>, override: Record<string, unkno
     configuration: () => [{ entry, override: user }],
     edit: async (_entry: unknown, change: (value: unknown) => unknown) => {
       editCalled += 1;
+      if (options.failEdit) throw new Error('config write failed');
       current = change(current) as Record<string, unknown>;
       user = { ...current };
     },
@@ -223,6 +229,18 @@ describe('YAPA settings route', () => {
       body: JSON.stringify({ ops: [{ op: 'set', path: ['nope'], value: true }] }),
     }));
     expect(response.status).toBe(400);
+    expect(current()).toEqual({ syncEnabled: true });
+  });
+
+  it('does not report saved values when the row edit fails', async () => {
+    const { route, current } = harness({ syncEnabled: true }, {}, store(), { failEdit: true });
+    const response = await route.fetch(new Request(`http://localhost${SETTINGS_PATH}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ops: [{ op: 'set', path: ['syncEnabled'], value: false }] }),
+    }));
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: 'Could not save YAPA settings' });
     expect(current()).toEqual({ syncEnabled: true });
   });
 

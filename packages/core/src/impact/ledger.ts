@@ -13,7 +13,7 @@
  *
  * @module @yapa/core/impact/ledger
  */
-import { appendFileSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
+import { accessSync, appendFileSync, constants, mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { getConfig } from '../config.js';
@@ -312,6 +312,20 @@ export interface ImpactReadOptions {
   dir?: string;
 }
 
+/** What a ledger read could not use, so an empty report is distinguishable from a broken ledger. */
+export interface ImpactReadDiagnostics {
+  files_read: number;
+  files_unreadable: number;
+  lines_skipped: number;
+  /** The directory itself could not be read or is not writable. */
+  directory_error?: string;
+}
+
+export interface ImpactReadResult {
+  events: ImpactEvent[];
+  diagnostics: ImpactReadDiagnostics;
+}
+
 const EVENT_FILE = /^events-(\d{4})-(\d{2})\.jsonl$/;
 
 /** Monthly ledger files in `dir`, oldest first. */
@@ -329,16 +343,25 @@ export function impactEventFiles(dir: string = getConfig().IMPACT_DIR): string[]
 
 /**
  * Read events in a time window, in timestamp order. Corrupt lines and files
- * are skipped: one bad write must not hide the rest of the ledger.
+ * are skipped: one bad write must not hide the rest of the ledger. The
+ * diagnostics say what was skipped for reports and exports.
  */
-export function readImpactEvents(opts: ImpactReadOptions = {}): ImpactEvent[] {
+export function readImpactEventsDetailed(opts: ImpactReadOptions = {}): ImpactReadResult {
   const dir = opts.dir ?? getConfig().IMPACT_DIR;
-  if (!dir) return [];
+  const diagnostics: ImpactReadDiagnostics = { files_read: 0, files_unreadable: 0, lines_skipped: 0 };
+  if (!dir) return { events: [], diagnostics };
   let names: string[];
   try {
     names = readdirSync(dir).filter(n => EVENT_FILE.test(n)).sort();
-  } catch {
-    return [];
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return { events: [], diagnostics };
+    diagnostics.directory_error = `impact ledger directory could not be read: ${e instanceof Error ? e.message : String(e)}`;
+    return { events: [], diagnostics };
+  }
+  try {
+    accessSync(dir, constants.W_OK);
+  } catch (e) {
+    diagnostics.directory_error = `impact ledger directory is not writable: ${e instanceof Error ? e.message : String(e)}`;
   }
   const sinceMonth = opts.since !== undefined ? monthKey(opts.since) : undefined;
   const untilMonth = opts.until !== undefined ? monthKey(opts.until) : undefined;
@@ -351,8 +374,10 @@ export function readImpactEvents(opts: ImpactReadOptions = {}): ImpactEvent[] {
     try {
       body = readFileSync(join(dir, name), 'utf8');
     } catch {
+      diagnostics.files_unreadable++;
       continue;
     }
+    diagnostics.files_read++;
     for (const line of body.split('\n')) {
       const trimmed = line.trim();
       if (!trimmed) continue;
@@ -360,12 +385,18 @@ export function readImpactEvents(opts: ImpactReadOptions = {}): ImpactEvent[] {
       try {
         event = JSON.parse(trimmed);
       } catch {
+        diagnostics.lines_skipped++;
         continue;
       }
-      if (!event || typeof event !== 'object') continue;
+      if (!event || typeof event !== 'object') {
+        diagnostics.lines_skipped++;
+        continue;
+      }
       const e = event as Partial<ImpactEvent>;
-      if (typeof e.kind !== 'string' || typeof e.ts !== 'number') continue;
-      if (e.v !== IMPACT_SCHEMA_VERSION) continue;
+      if (typeof e.kind !== 'string' || typeof e.ts !== 'number' || e.v !== IMPACT_SCHEMA_VERSION) {
+        diagnostics.lines_skipped++;
+        continue;
+      }
       if (opts.since !== undefined && e.ts < opts.since) continue;
       if (opts.until !== undefined) {
         if (opts.untilExclusive ? e.ts >= opts.until : e.ts > opts.until) continue;
@@ -373,5 +404,9 @@ export function readImpactEvents(opts: ImpactReadOptions = {}): ImpactEvent[] {
       out.push(event as ImpactEvent);
     }
   }
-  return out.sort((a, b) => a.ts - b.ts);
+  return { events: out.sort((a, b) => a.ts - b.ts), diagnostics };
+}
+
+export function readImpactEvents(opts: ImpactReadOptions = {}): ImpactEvent[] {
+  return readImpactEventsDetailed(opts).events;
 }

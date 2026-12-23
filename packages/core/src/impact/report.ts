@@ -11,7 +11,7 @@
  */
 import {
   CHARS_PER_TOKEN,
-  readImpactEvents,
+  readImpactEventsDetailed,
   type ImpactEvent,
   type ImpactTokens,
 } from './ledger.js';
@@ -54,6 +54,13 @@ export interface ImpactReport {
   generated_at: number;
   /** The directory the report read (for exports/tests). */
   ledger_dir: string;
+  /** What the ledger read could not use; an empty report is not silently clean. */
+  ledger: {
+    files_read: number;
+    files_unreadable: number;
+    lines_skipped: number;
+    error?: string;
+  };
   window: { since: number; until: number; days: number };
   events: { total: number; by_kind: Record<string, number>; backfilled: number };
   tokens: {
@@ -210,13 +217,19 @@ export function buildImpactReport(options: ImpactReportOptions = {}): ImpactRepo
   const until = options.until ?? now;
   const since = options.since ?? until - 30 * 86_400;
   const dir = options.dir ?? getConfig().IMPACT_DIR;
-  const events = readImpactEvents({
+  const { events, diagnostics } = readImpactEventsDetailed({
     since, until, dir, ...(options.untilExclusive ? { untilExclusive: true } : {}),
   });
 
   const report: ImpactReport = {
     generated_at: now,
     ledger_dir: dir,
+    ledger: {
+      files_read: diagnostics.files_read,
+      files_unreadable: diagnostics.files_unreadable,
+      lines_skipped: diagnostics.lines_skipped,
+      ...(diagnostics.directory_error ? { error: diagnostics.directory_error } : {}),
+    },
     window: { since, until, days: Math.max(0, (until - since) / 86_400) },
     events: { total: events.length, by_kind: {}, backfilled: 0 },
     tokens: { measured: emptyTotals(), by_model: {}, by_host: {}, by_version: {} },
@@ -503,6 +516,19 @@ function byModelLines(by: Record<string, TokenTotals>): string[] {
     .map(([k, t]) => `  ${k}: ${totalsLine(t)}`);
 }
 
+function impactLedgerWarnings(report: ImpactReport): string[] {
+  const { ledger } = report;
+  const warnings: string[] = [];
+  if (ledger.error) warnings.push(`Impact ledger warning: ${ledger.error}`);
+  if (ledger.files_unreadable) {
+    warnings.push(`Impact ledger warning: ${ledger.files_unreadable} ledger file(s) could not be read.`);
+  }
+  if (ledger.lines_skipped) {
+    warnings.push(`Impact ledger warning: ${ledger.lines_skipped} malformed ledger line(s) were skipped.`);
+  }
+  return warnings;
+}
+
 /** Plain-text report for the terminal. */
 export function renderImpactText(report: ImpactReport): string {
   const w = report.window;
@@ -513,10 +539,16 @@ export function renderImpactText(report: ImpactReport): string {
   if (report.events.backfilled) {
     lines.push(`  (${fmtCount(report.events.backfilled)} reconstructed by backfill from existing memory/task timestamps)`);
   }
+  const ledgerWarnings = impactLedgerWarnings(report);
   if (!report.events.total) {
-    lines.push('', 'No impact events in this window. Measurement starts when a host records its first event.');
+    lines.push('');
+    if (ledgerWarnings.length) lines.push(...ledgerWarnings, '');
+    lines.push(report.ledger.error
+      ? 'No impact events in this window could be read; see the ledger warning above.'
+      : 'No impact events in this window. Measurement starts when a host records its first event.');
     return lines.join('\n');
   }
+  if (ledgerWarnings.length) lines.push('', ...ledgerWarnings);
 
   const t = report.tokens.measured;
   lines.push(
@@ -609,10 +641,15 @@ export function renderImpactMarkdown(report: ImpactReport): string {
       : []),
     '',
   ];
+  const ledgerWarnings = impactLedgerWarnings(report);
   if (!report.events.total) {
-    lines.push('No impact events were recorded in this window (measurement starts when a host records its first event).');
+    if (ledgerWarnings.length) lines.push(...ledgerWarnings.map(w => `> ${w}`), '');
+    lines.push(report.ledger.error
+      ? 'No impact events in this window could be read; see the ledger warning above.'
+      : 'No impact events were recorded in this window (measurement starts when a host records its first event).');
     return lines.join('\n');
   }
+  if (ledgerWarnings.length) lines.push(...ledgerWarnings.map(w => `> ${w}`), '');
   lines.push(
     '## Tokens',
     '',

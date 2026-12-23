@@ -182,6 +182,8 @@ describe('resolveConfig', () => {
       const logged = err.mock.calls.map(c => String(c[0])).join('');
       expect(logged).toMatch(/ignoring removed task options/);
       expect(logged).toMatch(/tasksEnabled is now the single switch/);
+      expect(logged).toMatch(/captureMaxTasks value is not carried over/);
+      expect(logged).toMatch(/YAPA_CAPTURE_MAX_TASKS.*default 5/);
     } finally {
       err.mockRestore();
     }

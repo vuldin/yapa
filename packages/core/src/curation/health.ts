@@ -178,12 +178,14 @@ export function dayRuns(d: Partial<CaptureDay>): { bad: number; good: number } {
 /**
  * Same rule as the status line: the latest run failed within the hour (a
  * follow-through failure alone doesn't count: memories were still stored),
- * or today's runs with a failure outnumber those without, two or more.
+ * or today's runs with a failure outnumber those without, two or more. A
+ * successful run after the last recorded error clears the daily ratio.
  */
 export function captureFailing(h: CaptureHealth | undefined, now = Date.now()): boolean {
   if (!h) return false;
   const err = h.last_error;
   if (err && err.stage !== 'follow-through' && err.at >= (h.last_ok_at ?? 0) && now - err.at < 3_600_000) return true;
+  if (err && h.last_ok_at !== undefined && h.last_ok_at > err.at) return false;
   const d = h.days[dayKey(now)];
   if (!d) return false;
   const { bad, good } = dayRuns(d);

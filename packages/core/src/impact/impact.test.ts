@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createConfig, resetConfig, setConfig } from '../config.js';
@@ -261,6 +261,50 @@ describe('impact report', () => {
       expect(report.events.total).toBe(0);
       expect(renderImpactText(report)).toContain('No impact events');
       expect(renderImpactMarkdown(report)).toContain('No impact events');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not warn when the ledger directory has not been created yet', () => {
+    const dir = join(root, 'impact-not-created-yet');
+    const report = buildImpactReport({ dir, since: 100, until: 200, now: 200 });
+    expect(report.ledger.error).toBeUndefined();
+    expect(renderImpactText(report)).not.toContain('Impact ledger warning');
+    expect(renderImpactText(report)).toContain('No impact events');
+  });
+
+  it('reports a ledger directory that cannot be read instead of calling it empty', () => {
+    const file = join(root, 'impact-ledger-is-a-file');
+    writeFileSync(file, 'not a directory');
+    try {
+      const report = buildImpactReport({ dir: file, since: 100, until: 200, now: 200 });
+      expect(report.events.total).toBe(0);
+      expect(report.ledger.error).toMatch(/could not be read/i);
+      expect(renderImpactText(report)).toContain('Impact ledger warning');
+      expect(renderImpactMarkdown(report)).toContain('Impact ledger warning');
+    } finally {
+      rmSync(file, { force: true });
+    }
+  });
+
+  it('reports an unwritable ledger directory and malformed ledger lines', () => {
+    if (process.getuid?.() === 0) return;
+    const dir = mkdtempSync(join(tmpdir(), 'yapa-impact-unwritable-'));
+    const at = Date.UTC(2026, 11, 5, 12, 0, 0) / 1000;
+    try {
+      chmodSync(dir, 0o500);
+      const unwritable = buildImpactReport({ dir, since: 100, until: 200, now: 200 });
+      expect(unwritable.ledger.error).toMatch(/not writable/i);
+      expect(renderImpactText(unwritable)).toContain('Impact ledger warning');
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+    try {
+      writeFileSync(impactFile(at, dir), 'not json\n');
+      const malformed = buildImpactReport({ dir, since: at - 10, until: at + 10, now: at + 10 });
+      expect(malformed.ledger.lines_skipped).toBe(1);
+      expect(renderImpactText(malformed)).toContain('malformed ledger line');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

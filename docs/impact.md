@@ -141,6 +141,10 @@ One JSON object per line, schema version `v: 1`:
 `~/.local/share/yapa/impact/events-YYYY-MM.jsonl` (UTC months), append-only,
 one event per line. The ledger stays on this machine and is not synced.
 Recording is best-effort: a failed write never breaks the action it measures.
+The report distinguishes a genuinely empty ledger from one it could not use:
+it warns when the directory cannot be read or written, when a ledger file is
+unreadable, and when malformed lines were skipped (also shown in `--json` as
+the `ledger` diagnostics).
 
 Share the report (`--md` or `--json`), not the ledger: reports contain no
 collection names, memory text, task titles or session ids. The ledger itself

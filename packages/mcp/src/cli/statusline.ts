@@ -354,6 +354,7 @@ export function captureFailingAt(path: string, now: number): boolean {
   if (!h || typeof h.at !== 'number' || !h.days) return false;
   const err = h.last_error;
   if (err && typeof err.at === 'number' && err.stage !== 'follow-through' && err.at >= (h.last_ok_at ?? 0) && now - err.at < 3_600_000) return true;
+  if (err && typeof err.at === 'number' && typeof h.last_ok_at === 'number' && h.last_ok_at > err.at) return false;
   const d = h.days[localDay(now)];
   if (!d) return false;
   const n = (k: string) => Number(d[k] ?? 0);
