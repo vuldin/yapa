@@ -316,8 +316,12 @@ describe('yapa task capture at close', () => {
     const rel = await runTask('release', [id, '--decision-needed-file', dn]);
     expect(rel.exit).toBe(0);
     const decision = rel.json.decision as string;
-    expect(decision).toMatch(/^mem-/);
-    expect((await getTask(id))?.metadata).toMatchObject({ status: 'pending', waits_on: [decision] });
+    expect((await getTask(decision))?.metadata).toMatchObject({
+      decision_needed: { owner: 'alex', options: ['shared', 'per user'] },
+      memory_ids: [expect.stringMatching(/^mem-/)],
+    });
+    expect((await getTask(id))?.metadata).toMatchObject({ status: 'pending', depends_on: [decision] });
+    expect((await getTask(id))?.metadata.waits_on).toBeUndefined();
 
     const next = await runTask('next', ['--collection', 'project-cap', '--auto-only']);
     expect((next.json.skipped as any[]).find(s => s.id === id).reason).toBe(`waiting on decision ${decision} (needed, for alex)`);

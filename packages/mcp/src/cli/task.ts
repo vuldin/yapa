@@ -433,7 +433,7 @@ async function dispatch(sub: string | undefined, args: string[]): Promise<TaskCl
       const displayStatus = after ? taskStageOf(after.metadata) : (statusStage ?? taskStageOf(t.metadata));
       const displayPaused = after ? isTaskPaused(after.metadata) : pauseRequested;
       const text = `${t.id} -> ${displayStatus}${displayPaused ? ' (paused)' : ''}${released ? `; ${released[0].toLowerCase()}${released.slice(1, -1)}` : ''}`;
-      const more = [nextLine, decision ? `decision ${decision} recorded; the task waits on it` : '', verificationWarning ?? '', dependencyWarning ?? '', wipWarning ?? '', closeText({ recorded, nudge })].filter(Boolean);
+      const more = [nextLine, decision ? `decision task ${decision} recorded; the task waits on it` : '', verificationWarning ?? '', dependencyWarning ?? '', wipWarning ?? '', closeText({ recorded, nudge })].filter(Boolean);
       return {
         exit,
         json: { ok: true, id: t.id, status: displayStatus, paused: displayPaused, blocked_next_actor: after?.metadata.blockedNextActor ?? null, release: release ?? null, decision: decision ?? null, recorded: recorded ?? null, nudge: nudge ?? null, verification_warning: verificationWarning ?? null, dependency_warning: dependencyWarning ?? null, wip_warning: wipWarning ?? null, regenerated: regenerated ?? null, existing_next: existingNext ?? null },

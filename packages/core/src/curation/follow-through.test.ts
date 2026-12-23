@@ -127,7 +127,9 @@ describe('findOpenItems', () => {
       const { ids: [question] } = await storeMemory('Which region does the billing export run in?', { collection: C, typed: { kind: 'question' } });
 
       const items = await findOpenItems(C, 'Which region does the billing export run in? It runs in us-east-2.', [task]);
-      expect(items[0].id).toBe(waiting);
+      // The open decision is now carried by a task; the memory is its audit record.
+      expect(items[0]).toMatchObject({ kind: 'decision', memory_id: waiting, options: ['Friday', 'wait'] });
+      expect(items[0].id).not.toBe(waiting);
       expect(items.map(i => i.id)).toContain(question);
       expect(items.length).toBeLessThanOrEqual(8);
 
@@ -159,7 +161,12 @@ describe('findOpenItems', () => {
       }
       await updateTask(task3, { waits_on: decisions } as any);
       const waits = await findOpenItems(C, 'yes, go with b', [task3]);
-      expect(decisions.every(d => waits.some(i => i.id === d))).toBe(true);
+      const { getDocumentsByFilter } = await import('../store/index.js');
+      const decisionTasks = (await getDocumentsByFilter(C, { type: 'task' }, 200))
+        .filter(t => t.metadata.decision_needed && decisions.includes(t.metadata.decision_needed.memory_id))
+        .map(t => t.id);
+      expect(decisionTasks).toHaveLength(decisions.length);
+      expect(decisionTasks.every(id => waits.some(i => i.id === id))).toBe(true);
     } finally {
       resetStore();
       resetConfig();

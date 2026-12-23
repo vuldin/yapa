@@ -66,6 +66,7 @@ describe('typed memories are created and kept current by the work itself', () =>
   let task: string;
   let finding: string;
   let decision: string;
+  let decisionMemory: string;
 
   it('1. capture after an agent turn stores a typed finding linked to the held task', async () => {
     task = await createTask('Pick the queue for order events', {
@@ -89,7 +90,15 @@ describe('typed memories are created and kept current by the work itself', () =>
       options: ['the durable log', 'a bigger buffer'], recommendation: 'the durable log', owner: 'josh',
     });
     decision = r.decision;
-    expect((await getTask(task))?.metadata).toMatchObject({ status: 'pending', waits_on: [decision] });
+    const [decisionTask] = await getDocumentsByIds(C, [decision]);
+    decisionMemory = String(decisionTask.metadata.decision_needed.memory_id);
+    expect(decisionTask.metadata).toMatchObject({
+      decision_needed: { owner: 'josh', recommendation: 'the durable log', options: ['the durable log', 'a bigger buffer'] },
+    });
+    expect(decisionTask.metadata.memory_ids).toContain(decisionMemory);
+    expect((await getDocumentsByIds(C, [decisionMemory]))[0].metadata).toMatchObject({ kind: 'decision', status: 'needed' });
+    expect((await getTask(task))?.metadata).toMatchObject({ status: 'pending', depends_on: [decision] });
+    expect((await getTask(task))?.metadata.waits_on).toBeUndefined();
     const next = await nextTasks({ collection: C, autoOnly: true });
     expect(next.ready).toEqual([]);
     expect(next.skipped.find(s => s.id === task)?.reason).toMatch(/^waiting on decision/);
@@ -103,8 +112,8 @@ describe('typed memories are created and kept current by the work itself', () =>
     followReply = JSON.stringify([{ id: decision, status: 'accepted', note: 'the durable log', evidence: 'just use the durable log' }]);
     const r = await captureTurn(turn('just use the durable log', 'OK.'), opts([task]));
     expect(r.settled).toBeUndefined();
-    const [d] = await getDocumentsByIds(C, [decision]);
-    expect(d.metadata.status).toBe('needed');
+    expect((await getDocumentsByIds(C, [decisionMemory]))[0].metadata.status).toBe('needed');
+    expect((await getDocumentsByIds(C, [decision]))[0].metadata.status).toBe('pending');
   });
 
   it('4. the owner answers in chat: the choice is recorded and the task is ready again', async () => {
@@ -117,9 +126,10 @@ describe('typed memories are created and kept current by the work itself', () =>
     // The judge was shown the open decision (found by meaning, not by task).
     expect(seen.find(s => s.system.includes('open items current'))?.user).toContain(`id: ${decision}`);
 
-    const [d] = await getDocumentsByIds(C, [decision]);
+    const [d] = await getDocumentsByIds(C, [decisionMemory]);
     expect(d.metadata.status).toBe('accepted');
     expect(d.content).toMatch(/josh: the durable log; keep the queue for retries only$/);
+    expect((await getDocumentsByIds(C, [decision]))[0].metadata.status).toBe('complete');
     expect((await waitingOn({ user: 'josh' })).decisions).toEqual([]);
 
     as('alex');

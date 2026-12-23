@@ -114,15 +114,18 @@ export async function recordForTask(
 }
 
 /**
- * Record a decision only a person can make, and make the open task wait on it
- * at its current stage (`waits_on`); the stage and any held claim are kept.
+ * Record a decision only a person can make as a human-decision task, and make
+ * the open task depend on that task; the stage and any held claim are kept.
+ * The decision memory stays as the audit record. A second request for the
+ * same question reuses the existing decision task, so one decision can gate
+ * several tasks.
  */
 export async function requestDecision(
   taskId: string,
   d: DecisionNeeded,
   ctx: TaskUpdateContext = {},
   extra: Record<string, any> = {},
-): Promise<TaskUpdateResult & { decision: string }> {
+): Promise<TaskUpdateResult & { decision: string; decision_memory: string }> {
   const task = await getTask(taskId);
   if (!task) throw new Error(`Task ${taskId} not found`);
   if (isTaskClosed(task.metadata)) {
@@ -138,27 +141,81 @@ export async function requestDecision(
   // An update that would be refused is refused before the decision is stored.
   recurrenceChanges(task.id, task.metadata, extra);
   await checkSeriesUpdate(task, extra);
+  const { findOpenDecisionTask, ensureDecisionTaskForMemory } = await import('./decisions.js');
+  const existing = await findOpenDecisionTask(task.collection, {
+    question: d.question.trim(), options: d.options, ...(d.owner ? { owner: d.owner } : {}),
+  });
+  const existingTaskId = existing?.id;
+  let memoryId = existing?.metadata.decision_needed?.memory_id
+    ? String(existing.metadata.decision_needed.memory_id)
+    : undefined;
+  let storedMemory = false;
+  let gateDecisionTask: string | undefined;
+  let hadDecisionDependency = false;
   const content = [d.question.trim(), d.context?.trim()].filter(Boolean).join('\n\n');
   const typed = normalizeTyped({
     kind: 'decision', status: 'needed', options: d.options, task_ids: [task.id],
     ...(d.recommendation ? { recommendation: d.recommendation } : {}),
     ...(d.owner ? { owner: d.owner } : {}),
   });
-  const r = await storeMemory(content, { collection: task.collection, typed });
-  const decision = r.ids.length > 1 ? String(r.ids[0]).replace(/-0$/, '') : r.ids[0];
-  const waits = [...new Set([...metadataList(task.metadata.waits_on), decision])];
   try {
-    const u = await updateTask(task.id, { ...extra, waits_on: waits }, ctx);
-    return { ...u, decision };
+    if (!memoryId) {
+      const r = await storeMemory(content, { collection: task.collection, typed });
+      memoryId = r.ids.length > 1 ? String(r.ids[0]).replace(/-0$/, '') : r.ids[0];
+      storedMemory = true;
+    }
+    const gate = await ensureDecisionTaskForMemory(memoryId, {
+      collection: task.collection,
+      taskIds: [task.id],
+      waitIds: [memoryId],
+    });
+    gateDecisionTask = gate.decisionTaskId ?? existingTaskId;
+    if (!gateDecisionTask) throw new Error('Could not create a human-decision task for this decision');
+    if (existingTaskId && gateDecisionTask === existingTaskId) {
+      hadDecisionDependency = metadataList(task.metadata.depends_on).includes(gateDecisionTask);
+    }
+    if (!gate.linked.includes(task.id)) {
+      const fresh = await getTask(task.id);
+      if (!fresh || !metadataList(fresh.metadata.depends_on).includes(gateDecisionTask)) {
+        const { addDependency } = await import('./dependencies.js');
+        await addDependency(task.id, gateDecisionTask);
+      }
+    }
+    let u: TaskUpdateResult;
+    if (Object.keys(extra).length) {
+      // The decision is now linked; extra edits must not replace it with a memory wait.
+      u = await updateTask(task.id, { ...extra }, ctx);
+    } else {
+      const fresh = await getTask(task.id);
+      if (!fresh) throw new Error(`Task ${taskId} not found`);
+      u = { id: fresh.id, collection: fresh.collection, metadata: fresh.metadata, previousStatus: task.metadata.status };
+    }
+    return { ...u, decision: gateDecisionTask, decision_memory: memoryId };
   } catch (e) {
-    // Refused after all (the task changed since the check above): no decision without a task waiting on it,
-    // and no link to it left on the task.
-    await forgetMemory(decision).catch(() => undefined);
-    await withDocLock(task.collection, task.id, async () => {
-      const [cur] = await getDocumentsByIds(task.collection, [task.id]);
-      const ids = metadataList(cur?.metadata.memory_ids);
-      if (ids.includes(decision)) await patchDocument(task.collection, task.id, { memory_ids: ids.filter(x => x !== decision) });
-    }).catch(() => undefined);
+    // Refused after all (the task changed since the check above): keep no
+    // decision memory or new decision task that no work waits on.
+    if (storedMemory) await forgetMemory(memoryId!).catch(() => undefined);
+    if (storedMemory && gateDecisionTask) {
+      await withDocLock(task.collection, task.id, async () => {
+        const [cur] = await getDocumentsByIds(task.collection, [task.id]);
+        const ids = metadataList(cur?.metadata.memory_ids);
+        if (ids.includes(memoryId!)) await patchDocument(task.collection, task.id, { memory_ids: ids.filter(x => x !== memoryId) });
+      }).catch(() => undefined);
+    }
+    if (gateDecisionTask && !hadDecisionDependency) {
+      const { removeDependency } = await import('./dependencies.js');
+      await removeDependency(task.id, gateDecisionTask).catch(() => undefined);
+    }
+    if (!existingTaskId && gateDecisionTask) {
+      const { closeTask } = await import('./update.js');
+      const made = await getTask(gateDecisionTask).catch(() => null);
+      if (made && !isTaskClosed(made.metadata)) {
+        await closeTask(gateDecisionTask, {
+          resolution: 'cancelled',
+          reason: 'The decision request failed before the task could wait on it.',
+        }, { actor: 'agent' }).catch(() => undefined);
+      }
+    }
     throw e;
   }
 }

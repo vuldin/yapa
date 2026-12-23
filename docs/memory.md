@@ -1,5 +1,7 @@
 # Memory: salience, chunking, conflicts, journals and compaction
 
+A memory is context, not an enforcement gate: an open decision that blocks work is carried by a human-decision task ([tasks](tasks.md#findings-decisions-and-what-waits-on-people)), and the decision memory is its audit record.
+
 ## Salience
 
 Not all memories are equally important. YAPA scores each memory by salience (0.05 floor to 5.0 max), boosts it when it's actually used, and decays it with wall-clock time. Salience also weights retrieval ranking, so higher-salience memories surface ahead of lower-salience ones at similar vector distance. Low-salience memories surface less often, and your own long-inactive notes are eventually archived (see [Expiry](#expiry)); nothing is deleted.

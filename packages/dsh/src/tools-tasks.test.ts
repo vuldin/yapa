@@ -417,7 +417,8 @@ describe('DSH task intake', () => {
     });
     expect(decision.text).toContain('waits on it');
     expect((await getTask(id))?.metadata).toMatchObject({ status: 'pending' });
-    expect((await getTask(id))?.metadata.waits_on?.length).toBe(1);
+    expect((await getTask(id))?.metadata.depends_on?.length).toBe(1);
+    expect((await getTask(id))?.metadata.waits_on).toBeUndefined();
   });
 });
 

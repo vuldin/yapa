@@ -39,8 +39,9 @@ describe('waitingOn task opt-out', () => {
     await updateTask(blockedId, { paused: true, blockedReason: 'waiting on vendor' });
 
     const all = await waitingOn({ collection: C, user: 'tester' });
-    expect(all.decisions.map(i => i.id)).toContain(decisionId);
-    expect(all.decisions.find(i => i.id === decisionId)?.waiting_tasks).toContain(actionId);
+    // The memory is now the audit record; the open decision is carried by a task.
+    expect(all.decisions.map(i => i.id)).not.toContain(decisionId);
+    expect(all.decisions.find(i => i.waiting_tasks?.includes(actionId))?.id).toBeTruthy();
     expect(all.actions.map(i => i.id)).toContain(actionId);
     expect(all.blocked.map(i => i.id)).toContain(blockedId);
 

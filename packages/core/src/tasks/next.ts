@@ -31,7 +31,7 @@ import { metadataList } from '../metadata-adapter.js';
 import { isFinalFlowRole, isProgramTask, isTaskClosed, isTaskPaused, missingDefinitionOfReady, TaskDefinitionOfReadyError, TaskFlowError } from './status.js';
 import { isWorkstreamFlowParent } from '../flows/workstream.js';
 import { wipCapFor, wipCapSkipReason, wipUsage } from './wip.js';
-import { evaluateTaskSpecAdmission, isSpecExemptTask, TaskSpecAdmissionError } from '../specs/admission.js';
+import { evaluateTaskSpecAdmission, isDecisionTask, isSpecExemptTask, TaskSpecAdmissionError } from '../specs/admission.js';
 import { getActiveProjectSpec, getProjectSpecHead, type ProjectSpecRevision } from '../specs/store.js';
 import { taskSpecSurfaceView, type TaskSpecSurfaceView } from '../specs/surface.js';
 
@@ -356,7 +356,12 @@ async function nextTasksHere(opts: NextOptions): Promise<NextResult> {
     const waiting: string[] = [];
     for (const dep of metadataList(d.metadata.depends_on)) {
       const s = await depStatus(dep);
-      if (s !== undefined && s !== 'complete') waiting.push(dep);
+      if (s !== undefined && s !== 'complete') {
+        const meta = byId.get(dep)?.metadata ?? (await getTask(dep).catch(() => null))?.metadata;
+        waiting.push(meta && isDecisionTask(meta)
+          ? `decision ${dep} (needed${meta.decision_needed.owner ? `, for ${meta.decision_needed.owner}` : ''})`
+          : dep);
+      }
     }
     if (waiting.length) {
       skipped.push({ id: d.id, reason: `waiting on ${waiting.join(', ')}` });

@@ -10,6 +10,7 @@
 import { withDocLock } from '../doc-lock.js';
 import { getDocumentsByIds, listCollections, updateDocument } from '../store/index.js';
 import { metadataList } from '../metadata-adapter.js';
+import { isOpenTyped } from './kinds.js';
 
 
 async function findDoc(id: string): Promise<{ collection: string; metadata: Record<string, any> } | null> {
@@ -49,6 +50,26 @@ export async function linkMemoryToTasks(memoryId: string, taskIds: string[]): Pr
       return true;
     });
     (present ? out.linked : out.missing).push(tid);
+  }
+  // An open decision that names tasks is a gate, not just context: make sure it
+  // is carried by a human-decision task and the linked tasks depend on that task
+  // (YAPA-FLOW-1). Accepted or rejected decisions stay ordinary audit records.
+  if (out.linked.length) {
+    let memory = await findDoc(memoryId);
+    if (!memory) {
+      const chunk = await findDoc(`${memoryId}-0`);
+      if (chunk?.metadata.type === 'memory') {
+        memory = chunk;
+      }
+    }
+    if (memory && memory.metadata.kind === 'decision' && memory.metadata.archived !== true && isOpenTyped(memory.metadata)) {
+      const { ensureDecisionTaskForMemory } = await import('../tasks/decisions.js');
+      await ensureDecisionTaskForMemory(memoryId, {
+        collection: memory.collection,
+        taskIds: out.linked,
+        waitIds: [memoryId],
+      });
+    }
   }
   return out;
 }

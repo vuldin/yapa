@@ -1095,7 +1095,7 @@ export function registerTools(server: McpServer): void {
         recommendation: z.string().optional().describe('What you recommend, and why'),
         owner: z.string().optional().describe('Who decides (YAPA user name); omit for anyone'),
         context: z.string().optional().describe('Background the person needs'),
-      }).optional().describe('A choice only a person can make: records it as a decision that is needed; the task keeps its stage and waits on it until the decision is recorded with memory_update (a ready task is offered again then). Do not combine with a status.'),
+      }).optional().describe('A choice only a person can make: creates or reuses a human-decision task the task then depends on; the task keeps its stage until that task is completed, and the needed decision memory is the audit record (a ready task is offered again once the decision task is completed). Do not combine with a status.'),
       ...CLOSE_PARAMS,
     },
     async ({ id, title, status, priority, notes, value, acceptance, non_goals, size_hint, task_type, program, hypothesis, discard_criteria, outcome, due, recurrence_pattern, recurrence_interval, lead_days, series_notes, tags, paused, blocked_reason, blocked_next_actor, duration, reclaim, claim_scope, decision_needed, evidence, learned, follow_ups }) => {
@@ -1189,7 +1189,7 @@ export function registerTools(server: McpServer): void {
           : undefined;
         let text = r.id === id ? `Updated task ${id}` : `Updated task ${id} (now ${r.id}: the shared remote re-keyed it)`;
         if (r.metadata && changesSeries) text += `\n${recurrenceLine(r.metadata)}`;
-        if (decision) text += `\nRecorded decision ${decision} (needed${decision_needed!.owner ? `, for ${decision_needed!.owner}` : ''}); ${r.id} waits on it at its current stage. Tell the user, then take other work.`;
+        if (decision) text += `\nRecorded decision task ${decision} (needed${decision_needed!.owner ? `, for ${decision_needed!.owner}` : ''}); ${r.id} waits on it at its current stage. Tell the user, then take other work.`;
         const claim = r.claim ? describeClaim(r.claim) : '';
         if (claim) text += `\n${claim}`;
         for (const f of r.dependencyClaimFailures ?? []) {

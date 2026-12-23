@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { getConfig, setConfig, resetConfig, createConfig } from '../config.js';
-import { setStore, resetStore, createLocalStore, getDocumentsByIds, getStore } from '../store/index.js';
+import { setStore, resetStore, createLocalStore, getDocumentsByIds, getDocumentsByFilter, getStore } from '../store/index.js';
 import { createTask as createTaskRaw } from './create.js';
 import { completeTask, getTask, updateTask } from './update.js';
 import { requestDecision, openWaits } from './close.js';
@@ -14,6 +14,7 @@ import { setSyncBackend } from '../sync/backend.js';
 import { updateMemory } from '../memory/update.js';
 import { storeMemory } from '../memory/store.js';
 import { waitingOn } from './waiting.js';
+import { settleDecisionTask } from './decisions.js';
 import { TypedMemoryError } from '../memory/kinds.js';
 
 let dir: string;
@@ -91,8 +92,13 @@ describe('a decision only a person can make', () => {
       question: 'Migrate with downtime, or run both queues for a week?',
       options: ['a short downtime', 'both queues for a week'], recommendation: 'a short downtime', owner: 'alex',
     });
+    const [decisionTask] = await getDocumentsByIds(D, [r.decision]);
+    const decisionMemory = String(decisionTask.metadata.decision_needed.memory_id);
+    expect(decisionTask.metadata).toMatchObject({ decision_needed: { owner: 'alex', recommendation: 'a short downtime' } });
+    expect(decisionTask.metadata.memory_ids).toContain(decisionMemory);
     const task = await getTask(id);
-    expect(task?.metadata).toMatchObject({ status: 'pending', waits_on: [r.decision] });
+    expect(task?.metadata).toMatchObject({ status: 'pending', depends_on: [r.decision] });
+    expect(task?.metadata.waits_on).toBeUndefined();
 
     let next = await nextTasks({ collection: D });
     expect(next.ready.map(t => t.id)).toEqual([other]);
@@ -101,7 +107,8 @@ describe('a decision only a person can make', () => {
     const w = await waitingOn({ collection: D, user: 'alex' });
     expect(w.decisions[0]).toMatchObject({ id: r.decision, waiting_tasks: [id], recommendation: 'a short downtime' });
 
-    await updateMemory(r.decision, { status: 'accepted', note: 'a short downtime, Saturday 06:00' });
+    await updateMemory(decisionMemory, { status: 'accepted', note: 'a short downtime, Saturday 06:00' });
+    await settleDecisionTask(r.decision, 'Decision recorded: a short downtime, Saturday 06:00');
     expect(await openWaits((await getTask(id))!.metadata)).toEqual([]);
     next = await nextTasks({ collection: D });
     expect(next.ready.map(t => t.id).sort()).toEqual([id, other].sort());
@@ -114,7 +121,8 @@ describe('a decision only a person can make', () => {
     const r = await requestDecision(id, {
       question: 'Ship behind a flag?', options: ['yes', 'no'],
     });
-    expect((await getTask(id))?.metadata).toMatchObject({ status: 'in_progress', waits_on: [r.decision] });
+    expect((await getTask(id))?.metadata).toMatchObject({ status: 'in_progress', depends_on: [r.decision] });
+    expect((await getTask(id))?.metadata.waits_on).toBeUndefined();
     expect((await claimsFor(D))?.get(id)?.holder.session).toBe('s-decide');
     await expect(requestDecision(id, { question: 'Change stage?', options: ['yes', 'no'] }, {}, { status: 'pending' }))
       .rejects.toThrow(/stage and claim/);
@@ -123,17 +131,25 @@ describe('a decision only a person can make', () => {
 
     const intake = await createTaskRaw('unaccepted idea', { status: 'proposed' }, D);
     const r2 = await requestDecision(intake, { question: 'Do it at all?', options: ['yes', 'no'] });
-    expect((await getTask(intake))?.metadata).toMatchObject({ status: 'proposed', waits_on: [r2.decision] });
+    expect((await getTask(intake))?.metadata).toMatchObject({ status: 'proposed', depends_on: [r2.decision] });
+    expect((await getTask(intake))?.metadata.waits_on).toBeUndefined();
   });
 
-  it('follows a superseded decision to its replacement', async () => {
+  it('migrates a superseded decision wait to a decision task for its replacement', async () => {
     const { ids: [old] } = await storeMemory('Pick a region', { collection: C, typed: { kind: 'decision', status: 'needed', options: ['east', 'west'] } });
-    const id = await createTask('deploy', {}, C);
-    await updateTask(id, { waits_on: [old] });
     const { ids: [replacement] } = await storeMemory('Pick a region (with the latency numbers)', {
       collection: C, supersedes: old, typed: { kind: 'decision', status: 'needed', options: ['east', 'west'] },
     });
-    expect((await openWaits((await getTask(id))!.metadata)).map(w => w.id)).toEqual([replacement]);
+    const id = await createTask('deploy', {}, C);
+    await updateTask(id, { waits_on: [old] });
+    const task = await getTask(id);
+    expect(task?.metadata.waits_on).toBeUndefined();
+    expect(task?.metadata.memory_ids).toContain(replacement);
+    const decisionTask = (await getDocumentsByFilter(C, { type: 'task' }, 500))
+      .find(t => t.metadata.decision_needed?.memory_id === replacement);
+    expect(decisionTask).toBeTruthy();
+    expect(task?.metadata.depends_on).toContain(decisionTask!.id);
+    expect(await openWaits(task!.metadata)).toEqual([]);
   });
 });
 
