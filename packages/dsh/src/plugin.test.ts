@@ -247,6 +247,14 @@ describe('rules prompt section', () => {
     expect(RULES_TEXT).toContain('Do not hand an agent-doable step to the user or file it as a later task.');
   });
 
+  it('states the completion bullet exactly once', () => {
+    const completionBullets = RULES_TEXT.split('\n').filter(line => line.startsWith('- On completion:'));
+    expect(completionBullets).toHaveLength(1);
+    expect(RULES_TEXT.match(/On completion:/g) ?? []).toHaveLength(1);
+    expect(RULES_TEXT).toContain('On completion: `yapa_task_complete`, with `learned`');
+    expect(rulesText(false)).not.toContain('On completion:');
+  });
+
   it('omits task sections and task tools when tasks are disabled', () => {
     const memoryOnly = rulesText(false);
     expect(memoryOnly).not.toContain('yapa_task');
