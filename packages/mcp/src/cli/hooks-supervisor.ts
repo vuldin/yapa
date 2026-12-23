@@ -18,6 +18,7 @@ import {
   detectCollection,
   getTask,
   getWorkstreamFlow,
+  isBookkeepingToolName,
   isWorkToolCall,
   isTaskClosed,
   isWorkstreamFlowParent,
@@ -40,6 +41,8 @@ const log = (msg: string): void => { process.stderr.write(`[yapa-hook] Task supe
 
 export interface SupervisorTool {
   name: string;
+  /** Raw host tool name when `name` has been normalized for supervisor logic. */
+  sourceName?: string;
   summary?: string;
   ok?: boolean;
 }
@@ -57,6 +60,8 @@ export interface SupervisorState {
   userText?: string;
   todos: SupervisorTodo[];
   tools: SupervisorTool[];
+  /** Every tool seen in this turn so far was task bookkeeping/journaling. */
+  bookkeepingOnlyTools?: boolean;
   turn?: number;
   /** Task ids created in each turn, so a same-turn task is not auto-closed from that turn's work items. */
   createdByTurn: Record<string, string[]>;
@@ -407,6 +412,7 @@ export async function recordHookPrompt(
   if (!state.firstUserText) state.firstUserText = prompt;
   state.turn = turn;
   state.tools = [];
+  state.bookkeepingOnlyTools = undefined;
   // A task created in an earlier turn but never worked is backlog, not this
   // turn's work (vuldin-780).
   state.pendingAgentTaskId = undefined;
@@ -448,11 +454,13 @@ export async function recordHookToolUse(
   const failed = toolError(toolResponse);
   const activity: SupervisorTool = {
     name: base,
+    sourceName: toolName,
     ...(summarizeTool(args) ? { summary: summarizeTool(args) } : {}),
     ok: !failed,
   };
   state.tools.push(activity);
   if (state.tools.length > 100) state.tools = state.tools.slice(-100);
+  state.bookkeepingOnlyTools = (state.bookkeepingOnlyTools ?? true) && isBookkeepingToolName(toolName);
 
   let signal: 'todo' | 'work' | null = null;
   if ((base === 'todowrite' || base === 'todo_write') && !failed) {
@@ -675,7 +683,7 @@ export async function supervisorWorkContext(
   turn?: number,
 ): Promise<ExtractorWorkContext | undefined> {
   const state = readSupervisorState(sessionId);
-  if (!state.primaryTaskId && !state.todos.length && !state.workSignalSeen) return undefined;
+  if (!state.primaryTaskId && !state.todos.length && !state.workSignalSeen && !state.bookkeepingOnlyTools) return undefined;
   const all = await listTasks({ collection, includeComplete: true, includeUpcoming: true }).catch(() => []);
   const open = all.filter(t => !isTaskClosed(t.metadata));
   const relevant = new Map<string, (typeof open)[number]>();
@@ -694,7 +702,12 @@ export async function supervisorWorkContext(
   const tasks = [...relevant.values()].slice(0, 40);
   const ctx: ExtractorWorkContext = {};
   if (state.todos.length) ctx.todos = state.todos;
-  if (state.tools.length) ctx.tools = state.tools.slice(-40);
+  if (state.tools.length) {
+    // The prompt gets a bounded detail tail; bookkeepingOnly covers the whole
+    // turn so earlier real work still prevents suppression.
+    ctx.tools = state.tools.slice(-40);
+    ctx.bookkeepingOnly = state.bookkeepingOnlyTools === true;
+  }
   const flowParent = await findFlowParent(state, collection).catch(() => null);
   if (flowParent) {
     const view = await getWorkstreamFlow(flowParent.id).catch(() => null);

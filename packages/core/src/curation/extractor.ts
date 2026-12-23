@@ -167,12 +167,56 @@ export interface ExtractorInput {
 export interface ExtractorWorkContext {
   goal?: { objective: string; status?: string };
   todos?: Array<{ content: string; status: string }>;
-  tools?: Array<{ name: string; summary?: string; ok?: boolean }>;
+  tools?: Array<{ name: string; /** Raw host tool name when `name` was normalized. */ sourceName?: string; summary?: string; ok?: boolean }>;
+  /** Every tool call in the turn was task bookkeeping/journaling. */
+  bookkeepingOnly?: boolean;
   tasks?: Array<{ id: string; title: string; status: string; primary?: boolean; closed?: boolean; createdThisTurn?: boolean }>;
   /** All open tasks in the collection, regardless of session, for duplicate checks. */
   openTasks?: Array<{ id: string; title: string; status: string }>;
   /** Active workstream flow, when the session is working one. */
   flow?: { id: string; title: string; phase?: string; value?: string; acceptance?: string; non_goals?: string };
+}
+
+/** Task bookkeeping and journaling, never deliverable work. */
+const BOOKKEEPING_TOOL_NAMES = new Set([
+  'task_create',
+  'task_update',
+  'task_add_dependency',
+  'task_remove_dependency',
+  'journal_append',
+  'journal_consolidate',
+]);
+
+/**
+ * YAPA task/journal tool name in canonical form. DSH exposes native
+ * `yapa_*` names, MCP exposes `mcp__yapa__*`, and the Claude supervisor
+ * records the already-normalized bare tool name. Unknown tools stay unknown.
+ */
+function canonicalToolName(name: string): string | undefined {
+  const lower = name.trim().toLowerCase();
+  if (lower.startsWith('mcp__yapa__')) return lower.slice('mcp__yapa__'.length);
+  if (lower.startsWith('yapa_')) return lower.slice('yapa_'.length);
+  if (!lower.includes('__') && BOOKKEEPING_TOOL_NAMES.has(lower)) return lower;
+  return undefined;
+}
+
+/**
+ * True when the turn's only tool activity is task bookkeeping or journaling.
+ * Such a turn gives no deliverable evidence: the supervisor must not close a
+ * task or record a work-ledger task from it.
+ */
+export function isBookkeepingOnlyTurn(tools: ExtractorWorkContext['tools'] | undefined): boolean {
+  if (!tools?.length) return false;
+  return tools.every(tool => {
+    const base = canonicalToolName(tool.sourceName ?? tool.name);
+    return base !== undefined && BOOKKEEPING_TOOL_NAMES.has(base);
+  });
+}
+
+/** Whether one raw tool name is YAPA task bookkeeping/journaling. */
+export function isBookkeepingToolName(name: string): boolean {
+  const base = canonicalToolName(name);
+  return base !== undefined && BOOKKEEPING_TOOL_NAMES.has(base);
 }
 
 export interface ExtractedMemory {
@@ -295,10 +339,13 @@ export function buildExtractorUserPrompt(input: ExtractorInput): string {
       if (omitted > 0) block.push(`(${omitted} more open task${omitted === 1 ? '' : 's'} not shown here; duplicate checks still cover them.)`);
     }
     if (ctx.tools?.length) {
-      block.push('TOOL ACTIVITY THIS TURN:');
+      block.push('TOOL ACTIVITY THIS TURN (latest 40):');
       for (const t of ctx.tools.slice(-40)) {
         block.push(`- ${clip(t.name, 60)}${t.summary ? `: ${clip(t.summary, 240)}` : ''}${t.ok === false ? ' [failed]' : t.ok === true ? ' [ok]' : ''}`);
       }
+    }
+    if (ctx.bookkeepingOnly ?? isBookkeepingOnlyTurn(ctx.tools)) {
+      block.push('BOOKKEEPING-ONLY TURN: every tool call was task bookkeeping or journaling; no deliverable work is evidenced. Do not return WORK items or a PRIMARY done verdict for this bookkeeping.');
     }
     if (ctx.flow) {
       block.push(`ACTIVE WORKSTREAM FLOW: ${ctx.flow.id} — ${clip(ctx.flow.title, 500)}${ctx.flow.phase ? ` (phase: ${clip(ctx.flow.phase, 30)})` : ''}`);

@@ -1000,6 +1000,152 @@ ${JSON.stringify({ rules })}
     expect((await supervisor.workContext(sid, 2))?.tasks?.find(t => t.id === made.id)?.createdThisTurn).toBeUndefined();
   });
 
+  it('ignores supervisor completion and task creation from a bookkeeping-only turn', async () => {
+    const { supervisor, send, session, cwdOf } = setup();
+    const sid = 'sess-bookkeeping-only';
+    const cwd = cwdOf('bookkeeping-only');
+    const collection = 'project-bookkeeping-only';
+    const primary = await createTaskWithMetadata('Plan adding Yapa to the sidebar', {}, collection);
+    const s = session(sid, cwd);
+
+    // The task is adopted in turn 1, so it predates the bookkeeping-only turn.
+    send(s, 'turn/start', { turn: 1 });
+    send(s, 'user/message', {
+      source: { kind: 'user' }, content: [{ type: 'text', text: `continue ${primary.id}` }],
+    });
+    await supervisor.whenIdle();
+    expect(supervisor.activeTaskId(sid)).toBe(primary.id);
+
+    send(s, 'turn/start', { turn: 2 });
+    send(s, 'user/message', {
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'amend the plan notes; we also need sidebar keyboard shortcuts' }],
+    });
+    send(s, 'tool/call', {
+      name: 'yapa_task_update', callId: 'notes-1',
+      arguments: JSON.stringify({ id: primary.id, notes: 'amended the plan notes and acceptance' }),
+    });
+    send(s, 'tool/call', {
+      name: 'yapa_journal_append', callId: 'journal-1',
+      arguments: JSON.stringify({ entry: 'recorded the plan amendment' }),
+    });
+    await supervisor.whenIdle();
+
+    const workContext = await supervisor.workContext(sid);
+    expect(workContext?.tools?.map(t => t.name)).toEqual(
+      expect.arrayContaining(['yapa_task_update', 'yapa_journal_append']),
+    );
+    expect(workContext?.bookkeepingOnly).toBe(true);
+    expect(workContext?.tasks?.find(t => t.id === primary.id)).toMatchObject({ primary: true });
+
+    const r = await captureTurn(
+      {
+        collection, sessionId: sid, turn: 2,
+        userText: 'amend the plan notes; we also need sidebar keyboard shortcuts',
+        assistantText: 'Amended the plan notes and recorded the keyboard shortcut follow-up in the journal.',
+        workContext,
+      },
+      { maxMemories: 3, maxSalience: 2, dedupeDistance: 0.25, tasksEnabled: true, trackWork: true, maxTasks: 5, taskDedupeDistance: 0.05 },
+      {
+        followThrough: vi.fn(async () => ({ judged: 0, changes: [] })) as any,
+        extractTurn: vi.fn(async () => ({
+          memories: [],
+          tasks: [{
+            title: 'Add sidebar keyboard shortcuts',
+            notes: 'The owner asked for them while reviewing the plan.',
+            requested: true, tags: ['ui'],
+          }],
+          work: [{ title: 'Amend the plan notes', state: 'done', certain: true, evidence: 'notes amended', tags: [] }],
+          primary: { done: true, certain: true, evidence: 'notes amended' },
+        })) as any,
+      },
+    );
+    expect(r.work).toBeUndefined();
+    expect(r.tasks?.map(t => t.title)).toEqual(['Add sidebar keyboard shortcuts']);
+    expect((await getTask(primary.id))?.metadata.status).toBe('in_progress');
+    expect(await listTasks({ collection, includeComplete: true })).toHaveLength(2);
+  });
+
+  it('classifies a long turn by its full tool activity when the visible tail is bookkeeping', async () => {
+    const { supervisor, send, session, cwdOf } = setup();
+    const cwd = cwdOf('long-tool-trace');
+    const s = session('sess-long-tool-trace', cwd);
+    send(s, 'turn/start', { turn: 1 });
+    send(s, 'user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'do the work' }] });
+    send(s, 'tool/call', {
+      name: 'apply_patch', callId: 'work-1', arguments: JSON.stringify({ input: '*** Begin Patch' }),
+    });
+    for (let i = 0; i < 45; i++) {
+      send(s, 'tool/call', {
+        name: 'yapa_journal_append', callId: `journal-${i}`,
+        arguments: JSON.stringify({ entry: `note ${i}` }),
+      });
+    }
+    await supervisor.whenIdle();
+    const workContext = await supervisor.workContext('sess-long-tool-trace');
+    expect(workContext?.bookkeepingOnly).toBe(false);
+    expect(workContext?.tools?.some(t => t.name === 'apply_patch')).toBe(false);
+    expect(workContext?.tools?.length).toBeLessThanOrEqual(40);
+  });
+
+  it('does not create ledger work for a bookkeeping-only turn with no primary task', async () => {
+    const { supervisor, send, session, cwdOf } = setup();
+    const sid = 'sess-bookkeeping-no-primary';
+    const cwd = cwdOf('bookkeeping-no-primary');
+    const collection = 'project-bookkeeping-no-primary';
+    const s = session(sid, cwd);
+    send(s, 'turn/start', { turn: 1 });
+    send(s, 'user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'amend the task notes' }] });
+    send(s, 'tool/call', {
+      name: 'yapa_task_update', callId: 'notes-1',
+      arguments: JSON.stringify({ id: 'some-task', notes: 'amended the notes' }),
+    });
+    send(s, 'tool/call', {
+      name: 'yapa_journal_append', callId: 'journal-1',
+      arguments: JSON.stringify({ entry: 'recorded the note amendment' }),
+    });
+    await supervisor.whenIdle();
+
+    const workContext = await supervisor.workContext(sid);
+    expect(workContext?.tools?.map(t => t.name)).toEqual(
+      expect.arrayContaining(['yapa_task_update', 'yapa_journal_append']),
+    );
+    expect(workContext?.bookkeepingOnly).toBe(true);
+    expect(workContext?.tasks?.some(t => t.primary)).toBeFalsy();
+
+    const r = await captureTurn(
+      {
+        collection, sessionId: sid, turn: 1,
+        userText: 'amend the task notes',
+        assistantText: 'Amended the task notes and recorded it in the journal.',
+        workContext,
+      },
+      { maxMemories: 3, maxSalience: 2, dedupeDistance: 0.25, tasksEnabled: true, trackWork: true, maxTasks: 5, taskDedupeDistance: 0.05 },
+      {
+        followThrough: vi.fn(async () => ({ judged: 0, changes: [] })) as any,
+        extractTurn: vi.fn(async () => ({
+          memories: [], tasks: [],
+          work: [{ title: 'Amend the task notes', state: 'done', certain: true, evidence: 'notes amended', tags: [] }],
+        })) as any,
+      },
+    );
+    expect(r.work).toBeUndefined();
+    expect(await listTasks({ collection, includeComplete: true })).toEqual([]);
+  });
+
+  it('does not build task work context for read-only tools without session work', async () => {
+    const { supervisor, send, session, cwdOf } = setup();
+    const cwd = cwdOf('read-only-tools');
+    const s = session('sess-read-only-tools', cwd);
+    send(s, 'turn/start', { turn: 1 });
+    send(s, 'user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'look around the project' }] });
+    send(s, 'tool/call', {
+      name: 'read', callId: 'read-1', arguments: JSON.stringify({ file_path: 'README.md' }),
+    });
+    await supervisor.whenIdle();
+    expect(await supervisor.workContext('sess-read-only-tools')).toBeUndefined();
+  });
+
   it('resumes the session\'s own claimed in-progress task after a restart, before prompt matching', async () => {
     const { supervisor, send, session, cwdOf } = setup();
     const sid = 'sess-resume';

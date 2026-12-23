@@ -21,7 +21,7 @@ import { followThrough } from './follow-through.js';
 import { recordCapture, type CaptureEvent } from './health.js';
 import { CollectionLeftError, resolveWriteCollection } from '../sync/sentinel.js';
 import {
-  extractMemories, extractTurn, EXTRACTOR_PROMPT_VERSION,
+  extractMemories, extractTurn, EXTRACTOR_PROMPT_VERSION, isBookkeepingOnlyTurn,
   type ExtractedMemory, type ExtractedTask, type ExtractedWork, type ExtractedPrimary, type ExtractorWorkContext,
 } from './extractor.js';
 import { resolveConflict } from './resolver.js';
@@ -466,6 +466,16 @@ async function runCapture(
     primaryVerdict = options.trackWork ? extracted.primary : undefined;
   } else {
     candidates = await d.extractMemories(extractInput, { maxMemories: options.maxMemories });
+  }
+  // A turn whose only tools are task bookkeeping or journaling has no
+  // deliverable work to record. Ignore any supervisor judgement that treats
+  // those actions as work, so it cannot close the primary or create a ledger
+  // task. Follow-up tasks the extractor found in the turn's prose still go
+  // through the normal task-candidate path.
+  const bookkeepingOnly = workContext?.bookkeepingOnly ?? isBookkeepingOnlyTurn(workContext?.tools);
+  if (bookkeepingOnly) {
+    workCandidates = [];
+    primaryVerdict = undefined;
   }
   if (!candidates.length && !taskCandidates.length && !workCandidates.length && !(primaryVerdict?.done && primaryVerdict.certain)) {
     if (settledNotice) d.log(`${settledNotice} [session ${sessionId}, turn ${turn}]`);
