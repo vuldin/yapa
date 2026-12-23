@@ -168,6 +168,31 @@ function admissionFailure(gate: TaskAdmissionGate | undefined, metadata: Record<
   return new TaskSpecAdmissionError('spec-check', 'spec admission is not satisfied');
 }
 
+function specReadGate(error: unknown): TaskAdmissionGate {
+  const reason = error instanceof Error ? error.message : String(error);
+  return {
+    kind: 'spec-check',
+    reason: `the project spec could not be read while admitting this task: ${reason}`,
+    next_actor: 'agent',
+  };
+}
+
+/** Return a task to intake with the gate, then refuse the caller with that typed gate. */
+async function returnTaskToProposedWithGate(task: TaskResult, gate: TaskAdmissionGate): Promise<never> {
+  await updateTask(task.id, { status: 'proposed', spec_gate: gate }, {
+    actor: 'agent', claimDependencies: false, specAdmissionWrite: true,
+  });
+  throw admissionFailure(gate, task.metadata);
+}
+
+async function activeSpecForAdmission(task: TaskResult): Promise<Awaited<ReturnType<typeof getActiveProjectSpec>>> {
+  try {
+    return await getActiveProjectSpec(task.collection);
+  } catch (e) {
+    return returnTaskToProposedWithGate(task, specReadGate(e));
+  }
+}
+
 /**
  * A pending task about to be claimed is checked against the active spec when
  * its recorded check is missing, stale or non-conforming. The fresh check is
@@ -179,7 +204,7 @@ function admissionFailure(gate: TaskAdmissionGate | undefined, metadata: Record<
 async function preparePendingTaskForClaim(task: TaskResult, updates: TaskUpdates): Promise<TaskResult> {
   const metadata = task.metadata;
   if (isSpecExemptTask(metadata)) return task;
-  const active = await getActiveProjectSpec(task.collection);
+  const active = await activeSpecForAdmission(task);
   if (!active) return task;
 
   const merged: Record<string, any> = { ...metadata, ...updates };
@@ -195,7 +220,7 @@ async function preparePendingTaskForClaim(task: TaskResult, updates: TaskUpdates
 
   const surface = taskSpecSurfaceView(metadata, active);
   if (surface.gate?.next_actor === 'human' && !await humanGateSettled(task)) {
-    throw admissionFailure(surface.gate, metadata);
+    return returnTaskToProposedWithGate(task, surface.gate);
   }
   // A task already waiting on an open spec-change batch is gated on that
   // batch. Re-running the spec assessor here used to add a second change item
@@ -263,7 +288,7 @@ async function preparePendingTaskForClaim(task: TaskResult, updates: TaskUpdates
  */
 async function needsAcceptanceAssessment(task: TaskResult, updates: TaskUpdates): Promise<boolean> {
   if (isSpecExemptTask(task.metadata)) return false;
-  const active = await getActiveProjectSpec(task.collection);
+  const active = await activeSpecForAdmission(task);
   if (!active) return false;
   const specChanged = updates.title !== undefined
     || SPEC_ASSESSMENT_UPDATE_FIELDS.some(key => updates[key] !== undefined);
@@ -401,13 +426,25 @@ async function syncSpecChangeLink(
 ): Promise<void> {
   const oldRequest = oldGate?.kind === 'spec-change' ? oldGate.target : undefined;
   const newRequest = newGate?.kind === 'spec-change' ? newGate.target : undefined;
+  const failures: string[] = [];
   if (oldRequest && oldRequest !== newRequest) {
-    const { removeDependency } = await import('./dependencies.js');
-    await removeDependency(taskId, oldRequest).catch(() => undefined);
+    try {
+      const { removeDependency } = await import('./dependencies.js');
+      await removeDependency(taskId, oldRequest);
+    } catch (e) {
+      failures.push(`could not remove the dependency on ${oldRequest}: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
   if (newRequest) {
-    const { addDependency } = await import('./dependencies.js');
-    await addDependency(taskId, newRequest).catch(() => undefined);
+    try {
+      const { addDependency } = await import('./dependencies.js');
+      await addDependency(taskId, newRequest);
+    } catch (e) {
+      failures.push(`could not add the dependency on ${newRequest}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  if (failures.length) {
+    throw new Error(`Spec-change dependency link update failed for ${taskId}: ${failures.join('; ')}`);
   }
 }
 

@@ -333,7 +333,8 @@ outcomes name different gates and next actors:
   at a spec-change batch (or a legacy spec-change request task);
 - `conflict` gets a `human-decision` gate and waits on a named decision. While
   the decision is open, accepting or claiming the task is refused without
-  re-running the check. Once a person settles it (accepted, rejected or
+  re-running the check; a pending task refused at claim time for that gate is
+  returned to intake (proposed) with the gate. Once a person settles it (accepted, rejected or
   answered), typically after reshaping the task, the next accept or claim
   judges the task again against the active spec: an admitting result admits
   it, another conflict records a new decision. A decision record that can't be
@@ -373,9 +374,15 @@ admitting check. If the check is missing, stale or non-admitting, YAPA runs
 a fresh assessment against the active revision and the current task text,
 records the resulting check and gate, and proceeds with the claim only if the
 result admits and the definition of ready is complete. A non-admitting or
-unavailable result refuses the claim and leaves the accepted task at its stage
-with its typed gate; the check never changes acceptance. A current admitting
-check is not assessed again. A ready task
+unavailable assessment result refuses the claim and leaves the accepted task
+at its stage with its typed gate, except that an unresolved `human-decision`
+gate returns it to intake (proposed) with that gate. If the project spec
+itself cannot be read while accepting or claiming, the task is returned to
+proposed with a `spec-check` gate naming the read failure. The check never
+changes acceptance. A current admitting check is not assessed again. When a
+recheck changes or clears a spec-change gate, YAPA keeps the task's dependency
+on the batch or request in step; if adding or removing that link fails, the
+operation is refused with the failure rather than leaving a one-sided edge. A ready task
 already waiting on an open spec-change batch is not reassessed and creates no
 new change item; it stays gated on that batch; the same holds for entry to
 active work from a pause or a reopened task.

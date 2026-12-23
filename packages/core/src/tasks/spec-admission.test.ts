@@ -607,7 +607,40 @@ describe('task spec admission enforcement', () => {
     });
     await expect(updateTask('task-human-pending', { status: 'in_progress' }))
       .rejects.toMatchObject({ code: 'task_spec_admission', gate: 'human-decision' });
-    expect((await getTask('task-human-pending'))?.metadata.status).toBe('pending');
+    expect((await getTask('task-human-pending'))?.metadata).toMatchObject({
+      status: 'proposed',
+      spec_gate: { kind: 'human-decision', next_actor: 'human' },
+    });
+  });
+
+  it('normalizes a spec-read failure during accept or claim to proposed with a spec-check gate', async () => {
+    for (const [mode, status, target] of [
+      ['accept', 'proposed', 'pending'],
+      ['claim', 'pending', 'in_progress'],
+    ] as const) {
+      const project = `private-spec-read-failure-${mode}`;
+      const task = await createTaskWithMetadata(`Spec read failure during ${mode}`, { status, ...dor }, project);
+      await addDocument(project, projectSpecHeadDocumentId(project), `Corrupt project specification for ${project}`, {
+        type: 'project_spec',
+        project,
+        active_revision_id: 'missing-revision',
+        active_revision_sequence: 1,
+        active_revision_hash: 'a'.repeat(64),
+        created_at: 100,
+        updated_at: 100,
+        is_synced: false,
+      });
+      await expect(updateTask(task.id, { status: target }))
+        .rejects.toMatchObject({ code: 'task_spec_admission', gate: 'spec-check' });
+      expect((await getTask(task.id))?.metadata).toMatchObject({
+        status: 'proposed',
+        spec_gate: {
+          kind: 'spec-check',
+          next_actor: 'agent',
+          reason: expect.stringContaining('the project spec could not be read while admitting this task'),
+        },
+      });
+    }
   });
 
   it('keeps pending tasks behind unresolved agent spec gates out of the queue', async () => {
@@ -920,7 +953,9 @@ describe('task spec admission enforcement', () => {
           } else {
             expect(error).toMatchObject({ code: 'task_spec_admission', gate: 'human-decision' });
           }
-          expect((await getTask(id))?.metadata.status).toBe(source);
+          const humanGatedPendingRefusal = source === 'pending'
+            && (target === 'in_progress' || target === 'verifying');
+          expect((await getTask(id))?.metadata.status).toBe(humanGatedPendingRefusal ? 'proposed' : source);
         }
       }
     });
