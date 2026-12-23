@@ -1682,7 +1682,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
 
   registerTool(defineTool({
     name: 'yapa_task_complete',
-    description: 'Mark a durable task done, and record what it produced in the same call: learned (typed memories linked to the task) and follow_ups (new tasks). Handles recurring task regeneration.',
+    description: 'Mark a durable task done, and record what it produced in the same call: learned (typed memories linked to the task) and follow_ups (new tasks). Before completing a code change, do every required step you can do; only steps a person alone can take may remain, named for that person. Handles recurring task regeneration.',
     parameters: {
       id: { type: 'string', required: true },
       ...closeParams,

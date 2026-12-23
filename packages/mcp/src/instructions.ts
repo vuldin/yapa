@@ -121,6 +121,11 @@ already captured in git history or in an existing memory.
   human; default human) keeps the stage and releases the claim, and
   \`paused: false\` resumes there. Reopen a closed task only to
   intake or ready.
+- Before completing a code change, do every required step you can do; only
+  steps a person alone can take may remain, named for that person. That includes
+  applying the merged change locally (for example refreshing or rebuilding the
+  installed copy). Do not hand an agent-doable step to the user or file it as a
+  later task.
 - On a blocker: \`task_update\` with \`paused: true\` and a note explaining the block;
   when the blocker is a person's choice, \`decision_needed\` instead (the task
   keeps its stage while it depends on the human-decision task; a ready task is

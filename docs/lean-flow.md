@@ -115,7 +115,9 @@ distinct from abandonment (see decisions). Leaning on the factory's definition:
 - **Definition of done:** tests pass, review happened, and the repository's
   documentation/release rules are met. Completion records **evidence**
   (commit/PR/test output/review note), not just a status change. Verification is
-  a separate, visible lane even when the same session does the work.
+  a separate, visible lane even when the same session does the work. Before
+  completing a code change, do every required step the agent can do; only
+  steps a person alone can take may remain, named for them.
 - **Pull:** `task_next` offers only ready work; `task_next({queue:
   "verification"})` pulls unclaimed verifying work from completed
   implementation. Agents may propose and may verify under a

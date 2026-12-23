@@ -1209,7 +1209,7 @@ export function registerTools(server: McpServer): void {
 
   server.tool(
     'task_complete',
-    'Mark a task as done, and record what it produced in the same call: learned (findings, decisions made, limitations, questions, ideas, stored as typed memories linked to the task) and follow_ups (new tasks). Move finished work through verifying (status verifying) and pass evidence for the definition of done; default warn mode warns without them and strict mode refuses. Handles recurring task regeneration.',
+    'Mark a task as done, and record what it produced in the same call: learned (findings, decisions made, limitations, questions, ideas, stored as typed memories linked to the task) and follow_ups (new tasks). Move finished work through verifying (status verifying) and pass evidence for the definition of done; default warn mode warns without them and strict mode refuses. Before completing a code change, do every required step you can do; only steps a person alone can take may remain, named for that person. Handles recurring task regeneration.',
     {
       id: z.string().describe('Task ID to complete'),
       duration: z.string().optional().describe('Hands-on effort to complete, e.g. "90m", "2h", "1.5d"'),

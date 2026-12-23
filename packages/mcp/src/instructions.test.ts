@@ -16,6 +16,10 @@ describe('installed project instructions', () => {
       expect(text).toContain('workspace-grants.json');
       expect(text).toMatch(/ask the person and create nothing/i);
       expect(text).toMatch(/not a workstream/i);
+      const flat = text.replace(/\s+/g, ' ');
+      expect(flat).toContain('Before completing a code change, do every required step you can do; only steps a person alone can take may remain, named for that person.');
+      expect(flat).toContain('Do not hand an agent-doable step to the user or file it as a later task.');
+      expect(flat).toContain('applying the merged change locally');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

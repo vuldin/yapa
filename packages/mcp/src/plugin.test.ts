@@ -64,6 +64,10 @@ describe('Claude Code plugin packaging', () => {
     expect(ready).toMatch(/^---\nname: ready-done/);
     expect(ready).toContain('Definition of ready');
     expect(ready).toContain('Definition of done');
+    const flatReady = ready.replace(/\s+/g, ' ');
+    expect(flatReady).toContain('Before completing a code change, do every required step you can do; only steps a person alone can take may remain, named for that person.');
+    expect(flatReady).toContain('That includes applying the merged change locally');
+    expect(flatReady).toContain('Do not hand an agent-doable step to the user or file it as a later task.');
     const standup = readFileSync(join(plugin, 'skills', 'standup', 'SKILL.md'), 'utf-8');
     expect(standup).toContain('Weekly flow review');
   });
