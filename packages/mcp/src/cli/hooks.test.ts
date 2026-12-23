@@ -1229,6 +1229,66 @@ describe('task supervisor in Claude Code hooks', () => {
     expect(readSupervisorState(sid).primaryTaskId).toBeUndefined();
   });
 
+  it('ignores bookkeeping-only tool activity when capturing a Claude turn', async () => {
+    configure({ YAPA_SYNC_ENABLED: 'false', YAPA_RESPONSE_CAPTURE: 'true', YAPA_ANTHROPIC_API_KEY: 'k' });
+    const cwd = cwdFor('sup-bookkeeping-only');
+    const sid = 'sup-bookkeeping-only';
+    const collection = 'project-sup-bookkeeping-only';
+    const primary = await createTaskWithMetadata('Plan adding Yapa to the sidebar', { created_by_session: sid }, collection);
+
+    capture();
+    await userPromptSubmit({
+      session_id: sid, cwd,
+      prompt: `continue ${primary.id}; we also need sidebar keyboard shortcuts`,
+    });
+    restore();
+    capture();
+    await postToolUse({
+      session_id: sid, cwd, tool_name: 'mcp__yapa__task_update',
+      tool_input: { id: primary.id, notes: 'amended the plan notes' }, tool_response: {},
+    });
+    restore();
+    capture();
+    await postToolUse({
+      session_id: sid, cwd, tool_name: 'mcp__yapa__journal_append',
+      tool_input: { entry: 'recorded the plan amendment' }, tool_response: {},
+    });
+    restore();
+
+    const actualCore = await vi.importActual<any>('@yapa/core');
+    captureTurn.mockImplementationOnce((input: any, options: any) => actualCore.captureTurn(input, options, {
+      followThrough: async () => ({ judged: 0, changes: [] }),
+      extractTurn: async () => ({
+        memories: [],
+        tasks: [{
+          title: 'Add sidebar keyboard shortcuts',
+          notes: 'The owner asked for them while reviewing the plan.',
+          requested: true, tags: ['ui'],
+        }],
+        work: [{ title: 'Amend the plan notes', state: 'done', certain: true, evidence: 'notes amended', tags: [] }],
+        primary: { done: true, certain: true, evidence: 'notes amended' },
+      }),
+    }));
+    capture();
+    await stop({
+      session_id: sid, cwd,
+      last_assistant_message: 'Amended the plan notes and noted the keyboard shortcut follow-up in the journal. '.repeat(6),
+    });
+    restore();
+
+    const [input] = captureTurn.mock.calls.at(-1)!;
+    expect(input.workContext?.tools?.map((t: any) => t.name)).toEqual(
+      expect.arrayContaining(['task_update', 'journal_append']),
+    );
+    expect(input.workContext?.bookkeepingOnly).toBe(true);
+    expect(input.workContext?.tools?.find((t: any) => t.name === 'task_update')?.sourceName)
+      .toBe('mcp__yapa__task_update');
+    expect((await getTask(primary.id))?.metadata.status).toBe('in_progress');
+    const tasks = await listTasks({ collection, includeComplete: true });
+    expect(tasks.some(t => t.title === 'Add sidebar keyboard shortcuts')).toBe(true);
+    expect(tasks).toHaveLength(2);
+  });
+
   it('claims a task created by an MCP tool when a file-changing tool starts work, not on creation (vuldin-780)', async () => {
     configure({ YAPA_SYNC_ENABLED: 'false' });
     const cwd = cwdFor('sup-adopt');

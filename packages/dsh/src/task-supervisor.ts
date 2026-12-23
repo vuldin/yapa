@@ -23,6 +23,7 @@ import {
   getTask,
   getProjectRules,
   getWorkstreamFlow,
+  isBookkeepingToolName,
   isWorkToolCall,
   isTaskClosed,
   isTaskPaused,
@@ -64,6 +65,8 @@ interface SessionState {
   todos: Array<{ content: string; status: string }>;
   goal?: { objective: string; status?: string };
   tools: ToolActivity[];
+  /** Every tool seen in this turn so far was task bookkeeping/journaling. */
+  toolsBookkeepingOnly?: boolean;
   calls: Map<string, ToolActivity>;
   turn?: number;
   /** Tasks created by this session, keyed by turn, so a late capture still knows which were fresh. */
@@ -358,7 +361,8 @@ export class TaskSupervisor {
   async workContext(sessionId: string, turn?: number): Promise<ExtractorWorkContext | undefined> {
     const state = this.states.get(sessionId);
     if (!state || state.disposed) return undefined;
-    if (!state.workSignalSeen && !state.primaryTaskId && !state.todos.length && !state.goal && !state.createdByTurn.size && !state.trackedTaskIds.size) return undefined;
+    if (!state.workSignalSeen && !state.primaryTaskId && !state.todos.length && !state.goal
+        && !state.createdByTurn.size && !state.trackedTaskIds.size && !state.toolsBookkeepingOnly) return undefined;
     let collection: string;
     try {
       collection = (await this.collectionFor(state)).collection;
@@ -393,7 +397,12 @@ export class TaskSupervisor {
     const ctx: ExtractorWorkContext = {};
     if (state.goal?.objective) ctx.goal = state.goal;
     if (state.todos.length) ctx.todos = state.todos;
-    if (state.tools.length) ctx.tools = state.tools.slice(-40);
+    if (state.tools.length) {
+      // The prompt gets a bounded detail tail; bookkeepingOnly covers the whole
+      // turn so earlier real work still prevents suppression.
+      ctx.tools = state.tools.slice(-40);
+      ctx.bookkeepingOnly = state.toolsBookkeepingOnly === true;
+    }
     const flowHint = this.flowRouter?.flowForSession(state.sessionId)?.kind === 'workstream'
       || !!state.primaryTaskId
       || taskIdsInText(state.goal?.objective ?? '').length > 0;
@@ -461,6 +470,7 @@ export class TaskSupervisor {
     if (type === 'turn/start') {
       state.turn = typeof data.turn === 'number' ? data.turn : undefined;
       state.tools = [];
+      state.toolsBookkeepingOnly = undefined;
       state.calls.clear();
       // A task created in an earlier turn but never worked is backlog, not
       // this turn's work (vuldin-780).
@@ -494,6 +504,8 @@ export class TaskSupervisor {
       const summary = summarizeTool(name, data.arguments);
       const activity: ToolActivity = { name, ...(summary ? { summary } : {}) };
       state.tools.push(activity);
+      if (state.tools.length > 100) state.tools = state.tools.slice(-100);
+      state.toolsBookkeepingOnly = (state.toolsBookkeepingOnly ?? true) && isBookkeepingToolName(name);
       if (typeof data.callId === 'string') state.calls.set(data.callId, activity);
       const args = parseArgs(data.arguments);
       if (state.primaryTaskId && this.releasesPrimaryTask(name, args, state.primaryTaskId)) {

@@ -5,10 +5,43 @@ import {
   extractTurn,
   EXTRACTOR_PROMPT_VERSION,
   EXTRACTOR_SYSTEM_PROMPT,
+  isBookkeepingOnlyTurn,
   OPEN_TASK_PROMPT_LIMIT,
   parseExtractorResponse,
   parseExtractorTurn,
 } from './extractor.js';
+
+describe('isBookkeepingOnlyTurn', () => {
+  it('recognizes only YAPA task bookkeeping/journaling in every host tool naming form', () => {
+    expect(isBookkeepingOnlyTurn([
+      { name: 'yapa_task_update' }, { name: 'yapa_journal_append' },
+    ])).toBe(true);
+    expect(isBookkeepingOnlyTurn([
+      { name: 'task_create' }, { name: 'task_add_dependency' }, { name: 'journal_consolidate' },
+    ])).toBe(true);
+    expect(isBookkeepingOnlyTurn([
+      { name: 'mcp__yapa__task_update' }, { name: 'mcp__yapa__task_remove_dependency' },
+    ])).toBe(true);
+    expect(isBookkeepingOnlyTurn([
+      { name: 'task_update', sourceName: 'mcp__yapa__task_update' },
+    ])).toBe(true);
+  });
+
+  it('does not treat unknown, nested or non-bookkeeping tools as YAPA bookkeeping', () => {
+    expect(isBookkeepingOnlyTurn([])).toBe(false);
+    expect(isBookkeepingOnlyTurn(undefined)).toBe(false);
+    expect(isBookkeepingOnlyTurn([{ name: 'apply_patch' }])).toBe(false);
+    expect(isBookkeepingOnlyTurn([{ name: 'yapa_task_update' }, { name: 'apply_patch' }])).toBe(false);
+    expect(isBookkeepingOnlyTurn([{ name: 'mcp__notes__yapa_task_update' }])).toBe(false);
+    expect(isBookkeepingOnlyTurn([{ name: 'mcp__plugin_yapa_mcp__yapa__task_update' }])).toBe(false);
+    expect(isBookkeepingOnlyTurn([
+      { name: 'task_update', sourceName: 'mcp__notes__yapa_task_update' },
+    ])).toBe(false);
+    expect(isBookkeepingOnlyTurn([
+      { name: 'task_update', sourceName: 'mcp__plugin_yapa_mcp__yapa__task_update' },
+    ])).toBe(false);
+  });
+});
 
 describe('parseExtractorResponse', () => {
   it('parses a well-formed JSON array', () => {
@@ -103,6 +136,20 @@ describe('buildExtractorUserPrompt', () => {
     expect(prompt).toContain('customer-acme');
     expect(prompt).toContain('why did the deploy fail?');
     expect(prompt).toContain('token expired');
+  });
+
+  it('tells the extractor when every tool call was task bookkeeping or journaling', () => {
+    const prompt = buildExtractorUserPrompt({
+      collection: 'project-yapa', userText: 'amend the notes', assistantText: 'Amended the notes.',
+      workContext: { tools: [{ name: 'yapa_task_update' }], bookkeepingOnly: true },
+    });
+    expect(prompt).toContain('BOOKKEEPING-ONLY TURN');
+    expect(prompt).toContain('Do not return WORK items or a PRIMARY done verdict');
+    const inferred = buildExtractorUserPrompt({
+      collection: 'project-yapa', userText: 'amend the notes', assistantText: 'Amended the notes.',
+      workContext: { tools: [{ name: 'yapa_task_update' }] },
+    });
+    expect(inferred).toContain('BOOKKEEPING-ONLY TURN');
   });
 
   it('marks an absent user message explicitly', () => {

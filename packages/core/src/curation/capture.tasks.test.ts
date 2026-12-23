@@ -386,7 +386,7 @@ describe('capture creates tasks from a multi-task turn', () => {
     expect((await getTask(matched))?.metadata).toMatchObject({ status: 'complete', resolution: 'done', close_reason: 'live checks passed' });
   });
 
-  it('closes the marked primary task from a certain primary verdict even with no work items', async () => {
+  it('closes the marked primary task from a certain primary verdict on a prose-only turn', async () => {
     const W = 'private-capture-primary';
     const primary = await createTask('Restart DSH and verify the task supervisor live', {
       status: 'pending', value: 'Live verification', acceptance: 'The supervisor works live', size_hint: '<= 1 day',
@@ -406,5 +406,123 @@ describe('capture creates tasks from a multi-task turn', () => {
     );
     expect(r.work?.closed).toEqual([primary]);
     expect((await getTask(primary))?.metadata).toMatchObject({ status: 'complete', resolution: 'done', close_reason: 'live verification passed' });
+  });
+
+  it('trusts a host non-bookkeeping flag over an apparently bookkeeping-only tool tail', async () => {
+    const W = 'private-capture-host-non-bookkeeping';
+    const primary = await createTask('Ship the sidebar', {
+      status: 'pending', value: 'The sidebar should ship', acceptance: 'The sidebar works', size_hint: '<= 1 day',
+    }, W);
+    const d = deps([]);
+    d.extractTurn = vi.fn(async () => ({
+      memories: [], tasks: [], work: [],
+      primary: { done: true, certain: true, evidence: 'sidebar changes and tests passed' },
+    })) as any;
+    const r = await captureTurn(
+      {
+        ...input, collection: W,
+        workContext: {
+          // A long turn's visible tail happens to be bookkeeping, but the host
+          // saw earlier non-bookkeeping work.
+          bookkeepingOnly: false,
+          tools: [{ name: 'yapa_task_update' }],
+          tasks: [{ id: primary, title: 'Ship the sidebar', status: 'pending', primary: true }],
+        },
+      },
+      { ...options, trackWork: true },
+      d as CaptureDeps,
+    );
+    expect(r.work?.closed).toEqual([primary]);
+    expect((await getTask(primary))?.metadata).toMatchObject({ status: 'complete', resolution: 'done' });
+  });
+
+  it('ignores supervisor completion and task creation on bookkeeping-only turns', async () => {
+    const cases: Array<{ collection: string; tools: Array<{ name: string; summary?: string }> }> = [
+      {
+        collection: 'private-capture-bookkeeping-notes',
+        tools: [
+          { name: 'yapa_task_update', summary: 'amend the plan notes' },
+          { name: 'yapa_journal_append' },
+        ],
+      },
+      {
+        collection: 'private-capture-bookkeeping-links',
+        tools: [
+          { name: 'mcp__yapa__task_create' },
+          { name: 'mcp__yapa__task_add_dependency' },
+        ],
+      },
+      {
+        collection: 'private-capture-bookkeeping-claude',
+        tools: [
+          { name: 'task_update' },
+          { name: 'task_remove_dependency' },
+          { name: 'journal_consolidate' },
+        ],
+      },
+    ];
+    for (const { collection, tools } of cases) {
+      const primary = await createTask('Plan the sidebar', {
+        status: 'pending', value: 'The sidebar needs a plan', acceptance: 'The plan exists', size_hint: '<= 1 day',
+        created_by_session: 's1',
+      }, collection);
+      const d = deps([]);
+      d.extractTurn = vi.fn(async () => ({
+        memories: [{
+          content: 'The owner asked for sidebar keyboard shortcuts.',
+          tags: ['plan'], sector: 'episodic', salience: 1.5, rationale: 'records the new plan detail',
+        }],
+        tasks: [{ title: 'Add sidebar keyboard shortcuts', notes: 'The owner asked for them while reviewing the plan.', requested: true, tags: ['ui'] }],
+        work: [{ title: 'Amend the plan notes', state: 'done', certain: true, evidence: 'notes amended', tags: [] }],
+        primary: { done: true, certain: true, evidence: 'notes amended' },
+      })) as any;
+      const r = await captureTurn(
+        {
+          ...input, collection, sessionId: 's1', turn: 2,
+          userText: 'amend the plan notes; we also need sidebar keyboard shortcuts',
+          assistantText: 'Amended the plan notes and noted the keyboard shortcut follow-up.',
+          workContext: {
+            tools,
+            tasks: [{ id: primary, title: 'Plan the sidebar', status: 'pending', primary: true }],
+          },
+        },
+        { ...options, trackWork: true },
+        d as CaptureDeps,
+      );
+      expect(r.stored, collection).toBe(1);
+      expect(r.tasks?.map(t => t.title), collection).toEqual(['Add sidebar keyboard shortcuts']);
+      expect(r.work, collection).toBeUndefined();
+      expect((await getTask(primary))?.metadata.status, collection).toBe('pending');
+      expect(await getDocumentsByFilter(collection, { type: 'task' }, 50), collection).toHaveLength(2);
+    }
+  });
+
+  it('still closes the primary when the turn also contains real deliverable tool work', async () => {
+    const W = 'private-capture-bookkeeping-real-work';
+    const primary = await createTask('Ship the sidebar', {
+      status: 'pending', value: 'The sidebar should ship', acceptance: 'The sidebar works', size_hint: '<= 1 day',
+    }, W);
+    const d = deps([]);
+    d.extractTurn = vi.fn(async () => ({
+      memories: [], tasks: [], work: [],
+      primary: { done: true, certain: true, evidence: 'sidebar changes and tests passed' },
+    })) as any;
+    const r = await captureTurn(
+      {
+        ...input, collection: W,
+        workContext: {
+          tools: [
+            { name: 'apply_patch' },
+            { name: 'yapa_task_update', summary: 'record the task note' },
+            { name: 'yapa_journal_append' },
+          ],
+          tasks: [{ id: primary, title: 'Ship the sidebar', status: 'pending', primary: true }],
+        },
+      },
+      { ...options, trackWork: true },
+      d as CaptureDeps,
+    );
+    expect(r.work?.closed).toEqual([primary]);
+    expect((await getTask(primary))?.metadata).toMatchObject({ status: 'complete', resolution: 'done' });
   });
 });
