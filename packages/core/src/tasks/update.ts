@@ -477,7 +477,17 @@ export async function updateTask(
   hooks: UpdateHooks = {},
 ): Promise<TaskUpdateResult> {
   // Several remotes: under the remote its collection syncs to (its username, claims and counters).
-  return withRecordRemote(id, () => updateTaskHere(id, updates, ctx, hooks));
+  const result = await withRecordRemote(id, () => updateTaskHere(id, updates, ctx, hooks));
+  // New waits on a decision memory become a dependency on its decision task.
+  // A spec-conflict/human-decision gate keeps its memory target (YAPA-FLOW-1).
+  if (result.metadata?.waits_on && result.collection) {
+    const { migrateDecisionWaitsForTask } = await import('./decisions.js');
+    if (await migrateDecisionWaitsForTask(result.id, result.collection)) {
+      const fresh = await getTask(result.id);
+      if (fresh) result.metadata = fresh.metadata;
+    }
+  }
+  return result;
 }
 
 async function updateTaskHere(

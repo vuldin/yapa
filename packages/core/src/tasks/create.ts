@@ -53,6 +53,17 @@ function taskSource(options: TaskOptions, opts: CreateTaskOptions): string {
 export type TaskStatus = 'proposed' | 'pending' | 'in_progress' | 'verifying' | 'complete';
 export type TaskPriority = 'critical' | 'high' | 'medium' | 'low';
 
+/** The choice a human-decision task asks for; owner, options and recommendation are what the person sees. */
+export interface TaskDecisionNeeded {
+  question: string;
+  options: string[];
+  recommendation?: string;
+  owner?: string;
+  context?: string;
+  /** The audited decision memory this task carries (see YAPA-FLOW-1). */
+  memory_id?: string;
+}
+
 export interface TaskOptions {
   status?: TaskStatus;
   /** A paused/blocked attribute of the task's lifecycle stage; never a stage itself. */
@@ -135,6 +146,11 @@ export interface TaskOptions {
   memory_ids?: string[];
   /** Decisions or tasks this task waits on. */
   waits_on?: string[];
+  /**
+   * This task carries a human decision: it is the gate blocked work waits on,
+   * not a delivery task. It is exempt from spec admission and code lifecycle steps.
+   */
+  decision_needed?: TaskDecisionNeeded;
   /** Recorded spec check against the project's active spec revision. */
   spec_check?: TaskSpecCheck;
   /** Recorded gate keeping a proposed task out of the ready queue. */
@@ -952,6 +968,17 @@ async function createTaskWithMetadataHere(
         ...(isProgramTask(result.metadata) ? { program: true } : {}),
       });
     }
+    // A task whose only gate would be a decision memory is converted to a decision
+    // task (YAPA-FLOW-1): the memory stays the audit record, and the blocked task
+    // depends on the human-decision task. Spec-conflict gates keep their memory
+    // target (an explicit human-decision gate on the blocked task).
+    if (result.metadata?.waits_on) {
+      const { migrateDecisionWaitsForTask } = await import('./decisions.js');
+      if (await migrateDecisionWaitsForTask(result.id, collection)) {
+        const [fresh] = await getDocumentsByIds(collection, [result.id]);
+        if (fresh) result.metadata = fresh.metadata;
+      }
+    }
   }
   return result;
 }
@@ -1027,6 +1054,7 @@ async function writeTask(collection: string, id: string, title: string, options:
     blocks: options.blocks ?? [],
     ...(options.memory_ids?.length ? { memory_ids: options.memory_ids } : {}),
     ...(options.waits_on?.length ? { waits_on: options.waits_on } : {}),
+    ...(options.decision_needed ? { decision_needed: options.decision_needed } : {}),
     ...(options.spec_check ? { spec_check: options.spec_check } : {}),
     ...(options.spec_gate ? { spec_gate: options.spec_gate } : {}),
     ...(options.spec_change_request ? { spec_change_request: options.spec_change_request } : {}),

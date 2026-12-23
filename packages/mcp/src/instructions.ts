@@ -123,7 +123,9 @@ already captured in git history or in an existing memory.
   intake or ready.
 - On a blocker: \`task_update\` with \`paused: true\` and a note explaining the block;
   when the blocker is a person's choice, \`decision_needed\` instead (the task
-  keeps its stage while it waits on the decision; a ready task is offered again once it is recorded)
+  keeps its stage while it depends on the human-decision task; a ready task is
+  offered again once that decision task is completed; a person's answer in chat
+  completes it through capture)
 - On scope change: \`task_update\` to amend the description rather than creating
   a duplicate
 - Triage tags: \`auto\` (an unattended session may do all of it), \`needs-human\`

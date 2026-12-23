@@ -154,8 +154,10 @@ describe('waitingOn', () => {
     await updateTask(waiter, { waits_on: [dec] } as any);
 
     const all = await waitingOn({ collection: W });
-    expect(all.decisions.map(d => d.id)).toEqual([dec]);
-    expect(all.decisions[0]).toMatchObject({ for: ['tester'], ask: 'josh', options: ['Friday', 'after the fix'], recommendation: 'after the fix', waiting_tasks: [waiter] });
+    expect(all.decisions).toHaveLength(1);
+    const decisionTask = all.decisions[0];
+    expect(decisionTask.id).not.toBe(dec);
+    expect(decisionTask).toMatchObject({ for: ['tester'], ask: 'josh', options: ['Friday', 'after the fix'], recommendation: 'after the fix', waiting_tasks: [waiter] });
     expect(all.questions.map(q => [q.for, q.ask])).toEqual([[['tester'], 'alex']]);
     expect(all.actions.map(a => a.id).sort()).toEqual([act, anyone].sort());
     expect(all.blocked.map(b => b.id)).toEqual([blocked]);

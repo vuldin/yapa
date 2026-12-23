@@ -16,6 +16,7 @@ import { metadataList } from '../metadata-adapter.js';
 import { parseLifecyclePolicy, type LifecycleCategory, type LifecycleStep } from '../specs/lifecycle.js';
 import { parseProjectRules, projectRuleApplies } from '../specs/rules.js';
 import { getActiveProjectSpec } from '../specs/store.js';
+import { isDecisionTask } from '../specs/admission.js';
 import type { TaskIntegrationState } from './integration-state.js';
 
 export type CompletionStepStatus = 'pending' | 'done' | 'waived';
@@ -125,6 +126,9 @@ export async function deriveRequiredSteps(
   collection: string,
   metadata: Record<string, any>,
 ): Promise<CompletionStep[]> {
+  // A decision task is a person's choice, not delivery work: verification is
+  // the only step; code lifecycle, review and project-rule gates do not apply.
+  if (isDecisionTask(metadata)) return universalCompletionSteps(metadata);
   if (
     metadata.status === 'complete'
     || metadata.program === true

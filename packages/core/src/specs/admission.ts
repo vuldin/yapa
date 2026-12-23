@@ -123,7 +123,23 @@ function isSupervisorLedger(metadata: Record<string, any>): boolean {
 
 /** Internal gate records and completed work ledgers are not judged against the project spec. */
 export function isSpecExemptTask(metadata: Record<string, any> | undefined | null): boolean {
-  return !!metadata && (metadata.program === true || isSpecChangeRequestTask(metadata) || isSupervisorLedger(metadata));
+  return !!metadata && (
+    metadata.program === true
+    || isDecisionTask(metadata)
+    || isSpecChangeRequestTask(metadata)
+    || isSupervisorLedger(metadata)
+  );
+}
+
+/** A task that carries a person's decision (YAPA-FLOW-1): a gate, not delivery work. */
+export function isDecisionTask(metadata: Record<string, any> | undefined | null): boolean {
+  const d = metadata?.decision_needed;
+  return !!d
+    && typeof d === 'object'
+    && typeof d.question === 'string'
+    && d.question.trim().length > 0
+    && Array.isArray(d.options)
+    && d.options.length >= 2;
 }
 
 export function isSpecChangeRequestTask(metadata: Record<string, any> | undefined | null): boolean {

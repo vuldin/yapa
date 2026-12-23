@@ -824,7 +824,8 @@ describe('registered tools over the local store', () => {
     expect(decision.isError).not.toBe(true);
     const waiting = (await getTask(id))?.metadata;
     expect(waiting).toMatchObject({ status: 'pending' });
-    expect(waiting.waits_on?.length).toBe(1);
+    expect(waiting.depends_on?.length).toBe(1);
+    expect(waiting.waits_on).toBeUndefined();
     const refusedClose = await call('task_update', { id, status: 'closed', blocked_reason: 'not now' });
     expect(refusedClose.isError).toBe(true);
     expect((await getTask(id))?.metadata.status).toBe('pending');

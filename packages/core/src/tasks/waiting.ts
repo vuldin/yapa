@@ -26,6 +26,7 @@ import { getConfig } from '../config.js';
 import { isUpcoming } from './recurrence.js';
 import { metadataList } from '../metadata-adapter.js';
 import { isTaskClosed, isTaskPaused } from './status.js';
+import { isDecisionTask } from '../specs/admission.js';
 
 export interface WaitingItem {
   id: string;
@@ -107,6 +108,19 @@ export async function waitingOn(opts: WaitingOptions = {}): Promise<WaitingResul
     const open = tasks.filter(t => !isTaskClosed(t.metadata) && t.metadata.archived !== true && !isUpcoming(t.metadata, now));
     const waitingOnIt = new Map<string, string[]>();
     for (const t of open) for (const m of metadataList(t.metadata.waits_on)) waitingOnIt.set(m, [...(waitingOnIt.get(m) ?? []), t.id]);
+    const dependsOnIt = new Map<string, string[]>();
+    for (const t of open) for (const dep of metadataList(t.metadata.depends_on)) dependsOnIt.set(dep, [...(dependsOnIt.get(dep) ?? []), t.id]);
+    // A decision task carries its decision; the memory linked to it is only the
+    // audit record and is not shown a second time as a separate decision. A
+    // completed decision task is authoritative, so its audit memory stays hidden;
+    // a cancelled/superseded task leaves the memory visible.
+    const decisionMemoryIds = new Set(tasks
+      .filter(t => isDecisionTask(t.metadata) && (
+        !isTaskClosed(t.metadata)
+        || (t.metadata.status === 'complete' && (t.metadata.resolution === undefined || t.metadata.resolution === 'done'))
+      ))
+      .map(t => String(t.metadata.decision_needed.memory_id ?? ''))
+      .filter(Boolean));
 
     const seen = new Set<string>();
     for (const d of [...decisions, ...questions]) {
@@ -114,6 +128,7 @@ export async function waitingOn(opts: WaitingOptions = {}): Promise<WaitingResul
       if (m.archived === true || !isOpenTyped(m)) continue;
       const id = m.parent_id ?? d.id;
       if (seen.has(id) || (m.parent_id && (m.chunk_index ?? 0) !== 0)) continue;
+      if (includeTasks && m.kind === 'decision' && decisionMemoryIds.has(id)) continue;
       seen.add(id);
       const by = m.origin_user ?? m.username ?? '';
       const item: WaitingItem = {
@@ -129,6 +144,18 @@ export async function waitingOn(opts: WaitingOptions = {}): Promise<WaitingResul
     for (const t of open) {
       const m = t.metadata;
       const owner = m.origin_user ?? m.username ?? '';
+      if (isDecisionTask(m)) {
+        const dec = m.decision_needed;
+        const waiting = dependsOnIt.get(t.id);
+        out.decisions.push({
+          id: t.id, collection, what: 'decision', title: t.content, ...ownerWaitsOn(dec.owner, owner, known),
+          by: owner, since: Number(m.updated_at ?? m.created_at ?? 0), status: 'needed',
+          ...(metadataList(dec.options).length ? { options: metadataList(dec.options) } : {}),
+          ...(dec.recommendation ? { recommendation: String(dec.recommendation) } : {}),
+          ...(waiting?.length ? { waiting_tasks: waiting } : {}),
+        });
+        continue;
+      }
       const people = taskNeedsPeople(metadataList(m.tags));
       if (people) {
         out.actions.push({

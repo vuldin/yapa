@@ -1559,7 +1559,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
       decision_needed: {
         type: 'object',
         additionalProperties: false,
-        description: 'A choice only a person can make: recorded as a needed decision; the task keeps its stage and waits on it until it is recorded with yapa_memory_update. A ready task is offered again once it is recorded. Then take other work.',
+        description: 'A choice only a person can make: creates or reuses a human-decision task the task then depends on; the task keeps its stage until that task is completed, and the needed decision memory is the audit record (a ready task is offered again once the decision task is completed). Then take other work.',
         properties: {
           question: { type: 'string', required: true },
           options: { type: 'array', items: { type: 'string' }, required: true },
@@ -1580,7 +1580,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
         },
       },
       render: (_args, v) => text(v.completed && v.summary ? v.summary
-        : `Updated task ${v.id}${v.recurrence ? `\n${v.recurrence}` : ''}${v.decision ? `\nRecorded decision ${v.decision}; the task waits on it.` : ''}${v.claim ? `\n${v.claim}` : ''}${v.recorded ? `\n${v.recorded}` : ''}`),
+        : `Updated task ${v.id}${v.recurrence ? `\n${v.recurrence}` : ''}${v.decision ? `\nRecorded decision task ${v.decision}; the task waits on it.` : ''}${v.claim ? `\n${v.claim}` : ''}${v.recorded ? `\n${v.recorded}` : ''}`),
     },
     async execute(args, exec) {
       const updates: Record<string, any> = {};

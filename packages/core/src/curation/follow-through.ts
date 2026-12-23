@@ -35,6 +35,8 @@ import { updateMemory } from '../memory/update.js';
 import { includesUser, resolveOwner } from '../memory/owners.js';
 import { knownUsers } from '../memory/known-users.js';
 import { callCurationLLM } from './provider.js';
+import { isTaskClosed } from '../tasks/status.js';
+import { isDecisionTask } from '../specs/admission.js';
 
 export const FOLLOW_THROUGH_PROMPT_VERSION = 'v2';
 
@@ -71,6 +73,9 @@ export interface OpenItem {
   content: string;
   options?: string[];
   recommendation?: string;
+  /** True for a human-decision task; `id` is then the task id and memory_id its audit record. */
+  task?: true;
+  memory_id?: string;
 }
 
 export interface ItemChange {
@@ -92,6 +97,22 @@ function toItem(collection: string, d: { id: string; content: string; metadata: 
   };
 }
 
+function toTaskDecisionItem(collection: string, d: { id: string; content: string; metadata: Record<string, any> }): OpenItem {
+  const decision = d.metadata.decision_needed;
+  return {
+    id: d.id,
+    collection,
+    kind: 'decision',
+    status: 'needed',
+    content: d.content.slice(0, 600),
+    ...(decision.owner ? { owner: String(decision.owner) } : {}),
+    ...(metadataList(decision.options).length ? { options: metadataList(decision.options) } : {}),
+    ...(decision.recommendation ? { recommendation: String(decision.recommendation) } : {}),
+    task: true,
+    ...(decision.memory_id ? { memory_id: String(decision.memory_id) } : {}),
+  };
+}
+
 /**
  * The open items a turn may settle, at most MAX_ITEMS: first what the tasks
  * this session holds wait on (`waits_on`: a short reply often settles those),
@@ -108,15 +129,29 @@ export async function findOpenItems(collection: string, text: string, taskIds: s
   const waits: string[] = [];
   for (const tid of taskIds) {
     const [t] = await getDocumentsByIds(collection, [tid]).catch(() => []);
-    waits.push(...metadataList(t?.metadata.waits_on));
+    // Decision tasks are dependencies now; old memory waits are still read so
+    // an unmigrated wait is judged too.
+    waits.push(...metadataList(t?.metadata.waits_on), ...metadataList(t?.metadata.depends_on));
     linked.push(...metadataList(t?.metadata.memory_ids));
   }
+  const decisionAuditIds = new Set<string>();
   const addById = async (mid: string) => {
     for (const name of [collection, ...names.filter(n => n !== collection)]) {
       const direct = await getDocumentsByIds(name, [mid]).catch((): DocumentResult[] => []);
       const [doc] = direct.length ? direct : await getDocumentsByIds(name, [`${mid}-0`]).catch((): DocumentResult[] => []);
       if (doc) {
-        if (isOpenTyped(doc.metadata) && doc.metadata.archived !== true) out.set(mid, toItem(name, doc));
+        if (doc.metadata.type === 'task') {
+          if (isDecisionTask(doc.metadata) && !isTaskClosed(doc.metadata) && doc.metadata.archived !== true) {
+            const item = toTaskDecisionItem(name, doc);
+            out.set(mid, item);
+            if (item.memory_id) decisionAuditIds.add(item.memory_id);
+          }
+        } else if (isOpenTyped(doc.metadata) && doc.metadata.archived !== true) {
+          const item = toItem(name, doc);
+          // A decision task already loaded is the gate; its audit memory (base id,
+          // including a chunked memory's chunks) is not a second open decision.
+          if (!decisionAuditIds.has(item.id)) out.set(mid, item);
+        }
         return;
       }
     }
@@ -128,9 +163,21 @@ export async function findOpenItems(collection: string, text: string, taskIds: s
   }
   if (text.trim()) {
     const isLinked = new Set(linked);
-    const near = (await queryDocuments(collection, text.slice(0, 4000), NEAR_FETCH, { type: 'memory' }).catch(() => []))
-      .filter(n => n.distance < FOLLOW_THROUGH_MAX_DISTANCE && n.metadata.archived !== true && isOpenTyped(n.metadata))
+    const [memoryNear, taskNear] = await Promise.all([
+      queryDocuments(collection, text.slice(0, 4000), NEAR_FETCH, { type: 'memory' }).catch(() => []),
+      queryDocuments(collection, text.slice(0, 4000), NEAR_FETCH, { type: 'task' }).catch(() => []),
+    ]);
+    const nearTasks = taskNear
+      .filter(n => n.distance < FOLLOW_THROUGH_MAX_DISTANCE && n.metadata.archived !== true
+        && isDecisionTask(n.metadata) && !isTaskClosed(n.metadata))
+      .map(n => ({ item: toTaskDecisionItem(collection, n), linked: false, rank: n.distance }));
+    const taskAuditIds = new Set(nearTasks.map(c => c.item.memory_id).filter((id): id is string => Boolean(id)));
+    const near = memoryNear
+      .filter(n => n.distance < FOLLOW_THROUGH_MAX_DISTANCE && n.metadata.archived !== true && isOpenTyped(n.metadata)
+        && !decisionAuditIds.has(n.metadata.parent_id ?? n.id)
+        && !taskAuditIds.has(String(n.metadata.parent_id ?? n.id)))
       .map(n => ({ item: toItem(collection, n), linked: isLinked.has(n.metadata.parent_id ?? n.id), rank: n.distance }))
+      .concat(nearTasks)
       .map(c => ({ ...c, rank: c.rank - (c.linked ? LINKED_TIE : 0) }))
       .sort((a, b) => a.rank - b.rank)
       .filter((c, i, all) => !out.has(c.item.id) && all.findIndex(x => x.item.id === c.item.id) === i);
@@ -282,7 +329,16 @@ export async function followThrough(
     const item = byId.get(c.id)!;
     const { id, note, ...typed } = c;
     try {
-      await d.updateMemory(id, { ...(typed as any), ...(note ? { note } : {}) }, item.collection);
+      const memoryId = item.task ? item.memory_id : id;
+      if (memoryId) await d.updateMemory(memoryId, { ...(typed as any), ...(note ? { note } : {}) }, item.collection);
+      if (item.task) {
+        const { settleDecisionTask } = await import('../tasks/decisions.js');
+        await settleDecisionTask(item.id, `Decision ${c.status}${note ? `: ${note}` : ' recorded from the turn.'}`);
+      } else if (item.kind === 'decision' && (c.status === 'accepted' || c.status === 'rejected')) {
+        // An unmigrated audit memory may still have a linked decision task.
+        const { settleDecisionTaskForMemory } = await import('../tasks/decisions.js');
+        await settleDecisionTaskForMemory(id, `Decision ${c.status}${note ? `: ${note}` : ' recorded from the turn.'}`, item.collection);
+      }
       changes.push({ ...c, kind: item.kind, collection: item.collection });
     } catch {
       // read-only or gone since: leave it
