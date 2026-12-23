@@ -3,8 +3,10 @@
  * `claim`) claiming it in the same call. A task is ready when it is pending,
  * every task it depends on is complete, nobody holds a live claim on it, and
  * it passes the tag filters. With an active project spec, a pending task whose
- * check is missing or stale is still offered so the claim attempt can refresh
- * it; proposed spec work and pending work behind a human-next gate stay out.
+ * check is missing or stale (a spec-check gate) is still offered so the claim
+ * attempt can refresh it; proposed spec work, pending work behind a human-next
+ * gate, and pending work behind an unresolved spec-change or spec-clarity gate
+ * stay out.
  * An in_progress task whose claim lapsed (its
  * holder went quiet past the TTL) is offered again, marked as such.
  *
@@ -265,13 +267,21 @@ async function nextTasksHere(opts: NextOptions): Promise<NextResult> {
           skipped.push({ id: d.id, reason: `definition of ready is incomplete (${missing.join(', ')})` });
           continue;
         }
-        if (spec.gate?.next_actor === 'human') {
+        // A missing or stale spec-check gate is retried by a claim; a missing
+        // definition of ready was already handled above. A spec-change or
+        // spec-clarity gate waits for its next actor to resolve the scope or
+        // spec first, and a human-next gate waits on a person; offering any of
+        // them as ready would report work that cannot be claimed as
+        // startable.
+        if (spec.gate && (spec.gate.next_actor === 'human'
+            || (spec.gate.kind !== 'spec-check' && spec.gate.kind !== 'definition-of-ready'))) {
           skipped.push({ id: d.id, reason: spec.gate.reason, spec });
           continue;
         }
       }
-      // Pending tasks that need a check stay claimable in the queue: the
-      // claim attempt refreshes the check and gates the task if it fails.
+      // Pending tasks whose check is missing or stale stay claimable in the
+      // queue: the claim attempt refreshes the check and records the gate if
+      // it fails.
       if (status === 'proposed') {
         const admission = evaluateTaskSpecAdmission(d.metadata.spec_check, activeSpec);
         if (!admission.ready) {
