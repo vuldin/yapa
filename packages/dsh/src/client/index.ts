@@ -1,5 +1,5 @@
 /** Browser half: the YAPA section in the DSH Session panel. */
-import type { YapaStatusSnapshot, YapaTaskListPage, YapaTaskView } from '../status-types.js';
+import type { YapaStatusSnapshot, YapaTaskListKey, YapaTaskListPage, YapaTaskView } from '../status-types.js';
 import {
   collectionView,
   formatSince,
@@ -82,8 +82,28 @@ const h = React.createElement;
 export const inject = ['slots', 'locale'];
 
 const POLL_MS = 30_000;
-/** Entries per page in the Needs Human and Others lists. */
+/** Entries per page in each open-task action list. */
 const TASK_PAGE_SIZE = 15;
+const TASK_LIST_KEYS: readonly YapaTaskListKey[] = [
+  'needsHuman', 'ready', 'agentWork', 'awaitingAcceptance', 'verifying',
+];
+const TASK_LIST_HEADINGS: Record<YapaTaskListKey, string> = {
+  needsHuman: 'tasks.needsHumanCount',
+  ready: 'tasks.readyCount',
+  agentWork: 'tasks.agentWorkCount',
+  awaitingAcceptance: 'tasks.awaitingAcceptanceCount',
+  verifying: 'tasks.verifyingCount',
+};
+const TASK_LIST_PAGE_PARAM: Record<YapaTaskListKey, string> = {
+  needsHuman: 'needsPage',
+  ready: 'readyPage',
+  agentWork: 'agentWorkPage',
+  awaitingAcceptance: 'awaitingAcceptancePage',
+  verifying: 'verifyingPage',
+};
+const emptyTaskPages = (): Record<YapaTaskListKey, number> => ({
+  needsHuman: 1, ready: 1, agentWork: 1, awaitingAcceptance: 1, verifying: 1,
+});
 
 const TONE_COLOR: Record<Tone, string> = {
   success: 'var(--dsw-alias-state-success-primary)',
@@ -118,6 +138,8 @@ const CSS = `
 .yapa-task-id-button:hover { color: var(--dsw-alias-brand-primary); }
 .yapa-task-id-button:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; border-radius: 2px; }
 .yapa-task-id-button:disabled { opacity: .5; cursor: default; }
+.yapa-task-id-cell { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
+.yapa-task-auto { padding: 0 4px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm); color: var(--dsw-alias-label-secondary); font-size: 10px; line-height: 15px; letter-spacing: .04em; text-transform: uppercase; white-space: nowrap; }
 .yapa-task-claim { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; line-height: 17px; color: var(--dsw-alias-label-secondary); }
 .yapa-task-actions { display: inline-flex; align-items: center; justify-self: stretch; gap: 4px; width: 100%; min-width: 0; padding: 0; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 17px; white-space: nowrap; }
 .yapa-task-actions .yapa-task-claim { flex: 1 1 auto; }
@@ -299,10 +321,9 @@ export function YapaSection(props: YapaSectionProps): any {
 
   const [snapshot, setSnapshot]: [YapaStatusSnapshot | null, any] = React.useState(null);
   const [failed, setFailed] = React.useState(false);
-  // Both open-task lists start collapsed in every session.
-  const [showOpen, setShowOpen] = React.useState(false);
-  const [showNeedsHuman, setShowNeedsHuman] = React.useState(false);
-  const [pages, setPages] = React.useState({ needs: 1, others: 1 } as { needs: number; others: number });
+  // The open-task lists start collapsed in every session.
+  const [openLists, setOpenLists] = React.useState({} as Partial<Record<YapaTaskListKey, boolean>>);
+  const [pages, setPages] = React.useState(emptyTaskPages);
   const pagesRef = React.useRef(pages);
   pagesRef.current = pages;
   const [opening, setOpening] = React.useState(false);
@@ -315,7 +336,7 @@ export function YapaSection(props: YapaSectionProps): any {
   const loadRef = React.useRef(null);
   const statusRevision = useTaskStatusRevision();
   const seenStatusRevision = React.useRef(statusRevision);
-  const goToPage = (list: 'needs' | 'others', page: number): void => {
+  const goToPage = (list: YapaTaskListKey, page: number): void => {
     const next = { ...pagesRef.current, [list]: Math.max(1, page) };
     pagesRef.current = next;
     setPages(next);
@@ -327,10 +348,9 @@ export function YapaSection(props: YapaSectionProps): any {
     setTaskError(null);
     setSpecLoading(false);
     setSpecNotice(null);
-    pagesRef.current = { needs: 1, others: 1 };
+    pagesRef.current = emptyTaskPages();
     setPages(pagesRef.current);
-    setShowNeedsHuman(false);
-    setShowOpen(false);
+    setOpenLists({});
   }, [sessionId]);
   React.useEffect(() => {
     if (statusRevision === seenStatusRevision.current) return;
@@ -353,8 +373,7 @@ export function YapaSection(props: YapaSectionProps): any {
       abort = controller;
       const query = new URLSearchParams({ session: sessionId });
       if (cwd) query.set('cwd', cwd);
-      query.set('needsPage', String(pagesRef.current.needs));
-      query.set('othersPage', String(pagesRef.current.others));
+      for (const key of TASK_LIST_KEYS) query.set(TASK_LIST_PAGE_PARAM[key], String(pagesRef.current[key]));
       query.set('pageSize', String(TASK_PAGE_SIZE));
       fetch(`api/yapa.status?${query.toString()}`, {
         headers: { accept: 'application/json' },
@@ -381,8 +400,9 @@ export function YapaSection(props: YapaSectionProps): any {
           }
           setSnapshot(body as YapaStatusSnapshot);
           // The Host clamps a page past the end of a shrunken list; follow it.
-          const served = { needs: Number(body.lists?.needsHuman?.page) || 1, others: Number(body.lists?.others?.page) || 1 };
-          if (body.lists && (served.needs !== pagesRef.current.needs || served.others !== pagesRef.current.others)) {
+          const served = emptyTaskPages();
+          for (const key of TASK_LIST_KEYS) served[key] = Number(body.lists?.[key]?.page) || 1;
+          if (body.lists && TASK_LIST_KEYS.some(key => served[key] !== pagesRef.current[key])) {
             pagesRef.current = served;
             setPages(served);
           }
@@ -471,23 +491,22 @@ export function YapaSection(props: YapaSectionProps): any {
       setOpening(false);
     });
   };
+  const listEntries = TASK_LIST_KEYS.flatMap(key => snapshot.lists?.[key]?.entries ?? []);
   const taskIdChars = taskIdColumnChars([
     ...snapshot.claimed.tasks,
-    ...(snapshot.lists?.needsHuman.entries ?? []).flatMap(entry => [entry.task, ...(entry.children ?? [])]),
-    ...(snapshot.lists?.others.entries ?? []).flatMap(entry => [entry.task, ...(entry.children ?? [])]),
+    ...listEntries.flatMap(entry => [entry.task, ...(entry.children ?? [])]),
   ]);
   const panelTasks = new Map<string, YapaTaskView>();
   const rememberTasks = (tasks: readonly YapaTaskView[] | undefined): void => {
     for (const task of tasks ?? []) panelTasks.set(task.id, task);
   };
   rememberTasks(snapshot.claimed.tasks);
-  const listEntries = [...(snapshot.lists?.needsHuman.entries ?? []), ...(snapshot.lists?.others.entries ?? [])];
   for (const entry of listEntries) {
     rememberTasks([entry.task]);
     rememberTasks(entry.children);
   }
   type TaskGroupKey = 'claimed' | 'open' | 'parent';
-  const renderTaskTrees = (group: TaskGroupKey, roots: readonly TaskTreeRow[]): any[] => {
+  const renderTaskTrees = (group: TaskGroupKey, roots: readonly TaskTreeRow[], autoBadge = false): any[] => {
     const renderNode = (node: TaskTreeRow, depth: number): any[] => {
       const task = node.task;
       const taskMetaText = group === 'claimed'
@@ -533,6 +552,14 @@ export function YapaSection(props: YapaSectionProps): any {
           style: { width: `${taskIdChars}ch` },
           title: task.id,
         }, task.id);
+      const autoMark = autoBadge && task.tags?.includes('auto')
+        ? h('span', {
+          className: 'yapa-task-auto',
+          key: 'auto',
+          title: translate('tasks.autoHint'),
+        }, translate('tasks.autoBadge'))
+        : null;
+      const idCell = h('span', { className: 'yapa-task-id-cell', key: 'id-cell' }, [taskIdNode, autoMark]);
       const tail = group === 'claimed' || group === 'parent'
         ? h('span', { className: 'yapa-task-actions', key: 'actions' },
           h('span', { className: 'yapa-task-claim', key: 'claim', title: taskMetaText }, taskMetaText))
@@ -548,7 +575,7 @@ export function YapaSection(props: YapaSectionProps): any {
           : null,
         h('div', { className: 'yapa-task-meta-line', key: 'meta-line' }, [
           priorityNode,
-          taskIdNode,
+          idCell,
           tail,
         ]),
       ]);
@@ -665,16 +692,18 @@ export function YapaSection(props: YapaSectionProps): any {
       d: open ? 'M4 6l4 4 4-4' : 'M6 4l4 4-4 4',
       stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round',
     }));
-    const renderList = (
-      key: 'needs' | 'others', page: YapaTaskListPage, headingKey: string, open: boolean, toggle: () => void,
-    ): void => {
+    const renderList = (key: YapaTaskListKey, page: YapaTaskListPage): void => {
+      const open = !!openLists[key];
+      const toggle = (): void => {
+        setOpenLists((prev: Partial<Record<YapaTaskListKey, boolean>>) => ({ ...prev, [key]: !prev[key] }));
+      };
       nodes.push(h('button', {
         type: 'button', className: 'yapa-toggle', key: `${key}-toggle`, 'aria-expanded': String(open), onClick: toggle,
-      }, [chevron(open), h('span', { key: 'label' }, translate(headingKey, { count: page.taskCount }))]));
+      }, [chevron(open), h('span', { key: 'label' }, translate(TASK_LIST_HEADINGS[key], { count: page.taskCount }))]));
       if (!open) return;
       for (const entry of page.entries) {
         const tree: TaskTreeRow = { task: entry.task, children: (entry.children ?? []).map(child => ({ task: child, children: [] })) };
-        nodes.push(...renderTaskTrees(entry.children?.length ? 'parent' : 'open', [tree]).map((node: any, i: number) =>
+        nodes.push(...renderTaskTrees(entry.children?.length ? 'parent' : 'open', [tree], key === 'ready').map((node: any, i: number) =>
           h(React.Fragment, { key: `${key}-${entry.task.id}-${i}` }, node)));
       }
       if (page.pages > 1) {
@@ -694,22 +723,23 @@ export function YapaSection(props: YapaSectionProps): any {
     if (!snapshot.tasksKnown) {
       nodes.push(h('div', { className: 'yapa-group yapa-muted', key: 'tasks-unavailable' }, translate('tasks.unavailable')));
     } else {
-      // Order: Claimed by this session, Needs a person, Other open tasks.
+      // Order: Claimed by this session, then the five action-based lists.
       if (claimedCount > 0) {
         nodes.push(h('div', { className: 'yapa-group', key: 'claimed-heading' },
           translate('tasks.claimedCount', { count: claimedCount })));
         nodes.push(...taskNodes('claimed', claimedTasks));
       }
-      const human = lists?.needsHuman;
-      const others = lists?.others;
-      if (human && human.total > 0) {
-        renderList('needs', human, 'tasks.needsHumanCount', showNeedsHuman, () => setShowNeedsHuman((v: boolean) => !v));
-      }
-      if (others && others.total > 0) {
-        renderList('others', others, 'tasks.othersCount', showOpen, () => setShowOpen((v: boolean) => !v));
-      }
-      if (claimedCount === 0 && !(human?.total) && !(others?.total)) {
-        nodes.push(h('div', { className: 'yapa-group yapa-muted', key: 'no-open' }, translate('tasks.noOpen')));
+      if (snapshot.taskListsKnown === false) {
+        nodes.push(h('div', { className: 'yapa-group yapa-muted', key: 'lists-unavailable' },
+          translate('tasks.listsUnavailable')));
+      } else {
+        for (const key of TASK_LIST_KEYS) {
+          const page = lists?.[key];
+          if (page && page.total > 0) renderList(key, page);
+        }
+        if (claimedCount === 0 && TASK_LIST_KEYS.every(key => !(lists?.[key]?.total))) {
+          nodes.push(h('div', { className: 'yapa-group yapa-muted', key: 'no-open' }, translate('tasks.noOpen')));
+        }
       }
     }
   }

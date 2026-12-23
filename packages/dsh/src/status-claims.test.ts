@@ -150,7 +150,7 @@ describe('local-first claim display', () => {
     }, () => resolveConfig({}), { sessionId: 'ds-sess', localUser: 'tester', now: NOW });
 
     expect(snapshot.claimed.tasks.map(task => task.id)).not.toContain('task-expired');
-    expect(snapshot.lists?.others.entries.map(entry => entry.task.id)).toContain('task-expired');
+    expect(Object.values(snapshot.lists ?? {}).flatMap(page => page.entries).map(entry => entry.task.id)).toContain('task-expired');
     expect(mocks.claimsFor).not.toHaveBeenCalled();
   });
 
@@ -176,8 +176,8 @@ describe('local-first claim display', () => {
     expect(snapshot.claimed.tasks).toHaveLength(14);
     expect(snapshot.open.total).toBe(15);
     expect(snapshot.open.tasks).toEqual([]);
-    expect(snapshot.lists?.others.total).toBe(15);
-    expect(snapshot.lists?.others.entries).toHaveLength(15);
+    expect(snapshot.lists?.ready.total).toBe(15);
+    expect(snapshot.lists?.ready.entries).toHaveLength(15);
     expect(mocks.claimsFor).not.toHaveBeenCalled();
   });
 });

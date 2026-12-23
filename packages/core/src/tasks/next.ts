@@ -26,6 +26,7 @@ import { claimKey, claimSession, claimsFor, describeHolder, TaskClaimedError, ty
 import { getTask, updateTask } from './update.js';
 import { describeWaits, openWaits } from './close.js';
 import { taskNeedsPeople } from './waiting.js';
+import { taskNeedsPerson, type PersonGateSubject } from './person-gate.js';
 import { isUpcoming } from './recurrence.js';
 import { metadataList } from '../metadata-adapter.js';
 import { isFinalFlowRole, isProgramTask, isTaskClosed, isTaskPaused, missingDefinitionOfReady, TaskDefinitionOfReadyError, TaskFlowError } from './status.js';
@@ -53,6 +54,12 @@ function storedSpecChangeGate(metadata: Record<string, any>): { reason: string; 
 
 export interface NextOptions extends ClaimOptions {
   collection: string;
+  /**
+   * Pre-resolved claims for callers that already read them (the Session panel
+   * must not contact a remote coordination surface just to render its lists).
+   * Omit to resolve claims for the collection normally.
+   */
+  claims?: ReadonlyMap<string, Lease>;
   /** Only tasks carrying every one of these tags. */
   tags?: string[];
   /** Skip tasks carrying any of these tags. */
@@ -172,7 +179,7 @@ async function nextTasksHere(opts: NextOptions): Promise<NextResult> {
   // A recurring occurrence that hasn't opened yet isn't offered, and isn't counted as open work.
   const open = docs.filter(d => !isTaskClosed(d.metadata) && !isUpcoming(d.metadata, nowS));
   const byId = new Map(docs.map(d => [d.id, d]));
-  const claims = await claimsFor(opts.collection);
+  const claims = opts.claims !== undefined ? new Map(opts.claims) : await claimsFor(opts.collection);
   let activeSpec: ProjectSpecRevision | null = null;
   let specHead: Awaited<ReturnType<typeof getProjectSpecHead>> = null;
   let specError: string | undefined;
@@ -181,6 +188,46 @@ async function nextTasksHere(opts: NextOptions): Promise<NextResult> {
     if (activeSpec) specHead = await getProjectSpecHead(opts.collection);
   } catch (e) {
     specError = e instanceof Error ? e.message : String(e);
+  }
+  const openWaitIds = new Set<string>();
+  for (const d of open) {
+    const listed = metadataList(d.metadata.waits_on);
+    if (!listed.length) continue;
+    const waits = await openWaits(d.metadata, opts.collection).catch(() => []);
+    for (const wait of waits) {
+      openWaitIds.add(wait.id);
+      if (!listed.includes(wait.id)) for (const id of listed) openWaitIds.add(id);
+    }
+  }
+  const personSubjects = new Map<string, PersonGateSubject>();
+  for (const d of open) {
+    const specView = taskSpecSurfaceView(d.metadata, activeSpec, { headCreatedAt: specHead?.createdAt });
+    const rawRequest = d.metadata.spec_change_request;
+    const request = rawRequest && typeof rawRequest === 'object' && !Array.isArray(rawRequest)
+      ? {
+        publishedRevisionId: typeof rawRequest.publishedRevisionId === 'string'
+          ? rawRequest.publishedRevisionId
+          : undefined,
+      }
+      : undefined;
+    personSubjects.set(d.id, {
+      id: d.id,
+      paused: isTaskPaused(d.metadata),
+      ...(typeof d.metadata.blockedNextActor === 'string' ? { blockedNextActor: d.metadata.blockedNextActor } : {}),
+      tags: metadataList(d.metadata.tags),
+      ...(specView.gate
+        ? {
+          specGate: {
+            kind: specView.gate.kind,
+            nextActor: specView.gate.next_actor,
+            ...(specView.gate.target ? { target: specView.gate.target } : {}),
+          },
+        }
+        : {}),
+      ...(request ? { specChangeRequest: request } : {}),
+      waitsOn: metadataList(d.metadata.waits_on),
+      dependsOn: metadataList(d.metadata.depends_on),
+    });
   }
   const live: Lease[] = claims ? [...claims.values()] : [];
   // On this machine an in_progress task with no lease may predate claims
@@ -370,6 +417,10 @@ async function nextTasksHere(opts: NextOptions): Promise<NextResult> {
     const waits = metadataList(d.metadata.waits_on).length ? await openWaits(d.metadata, opts.collection) : [];
     if (waits.length) {
       skipped.push({ id: d.id, reason: describeWaits(waits) });
+      continue;
+    }
+    if (taskNeedsPerson(personSubjects.get(d.id)!, openWaitIds, personSubjects)) {
+      skipped.push({ id: d.id, reason: 'needs a person' });
       continue;
     }
     const near = [...new Set(metadataList(d.metadata.claim_scope).filter(s => liveScope.has(s)).map(s => liveScope.get(s)!))];

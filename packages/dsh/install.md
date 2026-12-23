@@ -203,8 +203,9 @@ In any session:
   becomes a `schedule_create` reminder.
 - Open the **Session panel** (its toggle is the first Session header utility).
   The **YAPA** section shows the version, sync (when configured),
-  the session's collection, this session's claimed tasks, then **Needs a
-  person** (collapsed) and **Other open tasks** (collapsed). With
+  the session's collection, this session's claimed tasks, then the collapsed
+  action lists **Needs a person**, **Ready for agent**, **Agent work needed**,
+  **Awaiting acceptance**, and **Verifying**. With
   `tasksEnabled: false` the task UI and the task card are hidden.
 - Destructive calls (`yapa_collection_delete`, `yapa_memory_forget`,
   `yapa_task_delete`) trigger

@@ -91,13 +91,25 @@ need no database: memories and tasks live in `~/.local/share/yapa/store`.
   explanation and value descriptions; secret values are write-only.
 - A **YAPA** section in the DSH Session panel: version, sync (when sync is
   configured), the session's collection, then **Claimed by this session**,
-  **Needs a person** (collapsed: blocked, tagged `needs-human` or
-  `needs:<user>`, waiting on an open decision or question, behind a spec
-  gate that waits on a person, or an open spec-change request awaiting
-  approval, including a spec-change batch) and **Other open tasks** (collapsed). The two
-  lists hold every unclaimed open task, the same in every session, paged 15
+  then five collapsed action lists in this order: **Needs a person** (blocked,
+  tagged `needs-human` or `needs:<user>`, waiting on an open decision or
+  question, behind a spec gate that waits on a person, or an open spec-change
+  request awaiting approval, including a spec-change batch), **Ready for agent**
+  (offered by the shared ready queue now, including a lapsed in-progress task
+  that a reclaim returns to the queue; `auto`-tagged rows show an **auto**
+  badge), **Agent work needed** (blocked only by agent-side work such as an
+  agent spec gate, an agent-next pause, a dependency on agent-workable
+  tasks, or a non-human ready-queue wait such as a not-yet-due reclaim, an
+  unshared local claim, or a WIP cap), **Awaiting acceptance** (intake, not
+  human-blocked), and
+  **Verifying** (verification in progress, not human-blocked). Every visible
+  open task appears in exactly one list, the same in every session, paged 15
   entries at a time on the Host. Claims held by other sessions are not
-  listed. Claimed tasks
+  listed. The ready list consumes the same classification as `task_next`;
+  the panel does not make a remote/MCP claim read. If the wait lookup or the
+  shared ready classification cannot be read, the panel shows an unavailable
+  notice for the lists instead of guessing a section; claimed tasks stay
+  visible. Claimed tasks
   come from the local task store (each task carries its claim metadata), not
   from a remote/MCP reader. Every task row's task ID is a button that opens a
   full-width task card above the composer in the current
@@ -147,13 +159,16 @@ need no database: memories and tasks live in `~/.local/share/yapa/store`.
   card dock while keeping the version, sync and collection rows. A failed
   action shows the actual intake/claim/session error, not only a generic retry
   line.
-  A parent (program) task is one entry in Other open tasks, ranked by its own
-  priority, while one of its children can be claimed, with its children that
-  don't need a person indented under it; a child shown without its parent
-  carries an **Under …** reference labeled `<parent-id>: <parent-title>`. Parent and child rows each have their own
-  clickable task ID and card. A parent without a claimable child is left out
-  (its children stand on their own), except that a parent that itself needs
-  a person is listed alone under Needs a person.
+  A parent (program) task is a tracker, never work and never counted in a
+  list's task total. It is listed by its next action: a parent that needs a
+  person is listed alone under **Needs a person**; otherwise, when one or
+  more children are **Ready for agent**, it is one entry in that list with
+  its ready children indented under it; with no ready child it follows its
+  children's actions or, if it has no visible child, its own stage. Children
+  in other sections stand on their own and a child shown without its parent
+  carries an **Under …** reference labeled `<parent-id>: <parent-title>`.
+  Parent and child rows each have their own clickable task ID and card. A
+  nested program gets its own entry, never a child row.
   Task rows are two lines: the title, then a fixed priority glyph column
   (`⇑` critical, `↑` high,
   `–` medium, `↓` low), an ID column sized to the longest visible ID, and a

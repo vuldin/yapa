@@ -209,6 +209,7 @@ const baseSnapshot = {
   scopeKnown: true,
   tasksEnabled: true,
   tasksKnown: true,
+  taskListsKnown: true,
   scope: { collection: 'project-test', localOnly: false, ambiguous: false },
   claimed: { total: 0, tasks: [] },
   open: { total: 0, tasks: [] },
@@ -240,6 +241,26 @@ describe('client Session panel rendering', () => {
     expect(textOf(panel.tree)).toContain(t('tasks.unavailable'));
   });
 
+  it('keeps claimed tasks but shows an unavailable notice when the shared classification failed', async () => {
+    snapshotBody = {
+      ...baseSnapshot,
+      taskListsKnown: false,
+      claimed: {
+        total: 1,
+        tasks: [{
+          id: 'claimed-1', title: 'Claimed work', status: 'in_progress', priority: 'high',
+          claim: { kind: 'mine', mine: true, shared: true, user: 'tester', session: 'session-panel' },
+        }],
+      },
+    };
+    const panel = renderPanel();
+    await until(() => textOf(panel.tree).includes(t('tasks.listsUnavailable')));
+    const text = textOf(panel.tree);
+    expect(text).toContain('Claimed work');
+    expect(text).toContain(t('tasks.listsUnavailable'));
+    expect(text).not.toContain(t('tasks.noOpen'));
+  });
+
   it('labels the claimed count with only this session\'s claims, not the Host total', async () => {
     snapshotBody = {
       ...baseSnapshot,
@@ -268,16 +289,24 @@ describe('client Session panel rendering', () => {
 
   const page = (entries: any[], extra: Record<string, any> = {}) => ({
     total: entries.length,
-    taskCount: entries.reduce((n: number, e: any) => n + 1 + (e.children?.length ?? 0), 0),
+    taskCount: entries.reduce((n: number, e: any) => n + (e.task.program ? 0 : 1) + (e.children?.length ?? 0), 0),
     page: 1, pageSize: 15, pages: 1, entries, ...extra,
   });
+  const taskLists = (extra: Record<string, any> = {}) => ({
+    needsHuman: page([]),
+    ready: page([]),
+    agentWork: page([]),
+    awaitingAcceptance: page([]),
+    verifying: page([]),
+    ...extra,
+  });
 
-  it('shows Needs a person and Other open tasks, with a parent entry and its children inline (vuldin-913)', async () => {
+  it('shows action sections with a parent entry and its children inline (vuldin-913)', async () => {
     snapshotBody = {
       ...baseSnapshot,
-      lists: {
+      lists: taskLists({
         needsHuman: page([{ task: { id: 'blocked-1', title: 'Blocked child', status: 'blocked', parentId: 'parent-1' } }]),
-        others: page([
+        ready: page([
           {
             task: { id: 'parent-1', title: 'Parent workstream', status: 'pending', priority: 'critical', program: true },
             children: [
@@ -287,14 +316,14 @@ describe('client Session panel rendering', () => {
           },
           { task: { id: 'solo-1', title: 'Solo task', status: 'pending', priority: 'low' } },
         ]),
-      },
+      }),
     };
     const panel = renderPanel();
     await until(() => textOf(panel.tree).includes(t('tasks.needsHumanCount', { count: 1 })));
     let text = textOf(panel.tree);
     expect(text).toContain(t('tasks.needsHumanCount', { count: 1 }));
     expect(text).not.toContain('Blocked child');
-    expect(text).toContain(t('tasks.othersCount', { count: 4 }));
+    expect(text).toContain(t('tasks.readyCount', { count: 3 }));
     expect(text).not.toContain('Parent tasks');
     expect(text).not.toContain('Proposed');
     // Both open-task lists start collapsed; each expands on its own.
@@ -305,12 +334,45 @@ describe('client Session panel rendering', () => {
     expect(text).toContain('Blocked child');
     expect(text).not.toContain('Solo task');
     findAll(panel.tree, node => node.type === 'button')
-      .find(node => textOf(node).includes(t('tasks.othersCount', { count: 4 })))!.props.onClick();
+      .find(node => textOf(node).includes(t('tasks.readyCount', { count: 3 })))!.props.onClick();
     text = textOf(panel.tree);
     const order = ['Parent workstream', 'Child A', 'Child B', 'Solo task'].map(title => text.indexOf(title));
     expect(order.every(index => index >= 0)).toBe(true);
     expect(order).toEqual([...order].sort((a, b) => a - b));
     expect(findAll(panel.tree, node => node.props?.className === 'yapa-pager')).toHaveLength(0);
+  });
+
+  it('shows the five action lists and marks auto-tagged ready tasks', async () => {
+    snapshotBody = {
+      ...baseSnapshot,
+      lists: taskLists({
+        needsHuman: page([{ task: { id: 'human-1', title: 'Human task', status: 'ready', tags: ['needs-human'] } }]),
+        ready: page([{ task: { id: 'auto-1', title: 'Unattended task', status: 'ready', tags: ['auto'] } }]),
+        agentWork: page([{ task: { id: 'agent-1', title: 'Agent-gated task', status: 'ready' } }]),
+        awaitingAcceptance: page([{ task: { id: 'intake-1', title: 'Intake task', status: 'intake' } }]),
+        verifying: page([{ task: { id: 'verify-1', title: 'Verifying task', status: 'verifying' } }]),
+      }),
+    };
+    const panel = renderPanel();
+    await until(() => textOf(panel.tree).includes(t('tasks.readyCount', { count: 1 })));
+    const headings = [
+      t('tasks.needsHumanCount', { count: 1 }),
+      t('tasks.readyCount', { count: 1 }),
+      t('tasks.agentWorkCount', { count: 1 }),
+      t('tasks.awaitingAcceptanceCount', { count: 1 }),
+      t('tasks.verifyingCount', { count: 1 }),
+    ];
+    const text = textOf(panel.tree);
+    const order = headings.map(heading => text.indexOf(heading));
+    expect(order.every(index => index >= 0)).toBe(true);
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+    expect(findAll(panel.tree, node => node.props?.className === 'yapa-task-auto')).toHaveLength(0);
+    findAll(panel.tree, node => node.type === 'button')
+      .find(node => textOf(node).includes(t('tasks.readyCount', { count: 1 })))!.props.onClick();
+    const badges = findAll(panel.tree, node => node.props?.className === 'yapa-task-auto');
+    expect(badges).toHaveLength(1);
+    expect(textOf(badges[0])).toBe(t('tasks.autoBadge'));
+    expect(textOf(panel.tree)).toContain('Unattended task');
   });
 
   it('makes each task ID a button that opens the card, with no Expand link (vuldin-1157)', async () => {
@@ -321,17 +383,17 @@ describe('client Session panel rendering', () => {
         total: 1,
         tasks: [{ id: 'claimed-1', title: 'Claimed work', status: 'in_progress', priority: 'high', claim: mine }],
       },
-      lists: {
+      lists: taskLists({
         needsHuman: page([{ task: { id: 'blocked-1', title: 'Blocked task', status: 'blocked' } }]),
-        others: page([{ task: { id: 'solo-1', title: 'Solo task', status: 'pending', priority: 'low' } }]),
-      },
+        ready: page([{ task: { id: 'solo-1', title: 'Solo task', status: 'pending', priority: 'low' } }]),
+      }),
     };
     const pending: Array<() => void> = [];
     const open = vi.fn(() => new Promise<void>(resolve => { pending.push(resolve); }));
     globalThis.fetch = vi.fn(async () => ({ ok: true, json: async () => snapshotBody })) as any;
     const panel = new MiniRenderer(YapaSection, { sessionId: 'session-task-id', t, taskActions: { open } });
     await until(() => textOf(panel.tree).includes(t('tasks.claimedCount', { count: 1 })));
-    for (const heading of [t('tasks.needsHumanCount', { count: 1 }), t('tasks.othersCount', { count: 1 })]) {
+    for (const heading of [t('tasks.needsHumanCount', { count: 1 }), t('tasks.readyCount', { count: 1 })]) {
       findAll(panel.tree, node => node.type === 'button' && textOf(node) === heading)[0].props.onClick();
     }
     const idButtons = () => findAll(panel.tree, node =>
@@ -374,20 +436,20 @@ describe('client Session panel rendering', () => {
     snapshotBody = {
       ...baseSnapshot,
       claimed: { total: 1, tasks: [{ id: 'child-claimed', title: 'Claimed child', status: 'in_progress', priority: 'high', parentId: 'parent-1', claim: mine }] },
-      lists: {
+      lists: taskLists({
         needsHuman: page([{ task: { id: 'blocked-2', title: 'Waiting on a person', status: 'blocked' } }]),
-        others: page([{
+        ready: page([{
           task: { id: 'parent-1', title: 'Selected parent', status: 'pending', priority: 'high', program: true },
           children: [{ id: 'child-pending', title: 'Pending child', status: 'pending', parentId: 'parent-1' }],
         }]),
-      },
+      }),
     };
     const panel = renderPanel();
     await until(() => textOf(panel.tree).includes(t('tasks.claimedCount', { count: 1 })));
     let text = textOf(panel.tree);
     expect(text).toContain('Claimed child');
     expect(text).toContain(t('tasks.parentOf', { parent: 'parent-1: Selected parent' }));
-    expect(text).toContain(t('tasks.othersCount', { count: 2 }));
+    expect(text).toContain(t('tasks.readyCount', { count: 1 }));
     findAll(panel.tree, node => node.type === 'button')
       .find(node => textOf(node).includes(t('tasks.needsHumanCount', { count: 1 })))!.props.onClick();
     text = textOf(panel.tree);
@@ -396,7 +458,7 @@ describe('client Session panel rendering', () => {
       'Claimed child',
       t('tasks.needsHumanCount', { count: 1 }),
       'Waiting on a person',
-      t('tasks.othersCount', { count: 2 }),
+      t('tasks.readyCount', { count: 1 }),
     ].map(part => text.indexOf(part));
     expect(order.every(index => index >= 0)).toBe(true);
     expect(order).toEqual([...order].sort((a, b) => a - b));
@@ -406,18 +468,18 @@ describe('client Session panel rendering', () => {
     const entries = Array.from({ length: 15 }, (_, i) => ({ task: { id: `t-${i}`, title: `Task ${i}`, status: 'pending' } }));
     snapshotBody = {
       ...baseSnapshot,
-      lists: { needsHuman: page([]), others: { ...page(entries), total: 40, taskCount: 40, pages: 3 } },
+      lists: taskLists({ ready: { ...page(entries), total: 40, taskCount: 40, pages: 3 } }),
     };
     const panel = renderPanel();
-    await until(() => textOf(panel.tree).includes(t('tasks.othersCount', { count: 40 })));
+    await until(() => textOf(panel.tree).includes(t('tasks.readyCount', { count: 40 })));
     findAll(panel.tree, node => node.type === 'button')
-      .find(node => textOf(node).includes(t('tasks.othersCount', { count: 40 })))!.props.onClick();
+      .find(node => textOf(node).includes(t('tasks.readyCount', { count: 40 })))!.props.onClick();
     expect(textOf(panel.tree)).toContain(t('tasks.pageOf', { page: 1, pages: 3 }));
     const fetchMock = globalThis.fetch as any;
-    expect(String(fetchMock.mock.calls.at(-1)[0])).toContain('othersPage=1');
+    expect(String(fetchMock.mock.calls.at(-1)[0])).toContain('readyPage=1');
     findAll(panel.tree, node => node.type === 'button')
       .find(node => textOf(node) === t('tasks.nextPage'))!.props.onClick();
-    await until(() => String(fetchMock.mock.calls.at(-1)[0]).includes('othersPage=2'));
+    await until(() => String(fetchMock.mock.calls.at(-1)[0]).includes('readyPage=2'));
     expect(String(fetchMock.mock.calls.at(-1)[0])).toContain('pageSize=15');
   });
 

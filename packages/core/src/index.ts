@@ -53,6 +53,7 @@ export * from './tasks/claim.js';
 export * from './tasks/claim-meta.js';
 export * from './tasks/wip.js';
 export * from './tasks/next.js';
+export * from './tasks/person-gate.js';
 export * from './tasks/parent.js';
 export * from './tasks/search.js';
 export * from './tasks/delete.js';
