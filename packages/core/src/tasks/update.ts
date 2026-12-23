@@ -9,7 +9,7 @@ import { assertWritable } from '../sync/syncable.js';
 import { existsSync } from 'node:fs';
 
 import type { TaskOptions, TaskStatus } from './create.js';
-import { createTaskWithMetadata, freshTaskId, localFreeTaskId, resolveTaskAdmission } from './create.js';
+import { createSpecConflictDecision, createTaskWithMetadata, freshTaskId, localFreeTaskId, resolveTaskAdmission } from './create.js';
 import { resolveWriteCollection } from '../sync/sentinel.js';
 import { coordinatedLocally } from '../sync/coordination.js';
 import { claimTask, releaseTaskClaim, TaskClaimedError, type ClaimOptions, type ClaimResult, type ReleaseResult } from './claim.js';
@@ -36,7 +36,7 @@ import type { TaskIntegrationState } from './integration-state.js';
 import { recordImpact } from '../impact/ledger.js';
 import {
   assertTaskSpecAdmission, assertTaskSpecAdmissionForWork, evaluateTaskSpecAdmission, isSpecExemptTask,
-  TaskSpecAdmissionError, validateTaskSpecCheck, type TaskAdmissionGate,
+  isTaskSpecCheck, TaskSpecAdmissionError, validateTaskSpecCheck, type TaskAdmissionGate,
 } from '../specs/admission.js';
 import { getActiveProjectSpec } from '../specs/store.js';
 import { taskSpecSurfaceView } from '../specs/surface.js';
@@ -178,8 +178,8 @@ function specReadGate(error: unknown): TaskAdmissionGate {
 }
 
 /** Return a task to intake with the gate, then refuse the caller with that typed gate. */
-async function returnTaskToProposedWithGate(task: TaskResult, gate: TaskAdmissionGate): Promise<never> {
-  await updateTask(task.id, { status: 'proposed', spec_gate: gate }, {
+async function returnTaskToProposedWithGate(task: TaskResult, gate: TaskAdmissionGate, extra: TaskUpdates = {}): Promise<never> {
+  await updateTask(task.id, { ...extra, status: 'proposed', spec_gate: gate }, {
     actor: 'agent', claimDependencies: false, specAdmissionWrite: true,
   });
   throw admissionFailure(gate, task.metadata);
@@ -220,7 +220,17 @@ async function preparePendingTaskForClaim(task: TaskResult, updates: TaskUpdates
 
   const surface = taskSpecSurfaceView(metadata, active);
   if (surface.gate?.next_actor === 'human' && !await humanGateSettled(task)) {
-    return returnTaskToProposedWithGate(task, surface.gate);
+    let gate = surface.gate;
+    let extra: TaskUpdates = {};
+    if (gate.kind === 'human-decision' && !gate.target && isTaskSpecCheck(metadata.spec_check)
+        && metadata.spec_check.outcome === 'conflict') {
+      const target = await createSpecConflictDecision(
+        task.collection, task.title, metadata.spec_check.revision, metadata.spec_check.clauses, metadata.spec_check.rationale,
+      );
+      gate = { ...gate, target };
+      extra = { waits_on: [...new Set([...metadataList(metadata.waits_on), target])] };
+    }
+    return returnTaskToProposedWithGate(task, gate, extra);
   }
   // A task already waiting on an open spec-change batch is gated on that
   // batch. Re-running the spec assessor here used to add a second change item
@@ -259,9 +269,12 @@ async function preparePendingTaskForClaim(task: TaskResult, updates: TaskUpdates
   // A claim-time check or definition-of-ready failure must not demote an
   // already accepted task: it stays ready with its gate, and the admission
   // check below (or the definition-of-ready guard) still refuses the claim.
+  // A human-decision gate is the exception: an accepted task waiting on a
+  // person is normalized back to intake (proposed) with that gate.
   // Acceptance is not changed by the check.
   const preservePending = task.metadata.status === 'pending'
-    && admitted.status !== 'pending';
+    && admitted.status !== 'pending'
+    && admitted.spec_gate?.next_actor !== 'human';
   const patch: TaskUpdates = {
     status: admitted.status === 'pending' || preservePending ? 'pending' : admitted.status ?? 'pending',
     spec_gate: admitted.spec_gate,

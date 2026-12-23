@@ -37,6 +37,20 @@ import { taskSpecSurfaceView, type TaskSpecSurfaceView } from '../specs/surface.
 
 const PRIORITY_RANK: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
 
+/** The raw spec-change gate a task carries, when it still names a target to check. */
+function storedSpecChangeGate(metadata: Record<string, any>): { reason: string; target: string } | undefined {
+  let gate = metadata.spec_gate;
+  if (typeof gate === 'string') {
+    try { gate = JSON.parse(gate); } catch { return undefined; }
+  }
+  if (!gate || typeof gate !== 'object' || Array.isArray(gate)) return undefined;
+  if (gate.kind !== 'spec-change' || typeof gate.target !== 'string' || !gate.target) return undefined;
+  return {
+    reason: typeof gate.reason === 'string' && gate.reason ? gate.reason : 'waiting on an open spec-change batch',
+    target: gate.target,
+  };
+}
+
 export interface NextOptions extends ClaimOptions {
   collection: string;
   /** Only tasks carrying every one of these tags. */
@@ -277,6 +291,18 @@ async function nextTasksHere(opts: NextOptions): Promise<NextResult> {
             || (spec.gate.kind !== 'spec-check' && spec.gate.kind !== 'definition-of-ready'))) {
           skipped.push({ id: d.id, reason: spec.gate.reason, spec });
           continue;
+        }
+        // A stored spec-change gate with a live target still refuses the
+        // claim even if the view treats the gate as stale because the check
+        // now admits; do not offer work the claim attempt must refuse.
+        const storedSpecChange = storedSpecChangeGate(d.metadata);
+        if (storedSpecChange) {
+          const target = byId.get(storedSpecChange.target)
+            ?? await getTask(storedSpecChange.target).catch(() => null);
+          if (target && !isTaskClosed(target.metadata)) {
+            skipped.push({ id: d.id, reason: storedSpecChange.reason, spec });
+            continue;
+          }
         }
       }
       // Pending tasks whose check is missing or stale stay claimable in the

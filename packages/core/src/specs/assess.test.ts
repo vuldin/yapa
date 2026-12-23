@@ -185,6 +185,48 @@ describe('automatic spec assessment', () => {
     expect(result.reason).toContain('after 2 attempts');
   });
 
+  it('retries a transient assessor failure once and succeeds', async () => {
+    const valid = JSON.stringify({ outcome: 'conforms', clauses: ['SCOPE-2'], rationale: 'Fits.' });
+    const cases: Array<{ name: string; first: () => Promise<string>; timeoutMs?: number }> = [
+      { name: 'timeout', first: () => new Promise<string>(() => {}), timeoutMs: 5 },
+      { name: 'empty answer', first: async () => '' },
+      { name: '429 response', first: async () => { throw new Error('LLM API error: 429 rate limited'); } },
+      { name: '503 response', first: async () => { throw new Error('LLM API error: 503 unavailable'); } },
+    ];
+    for (const c of cases) {
+      let calls = 0;
+      const result = await assessTaskSpec(input, {
+        retryDelayMs: 0,
+        ...(c.timeoutMs ? { timeoutMs: c.timeoutMs } : {}),
+        call: async () => {
+          calls++;
+          return calls === 1 ? c.first() : valid;
+        },
+      });
+      expect(calls, c.name).toBe(2);
+      expect(result, c.name).toMatchObject({ applicable: true, check: { outcome: 'conforms', clauses: ['SCOPE-2'] } });
+      expect(result.gate, c.name).toBeUndefined();
+    }
+  });
+
+  it('backs off before retrying a transient failure', async () => {
+    const valid = JSON.stringify({ outcome: 'conforms', clauses: ['SCOPE-2'], rationale: 'Fits.' });
+    const attempts: number[] = [];
+    let calls = 0;
+    const result = await assessTaskSpec(input, {
+      retryDelayMs: 40,
+      call: async () => {
+        calls++;
+        attempts.push(Date.now());
+        if (calls === 1) throw new Error('LLM API error: 503 unavailable');
+        return valid;
+      },
+    });
+    expect(calls).toBe(2);
+    expect(attempts[1] - attempts[0]).toBeGreaterThanOrEqual(25);
+    expect(result.check).toMatchObject({ outcome: 'conforms' });
+  });
+
   it('parses a revise list and rejects unknown, malformed or non-string revise ids', async () => {
     const withRevise = await assessTaskSpec(input, {
       assessor: 'agent:tester',

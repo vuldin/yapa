@@ -398,7 +398,7 @@ export async function ensureSpecChangeTask(
 }
 
 /** A human decision memory that holds a conflicting task until a person decides. */
-async function createSpecConflictDecision(
+export async function createSpecConflictDecision(
   collection: string,
   taskTitle: string,
   revisionId: string,
