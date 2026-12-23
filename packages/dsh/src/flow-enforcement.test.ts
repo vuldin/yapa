@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  attachImplementationChild, createConfig, createLocalStore, createTask, ensureWorkstreamFlow,
+  attachImplementationChild, createConfig, createLocalStore, createTask, createTaskWithMetadata, ensureWorkstreamFlow,
   getTask, resetConfig, resetStore, setConfig, setStore, updateTask,
 } from '@yapa/core';
 
@@ -199,6 +199,214 @@ describe('DSH flow enforcement', () => {
     const steer = vi.fn();
     await turnStopping({ agent: { id: 'sess-complete', steer }, turn: 1, signal: new AbortController().signal });
     expect(steer).not.toHaveBeenCalled();
+  });
+
+  it('blocks the active goal and suppresses the completion nudge when only a human-gated paused task remains', async () => {
+    const C = 'private-enforce-human-goal';
+    const task = await createTaskWithMetadata('Wait for the human spec gate', {
+      ...DOR,
+      paused: true,
+      blockedReason: 'waiting for the human spec approval',
+      blockedNextActor: 'human',
+      spec_gate: { kind: 'spec-change', next_actor: 'human', reason: 'awaiting the human spec approval' },
+    }, C);
+    let currentGoal: any = {
+      id: 'goal-human-gated', revision: 1, objective: `Finish ${task.id} after the human gate`,
+      phase: 'active', activation: 'armed',
+    };
+    const block = vi.fn((_agent: any, revision: { revision: number }, reason: any) => {
+      currentGoal = { ...currentGoal, phase: 'blocked', revision: revision.revision + 1, blockedReason: reason };
+      return currentGoal;
+    });
+    const goals = { get: vi.fn(() => currentGoal), block };
+    const listeners: Array<(event: any) => void | Promise<void>> = [];
+    const ctx = {
+      on: (name: string, fn: any) => {
+        if (name === 'agent/turn-stopping') listeners.push(fn);
+      },
+      get: (name: string) => name === 'goals' ? goals : undefined,
+    };
+    const enforcer = new FlowEnforcer(
+      ctx as any,
+      () => resolveConfig({ tasksEnabled: true }),
+      { flowForSession: () => undefined } as any,
+      id => id === 'sess-human-goal' ? task.id : undefined,
+    );
+    enforcer.register();
+    const steer = vi.fn();
+    const event = { agent: { id: 'sess-human-goal', steer }, turn: 1, signal: new AbortController().signal };
+    await listeners[0](event);
+    expect(steer).not.toHaveBeenCalled();
+    expect(block).toHaveBeenCalledTimes(1);
+    expect(currentGoal.phase).toBe('blocked');
+    expect(block.mock.calls[0][2]).toMatchObject({
+      code: 'yapa-human-gated',
+      message: expect.stringContaining(task.id),
+    });
+    // A blocked goal no longer repeats automatic rounds or completion nudges.
+    await listeners[0]({ ...event, turn: 2 });
+    expect(block).toHaveBeenCalledTimes(1);
+    expect(steer).not.toHaveBeenCalled();
+  });
+
+  it('leaves an active goal running while an ungated primary task remains', async () => {
+    const C = 'private-enforce-goal-work';
+    const taskId = await createTask('Finish the normal task', DOR, C);
+    const goal = { id: 'goal-normal', revision: 1, objective: `Finish ${taskId}`, phase: 'active', activation: 'armed' };
+    const block = vi.fn();
+    const goals = { get: vi.fn(() => goal), block };
+    const listeners: Array<(event: any) => void | Promise<void>> = [];
+    const ctx = {
+      on: (name: string, fn: any) => {
+        if (name === 'agent/turn-stopping') listeners.push(fn);
+      },
+      get: (name: string) => name === 'goals' ? goals : undefined,
+    };
+    const enforcer = new FlowEnforcer(
+      ctx as any,
+      () => resolveConfig({ tasksEnabled: true }),
+      { flowForSession: () => undefined } as any,
+      id => id === 'sess-goal-work' ? taskId : undefined,
+    );
+    enforcer.register();
+    const steer = vi.fn();
+    await listeners[0]({ agent: { id: 'sess-goal-work', steer }, turn: 1, signal: new AbortController().signal });
+    expect(block).not.toHaveBeenCalled();
+    expect(steer).toHaveBeenCalledTimes(1);
+    expect(steer.mock.calls[0][0].content[0].text).toContain(taskId);
+  });
+
+  it('does not block an active goal that has no YAPA work', async () => {
+    const goal = { id: 'goal-no-work', revision: 1, objective: 'Think about the release', phase: 'active', activation: 'armed' };
+    const block = vi.fn();
+    const goals = { get: vi.fn(() => goal), block };
+    const listeners: Array<(event: any) => void | Promise<void>> = [];
+    const ctx = {
+      on: (name: string, fn: any) => {
+        if (name === 'agent/turn-stopping') listeners.push(fn);
+      },
+      get: (name: string) => name === 'goals' ? goals : undefined,
+    };
+    const enforcer = new FlowEnforcer(
+      ctx as any,
+      () => resolveConfig({ tasksEnabled: true }),
+      { flowForSession: () => undefined } as any,
+    );
+    enforcer.register();
+    const steer = vi.fn();
+    await listeners[0]({ agent: { id: 'sess-goal-no-work', steer }, turn: 1, signal: new AbortController().signal });
+    expect(block).not.toHaveBeenCalled();
+    expect(steer).not.toHaveBeenCalled();
+  });
+
+  it('does not block or suppress a task explicitly paused for the agent', async () => {
+    const C = 'private-enforce-agent-paused';
+    const task = await createTaskWithMetadata('Resume when CI is green', {
+      ...DOR,
+      paused: true,
+      blockedReason: 'waiting for CI',
+      blockedNextActor: 'agent',
+    }, C);
+    const goal = { id: 'goal-agent-paused', revision: 1, objective: `Finish ${task.id}`, phase: 'active', activation: 'armed' };
+    const block = vi.fn();
+    const goals = { get: vi.fn(() => goal), block };
+    const listeners: Array<(event: any) => void | Promise<void>> = [];
+    const ctx = {
+      on: (name: string, fn: any) => {
+        if (name === 'agent/turn-stopping') listeners.push(fn);
+      },
+      get: (name: string) => name === 'goals' ? goals : undefined,
+    };
+    const enforcer = new FlowEnforcer(
+      ctx as any,
+      () => resolveConfig({ tasksEnabled: true }),
+      { flowForSession: () => undefined } as any,
+      id => id === 'sess-agent-paused' ? task.id : undefined,
+    );
+    enforcer.register();
+    const steer = vi.fn();
+    await listeners[0]({ agent: { id: 'sess-agent-paused', steer }, turn: 1, signal: new AbortController().signal });
+    expect(block).not.toHaveBeenCalled();
+    expect(steer).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not block the goal when a remaining task read fails', async () => {
+    const C = 'private-enforce-goal-read-error';
+    const human = await createTaskWithMetadata('Wait for a person', {
+      ...DOR, paused: true, blockedReason: 'waiting for a person', blockedNextActor: 'human',
+    }, C);
+    const unknownId = await createTask('Read may fail', DOR, C);
+    const goal = {
+      id: 'goal-read-error', revision: 1, objective: `Finish ${human.id} and ${unknownId}`,
+      phase: 'active', activation: 'armed',
+    };
+    const block = vi.fn();
+    const goals = { get: vi.fn(() => goal), block };
+    const listeners: Array<(event: any) => void | Promise<void>> = [];
+    const ctx = {
+      on: (name: string, fn: any) => {
+        if (name === 'agent/turn-stopping') listeners.push(fn);
+      },
+      get: (name: string) => name === 'goals' ? goals : undefined,
+    };
+    const enforcer = new FlowEnforcer(
+      ctx as any,
+      () => resolveConfig({ tasksEnabled: true }),
+      { flowForSession: () => undefined } as any,
+      id => id === 'sess-goal-read-error' ? human.id : undefined,
+    );
+    enforcer.register();
+    getTaskMocks.get.mockImplementation(async (id: string) => {
+      if (id === unknownId) throw new Error('store down');
+      return getTaskMocks.real!(id);
+    });
+    const steer = vi.fn();
+    await listeners[0]({ agent: { id: 'sess-goal-read-error', steer }, turn: 1, signal: new AbortController().signal });
+    expect(block).not.toHaveBeenCalled();
+    expect(steer).not.toHaveBeenCalled();
+  });
+
+  it('does not steer a human-gated active workstream child; blocks the goal instead', async () => {
+    const C = 'private-enforce-flow-human-child';
+    const flow = await ensureWorkstreamFlow({
+      brief: BRIEF, collection: C, title: 'Human-gated active child', key: 'enforce-human-active-child',
+    });
+    const impl = await createTask('Implementation work', DOR, C);
+    await attachImplementationChild(flow.parentId, impl);
+    await updateTask(impl, { status: 'in_progress' }, { session: 'sess-flow-human-child' });
+    await updateTask(impl, { paused: true, blockedReason: 'waiting for a person', blockedNextActor: 'human' });
+    const claimed = await getTask(impl);
+    expect(claimed?.metadata.claim || claimed?.metadata.claim_unshared).toBeTruthy();
+
+    let goal: any = {
+      id: 'goal-flow-human', revision: 1, objective: `Complete YAPA flow ${flow.parentId}`,
+      phase: 'active', activation: 'armed',
+    };
+    const block = vi.fn((_agent: any, revision: { revision: number }, reason: any) => {
+      goal = { ...goal, phase: 'blocked', revision: revision.revision + 1, blockedReason: reason };
+      return goal;
+    });
+    const goals = { get: vi.fn(() => goal), block };
+    const listeners: Array<(event: any) => void | Promise<void>> = [];
+    const ctx = {
+      on: (name: string, fn: any) => {
+        if (name === 'agent/turn-stopping') listeners.push(fn);
+      },
+      get: (name: string) => name === 'goals' ? goals : undefined,
+    };
+    const enforcer = new FlowEnforcer(
+      ctx as any,
+      () => resolveConfig({ tasksEnabled: true }),
+      { flowForSession: id => id === 'sess-flow-human-child'
+        ? { kind: 'workstream', id: flow.parentId, title: flow.title }
+        : undefined } as any,
+    );
+    enforcer.register();
+    const steer = vi.fn();
+    await listeners[0]({ agent: { id: 'sess-flow-human-child', steer }, turn: 1, signal: new AbortController().signal });
+    expect(steer).not.toHaveBeenCalled();
+    expect(block).toHaveBeenCalledTimes(1);
+    expect(goal.phase).toBe('blocked');
   });
 
   it('keeps steering when the parent read throws a transient store error', async () => {

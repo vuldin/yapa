@@ -782,6 +782,13 @@ denied while a goal names an open task or its required steps are pending; and
 the injected `# YAPA Context` and task detail output show the remaining
 steps. The existing workstream final-child gate remains the required-step
 mechanism for program parents.
+The enforcer never steers a task that waits on a person — paused for a human
+(including a pause with no recorded next actor, which defaults to a person),
+tagged `needs-human` or `needs:<user>`, waiting on an open decision, or
+human-gated through a spec gate or an open dependency — and when every task
+remaining for an active goal is human-gated it blocks the goal at turn end so
+automatic goal rounds stop instead of repeating. The goal stays blocked until
+a person resolves the gate and resumes it.
 
 ## Experiments and spikes
 
@@ -1064,7 +1071,10 @@ workstream parent with `yapa_task_add_dependency` (DSH/MCP) uses
 `attachImplementationChild`, so the planning child is wired to the final
 children and moves the flow to `execute` in one step. At turn end,
 `agent/turn-stopping` steers back to ready or still-open flow work, at most
-twice per session turn, so the flow cannot loop forever.
+twice per session turn, so the flow cannot loop forever. It does not steer to
+a task waiting on a person; when all work remaining for the session's active
+goal is human-gated, it blocks that goal instead, stopping automatic
+continuation until a person resolves the gate and resumes the goal.
 
 When a session works a workstream, its active flow parent is the canonical
 session task: the task supervisor adopts that parent as the session's scope
