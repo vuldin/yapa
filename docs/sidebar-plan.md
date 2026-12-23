@@ -48,8 +48,9 @@ Checked against the running installation: DSH `0.3.0-rc.1` (Desktop package `dsh
 ## Current YAPA behavior
 
 - The Session panel (`conversation.session.panel.section`, id `yapa`, order 150) polls
-  `GET /api/yapa.status` and renders status, the Spec row, claimed tasks, and the paged Needs a person /
-  Other open tasks lists. Every task row's task ID is a button (`packages/dsh/src/client/index.ts`,
+  `GET /api/yapa.status` and renders status, the Spec row, claimed tasks, and the
+  paged action lists (Needs a person, Ready for agent, Agent work needed, Awaiting
+  acceptance, Verifying). Every task row's task ID is a button (`packages/dsh/src/client/index.ts`,
   `YapaSection`).
 - Clicking the task ID calls `taskActions.open`, which stores `{ task, collection, workspaceId }` in the
   per-session task-card store (`task-card-store.ts`). The task card is a `conversation.input.dock` entry
@@ -75,7 +76,7 @@ The split below assigns every candidate responsibility explicitly.
 | Responsibility | Session panel | Right sidebar | Rationale |
 | --- | --- | --- | --- |
 | Version, sync health, collection/scope, unavailable/retry notices | **Primary (stays here)** | Only per-view error/empty states | Status is ambient health tied to the Session, not a task visualization; keeping it here avoids duplicating health rows. |
-| Task list (claimed by this Session, Needs a person, Other open tasks), collapse/pagination | **Primary compact list** (keeps status + rows) | **`yapa.tasks` Tasks view** (browse/select/start; can show the same grouped lists) | The Session panel currently exists mainly to list tasks and must stay useful while working. The sidebar Tasks view is the full task surface available on a blank new-session page where the Session panel is hidden; it also absorbs the need behind vuldin-1275. Share the list component/data source rather than fork behavior. |
+| Task list (claimed by this Session; Needs a person, Ready for agent, Agent work needed, Awaiting acceptance, Verifying), collapse/pagination | **Primary compact list** (keeps status + rows) | **`yapa.tasks` Tasks view** (browse/select/start; can show the same grouped lists) | The Session panel currently exists mainly to list tasks and must stay useful while working. The sidebar Tasks view is the full task surface available on a blank new-session page where the Session panel is hidden; it also absorbs the need behind vuldin-1275. Share the list component/data source rather than fork behavior. |
 | Task link click (task ID / title) | Row links route to the sidebar task view in sidebar mode; fall back to the current card when the sidebar is unavailable or the option is pop-up | Opens/focuses `yapa.task` view for the task | The requested visualization option; the panel remains the list/navigation surface. |
 | Task details (view) | Compact row only (id, title, priority, claim/status meta) | **`yapa.task` Task view** — all current detail lines, linked tasks/memories, spec check/gate, claim, notes, origin session | Dedicated non-overlapping place for detail; no height limit above the composer. |
 | Task actions (viewing and updating) — propose review, Move to ready, Reject, Close, Edit in session/new session, Start here/Start in new session, blocked/verifying explanation | No state-changing task actions in the list; links only | **`yapa.task` view** carries the same actions with unchanged semantics and hosts calls (existing routes/prompts) | One home for task decisions; avoids split-brain card vs sidebar state and duplicate controls. |

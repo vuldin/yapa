@@ -7,6 +7,7 @@ import {
   createLocalStore,
   getStore,
   installBaselineProjectSpec,
+  nextTasks,
   resetConfig,
   resetStore,
   setConfig,
@@ -28,9 +29,10 @@ import {
   updateForDisplay,
 } from './status.js';
 
-/** Every task row the snapshot's two open-task lists carry on their current page. */
+/** Every task row the snapshot's action lists carry on their current pages. */
 function listTasks(snapshot: { lists?: YapaStatusSnapshot['lists'] }): YapaTaskView[] {
-  return [...(snapshot.lists?.needsHuman.entries ?? []), ...(snapshot.lists?.others.entries ?? [])]
+  return Object.values(snapshot.lists ?? {})
+    .flatMap(page => page.entries)
     .flatMap(entry => [entry.task, ...(entry.children ?? [])]);
 }
 
@@ -429,7 +431,7 @@ describe('status snapshot', () => {
     });
     expect(snapshot.open.total).toBe(1);
     expect(snapshot.open.tasks).toEqual([]);
-    expect(snapshot.lists?.others.entries[0].task).toMatchObject({ id: 'task-open', title: 'Open work' });
+    expect(listTasks(snapshot).find(task => task.id === 'task-open')).toMatchObject({ title: 'Open work' });
   });
 
   it('applies the stale-ok rule and preserves the last check time', async () => {
@@ -463,10 +465,10 @@ describe('status snapshot', () => {
       { sessionId: 'ds-w', cwd: join(dir, 'projects', 'alpha'), localUser: 'tester', now },
     );
     expect(snapshot.lists!.needsHuman.entries.map(e => e.task.id)).toEqual(['w-1']);
-    expect(snapshot.lists!.others.entries.map(e => e.task.id)).toEqual(['w-2']);
+    expect(snapshot.lists!.ready.entries.map(e => e.task.id)).toEqual(['w-2']);
   });
 
-  it('returns the same uncapped, paged Needs Human / Others lists to every session, with a parent entry', async () => {
+  it('returns the same uncapped, paged action lists to every session, with a parent entry', async () => {
     const now = 1_000_000_000;
     writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
     mkdirSync(join(dir, 'projects', 'alpha'), { recursive: true });
@@ -482,9 +484,9 @@ describe('status snapshot', () => {
     await store.addDocument('project-alpha', 'p-1', 'Parent', {
       type: 'task', status: 'pending', priority: 'critical', program: true, depends_on: ['t-3', 't-5'], created_at: 50,
     });
-    const snap = (sessionId: string, othersPage?: number) => buildStatusSnapshot(
+    const snap = (sessionId: string, readyPage?: number) => buildStatusSnapshot(
       { sessions: { get: () => undefined } }, () => resolveConfig({}),
-      { sessionId, cwd: join(dir, 'projects', 'alpha'), localUser: 'tester', now, othersPage, pageSize: 20 },
+      { sessionId, cwd: join(dir, 'projects', 'alpha'), localUser: 'tester', now, readyPage, pageSize: 20 },
     );
     const started = performance.now();
     const a = await snap('ds-a');
@@ -492,13 +494,13 @@ describe('status snapshot', () => {
     const b = await snap('ds-b');
     expect(a.lists).toEqual(b.lists);
     const lists = a.lists!;
-    expect(lists.needsHuman.taskCount + lists.others.taskCount).toBe(COUNT + 1);
+    expect(lists.needsHuman.taskCount + lists.ready.taskCount).toBe(COUNT);
     expect(lists.needsHuman.entries.every(e => e.task.paused === true || e.task.tags?.includes('needs-human'))).toBe(true);
-    expect(lists.others.entries[0]).toMatchObject({ task: { id: 'p-1' } });
-    expect(lists.others.entries[0].children!.map(c => c.id)).toEqual(['t-3', 't-5']);
-    expect(lists.others.pages).toBe(Math.ceil(lists.others.total / 20));
-    const last = await snap('ds-a', lists.others.pages);
-    expect(last.lists!.others.entries.length).toBe(lists.others.total - 20 * (lists.others.pages - 1));
+    expect(lists.ready.entries[0]).toMatchObject({ task: { id: 'p-1' } });
+    expect(lists.ready.entries[0].children!.map(c => c.id)).toEqual(['t-3', 't-5']);
+    expect(lists.ready.pages).toBe(Math.ceil(lists.ready.total / 20));
+    const last = await snap('ds-a', lists.ready.pages);
+    expect(last.lists!.ready.entries.length).toBe(lists.ready.total - 20 * (lists.ready.pages - 1));
     // Measurement (vuldin-912): the paged lists add less to the response than the
     // capped per-state groups they replaced. Those groups are gone now; for this
     // same 301-task fixture they measured 9,425 B, so that is the fixed baseline.
@@ -656,7 +658,7 @@ describe('status snapshot', () => {
     expect(listTasks(snapshot).find(item => item.id === 'child-task')?.parentId).toBe('parent-task');
   });
 
-  it('lists open tasks in every lifecycle stage, paused ones under Needs Human', async () => {
+  it('lists open tasks in every lifecycle stage, paused ones under Needs a person', async () => {
     const now = 1_000_000_000;
     writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
     mkdirSync(join(dir, 'projects', 'states'), { recursive: true });
@@ -681,12 +683,36 @@ describe('status snapshot', () => {
     );
     expect(snapshot.open.total).toBe(7);
     expect(snapshot.lists?.needsHuman.entries.map(entry => entry.task.id)).toEqual(['state-paused']);
-    expect(snapshot.lists?.others.entries.map(entry => entry.task.status).sort()).toEqual([
-      'in_progress', 'intake', 'ready', 'ready', 'ready', 'verifying',
-    ]);
+    expect(snapshot.lists?.ready.entries.map(entry => entry.task.status).sort()).toEqual(['in_progress', 'ready', 'ready']);
+    expect(snapshot.lists?.awaitingAcceptance.entries.map(entry => entry.task.status)).toEqual(['intake']);
+    expect(snapshot.lists?.verifying.entries.map(entry => entry.task.status)).toEqual(['verifying']);
+    expect(snapshot.lists?.agentWork.entries.map(entry => entry.task.id).sort()).toEqual(['state-paused-agent']);
+    const queue = await nextTasks({ collection: 'project-states', session: 'ds-states' });
+    expect(snapshot.lists?.ready.entries.map(entry => entry.task.id).sort()).toEqual(queue.ready.map(task => task.id).sort());
   });
 
-  it('puts a visible task behind a hidden human-blocked dependency under Needs Human', async () => {
+  it('puts a lapsed in-progress reclaim offered by the real ready queue under Ready for agent', async () => {
+    const now = 1_000_000_000;
+    writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
+    mkdirSync(join(dir, 'projects', 'lapsed-panel'), { recursive: true });
+    await getStore().addDocument('project-lapsed-panel', 'lapsed-task', 'Lapsed task', {
+      type: 'task', status: 'in_progress', priority: 'medium', created_at: 1, updated_at: 1,
+    });
+
+    const snapshot = await buildStatusSnapshot(
+      { sessions: { get: () => undefined } },
+      () => resolveConfig({}),
+      { sessionId: 'ds-lapsed', cwd: join(dir, 'projects', 'lapsed-panel'), localUser: 'tester', now },
+    );
+    const queue = await nextTasks({ collection: 'project-lapsed-panel', session: 'ds-lapsed' });
+
+    expect(queue.ready.map(task => task.id)).toContain('lapsed-task');
+    expect(snapshot.lists?.ready.entries.map(entry => entry.task.id)).toContain('lapsed-task');
+    expect(snapshot.lists?.needsHuman.entries).toEqual([]);
+    expect(snapshot.lists?.agentWork.entries).toEqual([]);
+  });
+
+  it('puts a visible task behind a hidden human-blocked dependency under Needs a person', async () => {
     const now = 1_000_000_000;
     writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
     mkdirSync(join(dir, 'projects', 'hidden-blockers'), { recursive: true });
@@ -711,10 +737,13 @@ describe('status snapshot', () => {
     );
     expect(snapshot.open.total).toBe(1);
     expect(snapshot.lists?.needsHuman.entries.map(entry => entry.task.id)).toEqual(['visible-dependent']);
-    expect(snapshot.lists?.others.entries).toEqual([]);
+    expect(snapshot.lists?.ready.entries).toEqual([]);
+    expect(snapshot.lists?.agentWork.entries).toEqual([]);
+    expect(snapshot.lists?.awaitingAcceptance.entries).toEqual([]);
+    expect(snapshot.lists?.verifying.entries).toEqual([]);
   });
 
-  it('puts open spec-change requests under Needs Human and hides a program parent with no open child', async () => {
+  it('puts open spec-change requests under Needs a person and lists a childless program tracker by its stage', async () => {
     const now = 1_000_000_000;
     writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
     mkdirSync(join(dir, 'projects', 'spec-lists'), { recursive: true });
@@ -735,10 +764,15 @@ describe('status snapshot', () => {
       { sessionId: 'ds-spec-lists', cwd: join(dir, 'projects', 'spec-lists'), localUser: 'tester', now },
     );
     expect(snapshot.lists?.needsHuman.entries.map(entry => entry.task.id)).toEqual(['request']);
-    expect(snapshot.lists?.others.entries).toEqual([]);
+    expect(snapshot.lists?.ready.entries).toEqual([]);
+    expect(snapshot.lists?.agentWork.entries.map(entry => entry.task.id)).toEqual(['childless-parent']);
+    expect(snapshot.lists?.awaitingAcceptance.entries).toEqual([]);
+    expect(snapshot.lists?.verifying.entries).toEqual([]);
+    const queue = await nextTasks({ collection: 'project-spec-lists', session: 'ds-spec-lists' });
+    expect(queue.ready.map(task => task.id)).not.toContain('request');
   });
 
-  it('puts a stale spec-gated task waiting on an open human-gated spec-change batch under Needs Human', async () => {
+  it('puts a stale spec-gated task waiting on an open human-gated spec-change batch under Needs a person', async () => {
     const now = 1_000_000_000;
     const project = 'project-spec-gate';
     writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
@@ -784,7 +818,7 @@ describe('status snapshot', () => {
       { sessionId: 'ds-spec-gate', cwd: join(dir, 'projects', 'spec-gate'), localUser: 'tester', now },
     );
     expect(snapshot.lists?.needsHuman.entries.map(entry => entry.task.id)).toEqual(['batch', 'waiting']);
-    expect(snapshot.lists?.others.entries.map(entry => entry.task.id)).toEqual(['stale-only']);
+    expect(snapshot.lists?.awaitingAcceptance.entries.map(entry => entry.task.id)).toEqual(['stale-only']);
     expect(snapshot.lists?.needsHuman.entries.find(entry => entry.task.id === 'waiting')?.task.specGate)
       .toMatchObject({ kind: 'spec-change', target: 'batch' });
   });
@@ -961,8 +995,8 @@ describe('status snapshot', () => {
     }, () => resolveConfig({}), { sessionId: 'ds-sess', localUser: 'tester', now, pageSize: 100 });
 
     expect(snapshot.open).toEqual({ total: 28, tasks: [] });
-    expect(snapshot.lists?.others.total).toBe(28);
-    expect(snapshot.lists?.others.entries).toHaveLength(28);
+    expect(snapshot.lists?.ready.total).toBe(28);
+    expect(snapshot.lists?.ready.entries).toHaveLength(28);
     expect(listTasks(snapshot).map(t => t.id)).not.toContain('elsewhere');
   });
 
@@ -986,7 +1020,7 @@ describe('status snapshot', () => {
       sessions: { get: () => ({ header: { cwd: join(dir, 'projects', 'demo') } }) },
     }, () => resolveConfig({}), { sessionId: 'ds-sess', now });
     expect(snapshot.open.total).toBe(14);
-    const parent = snapshot.lists?.others.entries.find(entry => entry.task.id === 'parent');
+    const parent = snapshot.lists?.ready.entries.find(entry => entry.task.id === 'parent');
     expect(parent?.children?.map(child => child.id)).toEqual(['child-late']);
   });
 

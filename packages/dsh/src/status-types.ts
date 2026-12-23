@@ -185,11 +185,11 @@ export interface YapaTaskEntry {
   children?: YapaTaskView[];
 }
 
-/** One page of a panel task list (Needs Human or Others). */
+/** One page of one of the panel's action-based task lists. */
 export interface YapaTaskListPage {
   /** Entries in the whole list (a parent with its children counts once). */
   total: number;
-  /** Tasks in the whole list, children included. */
+  /** Work tasks in the whole list, children included; program trackers are not counted. */
   taskCount: number;
   /** 1-based. */
   page: number;
@@ -197,6 +197,17 @@ export interface YapaTaskListPage {
   pages: number;
   entries: YapaTaskEntry[];
 }
+
+/** The five unclaimed action-based task lists, one page each. */
+export interface YapaStatusTaskLists {
+  needsHuman: YapaTaskListPage;
+  ready: YapaTaskListPage;
+  agentWork: YapaTaskListPage;
+  awaitingAcceptance: YapaTaskListPage;
+  verifying: YapaTaskListPage;
+}
+
+export type YapaTaskListKey = keyof YapaStatusTaskLists;
 
 export interface YapaTaskGroup {
   /** Group count; the open group's rows may be capped below this. */
@@ -214,8 +225,8 @@ export interface YapaOpenTasks {
 
 export interface YapaStatusSnapshot {
   version: string;
-  /** The two open-task lists, one page each; the same in every session. */
-  lists?: { needsHuman: YapaTaskListPage; others: YapaTaskListPage };
+  /** The five open-task action lists, one page each; the same in every session. */
+  lists?: YapaStatusTaskLists;
   /** A newer release known to the local update check, when there is one. */
   latest?: string;
   sync: {
@@ -239,6 +250,12 @@ export interface YapaStatusSnapshot {
   tasksEnabled: boolean;
   /** False when the collection's tasks could not be read. */
   tasksKnown: boolean;
+  /**
+   * False when the shared classification behind the open-task lists could not
+   * be read. The panel then shows an unavailable notice and does not render
+   * the lists; omitted means classified (older Host).
+   */
+  taskListsKnown?: boolean;
   scope?: {
     collection: string;
     localOnly: boolean;

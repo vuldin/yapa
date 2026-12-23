@@ -301,7 +301,7 @@ describe('task creation spec admission', () => {
     expect(made?.metadata.spec_gate).toBeUndefined();
   });
 
-  it('gates needs-spec-change and auto-amendable tasks behind one reusable spec-change task', async () => {
+  it('gates needs-spec-change and auto-amendable tasks behind one reusable spec-change task, which waits for a person', async () => {
     const project = 'private-spec-create-change';
     const revision = await installWithClause(project, 'DEMO-CATEGORY-1', 'Category', 'A project category.');
     const first = await createTaskWithMetadata('Store a new data category', {
@@ -339,9 +339,10 @@ describe('task creation spec admission', () => {
       },
     });
     const queue = await nextTasks({ collection: project });
-    expect(queue.ready.map(task => task.id)).toContain(firstGate);
+    expect(queue.ready.map(task => task.id)).not.toContain(firstGate);
     expect(queue.ready.map(task => task.id)).not.toContain(first.id);
     expect(queue.ready.map(task => task.id)).not.toContain(second.id);
+    expect(queue.skipped.find(task => task.id === firstGate)?.reason).toMatch(/needs a person/i);
   });
 
   it('routes a conflicting task to a named human decision record', async () => {

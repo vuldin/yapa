@@ -23,7 +23,7 @@ a documentation preference.
 | Integration lifecycle and merge gate | `task_integrate` runs the lifecycle for the session worktree, records merged PR/merge-commit evidence, or blocks with `needs-human`; completion refuses unmerged integration | `yapa_task_integrate` plus the same core policy, lifecycle guard and `needs-human` blocking | Parity; the baseline policy defaults to a human merge, while project-yapa's spec delegates gate-passing code merges to agents |
 | Skills | `/yapa:standup`, `/yapa:work`, `/yapa:statusline`, `/yapa:ready-done` | `yapa-standup`, `yapa-work`, `yapa-ready-done` (plus `yapa-reconcile`) | No statusline skill: the Session panel section is automatic |
 | Status / health | `yapa statusline …` | YAPA section in the DSH Session panel (Host `/api/yapa.status` + Client section) | Information parity, different surface: version, sync (when configured), scope, release hint |
-| Session tasks | not in Claude Code UI | this session's claimed tasks, then **Needs a person** (collapsed) and **Other open tasks** (collapsed), in the same Session panel section | Other sessions' claims are not listed; the two lists hold every unclaimed open task, the same in every session, paged 15 entries at a time on the Host |
+| Session tasks | not in Claude Code UI | this session's claimed tasks, then the collapsed action lists **Needs a person**, **Ready for agent**, **Agent work needed**, **Awaiting acceptance**, and **Verifying**, in the same Session panel section | Other sessions' claims are not listed; the five lists hold every unclaimed open task, the same in every session, paged 15 entries at a time on the Host; program trackers are rows but not counted; the ready list uses the shared ready-queue classification |
 | Flow metrics | `yapa flow` CLI | `yapa flow` CLI (the Session panel shows no flow rows) | Same core flow report |
 | Sync | background cycle + prompt-hook pull | background cycle; `yapa_sync` | Parity except the per-prompt pull (DSH pulls in its 5-minute cycle) |
 | `yapa scope` | CLI + MCP scope tool | `yapa_scope` | Parity |
@@ -134,8 +134,9 @@ a documentation preference.
   the bundle's client half registers a YAPA section in the Session panel
   (`conversation.session.panel.section`, not the live-work
   `sessionPanelActivities` island). It shows version, sync (when configured),
-  and collection health, plus the session's claimed tasks, then **Needs a
-  person** (collapsed) and **Other open tasks** (collapsed). `yapa_status` and `yapa_capture_status` remain the detailed
+  and collection health, plus the session's claimed tasks, then five collapsed
+  action lists: **Needs a person**, **Ready for agent**, **Agent work needed**,
+  **Awaiting acceptance**, and **Verifying**. `yapa_status` and `yapa_capture_status` remain the detailed
   tool surfaces. Every task row's task ID is a button that opens a full-width
   task card above the composer in the current Session with the
   task's current details, including its definition-of-ready and experiment
@@ -185,10 +186,14 @@ a documentation preference.
   prompt; a baseline proposal is approved only on the card). A new Session is opened in the same
   workspace only when a new-session action is chosen. Verifying and claimed
   tasks show details only; **Close/Dismiss** closes the card.
-  A parent (program) task is one entry in Other open tasks while one of its
-  children can be claimed, with its children that don't need a person indented
-  under it; a child shown elsewhere carries an **Under …** parent reference labeled `<parent-id>: <parent-title>`. Every parent and child remains
-  individually expandable.
+  A parent (program) task is a tracker, counted in no list's task total. It is
+  listed under Needs a person when it needs a person; otherwise, when one of
+  its children is Ready for agent, it is grouped in Ready for agent with those
+  ready children indented under it; with no ready child it follows its
+  children's actions, or its own stage when it has no visible child. A child
+  shown elsewhere carries an **Under …** parent reference labeled
+  `<parent-id>: <parent-title>`. Every parent and child remains individually
+  expandable.
 - **A linked local bundle does not hot-reload after its `dist` changes.**
   `install_bundle` applied the first time (`application: applied`), but after
   rebuilding the linked checkout, `set_plugin` on `include:yapa` returned

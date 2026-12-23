@@ -27,6 +27,7 @@ import {
   isTaskPaused,
   taskStageOf,
   listTasks,
+  nextTasks,
   sessionMayAccessTaskWorkspace,
   localClaimsFor,
   metadataList,
@@ -79,9 +80,12 @@ export interface StatusHostContext {
 
 export interface StatusOptions {
   sessionId?: string;
-  /** Pages of the two open-task lists (1-based) and their size. */
+  /** Pages of the open-task lists (1-based) and their size. */
   needsHumanPage?: number;
-  othersPage?: number;
+  readyPage?: number;
+  agentWorkPage?: number;
+  awaitingAcceptancePage?: number;
+  verifyingPage?: number;
   pageSize?: number;
   /** The client's current workspace path; used before the Host session is live. */
   cwd?: string;
@@ -432,9 +436,15 @@ async function openWaitIdsFor(collection: string, tasks: readonly TaskListResult
   const open = new Set<string>();
   for (const task of tasks) {
     if (!(stringList(task.metadata?.waits_on) ?? []).length) continue;
-    const waits = await openWaits(task.metadata ?? {}, collection).catch(() => []);
+    const waits = await openWaits(task.metadata ?? {}, collection).catch(() => null);
     // The panel matches on the task's own waits_on ids, so mark the id it lists.
     const listed = stringList(task.metadata?.waits_on) ?? [];
+    if (!waits) {
+      // A wait that cannot be read is treated as open: never show a task as
+      // free of a person merely because the wait lookup failed.
+      for (const id of listed) open.add(id);
+      continue;
+    }
     for (const wait of waits) {
       open.add(wait.id);
       if (!listed.includes(wait.id)) for (const id of listed) open.add(id);
@@ -588,6 +598,7 @@ export async function buildStatusSnapshot(
   let specChangeBatch: YapaTaskView | undefined;
   let scopeKnown = false;
   let tasksKnown = false;
+  let taskListsKnown = false;
 
   const sessionId = opts.sessionId;
   const session = sessionId ? ctx.sessions?.get(sessionId) : undefined;
@@ -747,14 +758,45 @@ export async function buildStatusSnapshot(
         // the part that can be long, so it goes out paged through `lists`.
         claimed = { total: grouped.claimed.length, tasks: grouped.claimed };
         openTotal = grouped.open.length;
-        // The two lists see every open task (no cap); only the requested page is returned.
-        const openWaitIds = await safeAsync(() => openWaitIdsFor(detection.collection, openTasks), new Set<string>());
-        lists = buildTaskLists({
-          tasks: grouped.open,
-          openTaskIds: new Set(openTasks.map(task => task.id)),
-          openWaitIds,
-          allOpenTasks,
-        }, { needsHumanPage: opts.needsHumanPage, othersPage: opts.othersPage, pageSize: opts.pageSize });
+        // The lists hold every visible open task (no cap); only the requested
+        // page of each is returned. Use the queue's own ready classification
+        // so the panel cannot offer work that task_next would refuse.
+        let listsKnown = true;
+        const listedWaitIds = new Set(openTasks.flatMap(task => stringList(task.metadata?.waits_on) ?? []));
+        let openWaitIds = listedWaitIds;
+        try {
+          openWaitIds = await openWaitIdsFor(detection.collection, openTasks);
+        } catch {
+          listsKnown = false;
+        }
+        let readyIds = new Set<string>();
+        try {
+          const readyResult = await nextTasks({
+            collection: detection.collection,
+            claims,
+            ...(sessionId ? { session: sessionId } : {}),
+          });
+          readyIds = new Set(readyResult.ready.map(task => task.id));
+        } catch {
+          listsKnown = false;
+        }
+        taskListsKnown = listsKnown;
+        if (listsKnown) {
+          lists = buildTaskLists({
+            tasks: grouped.open,
+            openTaskIds: new Set(openTasks.map(task => task.id)),
+            openWaitIds,
+            readyIds,
+            allOpenTasks,
+          }, {
+            needsHumanPage: opts.needsHumanPage,
+            readyPage: opts.readyPage,
+            agentWorkPage: opts.agentWorkPage,
+            awaitingAcceptancePage: opts.awaitingAcceptancePage,
+            verifyingPage: opts.verifyingPage,
+            pageSize: opts.pageSize,
+          });
+        }
       }
     }
   }
@@ -776,6 +818,7 @@ export async function buildStatusSnapshot(
     scopeKnown,
     tasksEnabled,
     tasksKnown,
+    taskListsKnown,
     ...(scope ? { scope } : {}),
     ...(specChangeBatch ? { specChangeBatch } : {}),
     claimed,
@@ -823,7 +866,10 @@ export function registerStatusRoute(ctx: Context, getResolved: () => ResolvedCon
             sessionId,
             cwd,
             needsHumanPage: num('needsPage'),
-            othersPage: num('othersPage'),
+            readyPage: num('readyPage'),
+            agentWorkPage: num('agentWorkPage'),
+            awaitingAcceptancePage: num('awaitingAcceptancePage'),
+            verifyingPage: num('verifyingPage'),
             pageSize: num('pageSize'),
           });
           return Response.json(snapshot, { headers: { 'cache-control': 'no-store' } });
