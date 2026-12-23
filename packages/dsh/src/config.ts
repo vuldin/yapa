@@ -212,7 +212,7 @@ export function resolveConfig(plugin: Config, settings?: Partial<Config>): Resol
   if (retiredTask.size) {
     process.stderr.write(
       `[yapa] ignoring removed task options (${[...retiredTask].join(', ')}): `
-      + 'tasksEnabled is now the single switch for all task features, and capture task limits follow YAPA_CAPTURE_MAX_TASKS; remove them from the yapa row.\n',
+      + 'tasksEnabled is now the single switch for all task features. The old captureMaxTasks value is not carried over: set YAPA_CAPTURE_MAX_TASKS to keep a custom limit (default 5). Remove the retired fields from the yapa row.\n',
     );
   }
   const retiredSyncMcp = new Set<string>();

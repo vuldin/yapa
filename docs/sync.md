@@ -46,7 +46,7 @@ appear only when `remote_name` is set. The sync states:
 | `● offline since 09:12` (yellow) | the database is unreachable |
 | `● sync error since 09:12: ...` (yellow) | any other failure; `sync status` has details |
 | `○ local only` / `○ sync status unknown` (dim) | sync is off / no recent check |
-| `· capture ✗` (red, after any state) | the per-turn capture is failing: its latest run failed within the hour (a follow-through failure alone doesn't count), or more runs failed than succeeded today; `yapa capture status` has the error |
+| `· capture ✗` (red, after any state) | the per-turn capture is failing: its latest run failed within the hour (a follow-through failure alone doesn't count), or more runs failed than succeeded today; a successful run after the last recorded error clears the daily ratio; `yapa capture status` has the error |
 
 - **Install:** automatic. With the option `statusline` on (the default), the
   session-start hook writes `statusLine` in `~/.claude/settings.json`, pointing

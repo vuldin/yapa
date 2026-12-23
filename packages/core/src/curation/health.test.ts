@@ -79,6 +79,14 @@ describe('capture health records', () => {
     expect(captureFailing(h, NOW)).toBe(false);
   });
 
+  it('clears the daily failure ratio once a later run succeeds', () => {
+    let h: CaptureHealth | undefined;
+    for (let i = 0; i < 3; i++) h = applyCaptureEvent(h, { kind: 'turn_failed', error: 'bad model' }, NOW - 2 * H);
+    expect(captureFailing(h, NOW)).toBe(true);
+    h = applyCaptureEvent(h, { kind: 'turn', stored: 1, skipped: 0, settled: 0 }, NOW - H);
+    expect(captureFailing(h, NOW)).toBe(false);
+  });
+
   it('says so at session start for a day after a failure, until a run succeeds', () => {
     let h = applyCaptureEvent(undefined, { kind: 'turn_failed', error: 'claude -p: command not found' }, NOW - 3 * H);
     expect(captureDownLine(h, NOW)).toBe('**YAPA capture is failing** (extractor, 1 failed run(s) today): claude -p: command not found. So memories from recent turns may be missing; `yapa capture status` for details.');

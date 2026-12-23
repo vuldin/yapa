@@ -99,6 +99,18 @@ describe('flow goal completion gate', () => {
       .toEqual({ kind: 'allow' });
   });
 
+  it('still recognizes a tag-only legacy program parent', async () => {
+    const flow = await ensureWorkstreamFlow({
+      brief: BRIEF, collection: 'private-goal-legacy-tag', title: 'Legacy tagged flow', key: 'goal-legacy-tag',
+    });
+    await updateTask(flow.parentId, { program: false, flow_kind: undefined });
+    goals.set('s1', { objective: `Complete YAPA flow ${flow.parentId}` });
+    const next = vi.fn(async () => ({ kind: 'allow' }));
+    const denied = await preExecute({ name: 'update_goal', arguments: { action: 'complete' }, agent: { id: 's1' } }, next);
+    expect(denied).toMatchObject({ kind: 'deny' });
+    expect(denied.reason).toContain(flow.parentId);
+  });
+
   it('denies goal completion while an ordinary task named in the goal is open or has pending completion steps', async () => {
     const id = await createTask('Finish the ordinary goal task', DOR, 'private-goal-task');
     goals.set('s-task', { objective: `Complete ${id}` });
