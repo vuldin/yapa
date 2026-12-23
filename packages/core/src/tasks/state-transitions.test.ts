@@ -165,6 +165,7 @@ describe('task state transitions', () => {
     expect((await claimsFor(C))?.get(id)?.holder.session).toBe('sess-pause');
 
     const released = await updateTask(id, { status: 'pending' }, { session: 'sess-pause', actor: 'agent' });
+    expect(released.release).toBeDefined();
     expect(released.release?.kind).toBe('released');
     expect((await metadata(id)).status).toBe('pending');
     expect((await claimsFor(C))?.get(id)).toBeUndefined();
@@ -175,6 +176,7 @@ describe('task state transitions', () => {
       paused: true,
       blockedReason: 'vendor maintenance',
     }, { session: 'sess-pause', actor: 'agent' });
+    expect(blocked.release).toBeDefined();
     expect(blocked.release?.kind).toBe('released');
     expect(blocked.metadata).toMatchObject({ status: 'in_progress', paused: true, blockedReason: 'vendor maintenance' });
     expect(typeof blocked.metadata.blocked_at).toBe('number');
@@ -182,7 +184,9 @@ describe('task state transitions', () => {
 
     const queued = await nextTasks({ collection: C });
     expect(queued.ready.map(t => t.id)).not.toContain(id);
-    expect(queued.skipped.find(t => t.id === id)?.reason).toBe('blocked: vendor maintenance');
+    const pausedSkip = queued.skipped.find(t => t.id === id);
+    expect(pausedSkip).toBeDefined();
+    expect(pausedSkip?.reason).toBe('blocked: vendor maintenance');
 
     const resumed = await updateTask(id, { paused: false }, { session: 'sess-pause', actor: 'agent' });
     expect(resumed.metadata).toMatchObject({ status: 'in_progress', blockedReason: '' });
@@ -238,6 +242,7 @@ describe('task state transitions', () => {
 
     await updateTask(id, { status: 'verifying' }, { session: 'sess-verifying', actor: 'agent' });
     const released = await updateTask(id, { status: 'pending' }, { session: 'sess-verifying', actor: 'agent' });
+    expect(released.release).toBeDefined();
     expect(released.release?.kind).toBe('released');
     expect(released.metadata.status).toBe('pending');
     expect((await claimsFor(C))?.get(id)).toBeUndefined();
@@ -247,6 +252,7 @@ describe('task state transitions', () => {
       paused: true,
       blockedReason: 'awaiting reviewer',
     }, { session: 'sess-verifying-2', actor: 'agent' });
+    expect(blocked.release).toBeDefined();
     expect(blocked.release?.kind).toBe('released');
     expect(blocked.metadata).toMatchObject({ status: 'verifying', paused: true });
 
@@ -269,13 +275,37 @@ describe('task state transitions', () => {
     expect((await claimsFor(C))?.get(id)?.holder.session).toBe('sess-owner');
 
     const moved = await updateTask(id, { status: 'pending' }, { session: 'sess-other', actor: 'agent' });
-    expect(moved.release).toMatchObject({ kind: 'held_by_other' });
+    expect(moved.release).toBeDefined();
+    expect(moved.release).toMatchObject({
+      kind: 'held_by_other',
+      lease: { holder: { session: 'sess-owner' } },
+    });
     expect(moved.metadata.status).toBe('pending');
     expect((await claimsFor(C))?.get(id)?.holder.session).toBe('sess-owner');
 
     const queued = await nextTasks({ collection: C });
     expect(queued.ready.map(t => t.id)).not.toContain(id);
-    expect(queued.skipped.find(t => t.id === id)?.reason).toMatch(/^claimed by/);
+    const heldSkip = queued.skipped.find(t => t.id === id);
+    expect(heldSkip).toBeDefined();
+    expect(heldSkip?.reason).toMatch(/^claimed by/);
+  });
+
+  it('lets a non-holder complete a verifying task and ends this user’s other-session lease', async () => {
+    const C = 'private-state-complete-other-session';
+    const id = await ready(C, 'complete another session’s verifying work');
+    await updateTask(id, { status: 'in_progress' }, { session: 'sess-owner', actor: 'agent' });
+    await updateTask(id, { status: 'verifying' }, { session: 'sess-owner', actor: 'agent' });
+
+    const done = await completeTask(id, undefined, { session: 'sess-closer', actor: 'agent' }, {}, {
+      evidence: 'another session reviewed the verification evidence',
+    });
+    expect(done.release).toBeDefined();
+    expect(done.release).toMatchObject({
+      kind: 'released_other',
+      lease: { holder: { session: 'sess-owner' } },
+    });
+    expect(done.metadata).toMatchObject({ status: 'complete', resolution: 'done' });
+    expect((await claimsFor(C))?.get(id)).toBeUndefined();
   });
 
   it('refuses done completion until the task has passed through verifying with evidence', async () => {
