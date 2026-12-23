@@ -241,6 +241,12 @@ describe('rules prompt section', () => {
     expect(RULES_TEXT).toMatch(/not a workstream/i);
   });
 
+  it('requires every agent-doable step before a code change is complete', () => {
+    expect(RULES_TEXT).toContain('Before completing a code change, do every required step you can do; only steps a person alone can take may remain, named for that person.');
+    expect(RULES_TEXT).toContain('That includes applying the merged change locally (for example refreshing or rebuilding the installed copy).');
+    expect(RULES_TEXT).toContain('Do not hand an agent-doable step to the user or file it as a later task.');
+  });
+
   it('omits task sections and task tools when tasks are disabled', () => {
     const memoryOnly = rulesText(false);
     expect(memoryOnly).not.toContain('yapa_task');

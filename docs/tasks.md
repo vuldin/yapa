@@ -735,6 +735,13 @@ counts it as WIP (in `yapa flow`, not in the ready queue), and records
 `acceptance` field). Completion with evidence records `verified_at`,
 `verified_by_actor` and `verified_by_session`.
 
+Before completing a code change, every required step the agent can do must be
+done: build, test, merge, and apply the merged change locally (for example
+refresh or rebuild the installed copy). Only steps a person alone can take
+(for example restarting the host) may remain, and the agent names them for
+that person. The agent must not hand an agent-doable step to the user or file
+it as a later task.
+
 The **verification queue** is separate from the ready queue:
 `yapa task next --queue verification` (the `task_next` tool's
 `queue: "verification"`) offers unclaimed `verifying` tasks whose dependencies

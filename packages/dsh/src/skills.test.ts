@@ -39,6 +39,12 @@ describe('YAPA skill registration', () => {
     expect(work).toContain('spec-clarity');
     expect(work).toContain('human-approved revision');
     expect(standup).toContain('spec-gated');
+    const completionRule = 'Before completing a code change, do every required step you can do; only steps a person alone can take may remain, named for that person.';
+    const flat = (text: string) => text.replace(/\s+/g, ' ');
+    expect(flat(ready)).toContain(completionRule);
+    expect(flat(work)).toContain(completionRule);
+    expect(flat(ready)).toContain('Do not hand an agent-doable step to the user or file it as a later task.');
+    expect(flat(work)).toContain('That includes applying the merged change locally');
   });
 
   it('registers nothing when tasksEnabled is false', () => {
@@ -88,6 +94,10 @@ describe('YAPA skill registration', () => {
     expect(standup).toContain('spec-gated');
     expect(ready).toContain('dependency cascade claims are refused');
     expect(dshReady).toContain('dependency cascade claims are refused');
+    for (const content of [ready, work]) {
+      expect(normalized(content)).toContain('Before completing a code change, do every required step you can do; only steps a person alone can take may remain, named for that person.');
+      expect(normalized(content)).toContain('Do not hand an agent-doable step to the user or file it as a later task.');
+    }
 
     const dshReadySpec = normalized(paragraph(dshReady, 'When the collection has an active project spec'));
     const pluginReadySpec = normalized(paragraph(ready, 'When the collection has an active project spec'));

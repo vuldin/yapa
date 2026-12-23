@@ -48,9 +48,13 @@ must be approved and published by a person, which agent tools cannot submit.
 ## Definition of done
 
 Work is done when its acceptance check passes, the relevant tests pass, review
-has happened, and the repository's documentation/release rules are met. Record
-the acceptance check as **evidence** — a commit/PR, test output, review note,
-or another concrete check. Move the same task through `verifying`, then
+has happened, and the repository's documentation/release rules are met. Before
+completing a code change, do every required step you can do; only steps a
+person alone can take may remain, named for that person. That includes applying
+the merged change locally (for example refreshing or rebuilding the installed
+copy). Do not hand an agent-doable step to the user or file it as a later task.
+Record the acceptance check as **evidence** — a commit/PR, test output, review
+note, or another concrete check. Move the same task through `verifying`, then
 complete it:
 
 1. `task_update` with `status: "verifying"` (this claims the task and counts it
