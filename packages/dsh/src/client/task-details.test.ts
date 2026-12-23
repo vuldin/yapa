@@ -266,6 +266,26 @@ describe('task start details', () => {
     expect(byKey.specChangeRequest).toContain('published as spec-rev-2');
   });
 
+  it('shows a spec-read failure and a legacy pre-spec task', () => {
+    const unavailable = taskDetailLines({
+      ...task,
+      status: 'pending',
+      specAdmission: { applicable: true, ready: false, reason: 'project spec is unavailable: store unavailable' },
+      specUnavailable: { source: 'active-spec', reason: 'store unavailable' },
+    }, 'project-yapa', now, 'en', t);
+    const unavailableKey = Object.fromEntries(unavailable.map(line => [line.key, line.value]));
+    expect(unavailableKey.specUnavailable).toBe('active spec revision could not be read: store unavailable');
+    expect(unavailableKey.specCheck).toBeUndefined();
+
+    const legacy = taskDetailLines({
+      ...task,
+      status: 'pending',
+      specAdmission: { applicable: true, ready: false, legacy: true, revision: 'spec-rev-2' },
+    }, 'project-yapa', now, 'en', t);
+    const legacyKey = Object.fromEntries(legacy.map(line => [line.key, line.value]));
+    expect(legacyKey.specLegacy).toContain("Pending task created before the project's first spec copy");
+  });
+
   it('shows the origin session title in place of its raw id when known', () => {
     const lines = taskDetailLines(task, 'project-yapa', now, 'en', t, {
       originSessionTitle: 'Reconcile the YAPA backlog',

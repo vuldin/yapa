@@ -9,7 +9,7 @@ vi.mock('@yapa/core', async importOriginal => ({ ...(await importOriginal<any>()
 
 import {
   createConfig, createLocalStore, createNewCollection, createTask as createTaskRaw, ensureWorkstreamFlow, getActiveProjectSpec, getCollectionCount, getConfig, getTask, listCollections, patchDocument,
-  installBaselineProjectSpec, publishProjectSpecRevision, recordHumanSpecApproval,
+  installBaselineProjectSpec, projectSpecHeadDocumentId, publishProjectSpecRevision, recordHumanSpecApproval,
   readImpactEvents, readLastWrite, resetConfig, resetStore, setConfig, setStore, claimsFor, updateTask,
 } from '@yapa/core';
 import { withSyncOnWrite, SYNC_ON_WRITE_TOOLS, registerTools } from './tools.js';
@@ -876,5 +876,41 @@ describe('registered tools over the local store', () => {
     const bad = await call('project_spec', { collection: 'private-mcp-bad-rules-test' });
     expect(bad.content[0].text).toContain('- (none)');
     expect(bad.content[0].text).toContain('Rules error:');
+  });
+
+  it('task views show a pre-spec legacy task and name spec-read failures', async () => {
+    const C = 'private-mcp-spec-view';
+    const created = await createReady({ title: 'spec view task', collection: C });
+    const id = created.content[0].text.match(/(tester-\d+)/)![1];
+    const before = await call('task_list', { collection: C });
+    expect(before.content[0].text).toContain(id);
+    expect(before.content[0].text).not.toContain('spec unavailable');
+    const beforeDetail = await call('task_list', { id });
+    expect(beforeDetail.content[0].text).not.toContain('Spec check:');
+
+    const installed = await installBaselineProjectSpec(C);
+    await patchDocument(C, id, { created_at: installed.head.createdAt - 1 });
+    const legacyList = await call('task_list', { collection: C });
+    expect(legacyList.content[0].text).toContain('legacy pre-spec task');
+    const legacyDetail = await call('task_list', { id });
+    expect(legacyDetail.content[0].text).toContain("Legacy: pending task created before the project's first spec copy");
+
+    await patchDocument(C, projectSpecHeadDocumentId(C), { type: 'not_project_spec_head' });
+    const headList = await call('task_list', { collection: C });
+    expect(headList.content[0].text).toContain('spec unavailable (spec head)');
+    expect(headList.content[0].text).not.toContain('spec check none');
+    const headDetail = await call('task_list', { id });
+    expect(headDetail.content[0].text).toContain('Spec unavailable (project spec head could not be read)');
+    expect(headDetail.content[0].text).not.toContain('Spec check: none');
+
+    const activeFailure = 'private-mcp-spec-active-failure';
+    const second = await createReady({ title: 'active spec failure task', collection: activeFailure });
+    const secondId = second.content[0].text.match(/(tester-\d+)/)![1];
+    await installBaselineProjectSpec(activeFailure);
+    await patchDocument(activeFailure, projectSpecHeadDocumentId(activeFailure), { active_revision_id: 'spec-rev-missing' });
+    const activeList = await call('task_list', { collection: activeFailure });
+    expect(activeList.content[0].text).toContain('spec unavailable (active spec)');
+    const activeDetail = await call('task_list', { id: secondId });
+    expect(activeDetail.content[0].text).toContain('Spec unavailable (active spec revision could not be read)');
   });
 });

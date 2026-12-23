@@ -20,8 +20,7 @@ import {
   isSyncableCollection,
   isSyncConfigured,
   getDocumentsByIds,
-  getActiveProjectSpec,
-  getProjectSpecHead,
+  readProjectSpecForDisplay,
   openWaits,
   isProgramTask,
   isTaskClosed,
@@ -45,6 +44,7 @@ import {
   type SyncHealth,
   type TaskListResult,
   type ProjectSpecRevision,
+  type TaskSpecUnavailable,
   type SpecChangeItemDisposition,
   taskSpecSurfaceView,
   remoteStatuses,
@@ -144,6 +144,8 @@ export function classifyTasks(
     activeSpec?: ProjectSpecRevision | null;
     /** When the project's spec head was created. */
     specHeadCreatedAt?: number;
+    /** A failed spec read for the task's collection. */
+    specUnavailable?: TaskSpecUnavailable;
     /** Task ids to include even when a claim would otherwise hide them (for display-only links). */
     include?: ReadonlySet<string>;
   } = {},
@@ -249,7 +251,10 @@ export function classifyTasks(
         .map(id => opts.memories!.get(id))
         .filter((memory): memory is YapaLinkedMemory => !!memory)
       : [];
-    const specView = taskSpecSurfaceView(meta, opts.activeSpec, { headCreatedAt: opts.specHeadCreatedAt });
+    const specView = taskSpecSurfaceView(meta, opts.activeSpec, {
+      headCreatedAt: opts.specHeadCreatedAt,
+      ...(opts.specUnavailable ? { unavailable: opts.specUnavailable } : {}),
+    });
     const specRequestRaw = meta.spec_change_request;
     const specChangeRequest = specRequestRaw && typeof specRequestRaw === 'object' && !Array.isArray(specRequestRaw)
       && typeof specRequestRaw.revisionId === 'string' && Array.isArray(specRequestRaw.clauses)
@@ -347,10 +352,12 @@ export function classifyTasks(
         ? { specAdmission: {
           applicable: specView.applicable,
           ready: specView.ready,
+          ...(specView.legacy ? { legacy: true } : {}),
           ...(specView.revision ? { revision: specView.revision } : {}),
           ...(specView.reason ? { reason: specView.reason } : {}),
         } }
         : {}),
+      ...(specView.unavailable ? { specUnavailable: specView.unavailable } : {}),
       ...(specChangeRequest ? { specChangeRequest } : {}),
       ...(specChangeBatch ? { specChangeBatch } : {}),
       ...(taskNotes(meta.notes) ? { notes: taskNotes(meta.notes) } : {}),
@@ -629,15 +636,9 @@ export async function buildStatusSnapshot(
         } catch {
           tasksKnown = false;
         }
-        let activeSpec: ProjectSpecRevision | null = null;
-        let specHead: Awaited<ReturnType<typeof getProjectSpecHead>> = null;
-        try {
-          activeSpec = await getActiveProjectSpec(detection.collection);
-          if (activeSpec) specHead = await getProjectSpecHead(detection.collection);
-        } catch {
-          activeSpec = null;
-          specHead = null;
-        }
+        const specRead = await readProjectSpecForDisplay(detection.collection);
+        const activeSpec = specRead.activeSpec;
+        const specHead = specRead.head;
         const openTasks = tasks.filter(t => !isTaskClosed(t.metadata));
         const parentIds = parentIdsByChild(openTasks);
         // Resolve linked memories and related tasks so the task card can show
@@ -719,6 +720,7 @@ export async function buildStatusSnapshot(
           localUser,
           activeSpec,
           specHeadCreatedAt: specHead?.createdAt,
+          ...(specRead.unavailable ? { specUnavailable: specRead.unavailable } : {}),
           ...(linkedMemories ? { memories: linkedMemories } : {}),
           ...(linkedTasks ? { taskLinks: linkedTasks } : {}),
           ...(parentIds.size > 0 ? { parents: parentIds } : {}),

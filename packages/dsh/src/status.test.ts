@@ -187,6 +187,27 @@ describe('task classification', () => {
     });
   });
 
+  it('shows a spec read failure distinctly and keeps a pre-spec legacy marker', () => {
+    const activeSpec = {
+      id: 'spec-rev-2', project: 'project-demo', sequence: 2, content: '', contentHash: '',
+      clauses: [{ id: 'SCOPE-2', title: 'Spec silence is not permission', authority: 'human-only' }],
+      origin: 'human-approved', authorityBasis: 'human approval', createdAt: 100,
+    } as any;
+    const legacy = classifyTasks([task('legacy', { status: 'pending', created_at: 50 })], new Map(), {
+      activeSpec, specHeadCreatedAt: 100,
+    });
+    expect(legacy.open[0]).toMatchObject({ specAdmission: { legacy: true, applicable: true, ready: false } });
+    expect(legacy.open[0].specUnavailable).toBeUndefined();
+
+    const unavailable = classifyTasks([task('unavailable', { status: 'pending' })], new Map(), {
+      specUnavailable: { source: 'active-spec', reason: 'store unavailable' },
+    });
+    expect(unavailable.open[0]).toMatchObject({
+      specUnavailable: { source: 'active-spec', reason: 'store unavailable' },
+      specAdmission: { applicable: true, ready: false, reason: expect.stringContaining('store unavailable') },
+    });
+  });
+
   it('shows only this session\'s claims and hides claims held elsewhere', () => {
     const tasks = [
       task('a', { status: 'pending', priority: 'low', due_date: 200 }),

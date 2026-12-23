@@ -86,6 +86,17 @@ export function taskDetailLines(
       ? task.missingDefinitionOfReady.map(field => taskFieldLabel(field, t)).join(', ')
       : undefined);
   add('specRevision', 'tasks.detail.specRevision', task.specAdmission?.revision);
+  if (task.specUnavailable) {
+    const source = task.specUnavailable.source === 'spec-head'
+      ? translated(t, 'tasks.detail.specSourceHead', 'project spec head')
+      : translated(t, 'tasks.detail.specSourceActive', 'active spec revision');
+    add('specUnavailable', 'tasks.detail.specUnavailable',
+      t('tasks.detail.specUnavailableValue', { source, reason: task.specUnavailable.reason }));
+  }
+  if (task.specAdmission?.legacy) {
+    add('specLegacy', 'tasks.detail.specLegacy',
+      translated(t, 'tasks.detail.specLegacyValue', "Pending task created before the project's first spec copy; it needs a spec check before work starts."));
+  }
   if (task.specCheck) {
     const clauseText = (clause: string): string => {
       const by = task.specCheck?.overrides?.find(entry => entry.clause === clause)?.by;
@@ -101,7 +112,7 @@ export function taskDetailLines(
     add('specCheck', 'tasks.detail.specCheck',
       `${outcome} · ${task.specCheck.revision} · ${clauses}${revise}`
       + (task.specCheck.rationale ? ` — ${task.specCheck.rationale}` : ''));
-  } else if (task.specAdmission?.applicable) {
+  } else if (task.specAdmission?.applicable && !task.specUnavailable) {
     add('specCheck', 'tasks.detail.specCheck', task.specAdmission.reason ?? translated(t, 'tasks.detail.specCheckMissing', 'none'));
   }
   if (task.specGate) {
