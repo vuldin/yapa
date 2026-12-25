@@ -22,7 +22,7 @@ export type ProjectRuleMode = (typeof PROJECT_RULE_MODES)[number];
 export const PROJECT_RULE_KINDS = ['paths', 'command', 'pull_request'] as const;
 export type ProjectRuleKind = (typeof PROJECT_RULE_KINDS)[number];
 
-export const PROJECT_COMMAND_TRIGGERS = ['integration'] as const;
+export const PROJECT_COMMAND_TRIGGERS = ['integration', 'post_merge'] as const;
 export type ProjectCommandTrigger = (typeof PROJECT_COMMAND_TRIGGERS)[number];
 
 /** Default and ceiling for a rule command check's run time. */
@@ -200,6 +200,9 @@ function parseRule(raw: unknown, index: number): ProjectRule {
     if (!(PROJECT_COMMAND_TRIGGERS as readonly string[]).includes(trigger)) {
       fail(`unknown command trigger "${trigger}" in rule ${id}; use ${PROJECT_COMMAND_TRIGGERS.join(', ')}`);
     }
+    if (trigger === 'post_merge' && base.mode !== 'warn') {
+      fail(`command rule "${id}" with trigger post_merge must use warn mode; post-merge failures never block or unmerge`);
+    }
     const command = nonEmptyString(obj.command, `${id}.command`);
     const args = obj.args === undefined ? [] : stringArray(obj.args, `${id}.args`);
     const timeoutMs = obj.timeoutMs === undefined ? DEFAULT_COMMAND_TIMEOUT_MS : obj.timeoutMs;
@@ -375,6 +378,8 @@ export interface ProjectRuleResult {
   mode: ProjectRuleMode;
   passed: boolean;
   reason?: string;
+  /** For command rules: the point in the integration lifecycle when it ran. */
+  trigger?: ProjectCommandTrigger;
   /** Captured command output (abbreviated) for a command rule. */
   output?: string;
 }

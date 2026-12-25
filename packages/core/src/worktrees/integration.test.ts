@@ -374,6 +374,98 @@ describe('session worktree integration', () => {
     ]);
   });
 
+  it('runs post_merge commands only after the merged commit is verified and never blocks on them', async () => {
+    const worktree = await ensureSessionWorktree({ folder: repo, sessionId: 'integration-rule-post-merge' });
+    writeFileSync(join(worktree!.path, 'code.txt'), 'change\n');
+    const pr = new FakePullRequests();
+    const calls: string[] = [];
+    let ancestorChecked = false;
+    let postMergeSawVerifiedMerge = false;
+    const run: IntegrationCommandRunner = async (command, args, cwd, options) => {
+      if (command === 'check-pre') {
+        calls.push('pre');
+        return { code: 0, stdout: 'pre ok\n', stderr: '' };
+      }
+      if (command === 'check-post') {
+        calls.push('post');
+        postMergeSawVerifiedMerge = ancestorChecked;
+        return { code: 0, stdout: 'post ok\n', stderr: '' };
+      }
+      if (command === 'check-post-fail') {
+        calls.push('post-fail');
+        return { code: 3, stdout: 'post failed\n', stderr: 'details\n' };
+      }
+      if (command === 'check-post-throw') {
+        calls.push('post-throw');
+        throw new Error('runner exploded');
+      }
+      const result = await defaultIntegrationCommandRunner(command, args, cwd, options);
+      if (command === 'git' && args[0] === 'merge-base' && args[1] === '--is-ancestor') ancestorChecked = true;
+      return result;
+    };
+    const result = await integrateWorktree({
+      collection: 'project-test',
+      taskId: 't-rule-post-merge',
+      taskTitle: 'Post-merge checks',
+      worktreePath: worktree!.path,
+      branch: worktree!.branch,
+      repositoryRoot: repo,
+      baseBranch: 'main',
+      policy: YAPA_POLICY,
+      rules: rulesWith([
+        { id: 'pre', kind: 'command', mode: 'block', command: 'check-pre' },
+        { id: 'post', kind: 'command', mode: 'warn', trigger: 'post_merge', command: 'check-post' },
+        { id: 'post-throw', kind: 'command', mode: 'warn', trigger: 'post_merge', command: 'check-post-throw' },
+        { id: 'post-fail', kind: 'command', mode: 'warn', trigger: 'post_merge', command: 'check-post-fail' },
+      ]),
+      pullRequests: pr,
+      run,
+      gates: GATES,
+    });
+    expect(calls).toEqual(['pre', 'post', 'post-throw', 'post-fail']);
+    expect(postMergeSawVerifiedMerge).toBe(true);
+    expect(result.status).toBe('merged');
+    if (result.status !== 'merged') throw new Error('expected merged');
+    expect(result.ruleResults).toEqual([
+      expect.objectContaining({ id: 'pre', kind: 'command', mode: 'block', trigger: 'integration', passed: true }),
+      expect.objectContaining({ id: 'post', kind: 'command', mode: 'warn', trigger: 'post_merge', passed: true, output: 'post ok' }),
+      expect.objectContaining({ id: 'post-throw', kind: 'command', mode: 'warn', trigger: 'post_merge', passed: false, output: 'runner exploded' }),
+      expect.objectContaining({ id: 'post-fail', kind: 'command', mode: 'warn', trigger: 'post_merge', passed: false, output: 'post failed\ndetails' }),
+    ]);
+    expect(pr.mergeCalls).toBe(1);
+  });
+
+  it('does not run post_merge commands when a pre-merge gate blocks the merge', async () => {
+    const worktree = await ensureSessionWorktree({ folder: repo, sessionId: 'integration-rule-post-merge-blocked' });
+    writeFileSync(join(worktree!.path, 'CHANGELOG.md'), 'change\n');
+    let postMergeRuns = 0;
+    const result = await integrateWorktree({
+      collection: 'project-test',
+      taskId: 't-rule-post-merge-blocked',
+      taskTitle: 'Blocked post-merge checks',
+      worktreePath: worktree!.path,
+      branch: worktree!.branch,
+      repositoryRoot: repo,
+      baseBranch: 'main',
+      policy: YAPA_POLICY,
+      rules: rulesWith([
+        { id: 'blocked', kind: 'paths', mode: 'block', forbid: ['CHANGELOG.md'] },
+        { id: 'post', kind: 'command', mode: 'warn', trigger: 'post_merge', command: 'check-post' },
+      ]),
+      pullRequests: new FakePullRequests(),
+      run: async (command, args, cwd, options) => {
+        if (command === 'check-post') {
+          postMergeRuns += 1;
+          return { code: 0, stdout: 'should not run\n', stderr: '' };
+        }
+        return defaultIntegrationCommandRunner(command, args, cwd, options);
+      },
+      gates: GATES,
+    });
+    expect(result).toMatchObject({ status: 'blocked', stage: 'gates' });
+    expect(postMergeRuns).toBe(0);
+  });
+
   it('validates pull-request body rules against the supplied PR body', async () => {
     const worktree = await ensureSessionWorktree({ folder: repo, sessionId: 'integration-rule-pr' });
     writeFileSync(join(worktree!.path, 'code.txt'), 'change\n');

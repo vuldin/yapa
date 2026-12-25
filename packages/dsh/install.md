@@ -190,6 +190,39 @@ ln -sfn /absolute/path/to/yapa/packages/dsh ~/.dsh/profiles/<profile>/node_modul
 …and add the `cordis.patch.yml` row shown above to the profile. This is the
 fallback; `dsh plugin add` is the supported path.
 
+### Refreshing a local DSH development install
+
+When a DSH profile links this repository's `packages/dsh` checkout, use the
+repository command after changes are merged to `main`:
+
+```sh
+node scripts/local-dsh-install.mjs
+```
+
+It fetches `origin/main`, builds it in a dedicated git worktree under
+`~/.local/share/yapa/dsh-releases`, and atomically points
+`~/.local/share/yapa/dsh-current` at the new build only after it succeeds. A
+failed build removes that attempt and leaves `dsh-current` and the recorded
+install state on the last good release. Concurrent refreshes serialize on a
+lock.
+
+When the profile links this repository's `packages/dsh` checkout, the command
+migrates it once to the stable `dsh-current` path (backing up `package.json`
+and `pnpm-lock.yaml`) and updates the known DSH launcher hook
+`~/.local/bin/dsh-next-launch` to call the repository command. It never installs
+the development checkout or a session worktree as the release: the build comes
+from the fetched `origin/main` commit. On a device with no local DSH profile
+that links YAPA it is a successful no-op.
+
+Run it once after this version is merged on a host with a dev-linked profile;
+the installed release is then refreshed through the launcher hook at DSH
+starts. A project's `yapa-rules` block can also run the command as a
+`post_merge` rule after the merge is verified; project-yapa enables that rule
+in a later owner-approved revision. After a refresh, restart DSH to load the
+new `installedCommit` recorded in `~/.local/share/yapa/dsh-install-state.json`.
+Use `--help` for the path options (`--repo`, `--state-root`,
+`--dsh-profiles-root`, `--launcher`) and `--quiet`.
+
 ## Verify
 
 In any session:

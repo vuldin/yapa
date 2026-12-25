@@ -8,6 +8,9 @@ import { fileURLToPath } from 'node:url';
 import { bundleManifest, providerEntries, pruneProviderFiles } from './build-release-assets.mjs';
 import { MANIFEST_PATHS, validateReleaseVersions } from './check-release-versions.mjs';
 import { readReleaseVersion, releaseCheckCommand } from './release-check.mjs';
+// The local DSH install refresh tests ship with the release-script tests so
+// the root `npm test` entry point runs them without a package.json change.
+import './local-dsh-install.test.mjs';
 
 test('pruneProviderFiles removes only onnxruntime GPU provider libraries', () => {
   const dir = mkdtempSync(join(tmpdir(), 'yapa-release-assets-'));

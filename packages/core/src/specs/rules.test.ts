@@ -175,6 +175,22 @@ ${rulesBlock('{"id":"two","kind":"command","mode":"block","command":"npm","args"
     expect(describeProjectRule(rules[1])).toBe('two [block] command: npm test (trigger integration, timeout 600000ms)');
   });
 
+  it('parses the post_merge command trigger in warn mode', () => {
+    const { rules } = parseProjectRules(rulesBlock(
+      '{"id":"refresh","kind":"command","mode":"warn","trigger":"post_merge","command":"npm","args":["run","build:all"]}',
+    ));
+    expect(rules[0]).toEqual({
+      id: 'refresh',
+      kind: 'command',
+      mode: 'warn',
+      trigger: 'post_merge',
+      command: 'npm',
+      args: ['run', 'build:all'],
+      timeoutMs: DEFAULT_COMMAND_TIMEOUT_MS,
+    });
+    expect(describeProjectRule(rules[0])).toContain('trigger post_merge');
+  });
+
   it('rejects malformed, unknown or duplicate rule content instead of guessing', () => {
     const parse = (body: string) => () => parseProjectRules(body);
     expect(parse('```yapa-rules\n{not json\n```')).toThrow(ProjectRulesError);
@@ -193,6 +209,8 @@ ${rulesBlock('{"id":"two","kind":"command","mode":"block","command":"npm","args"
     expect(parse(rulesBlock('{"id":"x","kind":"paths","mode":"block","forbid":["a"],"unknown":1}'))).toThrow(/unknown field/);
     expect(parse(rulesBlock('{"id":"x","kind":"command","mode":"block"}'))).toThrow(/command/);
     expect(parse(rulesBlock('{"id":"x","kind":"command","mode":"block","command":"npm","trigger":"commit"}'))).toThrow(/unknown command trigger/);
+    expect(parse(rulesBlock('{"id":"x","kind":"command","mode":"block","command":"npm","trigger":"post_merge"}'))).toThrow(/post_merge.*warn mode/);
+    expect(parse(rulesBlock('{"id":"x","kind":"command","trigger":"post_merge","command":"npm"}'))).toThrow(/mode/);
     expect(parse(rulesBlock('{"id":"x","kind":"command","mode":"block","command":"npm","timeoutMs":0}'))).toThrow(/timeoutMs/);
     expect(parse(rulesBlock('{"id":"x","kind":"command","mode":"block","command":"npm","timeoutMs":3600001}'))).toThrow(/timeoutMs/);
     expect(parse(rulesBlock('{"id":"x","kind":"pull_request","mode":"block"}'))).toThrow(/bodyIncludes or bodySections/);
