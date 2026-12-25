@@ -22,6 +22,7 @@ import {
   checkProjectPullRequestRule,
   getProjectRules,
   projectRuleApplies,
+  type ProjectCommandRule,
   type ProjectRuleResult,
   type ProjectRules,
 } from '../specs/rules.js';
@@ -386,6 +387,21 @@ export async function integrateWorktree(input: IntegrateWorktreeInput): Promise<
 
   const ruleContext = { tags: input.taskTags ?? [], categories };
   const ruleResults: ProjectRuleResult[] = [];
+  const runCommandRule = async (rule: ProjectCommandRule): Promise<ProjectRuleResult> => {
+    let result: IntegrationCommandResult;
+    try {
+      result = await run(rule.command, rule.args, input.worktreePath, { timeoutMs: rule.timeoutMs });
+    } catch (e) {
+      result = { code: 1, stdout: '', stderr: e instanceof Error ? e.message : String(e) };
+    }
+    const passed = result.code === 0;
+    const output = [result.stdout.trim(), result.stderr.trim()].filter(Boolean).join('\n');
+    return {
+      id: rule.id, kind: rule.kind, mode: rule.mode, passed, trigger: rule.trigger,
+      ...(passed ? {} : { reason: `command exited with code ${result.code}` }),
+      ...(output ? { output: output.length > 2000 ? `${output.slice(0, 2000)}…` : output } : {}),
+    };
+  };
   for (const rule of rules.rules) {
     if (!projectRuleApplies(rule, ruleContext)) continue;
     if (rule.kind === 'paths') {
@@ -401,19 +417,9 @@ export async function integrateWorktree(input: IntegrateWorktreeInput): Promise<
         ...(check.reason ? { reason: check.reason } : {}),
       });
     } else if (rule.kind === 'command') {
-      let result: IntegrationCommandResult;
-      try {
-        result = await run(rule.command, rule.args, input.worktreePath, { timeoutMs: rule.timeoutMs });
-      } catch (e) {
-        result = { code: 1, stdout: '', stderr: e instanceof Error ? e.message : String(e) };
-      }
-      const passed = result.code === 0;
-      const output = [result.stdout.trim(), result.stderr.trim()].filter(Boolean).join('\n');
-      ruleResults.push({
-        id: rule.id, kind: rule.kind, mode: rule.mode, passed,
-        ...(passed ? {} : { reason: `command exited with code ${result.code}` }),
-        ...(output ? { output: output.length > 2000 ? `${output.slice(0, 2000)}…` : output } : {}),
-      });
+      // Post-merge commands run only after the merge is verified on the base branch.
+      if (rule.trigger === 'post_merge') continue;
+      ruleResults.push(await runCommandRule(rule));
     }
   }
   const failures: string[] = ruleResults
@@ -471,6 +477,20 @@ export async function integrateWorktree(input: IntegrateWorktreeInput): Promise<
         status: 'blocked', stage: 'verify-merged', branch, commit: headCommit, pullRequest, categories, ruleResults,
         reason: `merge commit ${state.mergeCommit} is not on ${baseRef}`,
       };
+    }
+    // Post-merge commands are warnings only: they run after the merge is
+    // verified, and neither their failure nor a runner error unmerges or blocks.
+    for (const rule of rules.rules) {
+      if (rule.kind !== 'command' || rule.trigger !== 'post_merge') continue;
+      try {
+        if (!projectRuleApplies(rule, ruleContext)) continue;
+        ruleResults.push(await runCommandRule(rule));
+      } catch (e) {
+        ruleResults.push({
+          id: rule.id, kind: 'command', mode: 'warn', passed: false, trigger: 'post_merge',
+          reason: `post-merge rule could not be run: ${e instanceof Error ? e.message : String(e)}`,
+        });
+      }
     }
     return {
       status: 'merged',

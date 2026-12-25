@@ -165,10 +165,15 @@ The rule kinds are:
   path; `requireAny` means at least one changed path matches one of the listed
   globs.
 - `command` — `command` (the executable), optional `args`, `trigger`
-  (currently `integration`) and optional `timeoutMs` (default 600000, maximum
-  3600000). Rules are argv-based: `command` names the executable and `args`
-  are passed as separate arguments, never through a shell. The command is
-  run in the session worktree at its trigger.
+  (`integration`, the default, or `post_merge`) and optional `timeoutMs`
+  (default 600000, maximum 3600000). Rules are argv-based: `command` names the
+  executable and `args` are passed as separate arguments, never through a
+  shell. The command is run in the session worktree at its trigger. A
+  `post_merge` rule must use `warn` mode and is rejected if declared `block`:
+  it is skipped by the pre-merge gates, then runs synchronously only after the
+  merge commit is verified on the remote base branch. Its result and output
+  are recorded with the merged integration state and surfaced to the session;
+  a failure is a warning and neither unmerges nor blocks completion.
 - `pull_request` — `bodyIncludes` (literal fragments) and/or `bodySections`
   (Markdown heading titles, matched at any heading level). Both must be
   present in the PR body.
@@ -191,9 +196,12 @@ session worktree using the executable and arguments directly (no shell). The
 results are stored on the task's integration state. A failing `block` rule
 fails the merge gates and leaves the task paused at its stage with the rule id
 and reason;
-a failing `warn` rule is recorded and surfaced without blocking. Task tags and
-the change's lifecycle categories (including `protected_paths`) select which
-rules apply.
+a failing `warn` rule is recorded and surfaced without blocking. After the
+merge commit is verified on the remote base branch, applicable `post_merge`
+command rules run and their results/output are recorded with the merged
+outcome; their failures are warnings only. They do not run when the lifecycle
+routes the merge to a person (`needs-human`). Task tags and the change's
+lifecycle categories (including `protected_paths`) select which rules apply.
 
 Where the host has hooks (DeepSeek Harness and Claude Code), YAPA also
 evaluates path rules before file edits and before git commit or push: a

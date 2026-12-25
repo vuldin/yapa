@@ -1273,9 +1273,13 @@ export function registerTools(server: McpServer): void {
         });
         const o = result.outcome;
         const ruleResults = 'ruleResults' in o ? o.ruleResults ?? [] : [];
-        const warnings = ruleResults.filter(rule => !rule.passed && rule.mode === 'warn');
+        const postMerge = ruleResults.filter(rule => rule.trigger === 'post_merge');
+        const warnings = ruleResults.filter(rule => rule.trigger !== 'post_merge' && !rule.passed && rule.mode === 'warn');
         const warningText = warnings.length
           ? `\nProject rule warning${warnings.length === 1 ? '' : 's'}: ${warnings.map(rule => `${rule.id}: ${rule.reason ?? 'failed'}`).join('; ')}`
+          : '';
+        const postMergeText = postMerge.length
+          ? `\nPost-merge rule result${postMerge.length === 1 ? '' : 's'}: ${postMerge.map(rule => `${rule.id}: ${rule.passed ? 'passed' : (rule.reason ?? 'failed')}${rule.output ? ` — ${rule.output}` : ''}`).join('; ')}`
           : '';
         const text = o.status === 'merged'
           ? `Merged task ${id}: ${o.commit} -> ${o.mergeCommit} (${o.pullRequest.url})`
@@ -1284,7 +1288,7 @@ export function registerTools(server: McpServer): void {
             : o.status === 'blocked'
               ? `Task ${id} integration blocked at ${o.stage}: ${o.reason}`
               : `Task ${id}: no code changes to integrate`;
-        return { content: [{ type: 'text' as const, text: `${text}${warningText}` }] };
+        return { content: [{ type: 'text' as const, text: `${text}${warningText}${postMergeText}` }] };
       } catch (e) {
         return typedError(e);
       }

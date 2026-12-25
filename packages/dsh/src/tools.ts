@@ -1754,9 +1754,13 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
       const o = result.outcome;
       const status = o.status;
       const ruleResults = 'ruleResults' in o ? o.ruleResults ?? [] : [];
-      const warnings = ruleResults.filter(rule => !rule.passed && rule.mode === 'warn');
+      const postMerge = ruleResults.filter(rule => rule.trigger === 'post_merge');
+      const warnings = ruleResults.filter(rule => rule.trigger !== 'post_merge' && !rule.passed && rule.mode === 'warn');
       const warningText = warnings.length
         ? `\nProject rule warning${warnings.length === 1 ? '' : 's'}: ${warnings.map(rule => `${rule.id}: ${rule.reason ?? 'failed'}`).join('; ')}`
+        : '';
+      const postMergeText = postMerge.length
+        ? `\nPost-merge rule result${postMerge.length === 1 ? '' : 's'}: ${postMerge.map(rule => `${rule.id}: ${rule.passed ? 'passed' : (rule.reason ?? 'failed')}${rule.output ? ` — ${rule.output}` : ''}`).join('; ')}`
         : '';
       const summary = o.status === 'merged'
         ? `Merged task ${args.id}: ${o.commit} -> ${o.mergeCommit} (${o.pullRequest.url})`
@@ -1765,7 +1769,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
           : o.status === 'blocked'
             ? `Task ${args.id} integration blocked at ${o.stage}: ${o.reason}`
             : `Task ${args.id}: no code changes to integrate`;
-      return { id: args.id, status, summary: `${summary}${warningText}` };
+      return { id: args.id, status, summary: `${summary}${warningText}${postMergeText}` };
     },
     presentCall: args => ({ card: 'generic', title: `Integrate task ${args.id}`, kind: 'edit' }),
   }));
