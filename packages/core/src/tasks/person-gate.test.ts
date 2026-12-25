@@ -20,6 +20,7 @@ describe('shared task human gate', () => {
       ['waiting', subject('waiting', { waitsOn: ['decision-open', 'decision-settled'] })],
       ['human-gate', subject('human-gate', { specGate: { kind: 'spec-check', nextActor: 'human' } })],
       ['agent-gate', subject('agent-gate', { specGate: { kind: 'spec-change', nextActor: 'agent', target: 'request' } })],
+      ['spec-change-agent', subject('spec-change-agent', { specGate: { kind: 'spec-change', nextActor: 'agent' } })],
       ['request', subject('request', { specChangeRequest: {} })],
       ['published-request', subject('published-request', { specChangeRequest: { publishedRevisionId: 'rev-2' } })],
       ['human-dependency', subject('human-dependency', { tags: ['needs-human'] })],
@@ -35,6 +36,7 @@ describe('shared task human gate', () => {
     expect(taskNeedsPerson(byId.get('waiting')!, openWaitIds, byId)).toBe(true);
     expect(taskNeedsPerson(byId.get('human-gate')!, openWaitIds, byId)).toBe(true);
     expect(taskNeedsPerson(byId.get('agent-gate')!, openWaitIds, byId)).toBe(true);
+    expect(taskNeedsPerson(byId.get('spec-change-agent')!, openWaitIds, byId)).toBe(true);
     expect(taskNeedsPerson(byId.get('request')!, openWaitIds, byId)).toBe(true);
     expect(taskNeedsPerson(byId.get('published-request')!, openWaitIds, byId)).toBe(false);
     expect(taskNeedsPerson(byId.get('transitive')!, openWaitIds, byId)).toBe(true);

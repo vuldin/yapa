@@ -3,6 +3,7 @@ import type { YapaTaskView } from '../status-types.js';
 import { clearTaskCard, getTaskCard } from './task-card-store.js';
 import {
   createTaskStartActions,
+  startRunsSpecCheck,
   taskCardAction,
   taskDecisionErrorMessage,
   taskReviewErrorMessage,
@@ -253,6 +254,7 @@ describe('session task-card orchestration', () => {
 describe('task start gating and failure text', () => {
   it('decides which action a task card offers', () => {
     expect(taskCardAction({ status: 'intake' })).toBe('review');
+    expect(taskCardAction({ status: 'intake', needsPerson: true })).toBe('review');
     expect(taskCardAction({
       status: 'ready',
       specChangeRequest: { revisionId: 'spec-rev-1', clauses: ['SCOPE-2'] },
@@ -263,8 +265,22 @@ describe('task start gating and failure text', () => {
         revisionId: 'spec-rev-1', clauses: ['SCOPE-2'], publishedRevisionId: 'spec-rev-2',
       },
     })).toBe('none');
-    expect(taskCardAction({ status: 'verifying' })).toBe('none');
+    expect(taskCardAction({ status: 'verifying' })).toBe('start');
+    expect(taskCardAction({ status: 'verifying', needsPerson: true })).toBe('blocked');
+    expect(taskCardAction({
+      status: 'verifying',
+      specGate: { kind: 'spec-change', reason: 'needs a spec change', nextActor: 'agent' },
+    })).toBe('blocked');
+    expect(taskCardAction({
+      status: 'verifying', claim: { kind: 'mine', shared: true, mine: true },
+    })).toBe('none');
     expect(taskCardAction({ status: 'ready' })).toBe('start');
+    expect(taskCardAction({ status: 'ready', needsPerson: true })).toBe('blocked');
+    expect(taskCardAction({ status: 'ready', tags: ['needs-human'] })).toBe('blocked');
+    expect(taskCardAction({
+      status: 'ready',
+      specGate: { kind: 'spec-change', reason: 'needs a spec change', nextActor: 'agent' },
+    })).toBe('blocked');
     expect(taskCardAction({
       status: 'ready',
       specAdmission: { applicable: true, ready: false, revision: 'spec-rev-1', reason: 'needs a spec check' },
@@ -288,6 +304,20 @@ describe('task start gating and failure text', () => {
     expect(taskCardAction({ status: 'in_progress', claim: { kind: 'none', shared: true } })).toBe('start');
     expect(taskCardAction({ status: 'in_progress', claim: { kind: 'mine', shared: true, mine: true } })).toBe('none');
     expect(taskCardAction({ status: 'in_progress', claim: { kind: 'unshared', shared: false, mine: true } })).toBe('none');
+  });
+
+  it('promises a spec check on Start only the start path runs one', () => {
+    const gate = { kind: 'spec-check' as const, reason: 'needs a spec check', nextActor: 'agent' as const };
+    const admission = { applicable: true, ready: false, revision: 'spec-rev-1', reason: 'needs a spec check' };
+    expect(startRunsSpecCheck({
+      status: 'ready', specAdmission: admission, specGate: gate,
+    })).toBe(true);
+    expect(startRunsSpecCheck({
+      status: 'verifying', specAdmission: admission, specGate: gate,
+    })).toBe(false);
+    expect(startRunsSpecCheck({
+      status: 'in_progress', specAdmission: admission, specGate: gate,
+    })).toBe(false);
   });
 
   it('resolves the owning workspace from the workspaceId field', () => {
@@ -379,7 +409,6 @@ describe('task start gating and failure text', () => {
     const t = (key: string) => key;
     const coded = (code: string) => Object.assign(new Error('server detail'), { code });
     expect(taskStartErrorMessage(coded('task_intake'), t)).toBe('tasks.start.proposed');
-    expect(taskStartErrorMessage(coded('task_verifying'), t)).toBe('tasks.start.verifying');
     expect(taskStartErrorMessage(coded('no_workspace'), t)).toBe('tasks.start.noWorkspace');
     expect(taskStartErrorMessage(new Error('already claimed'), t)).toBe('already claimed');
     expect(taskStartErrorMessage({}, t)).toBe('tasks.start.failed');

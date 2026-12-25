@@ -91,21 +91,21 @@ need no database: memories and tasks live in `~/.local/share/yapa/store`.
   explanation and value descriptions; secret values are write-only.
 - A **YAPA** section in the DSH Session panel: version, sync (when sync is
   configured), the session's collection, then **Claimed by this session**,
-  then five collapsed action lists in this order: **Needs a person** (blocked,
+  then two collapsed action lists in this order: **Needs a person** (blocked,
   tagged `needs-human` or `needs:<user>`, waiting on an open decision or
   question, behind a spec gate that waits on a person, or an open spec-change
-  request awaiting approval, including a spec-change batch), **Ready for agent**
-  (offered by the shared ready queue now, including a lapsed in-progress task
-  that a reclaim returns to the queue; `auto`-tagged rows show an **auto**
-  badge), **Agent work needed** (blocked only by agent-side work such as an
-  agent spec gate, an agent-next pause, a dependency on agent-workable
-  tasks, or a non-human ready-queue wait such as a not-yet-due reclaim, an
-  unshared local claim, or a WIP cap), **Awaiting acceptance** (intake, not
-  human-blocked), and
-  **Verifying** (verification in progress, not human-blocked). Every visible
-  open task appears in exactly one list, the same in every session, paged 15
+  request awaiting approval, including a spec-change batch, or a spec change a
+  person must approve), and **Ready for agent** (every other unclaimed visible
+  open task where the agent is the next actor: accepting intake, claiming or
+  doing the work, verifying, or clearing an agent-side gate or dependency; a
+  task the agent cannot claim yet stays here and names the wait; `auto`-tagged
+  rows show an **auto** badge). Every visible open task appears in exactly one
+  list, the same in every session, paged 15
   entries at a time on the Host. Claims held by other sessions are not
-  listed. The ready list consumes the same classification as `task_next`;
+  listed. Each task row marks its lifecycle stage beside the task id: four
+  open-stage marks (intake, ready, in progress, verifying), with the current
+  stage filled. The ready list consumes the same classification as `task_next`
+  (including the wait reason for a task not offered yet);
   the panel does not make a remote/MCP claim read. If the wait lookup or the
   shared ready classification cannot be read, the panel shows an unavailable
   notice for the lists instead of guessing a section; claimed tasks stay
@@ -117,7 +117,7 @@ need no database: memories and tasks live in `~/.local/share/yapa/store`.
   fields, missing ready fields, notes, tags, dependency titles, recurrence,
   origin session, linked memory context, spec revision/check/gate, and any
   spec-change request). The card carries the actions:
-  a ready task offers **Start here** and **Start in new session**, claiming it
+  a ready task under Ready for agent offers **Start here** and **Start in new session**, claiming it
   for the chosen Session and sending the work prompt; a proposed task offers
   **Move to ready** (one-click acceptance when the current spec check conforms
   and the definition of ready is complete; new proposals arrive with suggested
@@ -153,8 +153,10 @@ need no database: memories and tasks live in `~/.local/share/yapa/store`.
   duplicate diff, and while the task card is showing it the composer dock hides
   it. A new Session
   is opened in the same workspace only when one of the new-session actions is
-  chosen. Verifying and already-claimed tasks show details without a start or
-  review action; **Close/Dismiss** closes the card. With
+  chosen. Already-claimed tasks show details without a start or review action;
+  an unclaimed verifying task under Ready for agent offers **Start**, which claims it in place;
+  a task under Needs a person offers no Start and the start route refuses it;
+  **Close/Dismiss** closes the card. With
   `tasksEnabled: false`, the panel hides the task rows and the task
   card dock while keeping the version, sync and collection rows. A failed
   action shows the actual intake/claim/session error, not only a generic retry
@@ -163,9 +165,10 @@ need no database: memories and tasks live in `~/.local/share/yapa/store`.
   list's task total. It is listed by its next action: a parent that needs a
   person is listed alone under **Needs a person**; otherwise, when one or
   more children are **Ready for agent**, it is one entry in that list with
-  its ready children indented under it; with no ready child it follows its
-  children's actions or, if it has no visible child, its own stage. Children
-  in other sections stand on their own and a child shown without its parent
+  its Ready for agent children indented under it; with no agent-work child it
+  follows its children's next actor or, if it has no visible child, stands in
+  Ready for agent. Children that need a person stand on their own in Needs a
+  person, and a child shown without its parent
   carries an **Under …** reference labeled `<parent-id>: <parent-title>`.
   Parent and child rows each have their own clickable task ID and card. A
   nested program gets its own entry, never a child row.

@@ -227,20 +227,49 @@ describe('task start route', () => {
     expect((await getTask('task-proposed'))?.metadata.status).toBe('proposed');
   });
 
-  it('refuses a verifying task instead of moving it back to work', async () => {
+  it('claims a verifying task in place instead of moving it back to work', async () => {
     await getStore().addDocument('project-demo', 'task-verifying', 'Verifying task', {
       type: 'task', status: 'verifying', priority: 'medium', tags: [], notes: '',
     });
     const response = await route().fetch(post({
       taskId: 'task-verifying', collection: 'project-demo', sessionId: 'ds-new',
     }));
-    expect(response.status).toBe(409);
-    expect(await response.json()).toMatchObject({
-      code: 'task_verifying',
-      error: 'Task is awaiting verification',
-      message: expect.stringContaining('verification lane'),
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ id: 'task-verifying', collection: 'project-demo' });
+    const task = await getTask('task-verifying');
+    expect(task?.metadata.status).toBe('verifying');
+    expect(task?.metadata.claim).toMatchObject({ session: 'ds-new' });
+  });
+
+  it('refuses to start a verifying task that needs a person', async () => {
+    await getStore().addDocument('project-demo', 'task-verifying-person', 'Verifying task needing a person', {
+      type: 'task', status: 'verifying', priority: 'medium', tags: ['needs-human'], notes: '',
     });
-    expect((await getTask('task-verifying'))?.metadata.status).toBe('verifying');
+    const response = await route().fetch(post({
+      taskId: 'task-verifying-person', collection: 'project-demo', sessionId: 'ds-new',
+    }));
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: 'task_needs_person' });
+    const task = await getTask('task-verifying-person');
+    expect(task?.metadata.status).toBe('verifying');
+    expect(task?.metadata.claim).toBeUndefined();
+  });
+
+  it('refuses to start a task behind a spec-change gate', async () => {
+    for (const [id, status] of [['task-ready-spec-change', 'pending'], ['task-verifying-spec-change', 'verifying']] as const) {
+      await getStore().addDocument('project-demo', id, 'Task behind a spec change', {
+        type: 'task', status, priority: 'medium', tags: [], notes: '',
+        spec_gate: { kind: 'spec-change', reason: 'needs a spec change', next_actor: 'agent', target: 'vuldin-999' },
+      });
+      const response = await route().fetch(post({
+        taskId: id, collection: 'project-demo', sessionId: 'ds-new',
+      }));
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ code: 'task_needs_person' });
+      const task = await getTask(id);
+      expect(task?.metadata.status).toBe(status);
+      expect(task?.metadata.claim).toBeUndefined();
+    }
   });
 
   it('rejects malformed requests without claiming', async () => {

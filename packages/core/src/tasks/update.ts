@@ -123,7 +123,23 @@ export type TaskUpdateContext = ClaimOptions & {
   specChangeApprovalWrite?: boolean;
   /** Internal: this close is a non-done closure from closeTask, not a completion. */
   specChangeNonDoneClose?: boolean;
+  /**
+   * Internal: apply this update only while the stored task is still at this
+   * status. Queue claims accept intake from a read snapshot; this guard keeps
+   * a stale snapshot from moving a task another session or a person already
+   * moved (in_progress, closed) back to pending.
+   */
+  expectedStatus?: string;
 };
+
+/** The task moved on before an update that required it to stay at one status. */
+export class TaskStatusMismatchError extends Error {
+  readonly code = 'task_status_mismatch';
+  constructor(readonly id: string, readonly expected: string, readonly actual: string) {
+    super(`Task ${id} is ${actual}, not ${expected}; the update was not applied.`);
+    this.name = 'TaskStatusMismatchError';
+  }
+}
 
 const RELEASE_OUTCOME: Record<string, string> = { complete: 'done', blocked: 'blocked', pending: 'pending', proposed: 'pending' };
 
@@ -178,18 +194,27 @@ function specReadGate(error: unknown): TaskAdmissionGate {
 }
 
 /** Return a task to intake with the gate, then refuse the caller with that typed gate. */
-async function returnTaskToProposedWithGate(task: TaskResult, gate: TaskAdmissionGate, extra: TaskUpdates = {}): Promise<never> {
+async function returnTaskToProposedWithGate(
+  task: TaskResult,
+  gate: TaskAdmissionGate,
+  extra: TaskUpdates = {},
+  expectedStatus?: string,
+): Promise<never> {
   await updateTask(task.id, { ...extra, status: 'proposed', spec_gate: gate }, {
     actor: 'agent', claimDependencies: false, specAdmissionWrite: true,
+    ...(expectedStatus !== undefined ? { expectedStatus } : {}),
   });
   throw admissionFailure(gate, task.metadata);
 }
 
-async function activeSpecForAdmission(task: TaskResult): Promise<Awaited<ReturnType<typeof getActiveProjectSpec>>> {
+async function activeSpecForAdmission(
+  task: TaskResult,
+  expectedStatus?: string,
+): Promise<Awaited<ReturnType<typeof getActiveProjectSpec>>> {
   try {
     return await getActiveProjectSpec(task.collection);
   } catch (e) {
-    return returnTaskToProposedWithGate(task, specReadGate(e));
+    return returnTaskToProposedWithGate(task, specReadGate(e), {}, expectedStatus);
   }
 }
 
@@ -201,10 +226,14 @@ async function activeSpecForAdmission(task: TaskResult): Promise<Awaited<ReturnT
  * Returns the refreshed task only when it is claimable.
  */
 
-async function preparePendingTaskForClaim(task: TaskResult, updates: TaskUpdates): Promise<TaskResult> {
+async function preparePendingTaskForClaim(
+  task: TaskResult,
+  updates: TaskUpdates,
+  expectedStatus?: string,
+): Promise<TaskResult> {
   const metadata = task.metadata;
   if (isSpecExemptTask(metadata)) return task;
-  const active = await activeSpecForAdmission(task);
+  const active = await activeSpecForAdmission(task, expectedStatus);
   if (!active) return task;
 
   const merged: Record<string, any> = { ...metadata, ...updates };
@@ -230,7 +259,7 @@ async function preparePendingTaskForClaim(task: TaskResult, updates: TaskUpdates
       gate = { ...gate, target };
       extra = { waits_on: [...new Set([...metadataList(metadata.waits_on), target])] };
     }
-    return returnTaskToProposedWithGate(task, gate, extra);
+    return returnTaskToProposedWithGate(task, gate, extra, expectedStatus);
   }
   // A task already waiting on an open spec-change batch is gated on that
   // batch. Re-running the spec assessor here used to add a second change item
@@ -282,7 +311,10 @@ async function preparePendingTaskForClaim(task: TaskResult, updates: TaskUpdates
     ...(admitted.depends_on ? { depends_on: admitted.depends_on } : {}),
     ...(admitted.waits_on ? { waits_on: admitted.waits_on } : {}),
   };
-  await updateTask(task.id, patch, { actor: 'agent', claimDependencies: false, specAdmissionWrite: true });
+  await updateTask(task.id, patch, {
+    actor: 'agent', claimDependencies: false, specAdmissionWrite: true,
+    ...(expectedStatus !== undefined ? { expectedStatus } : {}),
+  });
   await syncSpecChangeLink(task.id, oldGate, admitted.spec_gate);
 
   const fresh = await getTask(task.id);
@@ -299,9 +331,13 @@ async function preparePendingTaskForClaim(task: TaskResult, updates: TaskUpdates
  * its recorded check is missing, malformed or for an older revision, or when
  * this call changes the content the check described.
  */
-async function needsAcceptanceAssessment(task: TaskResult, updates: TaskUpdates): Promise<boolean> {
+async function needsAcceptanceAssessment(
+  task: TaskResult,
+  updates: TaskUpdates,
+  expectedStatus?: string,
+): Promise<boolean> {
   if (isSpecExemptTask(task.metadata)) return false;
-  const active = await activeSpecForAdmission(task);
+  const active = await activeSpecForAdmission(task, expectedStatus);
   if (!active) return false;
   const specChanged = updates.title !== undefined
     || SPEC_ASSESSMENT_UPDATE_FIELDS.some(key => updates[key] !== undefined);
@@ -338,7 +374,7 @@ function assessmentContentChanged(task: TaskResult, updates: TaskUpdates): boole
 async function refreshTaskSpecAdmission(
   task: TaskResult,
   updates: TaskUpdates,
-  options: { force?: boolean; nonAdmitting?: boolean } = {},
+  options: { force?: boolean; nonAdmitting?: boolean; expectedStatus?: string } = {},
 ): Promise<{ task: TaskResult; checked: boolean }> {
   if (isSpecExemptTask(task.metadata) || updates.spec_check !== undefined) return { task, checked: false };
   const active = await getActiveProjectSpec(task.collection);
@@ -386,7 +422,10 @@ async function refreshTaskSpecAdmission(
     spec_check: admitted.spec_check,
     ...(admitted.depends_on ? { depends_on: admitted.depends_on } : {}),
     ...(admitted.waits_on ? { waits_on: admitted.waits_on } : {}),
-  }, { actor: 'agent', claimDependencies: false, specAdmissionWrite: true });
+  }, {
+    actor: 'agent', claimDependencies: false, specAdmissionWrite: true,
+    ...(options.expectedStatus !== undefined ? { expectedStatus: options.expectedStatus } : {}),
+  });
   await syncSpecChangeLink(task.id, oldGate, admitted.spec_gate);
   const fresh = await getTask(task.id);
   if (!fresh) throw new Error(`Task ${task.id} not found after writing its spec admission`);
@@ -498,6 +537,9 @@ async function updateTaskHere(
 ): Promise<TaskUpdateResult> {
   let task = await getTask(id);
   if (!task) throw new Error(`Task ${id} not found`);
+  if (ctx.expectedStatus !== undefined && task.metadata.status !== ctx.expectedStatus) {
+    throw new TaskStatusMismatchError(id, ctx.expectedStatus, String(task.metadata.status ?? 'missing'));
+  }
   assertWritable(id, task.metadata);
   if (!ctx.specChangeApprovalWrite) {
     await assertSpecChangeRequestMutable(task.collection, task.id, task.metadata, updates, ctx);
@@ -602,8 +644,8 @@ async function updateTaskHere(
       // runs, instead of leaving the task stuck. A current, valid check stands
       // as recorded (a non-conforming one refuses with its own gate), and a
       // check supplied with this call is validated as before.
-      if (updates.spec_check === undefined && await needsAcceptanceAssessment(task, updates)) {
-        task = await preparePendingTaskForClaim(task, updates);
+      if (updates.spec_check === undefined && await needsAcceptanceAssessment(task, updates, ctx.expectedStatus)) {
+        task = await preparePendingTaskForClaim(task, updates, ctx.expectedStatus);
         checkedThisCall = true;
       } else {
         await assertTaskSpecAdmission(task.collection, { ...task.metadata, ...updates });
@@ -632,7 +674,7 @@ async function updateTaskHere(
     // write over its in_progress state.
     try {
       const before = task.metadata.spec_check;
-      task = await preparePendingTaskForClaim(task, updates);
+      task = await preparePendingTaskForClaim(task, updates, ctx.expectedStatus);
       if (task.metadata.spec_check !== before) checkedThisCall = true;
       await assertTaskSpecAdmissionForWork(task.collection, { ...task.metadata, ...updates });
     } catch (e) {
@@ -661,6 +703,7 @@ async function updateTaskHere(
         force: reopening,
         nonAdmitting: (targetStatus === 'in_progress' || targetStatus === 'verifying')
           && sourceStatus !== 'pending' && sourceStatus !== 'proposed',
+        ...(ctx.expectedStatus !== undefined ? { expectedStatus: task.metadata.status } : {}),
       });
       if (refreshed.checked) checkedThisCall = true;
       task = refreshed.task;
@@ -671,6 +714,12 @@ async function updateTaskHere(
       throw e;
     }
   }
+
+  // A guarded preflight may have written the state this call now works from
+  // (proposed intake accepted into pending). Guard the final write against
+  // that established status, not the pre-preflight one; an actor changing it
+  // since then still trips the guard.
+  const expectedAtWrite = ctx.expectedStatus === undefined ? undefined : task.metadata.status;
 
   // Structural fields that should trigger re-sync (not salience/accessed_at)
   const structuralKeys = ['status', 'priority', 'title', 'notes', 'value', 'acceptance', 'non_goals', 'size_hint', 'task_type', 'program', 'flow_kind', 'flow_key', 'flow_role', 'flow_phase', 'flow_brief', 'hypothesis', 'discard_criteria', 'tags', 'due_date', 'reviewed_at', 'verified_commit', 'customer', 'project', 'depends_on', 'blocks', ...SERIES_PARAMS, 'completed_at', 'duration_minutes', 'claim_scope', 'blockedReason', 'blockedNextActor', 'paused', 'waits_on', 'memory_ids', 'started_at', 'blocked_at', 'evidence', 'verifying_at', 'verified_at', 'verified_by_actor', 'verified_by_session', 'spec_check', 'spec_gate', 'spec_change_request', 'spec_change_batch', 'integration', 'required_steps', ...CLOSURE_FIELDS];
@@ -684,6 +733,9 @@ async function updateTaskHere(
   const prev = await withDocLock(t.collection, t.id, async () => {
     const cur = (await getDocumentsByIds(t.collection, [t.id]))[0];
     if (!cur) throw new Error(`Task ${t.id} not found`);
+    if (expectedAtWrite !== undefined && cur.metadata.status !== expectedAtWrite) {
+      throw new TaskStatusMismatchError(t.id, expectedAtWrite, String(cur.metadata.status ?? 'missing'));
+    }
     // Re-check on the task as it is now: a concurrent approval may have
     // claimed the request after this update first read it.
     if (!ctx.specChangeApprovalWrite) {

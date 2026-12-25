@@ -59,7 +59,7 @@ describe('verification lane', () => {
       .rejects.toThrow(TaskClaimedError);
     const next = await nextTasks({ collection: C });
     expect(next.ready.map(t => t.id)).not.toContain(id);
-    expect(next.skipped.find(s => s.id === id)?.reason).toContain('verifying');
+    expect(next.skipped.find(s => s.id === id)?.reason).toMatch(/^claimed by/);
 
     const report = await buildFlowReport({ dir: impactDir, collection: C });
     expect(report.wip.total).toBe(1);
@@ -89,13 +89,29 @@ describe('verification lane', () => {
     expect(queue.queue).toBe('verification');
     expect(queue.ready[0]).toMatchObject({ status: 'verifying' });
     expect(queue.cleanup).toEqual([]);
-    expect((await nextTasks({ collection: C })).ready.map(t => t.id)).not.toContain(id);
+    // The default ready queue offers the same unclaimed verifying task; the
+    // verification queue is now a verification-only view of that work.
+    const defaultQueue = await nextTasks({ collection: C });
+    expect(defaultQueue.ready.map(t => t.id)).toContain(id);
+    expect(defaultQueue.ready.map(t => t.id)).not.toContain(claimedByImplementer);
 
     const claimed = await nextTasks({ collection: C, queue: 'verification', claim: true, session: 'sess-verifier' });
     expect(claimed.claimed).toMatchObject({ kind: 'granted', id });
     expect((await getTask(id))?.metadata.status).toBe('verifying');
     expect((await claimsFor(C))?.get(id)?.holder.session).toBe('sess-verifier');
     expect((await nextTasks({ collection: C })).ready.map(t => t.id)).not.toContain(id);
+  });
+
+  it('offers an unclaimed verifying task in the default ready queue and claims it without leaving verifying', async () => {
+    const C = 'private-verification-default-queue';
+    const id = await createTask('verify through the ready queue', { ...ready, status: 'verifying' }, C);
+    const queue = await nextTasks({ collection: C });
+    expect(queue.ready.map(t => t.id)).toContain(id);
+
+    const claimed = await nextTasks({ collection: C, claim: true, session: 'sess-default-verifier' });
+    expect(claimed.claimed).toMatchObject({ kind: 'granted', id });
+    expect((await getTask(id))?.metadata.status).toBe('verifying');
+    expect((await claimsFor(C))?.get(id)?.holder.session).toBe('sess-default-verifier');
   });
 
   it('refuses unverified completion by default when strict verification is not configured', async () => {

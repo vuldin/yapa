@@ -86,6 +86,7 @@ const { deleteTask } = await import('./delete.js');
 const { addDependency } = await import('./dependencies.js');
 const { TaskClaimedError, claimNote, claimsFor, retryUnsharedClaims } = await import('./claim.js');
 const { takeClaimNotices } = await import('../sync/coordination.js');
+const { nextTasks } = await import('./next.js');
 
 let dir: string;
 
@@ -242,6 +243,26 @@ describe('task claims', () => {
     expect(r.id).toBe('tester-900');
     expect(leases.has('project-acme/tester-900')).toBe(true);
     expect((await getTask('tester-900'))?.metadata.status).toBe('in_progress');
+  });
+
+  it('accepts and claims a proposed task under the id its first push re-keys it to', async () => {
+    const C = 'project-acme-queue-rekey';
+    const id = await createTask('queue accepts a task renamed on its first push', { status: 'proposed' }, C);
+    const targetId = `${id}-rekeyed`;
+    const { getDocumentsByIds, addDocument, deleteDocument } = await import('../store/index.js');
+    pushNow.mockImplementationOnce(async (collection: string, ids: string[]) => {
+      const [doc] = await getDocumentsByIds(collection, ids);
+      await addDocument(collection, targetId, doc.content, { ...doc.metadata, id: targetId, rekeyed_from: id });
+      await deleteDocument(collection, id);
+      return { pushed: [targetId], renamed: { [id]: targetId }, errors: 0 };
+    });
+    const queue = await nextTasks({ collection: C, claim: true, session: 'sess-queue' });
+    expect(queue.claimed).toMatchObject({ id: targetId });
+    expect((await getTask(targetId))?.metadata).toMatchObject({
+      status: 'in_progress',
+      claim: { session: 'sess-queue' },
+    });
+    expect(leases.has(`${C}/${targetId}`)).toBe(true);
   });
 
   it('claims direct blockers after the primary task is re-keyed on its first push', async () => {

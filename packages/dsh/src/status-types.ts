@@ -104,6 +104,10 @@ export interface YapaTaskView {
   id: string;
   title: string;
   status: string;
+  /** Why the ready queue does not offer this task yet (agent-side wait). */
+  waitReason?: string;
+  /** The shared human-gate classification used by the panel and the agent queues. */
+  needsPerson?: boolean;
   /** The task is paused/blocked at its lifecycle stage. */
   paused?: boolean;
   /** A parent (program/flow) task: selected as a session's scope, never claimed. */
@@ -181,11 +185,11 @@ export interface YapaLinkedTask {
 /** One row of a panel task list: a task, or a parent with its children grouped under it. */
 export interface YapaTaskEntry {
   task: YapaTaskView;
-  /** A parent's open children that an agent can work, in list order. */
+  /** A parent's Ready for agent children, in list order. */
   children?: YapaTaskView[];
 }
 
-/** One page of one of the panel's action-based task lists. */
+/** One page of one of the panel's two action-based task lists. */
 export interface YapaTaskListPage {
   /** Entries in the whole list (a parent with its children counts once). */
   total: number;
@@ -198,13 +202,10 @@ export interface YapaTaskListPage {
   entries: YapaTaskEntry[];
 }
 
-/** The five unclaimed action-based task lists, one page each. */
+/** The two unclaimed action-based task lists, one page each. */
 export interface YapaStatusTaskLists {
   needsHuman: YapaTaskListPage;
   ready: YapaTaskListPage;
-  agentWork: YapaTaskListPage;
-  awaitingAcceptance: YapaTaskListPage;
-  verifying: YapaTaskListPage;
 }
 
 export type YapaTaskListKey = keyof YapaStatusTaskLists;
@@ -225,7 +226,7 @@ export interface YapaOpenTasks {
 
 export interface YapaStatusSnapshot {
   version: string;
-  /** The five open-task action lists, one page each; the same in every session. */
+  /** The two open-task action lists, one page each; the same in every session. */
   lists?: YapaStatusTaskLists;
   /** A newer release known to the local update check, when there is one. */
   latest?: string;

@@ -180,6 +180,22 @@ describe('WIP caps', () => {
     expect((await claimsFor(C))?.has(queued)).toBe(false);
   });
 
+  it('holds each stage at its own cap in the default ready queue', async () => {
+    const C = 'private-wip-mixed';
+    configure({ [C]: { in_progress: 1, verifying: 1 } }, 'warn');
+    const held = await createTask('already implementing', ready, C);
+    const implement = await createTask('next implementation', ready, C);
+    const verify = await createTask('verifying next', { ...ready, status: 'verifying' }, C);
+    await updateTask(held, { status: 'in_progress' }, { session: 'sess-a' });
+
+    const queue = await nextTasks({ collection: C });
+    expect(queue.ready.map(t => t.id)).toContain(verify);
+    expect(queue.ready.map(t => t.id)).not.toContain(implement);
+    expect(queue.skipped.find(s => s.id === implement)?.reason).toMatch(/^WIP cap reached for in_progress/);
+    expect(queue.skipped.find(s => s.id === verify)).toBeUndefined();
+    expect(queue.wipCap).toMatchObject({ stage: 'in_progress', count: 1, limit: 1 });
+  });
+
   it('does not let dependency cascade claims bypass the cap', async () => {
     const C = 'private-wip-cascade';
     configure({ [C]: { in_progress: 1 } }, 'hard');

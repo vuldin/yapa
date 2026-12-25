@@ -167,9 +167,9 @@ already captured in git history or in an existing memory.
   record the acceptance check as \`evidence\`, then complete. Verification is
   strict by default: completion without the verifying lane or acceptance
   evidence is refused; \`YAPA_TASK_VERIFICATION_STRICT=false\` warns instead.
-  The ready queue never offers \`verifying\` tasks; \`task_next\` with
-  \`queue: "verification"\` pulls an unclaimed verifying task and claims it
-  without leaving \`verifying\`. Keep
+  The ready queue offers unclaimed \`verifying\` tasks an agent may perform and
+  claims them without leaving \`verifying\`; \`task_next\` with
+  \`queue: "verification"\` narrows the queue to those verifying tasks. Keep
   \`reviewed_at\`/\`verified_commit\` for backlog reconciliation, not this gate.
 - Experiments/spikes use \`task_type: "experiment"\` with \`hypothesis\` and
   \`discard_criteria\`; completing one requires an \`outcome\` (\`adopt\`, \`reject\` or

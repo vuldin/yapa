@@ -49,16 +49,16 @@ Checked against the running installation: DSH `0.3.0-rc.1` (Desktop package `dsh
 
 - The Session panel (`conversation.session.panel.section`, id `yapa`, order 150) polls
   `GET /api/yapa.status` and renders status, the Spec row, claimed tasks, and the
-  paged action lists (Needs a person, Ready for agent, Agent work needed, Awaiting
-  acceptance, Verifying). Every task row's task ID is a button (`packages/dsh/src/client/index.ts`,
-  `YapaSection`).
+  paged action lists (Needs a person, Ready for agent), with each task row
+  marking its lifecycle stage. Every task row's task ID is a button
+  (`packages/dsh/src/client/index.ts`, `YapaSection`).
 - Clicking the task ID calls `taskActions.open`, which stores `{ task, collection, workspaceId }` in the
   per-session task-card store (`task-card-store.ts`). The task card is a `conversation.input.dock` entry
   (id `yapa-task-card`, order 30, `YapaTaskDock`) rendered full-width above the composer. The spec view
   and spec-proposal docks are separate composer-dock entries. The user calls this the pop-up.
 - The card renders a task-state-dependent body: proposed review (Move to ready, Reject, Close, Edit in
   session/new session, missing definition-of-ready fields and spec-gate reason), start (Start here /
-  Start in new session, with a fresh spec check on claim), blocked/verifying/claimed explanations, and
+  Start in new session; a fresh spec check on claim for ready work), blocked/claimed explanations, and
   the spec-change batch/request review (change items, versioned review brief, View Diff, Cancel, Edit
   spec manually, proposal Approve/Reject with stale warnings). All task mutations go through the existing
   host routes (`/api/yapa.task-start`, `/api/yapa.task-review`, `/api/yapa.task-spec-change`,
@@ -76,10 +76,10 @@ The split below assigns every candidate responsibility explicitly.
 | Responsibility | Session panel | Right sidebar | Rationale |
 | --- | --- | --- | --- |
 | Version, sync health, collection/scope, unavailable/retry notices | **Primary (stays here)** | Only per-view error/empty states | Status is ambient health tied to the Session, not a task visualization; keeping it here avoids duplicating health rows. |
-| Task list (claimed by this Session; Needs a person, Ready for agent, Agent work needed, Awaiting acceptance, Verifying), collapse/pagination | **Primary compact list** (keeps status + rows) | **`yapa.tasks` Tasks view** (browse/select/start; can show the same grouped lists) | The Session panel currently exists mainly to list tasks and must stay useful while working. The sidebar Tasks view is the full task surface available on a blank new-session page where the Session panel is hidden; it also absorbs the need behind vuldin-1275. Share the list component/data source rather than fork behavior. |
+| Task list (claimed by this Session; Needs a person, Ready for agent), lifecycle-stage marks, collapse/pagination | **Primary compact list** (keeps status + rows) | **`yapa.tasks` Tasks view** (browse/select/start; can show the same grouped lists) | The Session panel currently exists mainly to list tasks and must stay useful while working. The sidebar Tasks view is the full task surface available on a blank new-session page where the Session panel is hidden; it also absorbs the need behind vuldin-1275. Share the list component/data source rather than fork behavior. |
 | Task link click (task ID / title) | Row links route to the sidebar task view in sidebar mode; fall back to the current card when the sidebar is unavailable or the option is pop-up | Opens/focuses `yapa.task` view for the task | The requested visualization option; the panel remains the list/navigation surface. |
 | Task details (view) | Compact row only (id, title, priority, claim/status meta) | **`yapa.task` Task view** — all current detail lines, linked tasks/memories, spec check/gate, claim, notes, origin session | Dedicated non-overlapping place for detail; no height limit above the composer. |
-| Task actions (viewing and updating) — propose review, Move to ready, Reject, Close, Edit in session/new session, Start here/Start in new session, blocked/verifying explanation | No state-changing task actions in the list; links only | **`yapa.task` view** carries the same actions with unchanged semantics and hosts calls (existing routes/prompts) | One home for task decisions; avoids split-brain card vs sidebar state and duplicate controls. |
+| Task actions (viewing and updating) — propose review, Move to ready, Reject, Close, Edit in session/new session, Start here/Start in new session, blocked explanation | No state-changing task actions in the list; links only | **`yapa.task` view** carries the same actions with unchanged semantics and hosts calls (existing routes/prompts) | One home for task decisions; avoids split-brain card vs sidebar state and duplicate controls. |
 | Spec view/edit (active project spec; YAPA-SPECS-2) | Keeps the Spec open affordance until the spec revision allows moving it; the view itself can render in a sidebar `yapa.spec` tab | **`yapa.spec` tab** (read rendered / edit Markdown, save publishes a human-approved revision) | Larger editor belongs in a resizable panel, but YAPA-SPECS-2 currently names the YAPA Session-panel section as the interface; moving it requires a human-approved revision. |
 | Spec-change batch/request review (brief edit, View Diff, Approve/Reject, manual edit) | Spec-change task links route to the sidebar task view | **`yapa.task` view, spec variant** (same content as today's spec-change card) | This is the "appropriate view" for a spec-change task. It is an interface change under YAPA-SPECS-2's Session-panel wording; gate it with the spec revision. |
 | Agent-initiated proposal dock (composer dock, `yapa_spec_propose`) | Unchanged | None | That dock is attached to an agent tool action/proposal, not a task link; keep it and keep the duplicate-diff suppression when the same proposal is shown in a task view. |
@@ -123,8 +123,8 @@ per state:
 | --- | --- | --- |
 | Unpublished spec-change batch or legacy spec-change request | Spec-change review variant of the task view: batch change items, editable versioned review brief, View Diff, Cancel/Dismiss, Edit spec manually, generated-changes diff with Approve/Reject and stale-proposal warning; suppress duplicate when the composer proposal dock already shows it | Same content and routes as today; this is the "appropriate view" for spec-change tasks. Moving it to the sidebar needs the YAPA-SPECS-2 revision; until then keep this variant reachable through the existing card when the spec option is off. |
 | Proposed task | Review variant: full details, missing definition-of-ready fields, spec check/gate and reason, Move to ready when admitted, Reject, Edit in session/new session, Close | Reuses the card's decision rules; no new behavior. |
-| Pending task that can start | Start variant: details plus Start here / Start in new session; the start route still runs a fresh spec check and refuses non-admitted tasks with the message | The claim and prompt behavior is unchanged. |
-| Pending with a human-next spec gate / blocked / claimed / verifying / complete | Detail variant: all details and an explanation of the blocking state/claim/holder/evidence, with the same actions the card offers (normally none for verifying) | Prevent an invalid Start action from appearing. |
+| Pending (ready) or unclaimed verifying task under Ready for agent | Start variant: details plus Start here / Start in new session; a ready task's start route runs a fresh spec check and refuses non-admitted tasks, while a verifying task claims in place | The claim and prompt behavior is unchanged. |
+| A task under Needs a person / blocked / claimed / complete | Detail variant: all details and an explanation of the blocking state/claim/holder/evidence, with the same actions the card offers | Prevent an invalid Start action from appearing. |
 | Parent/program task | Detail variant with parent information and children; no claim action | Parent is selected as Session scope, not claimed. |
 | Active spec (from the Session panel Spec row or a spec link) | Separate `yapa.spec` resource tab keyed by collection: rendered/edited active spec | Requires the YAPA-SPECS-2 update before moving the Spec UI off the Session panel; can stay on the current dock until then. |
 
@@ -237,10 +237,12 @@ semantics:
     complete, showing missing fields or gate/reason otherwise), **Reject** (closes cancelled with the
     existing reason), **Edit in session / Edit in new session** (refinement prompt, keeps proposed),
     **Close** (dismiss).
-  - Pending/ready: **Start here / Start in new session** (claim via `/api/yapa.task-start` with a fresh
-    spec check and refusal messages; the same prompt), or the blocked explanation when a human-next
-    spec gate/precondition applies.
-  - Verifying/claimed/complete: read-only explanation/evidence; no start.
+  - Pending/ready when Ready for agent and not blocked: **Start here / Start in new session** (claim via
+    `/api/yapa.task-start` with a fresh spec check and refusal messages; the same prompt), or the
+    blocked explanation when a person gate applies.
+  - Unclaimed verifying under Ready for agent: **Start here / Start in new session** (claims in place
+    without leaving verifying); claimed/complete, or a task under Needs a person: read-only
+    explanation/evidence; no start.
   - Spec-change batch/request: editable review brief (versioned save, stale-write refusal and current
     text, drafting-owner name), **View Diff** (generate/reveal proposal against the active revision),
     **Approve/Reject** on a pending proposal (publish one revision / reject; stale-proposal warning),

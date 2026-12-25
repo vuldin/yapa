@@ -295,9 +295,6 @@ describe('client Session panel rendering', () => {
   const taskLists = (extra: Record<string, any> = {}) => ({
     needsHuman: page([]),
     ready: page([]),
-    agentWork: page([]),
-    awaitingAcceptance: page([]),
-    verifying: page([]),
     ...extra,
   });
 
@@ -342,15 +339,17 @@ describe('client Session panel rendering', () => {
     expect(findAll(panel.tree, node => node.props?.className === 'yapa-pager')).toHaveLength(0);
   });
 
-  it('shows the five action lists and marks auto-tagged ready tasks', async () => {
+  it('shows the two action lists, marks auto-tagged ready tasks, and names an agent-side wait', async () => {
     snapshotBody = {
       ...baseSnapshot,
       lists: taskLists({
         needsHuman: page([{ task: { id: 'human-1', title: 'Human task', status: 'ready', tags: ['needs-human'] } }]),
-        ready: page([{ task: { id: 'auto-1', title: 'Unattended task', status: 'ready', tags: ['auto'] } }]),
-        agentWork: page([{ task: { id: 'agent-1', title: 'Agent-gated task', status: 'ready' } }]),
-        awaitingAcceptance: page([{ task: { id: 'intake-1', title: 'Intake task', status: 'intake' } }]),
-        verifying: page([{ task: { id: 'verify-1', title: 'Verifying task', status: 'verifying' } }]),
+        ready: page([{
+          task: {
+            id: 'auto-1', title: 'Unattended task', status: 'ready', tags: ['auto'],
+            waitReason: 'waiting on an agent gate',
+          },
+        }]),
       }),
     };
     const panel = renderPanel();
@@ -358,9 +357,6 @@ describe('client Session panel rendering', () => {
     const headings = [
       t('tasks.needsHumanCount', { count: 1 }),
       t('tasks.readyCount', { count: 1 }),
-      t('tasks.agentWorkCount', { count: 1 }),
-      t('tasks.awaitingAcceptanceCount', { count: 1 }),
-      t('tasks.verifyingCount', { count: 1 }),
     ];
     const text = textOf(panel.tree);
     const order = headings.map(heading => text.indexOf(heading));
@@ -373,6 +369,37 @@ describe('client Session panel rendering', () => {
     expect(badges).toHaveLength(1);
     expect(textOf(badges[0])).toBe(t('tasks.autoBadge'));
     expect(textOf(panel.tree)).toContain('Unattended task');
+    expect(textOf(panel.tree)).toContain(t('tasks.waiting', { reason: 'waiting on an agent gate' }));
+  });
+
+  it('marks which of the four open lifecycle stages a task is in, next to the ID', async () => {
+    snapshotBody = {
+      ...baseSnapshot,
+      lists: taskLists({
+        ready: page([
+          { task: { id: 'intake-1', title: 'Intake task', status: 'intake' } },
+          { task: { id: 'ready-1', title: 'Ready task', status: 'ready', tags: ['auto'] } },
+          { task: { id: 'progress-1', title: 'In-progress task', status: 'in_progress' } },
+          { task: { id: 'verify-1', title: 'Verifying task', status: 'verifying' } },
+        ]),
+      }),
+    };
+    const panel = renderPanel();
+    await until(() => textOf(panel.tree).includes(t('tasks.readyCount', { count: 4 })));
+    findAll(panel.tree, node => node.type === 'button')
+      .find(node => textOf(node).includes(t('tasks.readyCount', { count: 4 })))!.props.onClick();
+    const stages = findAll(panel.tree, node => node.props?.className === 'yapa-task-stages');
+    expect(stages).toHaveLength(4);
+    expect(stages.map(textOf)).toEqual(['◼□□□', '□◼□□', '□□◼□', '□□□◼']);
+    expect(stages.map(node => node.props['aria-label'])).toEqual([
+      t('tasks.stageAria', { stage: t('taskStatus.intake'), position: 1 }),
+      t('tasks.stageAria', { stage: t('taskStatus.ready'), position: 2 }),
+      t('tasks.stageAria', { stage: t('taskStatus.in_progress'), position: 3 }),
+      t('tasks.stageAria', { stage: t('taskStatus.verifying'), position: 4 }),
+    ]);
+    const readyCell = findAll(panel.tree, node =>
+      node.props?.className === 'yapa-task-id-cell' && textOf(node).startsWith('ready-1'))[0];
+    expect(textOf(readyCell)).toBe(`ready-1□◼□□${t('tasks.autoBadge')}`);
   });
 
   it('makes each task ID a button that opens the card, with no Expand link (vuldin-1157)', async () => {

@@ -17,7 +17,7 @@ Set once:
 
 Repeat until step 1 finds nothing to do.
 
-1. **Pick.** Call `task_next` with `collection` and `claim: true` (plus `auto_only` when unattended). It claims the best ready task for this session, so teammates and your other sessions don't start it too.
+1. **Pick.** Call `task_next` with `collection` and `claim: true` (plus `auto_only` when unattended). It claims the best task an agent may move for this session — accepting an available intake task first, claiming a verifying task in place, or claiming ready work — so teammates and your other sessions don't start it too.
    - It says nothing is ready and offers no cleanup: report the skipped summary it printed (who holds what, what waits on whom), call `waiting`, and stop.
    - It claimed a **cleanup item** (`cleanup:triage`, `cleanup:findings`, `cleanup:compaction`): do it (below), then release it with `lease` (action `release`, the key, the collection) and go to step 1.
    - A refusal names the holder: it already tried the next task; never retry in a loop.

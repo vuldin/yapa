@@ -1817,10 +1817,9 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
   registerTool(defineTool({
     name: 'yapa_task_next',
     description:
-      'The ready queue for a collection: ready tasks whose dependencies are complete, that wait on no open decision, '
-      + 'need no person (needs-human) and that nobody has claimed, best first, with why others were skipped and cleanup '
-      + 'items when nothing is ready. Ready tasks whose spec check is missing, stale or non-conforming are offered and the claim runs a fresh check; tasks behind a human-next spec gate are skipped. queue: "verification" reads the separate verification queue of unclaimed verifying tasks. '
-      + 'claim: true claims the first task (or cleanup item). '
+      'The ready queue for a collection: unclaimed tasks whose next step an agent may take — pending work, intake whose definition of ready is complete and admission permits acceptance, lapsed in-progress reclaims, and verifying work an agent may perform — best first, with why other open tasks were skipped and cleanup '
+      + 'items when nothing is ready. A person-blocked task (needs-human, an open decision, a human gate, a spec change a person must approve) is never offered. A pending or intake task whose spec check is missing or stale is offered and the claim runs a fresh check; tasks behind any other unresolved spec gate are skipped. queue: "verification" reads only the verification queue of unclaimed verifying tasks. '
+      + 'claim: true accepts an intake task first and then claims it; a verifying task is claimed in place, without leaving verifying; otherwise it claims the first task (or cleanup item). '
       + 'parent scopes the queue to one parent task: only its open, workable children that no other session holds. A session that selected a parent is scoped to it by default; pass parent: "" for the whole collection. Parents themselves are never claimed.',
     parameters: {
       collection: { type: 'string', required: true },
