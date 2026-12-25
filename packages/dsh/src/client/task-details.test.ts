@@ -152,6 +152,17 @@ describe('task start details', () => {
     expect(byKey.notes).toBe('line one\nline two');
   });
 
+  it('keeps a verifying task in verification in the approved work prompt', () => {
+    const verifying = { ...task, status: 'verifying' };
+    const approved = approvedTaskDetailLines(
+      taskDetailLines(verifying, 'project-yapa', now, 'en', t),
+      t,
+      { status: 'verifying' },
+    );
+    expect(approved.find(line => line.key === 'status')?.value).toBe('verifying');
+    expect(approved.find(line => line.key === 'claim')?.value).toBe('claimed for this session');
+  });
+
   it('leaves a parent task\'s status and claim as they are, and says it is the session scope (vuldin-872)', () => {
     const parent = { ...task, program: true };
     const lines = taskDetailLines(parent, 'project-yapa', now, 'en', t);

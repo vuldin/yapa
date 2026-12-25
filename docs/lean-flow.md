@@ -57,12 +57,14 @@ people, an impact ledger (created/closed/reopened/deduped task events, with
 close age), task-backlog reconciliation, and the `yapa-standup`, `yapa-work`
 and `yapa-reconcile` skills. Since Phase 1 it also records task start, block,
 unblock and close flow events and provides `yapa flow` (see
-[Flow measurement](flow.md)). Since Phase 2, `proposed` is an intake status
-outside the ready queue: capture, planned supervisor work items and follow-ups
-start there, while supervisor-recorded work already underway or done is claimed
-or closed directly. Acceptance into `pending` requires the definition-of-ready
-fields; new proposed tasks arrive with suggested fields for human verification
-instead of empty ones.
+[Flow measurement](flow.md)). Since Phase 2, `proposed` has been an intake
+status: capture, planned supervisor work items and follow-ups start there,
+while supervisor-recorded work already underway or done is claimed or closed
+directly. Acceptance into `pending` requires the definition-of-ready fields;
+new proposed tasks arrive with suggested fields for human verification instead
+of empty ones. Since revision 33 (YAPA-TASK-STATE-1), unblocked intake whose
+definition of ready is complete is offered by `task_next` and accepted on claim,
+so it is no longer outside the ready queue.
 Closure resolution is `done`, `cancelled`, `duplicate` or `superseded`; a
 refusal is a cancellation with a reason. Since Phase 3, `verifying` is a
 claimed WIP stage and completion carries acceptance evidence through the
@@ -93,21 +95,23 @@ visible queue; only the constrained stages are WIP-limited.
 
 | Stage | Meaning | Original representation | Pullable | Counts as WIP |
 |---|---|---|---|---|
-| Intake | A request or proposal, not yet accepted | `proposed` | no (triage only) | no |
+| Intake | A request or proposal, not yet accepted | `proposed` | yes (`task_next`; accepted on claim when the definition of ready is complete) | no |
 | Ready | Accepted and specified; meets definition of ready | `pending` | yes (`task_next`) | no |
 | In progress | Claimed and being implemented | `in_progress` | no | yes |
-| Verification | Implementation done; awaiting acceptance evidence | `verifying` | yes (verification queue) | yes |
+| Verification | Implementation done; awaiting acceptance evidence | `verifying` | yes (`task_next`; `queue: "verification"` narrows) | yes |
 | Done | Verified, or closed with a reason | `complete` | no | no |
 | Blocked | Waiting; orthogonal to the stage it returns to | `blocked` | no | no |
 
 Closure resolutions keep their meaning; a deliberate refusal should be
 distinct from abandonment (see decisions). Leaning on the factory's definition:
 
-- **Intake acceptance:** an owner decides whether the work is worth doing, and
-  refuses (with a reason) if not. Requests, agent proposals, capture and
-  follow-ups land in intake instead of the ready queue. A refusal is an
-  artifact: it prevents re-litigating the same request and makes refusal rate
-  visible.
+- **Intake acceptance:** a person, or an agent acting on the task when the
+  active spec does not reserve the step to a person, decides whether the work
+  is worth doing and refuses (with a reason) if not. Requests, agent proposals,
+  capture and follow-ups land in intake; an unblocked task whose definition of
+  ready is complete is offered by `task_next`, and claiming it accepts it
+  first. A refusal is an artifact: it prevents re-litigating the same request
+  and makes refusal rate visible.
 - **Definition of ready:** an accepted task has a clear outcome, an acceptance
   check, a collection/owner, and a size small enough to deliver in about a day
   (split it otherwise). Non-goals are recommended, and required when refusing
@@ -118,10 +122,13 @@ distinct from abandonment (see decisions). Leaning on the factory's definition:
   a separate, visible lane even when the same session does the work. Before
   completing a code change, do every required step the agent can do; only
   steps a person alone can take may remain, named for them.
-- **Pull:** `task_next` offers only ready work; `task_next({queue:
-  "verification"})` pulls unclaimed verifying work from completed
-  implementation. Agents may propose and may verify under a
-  policy, but they do not silently accept work or bypass WIP limits. A claim
+- **Pull:** `task_next` offers unblocked intake with a complete definition of
+  ready, ready work, lapsed in-progress reclaims, and verifying work an agent
+  may perform; claiming intake accepts it first and claiming a verifying task
+  keeps it verifying. `task_next({queue: "verification"})` narrows the queue to
+  verifying tasks. Agents may propose, and when the active spec does not
+  reserve the step to a person they may accept and verify work; they do not
+  bypass WIP limits. A claim
   follows the dependency chain upward: claiming a task claims its direct
   blocking tasks (`depends_on`), never its dependents; working on a child
   does not claim its umbrella. A parent is never claimed: it is a shared
@@ -165,9 +172,11 @@ distinct from abandonment (see decisions). Leaning on the factory's definition:
 
 The definition of ready is enforced when a task is explicitly created ready
 and at the proposed → ready transition. Ordinary task tools cannot claim or
-complete a proposed task as done; the session supervisor may claim or close
-one when recording session work already underway or done, without inventing
-missing definition-of-ready fields. Newly created proposed tasks are filled
+complete a proposed task as done without acceptance; an unblocked intake task
+whose definition of ready is complete is offered by the ready queue and
+accepted on claim (revision 33). The session supervisor may claim or close one
+when recording session work already underway or done, without inventing missing
+definition-of-ready fields. Newly created proposed tasks are filled
 with suggested definition-of-ready fields at creation (auxiliary LLM with a
 deterministic fallback), preserving any explicit values; the person reviews
 them in the task card and accepts or rejects. Refusal remains a close as cancelled with
@@ -195,12 +204,14 @@ duplicated per task.
   task remains only an option when a different owner must do the
   verification.
 
-Settled implementation: `verifying` claims the task and is excluded from the
-ready queue; `verifying_at`, `evidence`, `verified_at`, `verified_by_actor` and
+Settled implementation: `verifying` claims the task and is agent-ready work;
+the ready queue offers unclaimed verifying tasks an agent may perform, and
+claiming one keeps it in `verifying`. `verifying_at`, `evidence`, `verified_at`, `verified_by_actor` and
 `verified_by_session` live on the task. Completion is strict by default: it
 refuses a done completion that lacks the lane or evidence;
 `YAPA_TASK_VERIFICATION_STRICT=false` warns instead.
-The verification pull queue is `nextTasks({queue: "verification"})` / the
+The verification pull queue narrows the ready queue:
+`nextTasks({queue: "verification"})` / the
 `task_next` tool's `queue: "verification"` / `yapa task next --queue
 verification`; it offers unclaimed verifying tasks and claims them without
 leaving `verifying`.

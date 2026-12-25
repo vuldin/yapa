@@ -1,14 +1,14 @@
 /**
  * The ready queue: which task in a collection to start next, and (with
- * `claim`) claiming it in the same call. A task is ready when it is pending,
- * every task it depends on is complete, nobody holds a live claim on it, and
- * it passes the tag filters. With an active project spec, a pending task whose
- * check is missing or stale (a spec-check gate) is still offered so the claim
- * attempt can refresh it; proposed spec work, pending work behind a human-next
- * gate, and pending work behind an unresolved spec-change or spec-clarity gate
- * stay out.
- * An in_progress task whose claim lapsed (its
- * holder went quiet past the TTL) is offered again, marked as such.
+ * `claim`) claiming it in the same call. It offers unclaimed tasks whose next
+ * step an agent may take: pending work whose dependencies are complete and
+ * nobody holds, intake whose definition of ready is complete and whose
+ * admission permits acceptance (the claim accepts it first), lapsed
+ * in-progress reclaims, and verifying tasks an agent may perform (the claim
+ * keeps them verifying). Person-blocked tasks and tasks behind an unresolved
+ * spec gate are skipped with the reason reported; with an active project spec,
+ * a pending or intake task whose check is missing or stale (a spec-check
+ * gate) is still offered so the claim attempt can refresh it.
  *
  * Order: tasks "near" live work last (their soft scope, `claim_scope`,
  * overlaps something claimed), then priority, then due date (earliest first,
@@ -22,8 +22,8 @@ import { collectionSize } from '../memory/compact.js';
 import type { Lease } from '../sync/backend.js';
 import { coordinatedLocally, requireCoordination } from '../sync/coordination.js';
 import { LEASE_TTL_DEFAULT, LEASE_TTL_MIN } from '../sync/local-coordination.js';
-import { claimKey, claimSession, claimsFor, describeHolder, TaskClaimedError, type ClaimOptions, type ClaimResult } from './claim.js';
-import { getTask, updateTask } from './update.js';
+import { claimKey, claimSession, claimTask, claimsFor, describeClaim, describeHolder, releaseTaskClaim, TaskClaimedError, type ClaimOptions, type ClaimResult } from './claim.js';
+import { getTask, TaskStatusMismatchError, updateTask } from './update.js';
 import { describeWaits, openWaits } from './close.js';
 import { taskNeedsPeople } from './waiting.js';
 import { taskNeedsPerson, type PersonGateSubject } from './person-gate.js';
@@ -31,7 +31,7 @@ import { isUpcoming } from './recurrence.js';
 import { metadataList } from '../metadata-adapter.js';
 import { isFinalFlowRole, isProgramTask, isTaskClosed, isTaskPaused, missingDefinitionOfReady, TaskDefinitionOfReadyError, TaskFlowError } from './status.js';
 import { isWorkstreamFlowParent } from '../flows/workstream.js';
-import { wipCapFor, wipCapSkipReason, wipUsage } from './wip.js';
+import { TaskWipCapError, wipCapFor, wipCapSkipReason, wipUsage } from './wip.js';
 import { evaluateTaskSpecAdmission, isDecisionTask, isSpecExemptTask, TaskSpecAdmissionError } from '../specs/admission.js';
 import { getActiveProjectSpec, getProjectSpecHead, type ProjectSpecRevision } from '../specs/store.js';
 import { taskSpecSurfaceView, type TaskSpecSurfaceView } from '../specs/surface.js';
@@ -129,7 +129,11 @@ export interface NextResult {
   claimsKnown: boolean;
   /** With `claim`: what happened to the task that was claimed (or the last refusal). */
   claimed?: ClaimResult;
-  /** Set when a configured WIP cap hid otherwise-ready work. */
+  /**
+   * The first configured WIP cap that hid work, in the fixed stage order
+   * (in_progress, then verifying). Every task held by any reached cap is also
+   * named in `skipped` with its own reason.
+   */
   wipCap?: { collection: string; stage: WipStage; count: number; limit: number; mode: WipCapMode; user: string };
   /** Upkeep when nothing is ready (or with includeCleanup). */
   cleanup: CleanupItem[];
@@ -322,34 +326,34 @@ async function nextTasksHere(opts: NextOptions): Promise<NextResult> {
     }
     if (activeSpec && !isSpecExemptTask(d.metadata) && !verificationQueue && (status === 'pending' || status === 'proposed')) {
       const spec = taskSpecSurfaceView(d.metadata, activeSpec, { headCreatedAt: specHead?.createdAt });
-      if (status === 'pending') {
-        const missing = missingDefinitionOfReady(d.metadata);
-        if (missing.length) {
-          skipped.push({ id: d.id, reason: `definition of ready is incomplete (${missing.join(', ')})` });
+      // Intake accepted by an agent needs the same complete definition of
+      // ready as a pending task offered for a claim.
+      const missing = missingDefinitionOfReady(d.metadata);
+      if (missing.length) {
+        skipped.push({ id: d.id, reason: `definition of ready is incomplete (${missing.join(', ')})` });
+        continue;
+      }
+      // A missing or stale spec-check gate is retried by accepting or
+      // claiming the task; an agent may also resolve a definition-of-ready
+      // gate. A spec-change or spec-clarity gate waits for its next actor to
+      // resolve the scope or spec first, and a human-next gate waits on a
+      // person; offering any of them as ready would report work that cannot
+      // be started.
+      if (spec.gate && (spec.gate.next_actor === 'human'
+          || (spec.gate.kind !== 'spec-check' && spec.gate.kind !== 'definition-of-ready'))) {
+        skipped.push({ id: d.id, reason: spec.gate.reason, spec });
+        continue;
+      }
+      // A stored spec-change gate with a live target still refuses the
+      // claim even if the view treats the gate as stale because the check
+      // now admits; do not offer work the claim attempt must refuse.
+      const storedSpecChange = storedSpecChangeGate(d.metadata);
+      if (storedSpecChange) {
+        const target = byId.get(storedSpecChange.target)
+          ?? await getTask(storedSpecChange.target).catch(() => null);
+        if (target && !isTaskClosed(target.metadata)) {
+          skipped.push({ id: d.id, reason: storedSpecChange.reason, spec });
           continue;
-        }
-        // A missing or stale spec-check gate is retried by a claim; a missing
-        // definition of ready was already handled above. A spec-change or
-        // spec-clarity gate waits for its next actor to resolve the scope or
-        // spec first, and a human-next gate waits on a person; offering any of
-        // them as ready would report work that cannot be claimed as
-        // startable.
-        if (spec.gate && (spec.gate.next_actor === 'human'
-            || (spec.gate.kind !== 'spec-check' && spec.gate.kind !== 'definition-of-ready'))) {
-          skipped.push({ id: d.id, reason: spec.gate.reason, spec });
-          continue;
-        }
-        // A stored spec-change gate with a live target still refuses the
-        // claim even if the view treats the gate as stale because the check
-        // now admits; do not offer work the claim attempt must refuse.
-        const storedSpecChange = storedSpecChangeGate(d.metadata);
-        if (storedSpecChange) {
-          const target = byId.get(storedSpecChange.target)
-            ?? await getTask(storedSpecChange.target).catch(() => null);
-          if (target && !isTaskClosed(target.metadata)) {
-            skipped.push({ id: d.id, reason: storedSpecChange.reason, spec });
-            continue;
-          }
         }
       }
       // Pending tasks whose check is missing or stale stay claimable in the
@@ -357,21 +361,28 @@ async function nextTasksHere(opts: NextOptions): Promise<NextResult> {
       // it fails.
       if (status === 'proposed') {
         const admission = evaluateTaskSpecAdmission(d.metadata.spec_check, activeSpec);
-        if (!admission.ready) {
+        if (!admission.ready && !(spec.gate && spec.gate.kind === 'spec-check')) {
           skipped.push({ id: d.id, reason: admission.reason ?? 'spec admission required', spec });
           continue;
         }
       }
     }
-    if (status === 'proposed') {
-      skipped.push({ id: d.id, reason: 'proposed (needs acceptance into ready)' });
+    // Intake in a collection without an active spec still needs a complete
+    // definition of ready before an agent can accept it.
+    if (status === 'proposed' && !activeSpec && !isSpecExemptTask(d.metadata)) {
+      const missing = missingDefinitionOfReady(d.metadata);
+      if (missing.length) {
+        skipped.push({ id: d.id, reason: `definition of ready is incomplete (${missing.join(', ')})` });
+        continue;
+      }
+    }
+    // Program parents, decisions, spec-change requests and supervisor ledger
+    // rows are not ordinary claimable work; never offer them as intake.
+    if (status === 'proposed' && isSpecExemptTask(d.metadata)) {
+      skipped.push({ id: d.id, reason: 'not claimable work (program, decision, spec-change request or supervisor ledger)' });
       continue;
     }
-    if (status === 'verifying' && !verificationQueue) {
-      skipped.push({ id: d.id, reason: 'verifying (awaiting acceptance evidence)' });
-      continue;
-    }
-    if (verificationQueue && !claims) {
+    if (status === 'verifying' && !claims) {
       skipped.push({ id: d.id, reason: 'verifying (claims unknown: offline)' });
       continue;
     }
@@ -447,19 +458,29 @@ async function nextTasksHere(opts: NextOptions): Promise<NextResult> {
     || created(a.id) - created(b.id));
 
   let wipCap: NextResult['wipCap'];
-  const claimStage: WipStage = verificationQueue ? 'verifying' : 'in_progress';
+  const claimStageOf = (r: ReadyTask): WipStage => (verificationQueue || r.status === 'verifying' ? 'verifying' : 'in_progress');
   if (!opts.cleanupKey && ready.length && claims) {
-    const cap = wipCapFor(opts.collection, claimStage);
-    if (cap) {
-      const usage = wipUsage({ collection: opts.collection, stage: claimStage, docs: open, claims });
-      if (usage && usage.count >= usage.limit) {
-        wipCap = {
-          collection: opts.collection, stage: claimStage, count: usage.count, limit: usage.limit, mode: cap.mode, user: usage.user,
-        };
-        const reason = wipCapSkipReason(opts.collection, claimStage, usage);
-        for (const r of ready) skipped.push({ id: r.id, reason });
-        ready.length = 0;
+    // The default queue now carries in_progress, intake and verifying work:
+    // a full cap holds only the tasks the cap covers, never another stage's.
+    for (const stage of ['in_progress', 'verifying'] as WipStage[]) {
+      if (!ready.some(r => claimStageOf(r) === stage)) continue;
+      const cap = wipCapFor(opts.collection, stage);
+      if (!cap) continue;
+      const usage = wipUsage({ collection: opts.collection, stage, docs: open, claims });
+      if (!usage || usage.count < usage.limit) continue;
+      const reason = wipCapSkipReason(opts.collection, stage, usage);
+      const keep: ReadyTask[] = [];
+      for (const r of ready) {
+        if (claimStageOf(r) === stage) skipped.push({ id: r.id, reason });
+        else keep.push(r);
       }
+      if (keep.length !== ready.length && !wipCap) {
+        wipCap = {
+          collection: opts.collection, stage, count: usage.count, limit: usage.limit, mode: cap.mode, user: usage.user,
+        };
+      }
+      ready.length = 0;
+      ready.push(...keep);
     }
   }
 
@@ -485,24 +506,55 @@ async function nextTasksHere(opts: NextOptions): Promise<NextResult> {
   const { collection: _c, tags: _t, excludeTags: _x, claim: _k, autoOnly: _a, includeCleanup: _i, cleanupKey: _ck, queue: _q, parent: _p, ...claimOpts } = opts;
   if (parentScope && !verificationQueue && !ready.length) return result;
   if (verificationQueue || !opts.cleanupKey) {
-    const claimStatus: 'verifying' | 'in_progress' = verificationQueue ? 'verifying' : 'in_progress';
     const specRefused = new Set<string>();
     for (const r of ready) {
+      let preClaim: ClaimResult | undefined;
+      let claimId = r.id;
       try {
-        const u = await updateTask(r.id, { status: claimStatus }, claimOpts);
+        if (r.status === 'proposed') {
+          // Intake becomes claimable only after acceptance. Hold the claim
+          // lease first so two sessions cannot both run the acceptance
+          // assessment (or accept over a task a person has since moved), then
+          // accept from the expected proposed status and claim it.
+          const raw = byId.get(r.id);
+          if (!raw) throw new Error(`Task ${r.id} not found`);
+          preClaim = await claimTask(r.id, opts.collection, raw.metadata, { ...claimOpts, wipStage: 'in_progress' });
+          // The first push may re-key an unsynced task; everything after this
+          // (acceptance, claim, release) must use the id the lease is on.
+          if (preClaim.kind === 'refused') {
+            result.claimed = preClaim;
+            skipped.push({ id: preClaim.id, reason: `claim refused: ${describeClaim(preClaim)}` });
+            continue;
+          }
+          claimId = preClaim.id;
+          await updateTask(claimId, { status: 'pending' }, { ...claimOpts, expectedStatus: 'proposed' });
+        }
+        const claimStatus: 'verifying' | 'in_progress' = r.status === 'verifying' ? 'verifying' : 'in_progress';
+        const u = await updateTask(claimId, { status: claimStatus }, r.status === 'proposed'
+          ? { ...claimOpts, expectedStatus: 'pending' }
+          : claimOpts);
+        preClaim = undefined;
         result.claimed = u.claim ?? { kind: 'local', id: u.id };
         if (specRefused.size) result.ready = result.ready.filter(t => !specRefused.has(t.id));
         return result;
       } catch (e) {
+        if (preClaim?.kind === 'granted') {
+          await releaseTaskClaim(claimId, opts.collection, 'pending', claimOpts.session).catch(() => undefined);
+        }
         if (e instanceof TaskClaimedError) {
           // Lost a race for this one: note it and try the next.
           result.claimed = e.result;
-          skipped.push({ id: r.id, reason: `claim refused: ${e.message}` });
+          skipped.push({ id: claimId, reason: `claim refused: ${e.message}` });
           continue;
         }
         if (e instanceof TaskSpecAdmissionError || e instanceof TaskDefinitionOfReadyError) {
           specRefused.add(r.id);
-          skipped.push({ id: r.id, reason: `claim refused: ${e.message}` });
+          skipped.push({ id: claimId, reason: `claim refused: ${e.message}` });
+          continue;
+        }
+        if (e instanceof TaskStatusMismatchError
+            || (e instanceof TaskWipCapError && r.status === 'proposed')) {
+          skipped.push({ id: claimId, reason: `claim refused: ${e.message}` });
           continue;
         }
         throw e;

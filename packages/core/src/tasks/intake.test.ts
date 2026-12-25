@@ -8,7 +8,7 @@ import { createLocalStore, patchDocument, resetStore, setStore } from '../store/
 import { createTask, createTaskWithMetadata } from './create.js';
 import { nextTasks } from './next.js';
 import { TaskDefinitionOfReadyError, TaskIntakeError, TaskPausedError } from './status.js';
-import { closeTask, completeTask, getTask, updateTask } from './update.js';
+import { closeTask, completeTask, getTask, TaskStatusMismatchError, updateTask } from './update.js';
 import { applyWorkItems } from './supervise.js';
 
 let root: string;
@@ -36,13 +36,13 @@ afterAll(() => {
 });
 
 describe('intake gate', () => {
-  it('keeps proposed tasks out of the ready queue until accepted with the definition of ready', async () => {
+  it('keeps proposed tasks without a definition of ready out of the ready queue', async () => {
     const id = await createTask('proposed intake item', { status: 'proposed' }, C);
     // A legacy/manual proposal without the creation-time definition of ready.
     await patchDocument(C, id, { value: null, acceptance: null, size_hint: null });
     const before = await nextTasks({ collection: C });
     expect(before.ready.map(t => t.id)).not.toContain(id);
-    expect(before.skipped.find(s => s.id === id)?.reason).toContain('proposed');
+    expect(before.skipped.find(s => s.id === id)?.reason).toMatch(/^definition of ready is incomplete/);
     await expect(updateTask(id, { status: 'in_progress' }, { actor: 'agent' })).rejects.toThrow(TaskIntakeError);
     await expect(updateTask(id, { status: 'pending' }, { actor: 'agent' })).rejects.toThrow(TaskDefinitionOfReadyError);
 
@@ -63,6 +63,44 @@ describe('intake gate', () => {
     const acceptedEvent = readImpactEvents().find(e => e.kind === 'task.accepted' && e.collection === C);
     expect(acceptedEvent).toMatchObject({ kind: 'task.accepted', source: 'agent' });
     expect(typeof (acceptedEvent as any).age_seconds).toBe('number');
+  });
+
+  it('offers an unblocked intake task with complete ready fields and accepts it on claim', async () => {
+    const C2 = 'private-intake-agent-claim';
+    const id = await createTask('agent-acceptable intake item', { status: 'proposed' }, C2);
+    const human = await createTask('human-only intake item', { status: 'proposed', tags: ['needs-human'] }, C2);
+    const before = await nextTasks({ collection: C2 });
+    expect(before.ready.map(t => t.id)).toContain(id);
+    expect(before.ready.map(t => t.id)).not.toContain(human);
+
+    const claimed = await nextTasks({ collection: C2, claim: true, session: 'sess-intake-claim' });
+    expect(claimed.claimed).toMatchObject({ kind: 'granted', id });
+    expect((await getTask(id))?.metadata.status).toBe('in_progress');
+    expect((await getTask(human))?.metadata.status).toBe('proposed');
+  });
+
+  it('does not accept an intake task that moved on from a stale snapshot', async () => {
+    const C2 = 'private-intake-stale-accept';
+    const claimed = await createTask('intake claimed elsewhere', { status: 'proposed' }, C2);
+    await updateTask(claimed, { status: 'pending' }, { actor: 'agent' });
+    await updateTask(claimed, { status: 'in_progress' }, { session: 'sess-other', actor: 'agent' });
+    await expect(updateTask(claimed, { status: 'pending' }, {
+      actor: 'agent', expectedStatus: 'proposed',
+    })).rejects.toThrow(TaskStatusMismatchError);
+    expect((await getTask(claimed))?.metadata).toMatchObject({
+      status: 'in_progress',
+      claim: { session: 'sess-other' },
+    });
+
+    const refused = await createTask('intake refused by a person', { status: 'proposed' }, C2);
+    await closeTask(refused, { resolution: 'cancelled', reason: 'not worth doing' }, { actor: 'agent' });
+    await expect(updateTask(refused, { status: 'pending' }, {
+      actor: 'agent', expectedStatus: 'proposed',
+    })).rejects.toThrow(TaskStatusMismatchError);
+    expect((await getTask(refused))?.metadata).toMatchObject({
+      status: 'complete',
+      resolution: 'cancelled',
+    });
   });
 
   it('refuses a proposed task by closing it as cancelled with a reason', async () => {
@@ -138,7 +176,10 @@ describe('intake gate', () => {
     expect(made.metadata.acceptance).toBeTruthy();
     expect(made.metadata.size_hint).toBeTruthy();
     expect((await getTask(made.id))?.metadata.status).toBe('proposed');
-    expect((await nextTasks({ collection: C })).ready.map(t => t.id)).not.toContain(made.id);
+    // The ready queue offers unblocked intake so an agent can accept and
+    // claim it; an explicit proposed -> in_progress update still cannot skip
+    // acceptance.
+    expect((await nextTasks({ collection: C })).ready.map(t => t.id)).toContain(made.id);
     await expect(updateTask(made.id, { status: 'in_progress' }, { actor: 'agent' })).rejects.toThrow(TaskIntakeError);
 
     const specified = await createTaskWithMetadata('status omitted but specified', {

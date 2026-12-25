@@ -23,7 +23,7 @@ a documentation preference.
 | Integration lifecycle and merge gate | `task_integrate` runs the lifecycle for the session worktree, records merged PR/merge-commit evidence, or blocks with `needs-human`; completion refuses unmerged integration | `yapa_task_integrate` plus the same core policy, lifecycle guard and `needs-human` blocking | Parity; the baseline policy defaults to a human merge, while project-yapa's spec delegates gate-passing code merges to agents |
 | Skills | `/yapa:standup`, `/yapa:work`, `/yapa:statusline`, `/yapa:ready-done` | `yapa-standup`, `yapa-work`, `yapa-ready-done` (plus `yapa-reconcile`) | No statusline skill: the Session panel section is automatic |
 | Status / health | `yapa statusline …` | YAPA section in the DSH Session panel (Host `/api/yapa.status` + Client section) | Information parity, different surface: version, sync (when configured), scope, release hint |
-| Session tasks | not in Claude Code UI | this session's claimed tasks, then the collapsed action lists **Needs a person**, **Ready for agent**, **Agent work needed**, **Awaiting acceptance**, and **Verifying**, in the same Session panel section | Other sessions' claims are not listed; the five lists hold every unclaimed open task, the same in every session, paged 15 entries at a time on the Host; program trackers are rows but not counted; the ready list uses the shared ready-queue classification |
+| Session tasks | not in Claude Code UI | this session's claimed tasks, then the collapsed action lists **Needs a person** and **Ready for agent**, in the same Session panel section | Other sessions' claims are not listed; the two lists hold every unclaimed visible open task, the same in every session, paged 15 entries at a time on the Host; each task row marks its lifecycle stage; program trackers are rows but not counted; the ready list uses the shared ready-queue classification and names an agent-side wait |
 | Flow metrics | `yapa flow` CLI | `yapa flow` CLI (the Session panel shows no flow rows) | Same core flow report |
 | Sync | background cycle + prompt-hook pull | background cycle; `yapa_sync` | Parity except the per-prompt pull (DSH pulls in its 5-minute cycle) |
 | `yapa scope` | CLI + MCP scope tool | `yapa_scope` | Parity |
@@ -134,15 +134,15 @@ a documentation preference.
   the bundle's client half registers a YAPA section in the Session panel
   (`conversation.session.panel.section`, not the live-work
   `sessionPanelActivities` island). It shows version, sync (when configured),
-  and collection health, plus the session's claimed tasks, then five collapsed
-  action lists: **Needs a person**, **Ready for agent**, **Agent work needed**,
-  **Awaiting acceptance**, and **Verifying**. `yapa_status` and `yapa_capture_status` remain the detailed
+  and collection health, plus the session's claimed tasks, then two collapsed
+  action lists: **Needs a person** and **Ready for agent**. Each row marks its
+  lifecycle stage beside the task id. `yapa_status` and `yapa_capture_status` remain the detailed
   tool surfaces. Every task row's task ID is a button that opens a full-width
   task card above the composer in the current Session with the
   task's current details, including its definition-of-ready and experiment
   fields, any fields still missing for readiness, the active spec revision,
   the task's spec check, its admission gate and next actor, and any
-  spec-change request. A ready task offers **Start here** and **Start in new
+  spec-change request. A ready task under Ready for agent and not blocked offers **Start here** and **Start in new
   session**, claiming it for the chosen Session before sending the work
   prompt. A proposed task offers **Move to ready** (acceptance in one decision
   when its current spec check conforms and its definition of ready is
@@ -184,13 +184,16 @@ a documentation preference.
   Approve and Reject buttons (or the agent calls `yapa_spec_publish`, which
   publishes a project revision only after the person approves that call in DSH's approval
   prompt; a baseline proposal is approved only on the card). A new Session is opened in the same
-  workspace only when a new-session action is chosen. Verifying and claimed
-  tasks show details only; **Close/Dismiss** closes the card.
+  workspace only when a new-session action is chosen. Claimed tasks show
+  details only; an unclaimed verifying task under Ready for agent offers **Start**, which claims it
+  in place; a task the shared classification puts under Needs a person offers no Start and
+  the start route refuses it; **Close/Dismiss** closes the card.
   A parent (program) task is a tracker, counted in no list's task total. It is
   listed under Needs a person when it needs a person; otherwise, when one of
   its children is Ready for agent, it is grouped in Ready for agent with those
-  ready children indented under it; with no ready child it follows its
-  children's actions, or its own stage when it has no visible child. A child
+  children indented under it; with no agent-work child it follows its
+  children's next actor, or stands in Ready for agent when it has no visible
+  child. A child
   shown elsewhere carries an **Under …** parent reference labeled
   `<parent-id>: <parent-title>`. Every parent and child remains individually
   expandable.

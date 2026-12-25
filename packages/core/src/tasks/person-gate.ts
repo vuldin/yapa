@@ -39,14 +39,15 @@ export function taskNeedsPerson(
   const tags = subject.tags ?? [];
   if (tags.includes('needs-human') || tags.some(tag => tag.startsWith('needs:'))) return true;
   if (subject.specGate?.nextActor === 'human') return true;
+  // A spec change is published only with a person's approval, so a task
+  // sitting behind one needs a person even when the next drafting step is an
+  // agent's (YAPA-QUALITY-1, YAPA-TASK-STATE-1).
+  if (subject.specGate?.kind === 'spec-change') return true;
   if (subject.specChangeRequest && !subject.specChangeRequest.publishedRevisionId) return true;
   if ((subject.waitsOn ?? []).some(id => openWaitIds.has(id))) return true;
   for (const id of subject.dependsOn ?? []) {
     const dependency = byId?.get(id);
     if (dependency && taskNeedsPerson(dependency, openWaitIds, byId, seen)) return true;
   }
-  const target = subject.specGate?.kind === 'spec-change' && subject.specGate.target
-    ? byId?.get(subject.specGate.target)
-    : undefined;
-  return !!target && taskNeedsPerson(target, openWaitIds, byId, seen);
+  return false;
 }

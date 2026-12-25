@@ -138,18 +138,34 @@ export function workspaceForSession(snapshot: any, sessionId: string | undefined
 export type TaskCardAction = 'review' | 'start' | 'spec' | 'blocked' | 'none';
 
 /** What the session task card can offer, from the task's state and claim. */
-export function taskCardAction(task: Pick<YapaTaskView, 'status' | 'claim' | 'specChangeRequest' | 'specAdmission' | 'specGate' | 'paused'>): TaskCardAction {
+export function taskCardAction(task: Pick<YapaTaskView, 'status' | 'claim' | 'specChangeRequest' | 'specAdmission' | 'specGate' | 'paused' | 'needsPerson' | 'tags'>): TaskCardAction {
   if (task.status === 'closed') return 'none';
   if (task.paused) return 'blocked';
   if (task.specChangeRequest) return task.specChangeRequest.publishedRevisionId ? 'none' : 'spec';
+  if (task.claim && task.claim.kind !== 'none') return 'none';
   if (task.status === 'intake') return 'review';
+  // Starting hands the task to an agent session. The server's shared gate
+  // classification (plus the older visible signals) must allow that.
+  const personTagged = task.tags?.some(tag => tag === 'needs-human' || tag.startsWith('needs:'));
+  if (task.needsPerson || personTagged
+      || task.specGate?.kind === 'spec-change' || task.specGate?.nextActor === 'human') return 'blocked';
   if (task.status === 'ready' && task.specAdmission?.ready === false) {
     // Claiming runs a fresh spec check; only a human-side gate still blocks start.
     return task.specGate?.nextActor === 'agent' ? 'start' : 'blocked';
   }
-  if (task.status === 'verifying') return 'none';
-  if (task.claim && task.claim.kind !== 'none') return 'none';
+  // Verification an agent may perform is agent-ready work; a person can hand
+  // it to a session from the card. The start route claims it in place.
+  if (task.status === 'verifying') return 'start';
   return 'start';
+}
+
+/** Only a ready task's Start claim path runs a fresh spec check. */
+export function startRunsSpecCheck(
+  task: Pick<YapaTaskView, 'status' | 'specAdmission' | 'specGate'>,
+): boolean {
+  return task.status === 'ready'
+    && task.specAdmission?.ready === false
+    && task.specGate?.nextActor === 'agent';
 }
 
 class TaskStartError extends Error {
@@ -455,7 +471,6 @@ function taskActionErrorMessage(error: unknown, t: Translate, fallbackKey: strin
     ? (error as { code?: unknown }).code
     : undefined;
   if (code === 'task_intake') return t('tasks.start.proposed');
-  if (code === 'task_verifying') return t('tasks.start.verifying');
   if (code === 'no_workspace') return t('tasks.start.noWorkspace');
   const message = error instanceof Error ? error.message.trim() : '';
   return message || t(fallbackKey);

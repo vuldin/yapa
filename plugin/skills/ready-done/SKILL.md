@@ -19,9 +19,11 @@ A task is ready when it has:
   specification.
 
 The task's collection or project gives it an owner: a task belongs to the workspace whose work it is (`project-<name>`), not the session's workspace, so cross-project work is filed in its owning collection (ask when the owner is ambiguous). A task created or captured
-starts `intake`; do not claim or complete an intake task. Accept it with
-`task_update` to `ready` with the fields above, or refuse it by closing as
-`cancelled` with a reason. If the scope needs a person's choice, record a
+starts `intake`. An unblocked intake task whose definition of ready is complete
+is offered by `task_next`; claiming it accepts it into `ready` first. A direct
+update or completion cannot skip acceptance (intake to in progress is refused).
+Accept it explicitly with `task_update` to `ready` with the fields above, or
+refuse it by closing as `cancelled` with a reason. If the scope needs a person's choice, record a
 needed decision instead of guessing. Acceptance is separate from admission: a spec
 check or gate never accepts intake work, and a gate, pause or new revision never
 changes the acceptance of a task already accepted (it stays at its stage, gated
@@ -33,7 +35,7 @@ records the check at creation. If a ready task's check is missing, stale or
 non-conforming, claiming it runs a fresh check (unless the task is already
 waiting on an open spec-change batch: it is not reassessed and receives no new
 change item); the claim proceeds only when the check conforms and the
-definition of ready is complete, and otherwise the task stays at its stage with its gate. `task_next` surfaces ready tasks that need a check;
+definition of ready is complete, and otherwise the task stays at its stage with its gate. `task_next` surfaces ready or intake tasks that need a check;
 a current conforming check is not re-run. `task_list`
 shows the check, gate and any spec-change request. A `spec-check` or
 `spec-clarity` gate on a ready task is retried by claiming it; on an intake

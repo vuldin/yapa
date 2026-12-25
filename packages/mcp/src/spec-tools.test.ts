@@ -223,7 +223,10 @@ describe('MCP project spec tools', () => {
       const detail = textOf(await call('task_list', { id: taskId! }));
       expect(detail).toContain(`Spec revision: ${published.revision.id}`);
       expect(detail).toContain('Spec check: conforms');
-      expect(textOf(await call('task_next', { collection: project }))).not.toContain(`**${taskId}**`);
+      // The ready queue offers the revalidated intake task; offering it does
+      // not accept it, so its stage stays proposed until an explicit accept.
+      expect(textOf(await call('task_next', { collection: project }))).toContain(`**${taskId}**`);
+      expect((await getTask(taskId!))?.metadata.status).toBe('proposed');
       const accepted = await call('task_update', { id: taskId!, status: 'pending' });
       expect(accepted.isError).not.toBe(true);
       expect(textOf(await call('task_next', { collection: project }))).toContain(`**${taskId}**`);

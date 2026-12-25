@@ -92,7 +92,7 @@ async function installWithClause(
 }
 
 describe('task creation spec admission', () => {
-  it('records a conforming automatic check without accepting intake work', async () => {
+  it('records a conforming automatic check without accepting the intake task', async () => {
     const project = 'private-spec-create-auto';
     const revision = await install(project);
     let seen: any;
@@ -115,7 +115,9 @@ describe('task creation spec admission', () => {
     expect(made?.metadata.spec_gate).toBeUndefined();
     expect(seen.purpose).toBe('task_spec_check');
     expect(seen.messages[1].content).toContain('Add an optional flag to an existing command');
-    expect((await nextTasks({ collection: project })).ready.map(task => task.id)).not.toContain(id);
+    // The ready queue offers the intake task to an agent, which still has to
+    // accept it; the check itself does not move it out of intake.
+    expect((await nextTasks({ collection: project })).ready.map(task => task.id)).toContain(id);
     await updateTask(id, { status: 'pending' });
     expect((await getTask(id))?.metadata.status).toBe('pending');
     expect((await nextTasks({ collection: project })).ready.map(task => task.id)).toContain(id);

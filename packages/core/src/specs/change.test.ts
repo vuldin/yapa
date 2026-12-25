@@ -241,7 +241,7 @@ describe('spec-change requests and publication', () => {
       spec_check: { revision: result.revision.id, outcome: 'conforms' },
     });
     const queue = await nextTasks({ collection: project });
-    expect(queue.ready.map(t => t.id)).not.toContain(waiting.id);
+    expect(queue.ready.map(t => t.id)).toContain(waiting.id);
     expect(queue.ready.map(t => t.id)).toContain(bystander.id);
     expect(queue.ready.find(t => t.id === bystander.id)?.spec).toMatchObject({
       applicable: true,
@@ -440,8 +440,10 @@ describe('spec-change requests and publication', () => {
     }
     expect((await getTask(requestId))?.metadata.status).toBe('complete');
     const queue = await nextTasks({ collection: project });
-    expect(queue.ready.map(t => t.id)).not.toContain(first.id);
-    expect(queue.ready.map(t => t.id)).not.toContain(second.id);
+    // Revalidated intake now carries a conforming check and a complete
+    // definition of ready, so the ready queue may accept it.
+    expect(queue.ready.map(t => t.id)).toContain(first.id);
+    expect(queue.ready.map(t => t.id)).toContain(second.id);
   });
 
   it('updates each waiting task gate after publication without changing its acceptance', async () => {
@@ -472,8 +474,9 @@ describe('spec-change requests and publication', () => {
     });
     expect((await getTask(failingTask.id))?.metadata.spec_gate.target).toBeUndefined();
     const queue = await nextTasks({ collection: project });
-    expect(queue.ready.map(t => t.id)).not.toContain(conformingTask.id);
+    expect(queue.ready.map(t => t.id)).toContain(conformingTask.id);
     expect(queue.ready.map(t => t.id)).not.toContain(failingTask.id);
+    expect(queue.skipped.find(s => s.id === failingTask.id)?.reason).toMatch(/^spec change is required/);
   });
 
   it('revalidates a waiting task whose post-publication check is defect-fix without accepting it', async () => {
@@ -491,7 +494,7 @@ describe('spec-change requests and publication', () => {
       status: 'proposed',
       spec_check: { revision: result.revision.id, outcome: 'defect-fix' },
     });
-    expect((await nextTasks({ collection: project })).ready.map(t => t.id)).not.toContain(fix.id);
+    expect((await nextTasks({ collection: project })).ready.map(t => t.id)).toContain(fix.id);
   });
 
   it('publishes generated and editorial agent lanes with evidence and revalidates their waiting tasks', async () => {

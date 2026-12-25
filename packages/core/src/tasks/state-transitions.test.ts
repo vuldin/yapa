@@ -77,7 +77,7 @@ describe('task state transitions', () => {
     const C = 'private-state-lifecycle';
     const id = await proposed(C, 'walk the full task lifecycle');
     expect((await metadata(id)).status).toBe('proposed');
-    expect((await nextTasks({ collection: C })).ready.map(t => t.id)).not.toContain(id);
+    expect((await nextTasks({ collection: C })).ready.map(t => t.id)).toContain(id);
 
     await updateTask(id, { status: 'pending' }, { actor: 'agent' });
     expect((await metadata(id)).status).toBe('pending');
@@ -130,7 +130,7 @@ describe('task state transitions', () => {
     expect((await metadata(noDor)).status).toBe('proposed');
   });
 
-  it('treats every status except complete as open and offers only pending tasks as ready', async () => {
+  it('treats every status except complete as open and offers pending and acceptable intake work as ready', async () => {
     const C = 'private-state-open';
     const proposedId = await proposed(C, 'open: proposed');
     const pendingId = await ready(C, 'open: pending');
@@ -154,7 +154,7 @@ describe('task state transitions', () => {
       .toEqual(expect.arrayContaining([...open, completeId]));
     for (const id of open) expect(isTaskClosed(await metadata(id))).toBe(false);
     expect(isTaskClosed(await metadata(completeId))).toBe(true);
-    expect((await nextTasks({ collection: C })).ready.map(t => t.id)).toEqual([pendingId]);
+    expect((await nextTasks({ collection: C })).ready.map(t => t.id)).toEqual([proposedId, pendingId]);
   });
 
   it('releases the claim on pausing, keeps the stage, and resumes where it was paused', async () => {

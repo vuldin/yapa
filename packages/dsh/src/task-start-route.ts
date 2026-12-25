@@ -2,17 +2,17 @@
  * Authenticated task-start route for the Session panel's approval flow.
  *
  * The panel only offers this action for unclaimed open tasks. Once the user
- * approves, the client sends the target Session id here; `updateTask` moves
- * the task to in_progress and takes the claim (including the normal refusal
- * when another session already holds it). A parent task is not claimed: it
- * becomes that Session's scope instead. The client then sends the work
- * prompt to that Session.
+ * approves, the client sends the target Session id here; `updateTask` claims
+ * the task (in progress, or in place for a verifying task) and records the
+ * claim, including the normal refusal when another session already holds it.
+ * A parent task is not claimed: it becomes that Session's scope instead. The
+ * client then sends the work prompt to that Session.
  */
 import type { Context } from '@deepseek-ai/cordis';
 import { setSessionParent } from './parent-scope.js';
 import { detectCollection } from './scope.js';
 import {
-  assertTaskWorkspaceAccess, getTask, isProgramTask, isTaskClosed, TaskClaimedError, TaskDefinitionOfReadyError, TaskIntakeError, TaskSpecAdmissionError, updateTask, WorkspaceAccessError,
+  assertTaskWorkspaceAccess, getTask, isProgramTask, isTaskClosed, personBlockedTaskIds, TaskClaimedError, TaskDefinitionOfReadyError, TaskIntakeError, TaskSpecAdmissionError, updateTask, WorkspaceAccessError,
 } from '@yapa/core';
 
 export const TASK_START_PATH = '/api/yapa.task-start';
@@ -69,13 +69,6 @@ export function registerTaskStartRoute(ctx: Context): void {
               message: new TaskIntakeError().message,
             }, { status: 409, headers: headers() });
           }
-          if (task.metadata.status === 'verifying') {
-            return Response.json({
-              code: 'task_verifying',
-              error: 'Task is awaiting verification',
-              message: 'This task is in the verification lane and cannot be started as new work.',
-            }, { status: 409, headers: headers() });
-          }
           // Workspace permission is the same rule the task tools use: the
           // session may start/claim only tasks its workspace permits.
           const liveSession = (ctx as any).sessions?.get?.(sessionId);
@@ -84,6 +77,27 @@ export function registerTaskStartRoute(ctx: Context): void {
             const detection = await detectCollection(cwd).catch(() => undefined);
             if (detection) assertTaskWorkspaceAccess(detection.collection, task.collection);
           }
+          // Starting hands the task to an agent session; a task the shared
+          // human-gate classification puts under Needs a person is refused,
+          // including a verifying task (whose status transition has no
+          // admission preflight of its own).
+          let personBlocked: Set<string>;
+          try {
+            personBlocked = await personBlockedTaskIds(collection);
+          } catch (error) {
+            return Response.json({
+              code: 'task_person_unavailable',
+              error: 'Could not classify this task',
+              message: `Could not check whether this task needs a person: ${error instanceof Error ? error.message : String(error)}`,
+            }, { status: 503, headers: headers() });
+          }
+          if (personBlocked.has(taskId)) {
+            return Response.json({
+              code: 'task_needs_person',
+              error: 'Task needs a person',
+              message: 'This task needs a person before an agent can start it. Handle the person step or clear the block first.',
+            }, { status: 409, headers: headers() });
+          }
           // A parent is never claimed: starting it selects it as the
           // session's scope, and the session claims its children one at a
           // time (YAPA-FLOW-1, vuldin-786/872).
@@ -91,7 +105,10 @@ export function registerTaskStartRoute(ctx: Context): void {
             setSessionParent(sessionId, task.id, task.collection);
             return Response.json({ id: task.id, collection: task.collection, scope: 'parent' }, { headers: headers() });
           }
-          const updated = await updateTask(taskId, { status: 'in_progress' }, {
+          // A verifying task is claimed in place (verification is agent-ready
+          // work); any other open work starts in progress.
+          const targetStatus = task.metadata.status === 'verifying' ? 'verifying' : 'in_progress';
+          const updated = await updateTask(taskId, { status: targetStatus }, {
             session: sessionId,
             actor: 'user',
           });

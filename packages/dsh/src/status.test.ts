@@ -658,7 +658,7 @@ describe('status snapshot', () => {
     expect(listTasks(snapshot).find(item => item.id === 'child-task')?.parentId).toBe('parent-task');
   });
 
-  it('lists open tasks in every lifecycle stage, paused ones under Needs a person', async () => {
+  it('lists every open task in the two lists, paused-on-person under Needs a person, and names agent-side waits', async () => {
     const now = 1_000_000_000;
     writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
     mkdirSync(join(dir, 'projects', 'states'), { recursive: true });
@@ -683,12 +683,17 @@ describe('status snapshot', () => {
     );
     expect(snapshot.open.total).toBe(7);
     expect(snapshot.lists?.needsHuman.entries.map(entry => entry.task.id)).toEqual(['state-paused']);
-    expect(snapshot.lists?.ready.entries.map(entry => entry.task.status).sort()).toEqual(['in_progress', 'ready', 'ready']);
-    expect(snapshot.lists?.awaitingAcceptance.entries.map(entry => entry.task.status)).toEqual(['intake']);
-    expect(snapshot.lists?.verifying.entries.map(entry => entry.task.status)).toEqual(['verifying']);
-    expect(snapshot.lists?.agentWork.entries.map(entry => entry.task.id).sort()).toEqual(['state-paused-agent']);
+    expect(snapshot.lists?.ready.entries.map(entry => entry.task.id).sort()).toEqual([
+      'state-paused-agent', 'state-progress', 'state-proposed',
+      'state-ready-mine', 'state-ready-other', 'state-verifying',
+    ]);
     const queue = await nextTasks({ collection: 'project-states', session: 'ds-states' });
-    expect(snapshot.lists?.ready.entries.map(entry => entry.task.id).sort()).toEqual(queue.ready.map(task => task.id).sort());
+    const panelReady = snapshot.lists?.ready.entries.map(entry => entry.task.id) ?? [];
+    for (const task of queue.ready) expect(panelReady).toContain(task.id);
+    expect(snapshot.lists?.ready.entries.find(entry => entry.task.id === 'state-proposed')?.task.waitReason)
+      .toMatch(/^definition of ready is incomplete/);
+    expect(snapshot.lists?.ready.entries.find(entry => entry.task.id === 'state-paused-agent')?.task.waitReason)
+      .toMatch(/^blocked/);
   });
 
   it('puts a lapsed in-progress reclaim offered by the real ready queue under Ready for agent', async () => {
@@ -709,7 +714,6 @@ describe('status snapshot', () => {
     expect(queue.ready.map(task => task.id)).toContain('lapsed-task');
     expect(snapshot.lists?.ready.entries.map(entry => entry.task.id)).toContain('lapsed-task');
     expect(snapshot.lists?.needsHuman.entries).toEqual([]);
-    expect(snapshot.lists?.agentWork.entries).toEqual([]);
   });
 
   it('puts a visible task behind a hidden human-blocked dependency under Needs a person', async () => {
@@ -738,12 +742,9 @@ describe('status snapshot', () => {
     expect(snapshot.open.total).toBe(1);
     expect(snapshot.lists?.needsHuman.entries.map(entry => entry.task.id)).toEqual(['visible-dependent']);
     expect(snapshot.lists?.ready.entries).toEqual([]);
-    expect(snapshot.lists?.agentWork.entries).toEqual([]);
-    expect(snapshot.lists?.awaitingAcceptance.entries).toEqual([]);
-    expect(snapshot.lists?.verifying.entries).toEqual([]);
   });
 
-  it('puts open spec-change requests under Needs a person and lists a childless program tracker by its stage', async () => {
+  it('puts open spec-change requests under Needs a person and lists a childless program tracker in Ready for agent', async () => {
     const now = 1_000_000_000;
     writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
     mkdirSync(join(dir, 'projects', 'spec-lists'), { recursive: true });
@@ -764,12 +765,34 @@ describe('status snapshot', () => {
       { sessionId: 'ds-spec-lists', cwd: join(dir, 'projects', 'spec-lists'), localUser: 'tester', now },
     );
     expect(snapshot.lists?.needsHuman.entries.map(entry => entry.task.id)).toEqual(['request']);
-    expect(snapshot.lists?.ready.entries).toEqual([]);
-    expect(snapshot.lists?.agentWork.entries.map(entry => entry.task.id)).toEqual(['childless-parent']);
-    expect(snapshot.lists?.awaitingAcceptance.entries).toEqual([]);
-    expect(snapshot.lists?.verifying.entries).toEqual([]);
+    expect(snapshot.lists?.ready.entries.map(entry => entry.task.id)).toEqual(['childless-parent']);
     const queue = await nextTasks({ collection: 'project-spec-lists', session: 'ds-spec-lists' });
     expect(queue.ready.map(task => task.id)).not.toContain('request');
+  });
+
+  it('exposes the shared person classification on the views used by the task card', async () => {
+    const now = 1_000_000_000;
+    writeFileSync(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
+    mkdirSync(join(dir, 'projects', 'person-flags'), { recursive: true });
+    const add = (id: string, extra: Record<string, unknown> = {}) =>
+      getStore().addDocument('project-person-flags', id, id, {
+        type: 'task', status: 'pending', priority: 'medium', ...extra,
+      });
+    await add('verifying-person', { status: 'verifying', tags: ['needs-human'] });
+    await add('ready-agent', { status: 'verifying' });
+    await add('spec-gated', {
+      spec_gate: { kind: 'spec-change', reason: 'needs a spec change', next_actor: 'agent', target: 'vuldin-999' },
+    });
+
+    const snapshot = await buildStatusSnapshot(
+      { sessions: { get: () => undefined } },
+      () => resolveConfig({}),
+      { sessionId: 'ds-person-flags', cwd: join(dir, 'projects', 'person-flags'), localUser: 'tester', now },
+    );
+    const byId = new Map(listTasks(snapshot).map(view => [view.id, view]));
+    expect(byId.get('verifying-person')?.needsPerson).toBe(true);
+    expect(byId.get('spec-gated')?.needsPerson).toBe(true);
+    expect(byId.get('ready-agent')?.needsPerson).toBe(false);
   });
 
   it('puts a stale spec-gated task waiting on an open human-gated spec-change batch under Needs a person', async () => {
@@ -818,7 +841,8 @@ describe('status snapshot', () => {
       { sessionId: 'ds-spec-gate', cwd: join(dir, 'projects', 'spec-gate'), localUser: 'tester', now },
     );
     expect(snapshot.lists?.needsHuman.entries.map(entry => entry.task.id)).toEqual(['batch', 'waiting']);
-    expect(snapshot.lists?.awaitingAcceptance.entries.map(entry => entry.task.id)).toEqual(['stale-only']);
+    expect(snapshot.lists?.ready.entries.map(entry => entry.task.id)).toEqual(['stale-only']);
+    expect(snapshot.lists?.ready.entries[0].task.waitReason).toBeTruthy();
     expect(snapshot.lists?.needsHuman.entries.find(entry => entry.task.id === 'waiting')?.task.specGate)
       .toMatchObject({ kind: 'spec-change', target: 'batch' });
   });

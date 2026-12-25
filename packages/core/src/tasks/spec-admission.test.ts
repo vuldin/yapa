@@ -140,6 +140,40 @@ describe('task spec admission enforcement', () => {
     });
   });
 
+  it('claims a proposed task whose acceptance needs a fresh check in one queue call', async () => {
+    const project = 'private-spec-gate-accept-queue';
+    const revision = await install(project);
+    const task = await propose(project, 'Queue claims a task made while the model was down');
+
+    setHostLLMCaller(model('conforms'));
+    const queue = await nextTasks({ collection: project, claim: true, session: 'claim-accept' });
+    expect(queue.claimed).toMatchObject({ id: task.id });
+    expect((await getTask(task.id))?.metadata).toMatchObject({
+      status: 'in_progress',
+      claim: { session: 'claim-accept' },
+      spec_check: { revision: revision.id, outcome: 'conforms' },
+    });
+    expect(queue.skipped.find(entry => entry.id === task.id)).toBeUndefined();
+  });
+
+  it('does not reopen a proposed task a person closes during acceptance assessment', async () => {
+    const project = 'private-spec-gate-accept-closed';
+    await install(project);
+    const task = await propose(project, 'Task a person cancels while it is being assessed');
+
+    setHostLLMCaller(async () => {
+      await closeTask(task.id, { resolution: 'cancelled', reason: 'not worth doing' });
+      return JSON.stringify({ outcome: 'conforms', clauses: ['SCOPE-2'], rationale: 'Meets the spec.' });
+    });
+    const queue = await nextTasks({ collection: project, claim: true, session: 'claim-closed' });
+    expect(queue.claimed).toBeUndefined();
+    expect((await getTask(task.id))?.metadata).toMatchObject({
+      status: 'complete',
+      resolution: 'cancelled',
+    });
+    expect(queue.skipped.find(entry => entry.id === task.id)?.reason).toContain('not proposed');
+  });
+
   it('keeps a current non-conforming check on acceptance: refuses with its gate and does not call the model', async () => {
     const project = 'private-spec-gate-accept-current';
     const revision = await install(project);
