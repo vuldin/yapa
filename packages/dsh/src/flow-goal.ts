@@ -15,7 +15,7 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import {
-  getTask, isTaskClosed, isWorkstreamFlowParent, taskIdsInText,
+  getTask, isTaskClosed, isWorkstreamFlowParent, taskIdsInText, workstreamParentsOfTask,
 } from '@yapa/core';
 
 const log = (msg: string): void => { process.stderr.write(`[yapa] Flow goal: ${msg}\n`); };
@@ -48,6 +48,31 @@ function sameFlow(goal: GoalLike, flowId: string): boolean {
   // `vuldin-1` never matches `vuldin-12`.
   return goal.objective.trimStart().startsWith('Complete YAPA flow ')
     && taskIdsInText(goal.objective).includes(flowId);
+}
+
+/** Whether a goal carries the stable pointer for this flow. */
+export function isFlowGoalFor(goal: { objective?: string } | undefined, flowId: string): boolean {
+  return !!goal && typeof goal.objective === 'string'
+    && sameFlow({ id: '', revision: 0, objective: goal.objective, phase: 'active' }, flowId);
+}
+
+/**
+ * Whether a goal is bound to this flow, either by our stable pointer or by
+ * naming the flow parent or one of its children (the same association the
+ * completion gate accepts).
+ */
+export async function goalAssociatedWithFlow(
+  goal: { objective?: string } | undefined,
+  flowId: string,
+): Promise<boolean> {
+  if (!goal || typeof goal.objective !== 'string') return false;
+  if (isFlowGoalFor(goal, flowId)) return true;
+  for (const id of taskIdsInText(goal.objective)) {
+    if (id === flowId) return true;
+    const parents = await workstreamParentsOfTask(id).catch(() => []);
+    if (parents.some(parent => parent.id === flowId)) return true;
+  }
+  return false;
 }
 
 /**

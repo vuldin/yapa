@@ -1,21 +1,32 @@
-import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 const flowReads = vi.hoisted(() => ({ getWorkstreamFlow: vi.fn() }));
+const taskReads = vi.hoisted(() => ({ getTask: vi.fn(), failIds: new Set<string>() }));
 vi.mock('@yapa/core', async importOriginal => {
   const actual = await importOriginal<any>();
   flowReads.getWorkstreamFlow.mockImplementation(actual.getWorkstreamFlow);
-  return { ...actual, getWorkstreamFlow: flowReads.getWorkstreamFlow };
+  taskReads.getTask.mockImplementation(async (id: string) => {
+    if (taskReads.failIds.has(id)) throw new Error('store read failed');
+    return actual.getTask(id);
+  });
+  return {
+    ...actual,
+    getTask: taskReads.getTask,
+    getWorkstreamFlow: flowReads.getWorkstreamFlow,
+  };
 });
 import {
-  captureTurn, claimsFor, closeTask, createConfig, createLocalStore, createTaskWithMetadata as createTaskWithMetadataRaw, getTask, listTasks,
+  addDependency, captureTurn, claimsFor, closeTask, createConfig, createLocalStore, createTaskWithMetadata as createTaskWithMetadataRaw, getTask, listTasks,
   editScopeSettings, ensureWorkstreamFlow, getActiveProjectSpec, getConfig, installBaselineProjectSpec, resetConfig, resetStore, setConfig, setStore, updateTask,
   publishProjectSpecRevision, recordHumanSpecApproval,
 } from '@yapa/core';
 import { TaskSupervisor, looksLikeRequest } from './task-supervisor.js';
+import { FlowRouter } from './flow-router.js';
 import { taskReviewPrompt } from './client/task-details.js';
+import { sessionParent } from './parent-scope.js';
 
 let dir: string;
 let scopeFile: string;
@@ -46,6 +57,10 @@ afterAll(() => {
   resetStore();
   resetConfig();
   rmSync(dir, { recursive: true, force: true });
+});
+
+afterEach(() => {
+  taskReads.failIds.clear();
 });
 
 function setup(tasksEnabled = true, flowRouter?: { flowForSession: (sessionId: string) => any }) {
@@ -270,6 +285,118 @@ ${JSON.stringify({ rules })}
     expect(ctx?.todos?.[0]).toMatchObject({ content: 'Bootstrap the runtime', status: 'in_progress' });
     expect(ctx?.tasks?.some(t => t.id === id)).toBe(true);
     expect((await listTasks({ collection: task!.collection })).filter(t => t.title === 'Deploy the podcast service')).toHaveLength(1);
+  });
+
+  it('adopts a hand-created plan parent filed with children instead of creating a todo umbrella', async () => {
+    const collection = 'project-plan-parent';
+    const sid = 'sess-plan-parent';
+    const parent = await createTaskWithMetadata('Parent of planned children', {
+      program: true, created_by_session: sid, status: 'pending',
+    }, collection);
+    const children: string[] = [];
+    for (const title of ['Plan child one', 'Plan child two']) {
+      const child = await createTaskWithMetadata(title, { created_by_session: sid }, collection);
+      await addDependency(parent.id, child.id);
+      children.push(child.id);
+    }
+    const active = new Map<string, any>();
+    const activated: string[] = [];
+    const router = {
+      flowForSession: (id: string) => active.get(id),
+      activateParent: async (id: string, parentId: string) => {
+        activated.push(parentId);
+        active.set(id, { kind: 'workstream', id: parentId, title: parent.title, collection });
+        return true;
+      },
+    };
+    const { supervisor, send, session, toolResult, cwdOf } = setup(true, router);
+    const cwd = cwdOf('plan-parent');
+    const s = session(sid, cwd);
+    send(s, 'turn/start', { turn: 1 });
+    send(s, 'user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'proceed with this plan' }] });
+    toolResult(sid, cwd, 'yapa_task_create', {
+      title: parent.title, program: true, status: 'ready',
+    }, { id: parent.id, created: true, status: 'pending' });
+    for (const childId of children) {
+      const child = await getTask(childId);
+      toolResult(sid, cwd, 'yapa_task_create', {
+        title: child?.title, status: 'ready',
+      }, { id: childId, created: true, status: 'pending' });
+    }
+    // A transient store failure while looking for the created parent must not
+    // fall through to a fresh umbrella.
+    taskReads.failIds.add(parent.id);
+    send(s, 'todo/write', { todos: [{ content: 'Work the plan children', status: 'in_progress' }] });
+    await supervisor.whenIdle();
+    expect(supervisor.activeTaskId(sid)).toBeUndefined();
+    expect(activated).toEqual([]);
+    expect((await listTasks({ collection, includeComplete: true }))
+      .filter(t => t.metadata.created_by_actor === 'supervisor')).toHaveLength(0);
+
+    taskReads.failIds.clear();
+    send(s, 'todo/write', { todos: [{ content: 'Work the plan children', status: 'in_progress' }] });
+    await supervisor.whenIdle();
+
+    expect(supervisor.activeTaskId(sid)).toBe(parent.id);
+    expect(sessionParent(sid)).toBe(parent.id);
+    expect(activated).toEqual([parent.id]);
+    const tasks = await listTasks({ collection, includeComplete: true });
+    expect(tasks).toHaveLength(3);
+    expect(tasks.filter(t => t.metadata.created_by_actor === 'supervisor')).toHaveLength(0);
+    expect((await getTask(parent.id))?.metadata.status).toBe('pending');
+    expect((await getTask(parent.id))?.metadata.claim).toBeUndefined();
+  });
+
+  it('adopts a created plan parent through the real FlowRouter and arms its goal', async () => {
+    const collection = 'project-plan-parent-real';
+    const sid = 'sess-plan-parent-real';
+    const parent = await createTaskWithMetadata('Parent of a real plan', {
+      program: true, created_by_session: sid, status: 'pending',
+    }, collection);
+    const child = await createTaskWithMetadata('Real plan child', { created_by_session: sid }, collection);
+    await addDependency(parent.id, child.id);
+    let currentGoal: any;
+    const createdGoals: any[] = [];
+    const goals = {
+      get: () => currentGoal,
+      create: (_agent: any, request: any) => {
+        currentGoal = { id: 'goal-real-plan', revision: 1, objective: request.objective, phase: 'active', activation: 'armed' };
+        createdGoals.push(currentGoal);
+        return currentGoal;
+      },
+      resume: vi.fn(),
+      complete: vi.fn(),
+    };
+    const routerCtx = {
+      on: () => () => {},
+      get: (name: string) => {
+        if (name === 'goals') return goals;
+        if (name === 'agents') return { get: (id: string) => id === sid ? { id, session: { header: { cwd: '' } } } : undefined };
+        return undefined;
+      },
+    };
+    const router = new FlowRouter(routerCtx as any, () => ({ tasksEnabled: true }) as any);
+    const { supervisor, send, session, toolResult, cwdOf } = setup(true, router);
+    const cwd = cwdOf('plan-parent-real');
+    const s = session(sid, cwd);
+    send(s, 'turn/start', { turn: 1 });
+    send(s, 'user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'proceed with this plan' }] });
+    toolResult(sid, cwd, 'yapa_task_create', {
+      title: parent.title, program: true, status: 'ready',
+    }, { id: parent.id, created: true, status: 'pending' });
+    const childTask = await getTask(child.id);
+    toolResult(sid, cwd, 'yapa_task_create', {
+      title: childTask?.title, status: 'ready',
+    }, { id: child.id, created: true, status: 'pending' });
+    send(s, 'todo/write', { todos: [{ content: 'Work the real plan', status: 'in_progress' }] });
+    await supervisor.whenIdle();
+
+    expect(supervisor.activeTaskId(sid)).toBe(parent.id);
+    expect(router.flowForSession(sid)).toMatchObject({ kind: 'workstream', id: parent.id });
+    expect(createdGoals).toHaveLength(1);
+    expect(createdGoals[0].objective).toContain(parent.id);
+    const tasks = await listTasks({ collection, includeComplete: true });
+    expect(tasks.filter(t => t.metadata.created_by_actor === 'supervisor')).toHaveLength(0);
   });
 
   it('adopts an active flow parent from a goal signal as the session scope, without claiming it or creating an umbrella', async () => {

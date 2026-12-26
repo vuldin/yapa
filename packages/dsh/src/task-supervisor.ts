@@ -30,6 +30,7 @@ import {
   isWorkstreamFlowParent,
   isProgramTask,
   listTasks,
+  metadataList,
   taskStageOf,
   localClaimsFor,
   matchOpenTask,
@@ -47,6 +48,7 @@ import type { ResolvedConfig } from './config.js';
 import { detectCollection, ensureSessionScope } from './scope.js';
 import { whenCapturesIdle } from './response-capture.js';
 import type { FlowStateViewer } from './flow-router.js';
+import { setSessionParent } from './parent-scope.js';
 
 const log = (msg: string): void => { process.stderr.write(`[yapa] Task supervisor: ${msg}\n`); };
 
@@ -722,8 +724,10 @@ export class TaskSupervisor {
     if (state.disposed) return;
 
     if (kind === 'work') {
-      if (state.primaryTaskId) await this.claimPrimary(state);
-      else if (await this.adoptFlowParent(state)) await this.claimPrimary(state);
+      if (!state.primaryTaskId) {
+        if (!(await this.adoptFlowParent(state))) await this.adoptCreatedPlanParent(state);
+      }
+      await this.claimPrimary(state);
       return;
     }
 
@@ -734,6 +738,7 @@ export class TaskSupervisor {
         state.primaryTaskId = pending;
         state.primarySource = 'agent';
       }
+      if (!state.primaryTaskId) await this.adoptCreatedPlanParent(state);
       if (state.primaryTaskId && state.workSignalSeen) await this.claimPrimary(state);
       return;
     }
@@ -760,6 +765,12 @@ export class TaskSupervisor {
       await this.claimPrimary(state);
       return;
     }
+    const createdParent = await this.adoptCreatedPlanParent(state);
+    if (createdParent === 'found') {
+      await this.claimPrimary(state);
+      return;
+    }
+    if (createdParent === 'uncertain') return;
     // A fully completed todo list is the end of work, not the start of a new
     // session objective. Do not create a fresh umbrella after the agent's
     // task has already been completed (the turn capture records any ledger).
@@ -849,6 +860,70 @@ export class TaskSupervisor {
       }
     }
     return acceptable(task) ? task : null;
+  }
+
+  /**
+   * Adopt a plan parent the agent created in this session, including a parent
+   * filed together with children in one multi-create turn. The parent becomes
+   * the session's scope (never its claim) and no umbrella is created.
+   */
+  private async adoptCreatedPlanParent(state: SessionState): Promise<'found' | 'none' | 'uncertain'> {
+    if (state.primaryTaskId) return 'none';
+    const { task: parent, uncertain } = await this.findCreatedPlanParent(state);
+    if (uncertain) return 'uncertain';
+    if (!parent) return 'none';
+    state.primaryTaskId = parent.id;
+    state.primarySource = 'flow';
+    state.collection = parent.collection;
+    return 'found';
+  }
+
+  private async findCreatedPlanParent(state: SessionState): Promise<{ task: TaskResult | null; uncertain: boolean }> {
+    const created = new Set<string>();
+    for (const turn of [...state.createdByTurn.keys()].sort((a, b) => a - b)) {
+      for (const id of state.createdByTurn.get(turn) ?? []) created.add(id);
+    }
+    if (!created.size) return { task: null, uncertain: false };
+    const candidates: Array<{ task: TaskResult; children: number }> = [];
+    let uncertain = false;
+    for (const id of created) {
+      let task: TaskResult | null;
+      try {
+        task = await getTask(id);
+      } catch {
+        uncertain = true;
+        continue;
+      }
+      if (!task || isTaskClosed(task.metadata) || !isWorkstreamFlowParent(task.metadata)) continue;
+      // A proposed parent is not admitted plan scope yet.
+      if (task.metadata.status === 'proposed') continue;
+      const parentKey = typeof task.metadata.flow_key === 'string' ? task.metadata.flow_key : '';
+      if (parentKey && !parentKey.startsWith(`dsh:${state.sessionId}:`)) continue;
+      if (task.metadata.created_by_session && task.metadata.created_by_session !== state.sessionId) continue;
+      const children = metadataList(task.metadata.depends_on).filter(child => created.has(child)).length;
+      candidates.push({ task, children });
+    }
+    if (!candidates.length) return { task: null, uncertain };
+    const withChildren = candidates.filter(candidate => candidate.children > 0);
+    if (withChildren.length === 1) return { task: withChildren[0].task, uncertain: false };
+    // Multiple candidate parents, or no created child clearly belongs to one:
+    // leave the choice to a person instead of hijacking another flow.
+    if (withChildren.length > 1) return { task: null, uncertain: true };
+    return candidates.length === 1
+      ? { task: candidates[0].task, uncertain: false }
+      : { task: null, uncertain: true };
+  }
+
+  private async activateParentScope(state: SessionState, task: TaskResult): Promise<void> {
+    setSessionParent(state.sessionId, task.id, task.collection);
+    if (this.flowRouter?.flowForSession(state.sessionId)?.id === task.id) return;
+    const activate = this.flowRouter?.activateParent;
+    if (!activate) return;
+    try {
+      await activate.call(this.flowRouter, state.sessionId, task.id);
+    } catch (e) {
+      log(`could not activate parent ${task.id} for ${state.sessionId}: ${e}`);
+    }
   }
 
   private async matchPromptTask(state: SessionState): Promise<void> {
@@ -1000,6 +1075,7 @@ export class TaskSupervisor {
     state.collection = task.collection;
     // A parent is never claimed: it scopes the session, and the claim gate
     // claims its next child when work starts.
+    if (isWorkstreamFlowParent(task.metadata)) await this.activateParentScope(state, task);
     if (isProgramTask(task.metadata)) return;
     if (task.metadata.status !== 'pending') {
       // An in-progress primary is normally already this session's; any other
