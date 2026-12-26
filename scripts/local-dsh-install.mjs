@@ -141,10 +141,11 @@ function shellPathForHook(scriptPath) {
   return shellSingleQuote(scriptPath);
 }
 
-function launcherBlock(scriptPath) {
+function launcherBlock(scriptPath, stateRoot) {
   return [
     LAUNCHER_START,
     `YAPA_REFRESH=${shellPathForHook(scriptPath)}`,
+    ...(stateRoot ? [`export YAPA_DSH_STATE_ROOT=${shellPathForHook(stateRoot)}`] : []),
     'if [[ -f "$YAPA_REFRESH" ]]; then',
     '  if ! command -v node >/dev/null 2>&1 && [[ -x "$HOME/.local/share/mise/shims/node" ]]; then',
     '    PATH="$HOME/.local/share/mise/shims:$PATH"',
@@ -162,7 +163,7 @@ function launcherBlock(scriptPath) {
   ].join('\n');
 }
 
-function replaceLegacyHookBlock(before, scriptPath) {
+function replaceLegacyHookBlock(before, scriptPath, stateRoot) {
   const lines = before.split(/\r?\n/);
   const start = lines.findIndex(line => /^\s*YAPA_REFRESH=/.test(line));
   if (start < 0) return undefined;
@@ -184,7 +185,7 @@ function replaceLegacyHookBlock(before, scriptPath) {
     }
   }
   if (end < 0) return undefined;
-  const replacement = launcherBlock(scriptPath).split('\n');
+  const replacement = launcherBlock(scriptPath, stateRoot).split('\n');
   if (replacement.at(-1) === '') replacement.pop();
   return [...lines.slice(0, start), ...replacement, ...lines.slice(end + 1)].join('\n');
 }
@@ -302,23 +303,24 @@ export function migrateProfile(profile, { repoRoot, stateRoot, now = Date.now() 
   return { profile: profile.name, changed, backups };
 }
 
-export function installLauncherHook({ launcherPath, scriptPath, now = Date.now() }) {
+export function installLauncherHook({ launcherPath, scriptPath, stateRoot, now = Date.now() }) {
   if (!existsSync(launcherPath)) return { launcherPath, changed: false, backup: undefined };
   const before = readFileSync(launcherPath, 'utf8');
   let after = before;
   if (before.includes(LAUNCHER_START) && before.includes(LAUNCHER_END)) {
     const escapedStart = LAUNCHER_START.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const escapedEnd = LAUNCHER_END.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    after = before.replace(new RegExp(`${escapedStart}[\\s\\S]*?${escapedEnd}\\n?`), launcherBlock(scriptPath));
+    after = before.replace(new RegExp(`${escapedStart}[\\s\\S]*?${escapedEnd}\\n?`), launcherBlock(scriptPath, stateRoot));
   } else {
-    const legacy = replaceLegacyHookBlock(before, scriptPath);
+    const legacy = replaceLegacyHookBlock(before, scriptPath, stateRoot);
     if (legacy !== undefined) {
       after = legacy;
     } else if (/^YAPA_REFRESH=.*$/m.test(before)) {
-      after = before.replace(/^YAPA_REFRESH=.*$/m, `YAPA_REFRESH=${shellPathForHook(scriptPath)}`);
+      const replacement = `YAPA_REFRESH=${shellPathForHook(scriptPath)}${stateRoot ? `\nexport YAPA_DSH_STATE_ROOT=${shellPathForHook(stateRoot)}` : ''}`;
+      after = before.replace(/^YAPA_REFRESH=.*$/m, replacement);
     } else {
       const execMatch = /^exec\b.*$/m.exec(before);
-      const block = launcherBlock(scriptPath);
+      const block = launcherBlock(scriptPath, stateRoot);
       if (execMatch) {
         after = `${before.slice(0, execMatch.index)}${block}${before.slice(execMatch.index)}`;
       } else {
@@ -334,7 +336,7 @@ export function installLauncherHook({ launcherPath, scriptPath, now = Date.now()
 
 export function prepareDshProfiles({ profiles, repoRoot, stateRoot, launcherPath, scriptPath, now = Date.now() }) {
   const migrations = profiles.map(profile => migrateProfile(profile, { repoRoot, stateRoot, now }));
-  const launcherHook = installLauncherHook({ launcherPath, scriptPath, now });
+  const launcherHook = installLauncherHook({ launcherPath, scriptPath, stateRoot, now });
   return { migrations, launcherHook };
 }
 
@@ -707,7 +709,7 @@ function parseCli(argv, env) {
   const quiet = argv.includes('--quiet');
   const help = argv.includes('--help') || argv.includes('-h');
   const repoFlag = flagValue(argv, '--repo');
-  const stateRoot = path.resolve(flagValue(argv, '--state-root', defaultStateRoot(env)));
+  const stateRoot = path.resolve(flagValue(argv, '--state-root', env.YAPA_DSH_STATE_ROOT || defaultStateRoot(env)));
   const dshProfilesRoot = path.resolve(flagValue(argv, '--dsh-profiles-root', defaultDshProfilesRoot(env)));
   const launcherPath = path.resolve(flagValue(argv, '--launcher', defaultLauncherPath(env)));
   const repoStart = repoFlag ? path.resolve(repoFlag) : SCRIPT_REPO_ROOT;

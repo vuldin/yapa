@@ -1,6 +1,7 @@
 import { getActiveProjectSpec, type ProjectSpecRevision } from './store.js';
 import { isSpecChangeTarget, type SpecChangeTarget } from './target.js';
 import { metadataList } from '../metadata-adapter.js';
+import { isRestartVerificationTask } from '../tasks/restart-contract.js';
 
 /** What a spec check may conclude about a task. */
 export const TASK_SPEC_CHECK_OUTCOMES = [
@@ -126,6 +127,7 @@ export function isSpecExemptTask(metadata: Record<string, any> | undefined | nul
   return !!metadata && (
     metadata.program === true
     || isDecisionTask(metadata)
+    || isRestartVerificationTask(metadata)
     || isSpecChangeRequestTask(metadata)
     || isSupervisorLedger(metadata)
   );

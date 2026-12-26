@@ -7,6 +7,7 @@ import { createConfig, resetConfig, setConfig } from '../config.js';
 import { createLocalStore, resetStore, setStore } from '../store/index.js';
 import { createTask } from './create.js';
 import { completeTask, getTask, updateTask } from './update.js';
+import { addDependency } from './dependencies.js';
 import { TaskMergeRequiredError } from './status.js';
 import { runTaskIntegration } from './integration.js';
 import { ensureSessionWorktree } from '../worktrees/git.js';
@@ -120,6 +121,33 @@ describe('merge-gated task lifecycle', () => {
     await expect(completeTask(id, undefined, { session: 'sess-merged', actor: 'agent' })).resolves.toMatchObject({
       metadata: { status: 'complete' },
     });
+  });
+
+  it('creates a needs-human restart/verification child under the parent after a verified merge', async () => {
+    const parentId = await createTask('Restart handoff parent', {
+      status: 'pending', program: true, value: 'v', acceptance: 'a', size_hint: 'small',
+    }, C);
+    const id = await createTask('Merged child task', DOR, C);
+    await addDependency(parentId, id);
+    const worktree = await ensureSessionWorktree({ folder: repo, sessionId: 'sess-restart-child' });
+    writeFileSync(join(worktree!.path, 'code.txt'), 'change\n');
+    const result = await runTaskIntegration({
+      taskId: id,
+      sessionId: 'sess-restart-child',
+      gates: { testsPassed: true, reviewPassed: true },
+      baseBranch: 'main',
+      policy: YAPA_POLICY,
+      pullRequests: new FakePr(),
+      worktree: { path: worktree!.path, branch: worktree!.branch, repositoryRoot: repo },
+    });
+    expect(result.outcome.status).toBe('merged');
+    expect(result.restart).toMatchObject({ created: true, parentIds: [parentId] });
+    const parent = await getTask(parentId);
+    expect(parent?.metadata.depends_on).toEqual(expect.arrayContaining([id, result.restart?.childId]));
+
+    await updateTask(id, { status: 'verifying', evidence: 'merged' }, { session: 'sess-restart-child', actor: 'agent' });
+    await completeTask(id, undefined, { session: 'sess-restart-child', actor: 'agent' });
+    expect((await getTask(parentId))?.metadata.status).not.toBe('complete');
   });
 
   it('evaluates the active project rules and stores their results on the task', async () => {

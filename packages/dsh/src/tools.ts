@@ -1762,6 +1762,9 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
       const postMergeText = postMerge.length
         ? `\nPost-merge rule result${postMerge.length === 1 ? '' : 's'}: ${postMerge.map(rule => `${rule.id}: ${rule.passed ? 'passed' : (rule.reason ?? 'failed')}${rule.output ? ` — ${rule.output}` : ''}`).join('; ')}`
         : '';
+      const restartText = result.restart
+        ? `\nRestart/verification child: ${result.restart.childId}${result.restart.parentIds.length ? ` (parent ${result.restart.parentIds.join(', ')})` : ''}`
+        : '';
       const summary = o.status === 'merged'
         ? `Merged task ${args.id}: ${o.commit} -> ${o.mergeCommit} (${o.pullRequest.url})`
         : o.status === 'needs-human'
@@ -1769,7 +1772,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
           : o.status === 'blocked'
             ? `Task ${args.id} integration blocked at ${o.stage}: ${o.reason}`
             : `Task ${args.id}: no code changes to integrate`;
-      return { id: args.id, status, summary: `${summary}${warningText}${postMergeText}` };
+      return { id: args.id, status, summary: `${summary}${warningText}${postMergeText}${restartText}` };
     },
     presentCall: args => ({ card: 'generic', title: `Integrate task ${args.id}`, kind: 'edit' }),
   }));

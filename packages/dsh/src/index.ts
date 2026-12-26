@@ -55,6 +55,7 @@ import { registerTaskSpecChangeRoute } from './task-spec-change-route.js';
 import { registerSpecRoute } from './spec-route.js';
 import { registerSpecPublish } from './spec-publish.js';
 import { registerImpact } from './impact.js';
+import { verifyHostBuildOnStartup } from './host-verification.js';
 import { RULES_SECTION_NAME, RULES_SECTION_ORDER, rulesText } from './rules.js';
 
 export { Config } from './config.js';
@@ -103,6 +104,25 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       }
     } catch (error) {
       (ctx as any).logger?.('yapa')?.warn?.(`Legacy task migration failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    try {
+      const verification = await verifyHostBuildOnStartup();
+      if (verification.closed.length) {
+        (ctx as any).logger?.('yapa')?.info?.(
+          `YAPA host startup verified the installed build ${verification.installedCommit} and closed restart task(s) ${verification.closed.join(', ')}`,
+        );
+      }
+      if (['loaded-build-mismatch', 'unverified', 'no-install-state'].includes(verification.status) && verification.open.length) {
+        const details = verification.errors?.length
+          ? `; ${verification.errors.map(error => `${error.taskId}: ${error.reason}`).join('; ')}`
+          : '';
+        (ctx as any).logger?.('yapa')?.warn?.(
+          `YAPA host startup left restart task(s) open (${verification.open.join(', ') || 'none'}): `
+          + `${verification.reason ?? 'the loaded build does not match the installed release or the installed release does not contain the merge'}${details}`,
+        );
+      }
+    } catch (error) {
+      (ctx as any).logger?.('yapa')?.warn?.(`YAPA host startup verification failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
