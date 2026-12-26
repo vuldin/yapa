@@ -127,6 +127,38 @@ describe('generated clause edits on batch items', () => {
     expect(result.reason).toContain('no generated clause edits');
   });
 
+  it('refuses generated edits that leave the active spec unchanged', async () => {
+    const project = 'private-edit-no-op';
+    await projectWithClause(project);
+    await expect(createSpecChangeRequest({
+      project,
+      clauses: ['DEMO-PROJECT-1'],
+      title: 'Restate the same wording',
+      reason: 'The generated edit did not actually change the clause.',
+      generatedEdits: [{ clauseId: 'DEMO-PROJECT-1', action: 'replace', content: 'Original wording.' }],
+    })).rejects.toThrow(/do not change the active spec/);
+    expect(await listOpenSpecChangeBatches(project)).toHaveLength(0);
+  });
+
+  it('still names the no-change error for legacy stored edits that leave the active spec unchanged', async () => {
+    const project = 'private-edit-legacy-no-op';
+    await projectWithClause(project);
+    const created = await createSpecChangeRequest({
+      project,
+      clauses: ['DEMO-PROJECT-1'],
+      title: 'Clarify the wording',
+      reason: 'A real edit was stored originally.',
+      generatedEdits: [{ clauseId: 'DEMO-PROJECT-1', action: 'replace', content: 'Clarified wording.' }],
+    });
+    const task = await getTask(created.batchId);
+    const batch = task!.metadata.spec_change_batch;
+    batch.items[0].generatedEdits[0].content = 'Original wording.';
+    await updateTask(created.batchId, { spec_change_batch: batch }, { actor: 'agent' });
+    const result = await materializeSpecChangeBatch(created.batchId);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toContain('do not change the active spec');
+  });
+
   it('refuses a second live item that edits a clause another live item already edits', async () => {
     const project = 'private-edit-duplicate-clause';
     await projectWithClause(project);

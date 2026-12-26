@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applySpecClauseEdits, readSpecClauseEdits } from './edit.js';
+import { applySpecClauseEdits, generatedClauseEditsChange, readSpecClauseEdits } from './edit.js';
 
 const SPEC = [
   '# Demo spec',
@@ -99,5 +99,28 @@ describe('generated clause edits', () => {
       ],
     });
     expect(readSpecClauseEdits([{ clauseId: 'DEMO-A', action: 'replace' }]).ok).toBe(false);
+  });
+
+  it('requires every replaced clause to change, not just the overall document', () => {
+    const edits = [
+      { clauseId: 'DEMO-A', action: 'replace' as const, content: 'Original A.' },
+      { clauseId: 'DEMO-B', action: 'replace' as const, content: 'New B.' },
+    ];
+    const applied = applySpecClauseEdits(SPEC, edits);
+    expect(applied.ok).toBe(true);
+    if (!applied.ok) return;
+    expect(applied.content).not.toBe(SPEC);
+    expect(generatedClauseEditsChange(SPEC, applied.content, edits)).toBe(false);
+    expect(generatedClauseEditsChange(SPEC, applied.content, [edits[1]])).toBe(true);
+  });
+
+  it('treats CRLF and trailing-newline normalization as unchanged clause bodies', () => {
+    const windows = SPEC.replace(/\n/g, '\r\n').replace(/\r\n$/, '');
+    const edits = [{ clauseId: 'DEMO-A', action: 'replace' as const, content: 'Original A.' }];
+    const applied = applySpecClauseEdits(windows, edits);
+    expect(applied.ok).toBe(true);
+    if (!applied.ok) return;
+    expect(applied.content).not.toBe(windows);
+    expect(generatedClauseEditsChange(windows, applied.content, edits)).toBe(false);
   });
 });

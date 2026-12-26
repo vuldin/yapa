@@ -7,6 +7,7 @@ import { createLocalStore, resetStore, setStore } from '../store/index.js';
 import { assessTaskSpec, SPEC_ASSESSMENT_SYSTEM_PROMPT } from './assess.js';
 import { TASK_SPEC_CHECK_OUTCOMES, type TaskSpecCheck, type TaskSpecCheckOutcome } from './admission.js';
 import { installBaselineProjectSpec, listProjectSpecRevisions, type ProjectSpecRevision } from './store.js';
+import { parseSpecDocument } from './format.js';
 
 let root: string;
 let spec: ProjectSpecRevision;
@@ -49,6 +50,7 @@ describe('automatic spec assessment', () => {
     expect(SPEC_ASSESSMENT_SYSTEM_PROMPT).toContain('never guess "needs-spec-change"');
     expect(SPEC_ASSESSMENT_SYSTEM_PROMPT).toContain('changes a documented interface, default or data-sharing scope');
     expect(SPEC_ASSESSMENT_SYSTEM_PROMPT).toContain('markdown heading or section title is not a clause ID');
+    expect(SPEC_ASSESSMENT_SYSTEM_PROMPT).toContain('Every edit must actually change the spec');
   });
 
   it('returns no check when the project has no spec and does not call the model', async () => {
@@ -282,6 +284,47 @@ describe('automatic spec assessment', () => {
     expect(result).toMatchObject({ applicable: true, gate: 'spec-check' });
     expect(result.check).toBeUndefined();
     expect(result.reason).toContain('generated clause edits');
+  });
+
+  it('rejects generated clause edits that leave the active spec unchanged', async () => {
+    const current = parseSpecDocument(spec.content).blocks.find(block => block.id === 'SCOPE-1')!.body;
+    let calls = 0;
+    const result = await assessTaskSpec(input, {
+      call: async () => {
+        calls++;
+        return JSON.stringify({
+          outcome: 'needs-spec-change',
+          clauses: ['SCOPE-2'],
+          revise: ['SCOPE-1'],
+          edits: [{ clause_id: 'SCOPE-1', action: 'replace', content: current }],
+          rationale: 'The task needs a scope revision.',
+        });
+      },
+    });
+    expect(calls).toBe(2);
+    expect(result).toMatchObject({ applicable: true, gate: 'spec-check' });
+    expect(result.check).toBeUndefined();
+    expect(result.reason).toContain('do not change the active spec');
+  });
+
+  it('rejects a replacement that leaves one clause unchanged even when another clause changes', async () => {
+    const blocks = parseSpecDocument(spec.content).blocks;
+    const unchanged = blocks.find(block => block.id === 'SCOPE-1')!.body;
+    const result = await assessTaskSpec(input, {
+      call: async () => JSON.stringify({
+        outcome: 'needs-spec-change',
+        clauses: ['SCOPE-2'],
+        revise: ['SCOPE-1', 'SCOPE-2'],
+        edits: [
+          { clause_id: 'SCOPE-1', action: 'replace', content: unchanged },
+          { clause_id: 'SCOPE-2', action: 'replace', content: 'Revised scope two.' },
+        ],
+        rationale: 'The task needs a scope revision.',
+      }),
+    });
+    expect(result).toMatchObject({ applicable: true, gate: 'spec-check' });
+    expect(result.check).toBeUndefined();
+    expect(result.reason).toContain('do not change the active spec');
   });
 
   it('keeps a defect-fix check free of a revise list when the model returns none', async () => {

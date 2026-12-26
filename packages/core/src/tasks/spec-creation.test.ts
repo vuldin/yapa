@@ -6,7 +6,7 @@ import { createConfig, resetConfig, setConfig } from '../config.js';
 import { createLocalStore, getDocumentsByIds, getDocumentsByFilter, resetStore, setStore } from '../store/index.js';
 import { installBaselineProjectSpec, publishProjectSpecRevision, recordHumanSpecApproval, type ProjectSpecRevision } from '../specs/store.js';
 import type { TaskSpecCheck, TaskSpecCheckOutcome } from '../specs/admission.js';
-import { createTask, createTaskWithMetadata } from './create.js';
+import { createTask, createTaskWithMetadata, ensureSpecChangeTask } from './create.js';
 import { completeTask, getTask, updateTask } from './update.js';
 import { nextTasks } from './next.js';
 import { applyWorkItems } from './supervise.js';
@@ -255,6 +255,56 @@ describe('task creation spec admission', () => {
     const batches = (await getDocumentsByFilter(project, { type: 'task' }, 1000))
       .filter(doc => doc.metadata.spec_change_batch);
     expect(batches).toHaveLength(0);
+  });
+
+  it('does not open a spec-change item for generated edits that change nothing', async () => {
+    const project = 'private-spec-create-no-op-edit';
+    await installWithClause(project, 'DEMO-NO-OP-1', 'No-op rule', 'An unchanged project rule.');
+    let calls = 0;
+    const id = await createTask('Restate a rule without changing it', { ...dor }, project, {
+      specAssessmentCall: async () => {
+        calls++;
+        return JSON.stringify({
+          outcome: 'needs-spec-change',
+          clauses: ['SCOPE-2'],
+          revise: ['DEMO-NO-OP-1'],
+          edits: [{ clause_id: 'DEMO-NO-OP-1', action: 'replace', content: 'An unchanged project rule.' }],
+          rationale: 'Needs a project rule revision.',
+        });
+      },
+    });
+    expect(calls).toBe(2);
+    expect((await getTask(id))?.metadata).toMatchObject({
+      status: 'proposed',
+      spec_gate: { kind: 'spec-check', next_actor: 'agent' },
+    });
+    const batches = (await getDocumentsByFilter(project, { type: 'task' }, 1000))
+      .filter(doc => doc.metadata.spec_change_batch);
+    expect(batches).toHaveLength(0);
+  });
+
+  it('omits a no-op generated edit when ensureSpecChangeTask is called directly', async () => {
+    const project = 'private-spec-create-direct-no-op';
+    const revision = await installWithClause(project, 'DEMO-DIRECT-NO-OP-1', 'No-op direct rule', 'An unchanged direct rule.');
+    const batchId = await ensureSpecChangeTask(
+      project,
+      'Restate the rule without changing it',
+      revision.id,
+      ['DEMO-DIRECT-NO-OP-1'],
+      'The generated edit does not change the clause.',
+      undefined,
+      undefined,
+      {
+        generatedEdits: [{
+          clauseId: 'DEMO-DIRECT-NO-OP-1',
+          action: 'replace',
+          content: 'An unchanged direct rule.',
+        }],
+      },
+    );
+    const item = (await getTask(batchId))?.metadata.spec_change_batch.items[0];
+    expect(item.clauses).toEqual(['DEMO-DIRECT-NO-OP-1']);
+    expect(item.generatedEdits).toBeUndefined();
   });
 
   it('routes a baseline-content spec check to a human decision owned by the user', async () => {
