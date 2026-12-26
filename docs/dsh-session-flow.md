@@ -131,7 +131,7 @@ flowchart LR
 | 29 | `yapa_janitor_status` | ⑦ | agent/user | Last janitor run, next due, and the enabled/interval/max-pairs settings (Claude Code: `yapa janitor status`) |
 | 30 | `yapa_memory_sweep_findings` | ⑦ | agent/user | The `cleanup:findings` step: judge open findings for progress-note/superseded verdicts; `save` → review → `from` (Claude Code: `yapa memory sweep-findings`) |
 | 31 | `yapa_task_audit` | ③ | agent | Read-only task-accuracy report for the weekly flow review and scheduled reconciliation; lists drift counts and task ids |
-| 32 | `yapa_task_integrate` | ③ | agent | Run the session worktree through the project integration lifecycle (commit, push, PR, gates, merge, verify); records merged evidence or blocks with `needs-human` |
+| 32 | `yapa_task_integrate` | ③ | agent | Legacy direct lifecycle call; hosts with hooks refuse it in favor of `yapa_act` `finish`. The finish action creates a review task, runs checks, commits/pushes the worktree, opens the PR, evaluates gates, merges when allowed, and records merged evidence or blocks with `needs-human` |
 
 ## Automatic hooks that never appear as tool calls
 

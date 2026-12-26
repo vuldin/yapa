@@ -765,7 +765,7 @@ ${JSON.stringify({ rules })}
     expect((claimed?.metadata.claim as any)?.session).toBe(sid);
   });
 
-  it('records an observed independent review result on the active task checklist', async () => {
+  it('leaves the review step pending for the task-specific YAPA review task', async () => {
     const cwdName = 'observed-review-step';
     const sid = 'sess-observed-review';
     const task = await createTaskWithMetadata('Review the change', {
@@ -783,14 +783,11 @@ ${JSON.stringify({ rules })}
     expect(supervisor.activeTaskId(sid)).toBe(task.id);
     toolResult(sid, cwd, 'local_review', {}, {});
     await supervisor.whenIdle();
-    const reviewed = (await getTask(task.id))?.metadata.required_steps as Array<{ id: string; status: string; evidence?: string }>;
-    expect(reviewed.find(step => step.id === 'review')).toMatchObject({
-      status: 'done',
-      evidence: expect.stringContaining('local_review'),
-    });
+    const reviewed = (await getTask(task.id))?.metadata.required_steps as Array<{ id: string; status: string }>;
+    expect(reviewed.find(step => step.id === 'review')).toMatchObject({ status: 'pending' });
   });
 
-  it('records an observed successful project command on the active task checklist', async () => {
+  it('leaves rule steps to YAPA-executed integration results', async () => {
     const project = 'project-observed-command';
     await publishRules(project, [{
       id: 'test-rule', kind: 'command', mode: 'block', trigger: 'integration',
@@ -817,11 +814,8 @@ ${JSON.stringify({ rules })}
     await supervisor.whenIdle();
     toolResult(sid, cwd, 'bash', { command: 'npm test' }, {});
     await supervisor.whenIdle();
-    const steps = (await getTask(task.id))?.metadata.required_steps as Array<{ id: string; status: string; evidence?: string }>;
-    expect(steps.find(step => step.id === 'rule:test-rule')).toMatchObject({
-      status: 'done',
-      evidence: expect.stringContaining('npm test'),
-    });
+    const steps = (await getTask(task.id))?.metadata.required_steps as Array<{ id: string; status: string }>;
+    expect(steps.find(step => step.id === 'rule:test-rule')).toMatchObject({ status: 'pending' });
   });
 
   it('keeps an agent-created task as primary instead of adopting an active flow parent on a later signal', async () => {

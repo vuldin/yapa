@@ -19,7 +19,7 @@ import {
   type IntegrationOutcome,
   type PullRequestService,
 } from '../worktrees/integration.js';
-import type { LifecycleCategory, LifecyclePolicy } from '../specs/lifecycle.js';
+import type { LifecyclePolicy } from '../specs/lifecycle.js';
 import type { TaskIntegrationState } from './integration-state.js';
 import { ensureRestartVerificationTask, type RestartVerification } from './restart.js';
 
@@ -34,12 +34,6 @@ export class TaskIntegrationError extends Error {
 export interface RunTaskIntegrationInput {
   taskId: string;
   sessionId: string;
-  gates: {
-    testsPassed: boolean;
-    reviewPassed: boolean;
-    hasConflicts?: boolean;
-    categories?: LifecycleCategory[];
-  };
   baseBranch?: string;
   remote?: string;
   /** Pull-request body; when omitted YAPA uses "Task <id>: <title>". */
@@ -81,10 +75,7 @@ export async function runTaskIntegration(input: RunTaskIntegrationInput): Promis
     taskTags: metadataList(task.metadata.tags),
     gates: {
       specCheckConforms: admission.ready,
-      testsPassed: input.gates.testsPassed,
-      reviewPassed: input.gates.reviewPassed,
-      ...(input.gates.hasConflicts !== undefined ? { hasConflicts: input.gates.hasConflicts } : {}),
-      ...(input.gates.categories ? { categories: input.gates.categories } : {}),
+      requireCommandEvidence: !!activeSpec,
     },
     ...(input.baseBranch ? { baseBranch: input.baseBranch } : {}),
     ...(input.remote ? { remote: input.remote } : {}),

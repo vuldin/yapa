@@ -151,7 +151,7 @@ const PLAN_WORKSTREAM = descriptor(
 );
 const FINISH = descriptor(
   'finish',
-  'Run the required code checks, integrate the session worktree, create any restart/verification step, and complete the code task.',
+  'Run the required code checks, create and require the YAPA review task for independent review, integrate the session worktree, create any restart/verification step, and complete the code task.',
 );
 
 function actionError(action: string, message: string, taskId?: string, available: readonly string[] = []): TaskActionError {
@@ -493,7 +493,7 @@ async function runFinish(input: TaskActionRunInput): Promise<TaskActionRunResult
   const storedMerged = stored?.status === 'merged' && typeof stored.mergeCommit === 'string' && !!stored.mergeCommit;
   let effectiveSteps = steps;
   const reviewStep = steps.find(step => step.id === 'review' && step.required);
-  if (reviewStep && !storedMerged) {
+  if (reviewStep) {
     const review = await ensureReviewTask(task, input.sessionId);
     if (!review.done) {
       return {
@@ -564,7 +564,6 @@ async function runFinish(input: TaskActionRunInput): Promise<TaskActionRunResult
     const run = await runTaskIntegration({
       taskId: task.id,
       sessionId: input.sessionId,
-      gates: { testsPassed: true, reviewPassed: true },
       ...(nonEmptyString(raw.base_branch) ? { baseBranch: nonEmptyString(raw.base_branch) } : {}),
       ...(nonEmptyString(raw.remote) ? { remote: nonEmptyString(raw.remote) } : {}),
       ...(nonEmptyString(raw.body) ? { body: nonEmptyString(raw.body) } : {}),

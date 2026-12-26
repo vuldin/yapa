@@ -931,4 +931,10 @@ describe('registered tools over the local store', () => {
     expect(result.status).toBe('done');
     expect(result.parent_id).toMatch(/^tester-\d+$/);
   });
+
+  it('task_integrate accepts no agent-supplied test or review booleans', () => {
+    const schema = tools.get('task_integrate')!.schema;
+    expect(schema).not.toHaveProperty('tests_passed');
+    expect(schema).not.toHaveProperty('review_passed');
+  });
 });

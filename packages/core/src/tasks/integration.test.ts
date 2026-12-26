@@ -105,7 +105,6 @@ describe('merge-gated task lifecycle', () => {
     const result = await runTaskIntegration({
       taskId: id,
       sessionId: 'sess-merged',
-      gates: { testsPassed: true, reviewPassed: true },
       baseBranch: 'main',
       policy: YAPA_POLICY,
       pullRequests: pr,
@@ -134,7 +133,6 @@ describe('merge-gated task lifecycle', () => {
     const result = await runTaskIntegration({
       taskId: id,
       sessionId: 'sess-restart-child',
-      gates: { testsPassed: true, reviewPassed: true },
       baseBranch: 'main',
       policy: YAPA_POLICY,
       pullRequests: new FakePr(),
@@ -156,7 +154,7 @@ describe('merge-gated task lifecycle', () => {
     const content = `${installed.revision.content}
 
 \`\`\`yapa-rules
-{"rules":[{"id":"no-blocked-file","kind":"paths","mode":"block","forbid":["blocked.txt"]}]}
+{"rules":[{"id":"no-blocked-file","kind":"paths","mode":"block","forbid":["blocked.txt"]},{"id":"always-pass","kind":"command","mode":"block","command":"node","args":["-e","true"]}]}
 \`\`\`
 `;
     const approval = await recordHumanSpecApproval({
@@ -190,7 +188,6 @@ describe('merge-gated task lifecycle', () => {
     const result = await runTaskIntegration({
       taskId: id,
       sessionId: 'sess-rules',
-      gates: { testsPassed: true, reviewPassed: true },
       baseBranch: 'main',
       policy: YAPA_POLICY,
       pullRequests: new FakePr(),
@@ -202,7 +199,10 @@ describe('merge-gated task lifecycle', () => {
     }
     expect((await getTask(id))?.metadata.integration).toMatchObject({
       status: 'blocked',
-      ruleResults: [expect.objectContaining({ id: 'no-blocked-file', kind: 'paths', mode: 'block', passed: false })],
+      ruleResults: expect.arrayContaining([
+        expect.objectContaining({ id: 'no-blocked-file', kind: 'paths', mode: 'block', passed: false }),
+        expect.objectContaining({ id: 'always-pass', kind: 'command', mode: 'block', passed: true }),
+      ]),
     });
   });
 
@@ -213,7 +213,6 @@ describe('merge-gated task lifecycle', () => {
     const result = await runTaskIntegration({
       taskId: id,
       sessionId: 'sess-human',
-      gates: { testsPassed: true, reviewPassed: true },
       baseBranch: 'main',
       policy: parseLifecyclePolicy(DEFAULT_PROJECT_SPEC_CONTENT),
       pullRequests: new FakePr(),
@@ -226,15 +225,24 @@ describe('merge-gated task lifecycle', () => {
     await expect(completeTask(id, undefined, { session: 'sess-human', actor: 'agent' })).rejects.toBeInstanceOf(TaskMergeRequiredError);
   });
 
-  it('blocks on failed gates and records the block reason', async () => {
-    const id = await createTask('Failing gate task', DOR, C);
-    const worktree = await ensureSessionWorktree({ folder: repo, sessionId: 'sess-gates' });
+  it('refuses a spec-governed merge without a YAPA-executed verification command', async () => {
+    const project = 'project-task-integration-no-command';
+    const installed = await installBaselineProjectSpec(project);
+    const specCheck = {
+      revision: installed.revision.id,
+      outcome: 'conforms',
+      clauses: ['SCOPE-2'],
+      rationale: 'The task is a permitted change.',
+      assessor: 'agent:test',
+      assessed_at: 1_800_000_000,
+    };
+    const id = await createTask('No verification command task', { ...DOR, spec_check: specCheck }, project);
+    const worktree = await ensureSessionWorktree({ folder: repo, sessionId: 'sess-no-command' });
     writeFileSync(join(worktree!.path, 'code.txt'), 'change\n');
     const pr = new FakePr();
     const result = await runTaskIntegration({
       taskId: id,
-      sessionId: 'sess-gates',
-      gates: { testsPassed: false, reviewPassed: true },
+      sessionId: 'sess-no-command',
       baseBranch: 'main',
       policy: YAPA_POLICY,
       pullRequests: pr,
@@ -242,10 +250,12 @@ describe('merge-gated task lifecycle', () => {
     });
     expect(result.outcome).toMatchObject({ status: 'blocked', stage: 'gates' });
     expect(pr.mergeCalls).toBe(0);
+    if (result.outcome.status === 'blocked') {
+      expect(result.outcome.reason).toContain('no applicable YAPA-executed block-mode verification command rule');
+    }
     const task = await getTask(id);
     expect(task?.metadata).toMatchObject({ status: 'pending', paused: true, integration: { status: 'blocked' } });
     expect(task?.metadata.tags).toContain('needs-human');
-    expect(String(task?.metadata.integration.reason)).toContain('required tests');
   });
 
   it('blocks completion when a session worktree has unintegrated changes without integration metadata', async () => {

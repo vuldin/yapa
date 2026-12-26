@@ -52,4 +52,10 @@ describe('yapa_act tool', () => {
     expect(view.implementation).toHaveLength(2);
     expect(Object.keys(view.final).sort()).toEqual(['documentation', 'tests', 'verification']);
   });
+
+  it('does not accept agent-supplied test or review booleans on direct integration', () => {
+    const params = tools.get('yapa_task_integrate').parameters.properties;
+    expect(params.tests_passed).toBeUndefined();
+    expect(params.review_passed).toBeUndefined();
+  });
 });

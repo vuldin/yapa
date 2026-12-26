@@ -71,7 +71,6 @@ describe('finish action', () => {
     expect(integration.run).toHaveBeenCalledWith(expect.objectContaining({
       taskId: made.id,
       sessionId: 'sess-finish',
-      gates: { testsPassed: true, reviewPassed: true },
       body: '## Release note\nFinishes a code task.',
     }));
     const done = await getTask(made.id);
@@ -147,5 +146,22 @@ describe('finish action', () => {
     expect(task?.metadata.required_steps).toEqual(expect.arrayContaining([
       expect.objectContaining({ id: 'review', status: 'done', evidence: expect.stringContaining(reviewId) }),
     ]));
+  });
+
+  it('does not skip the review task for a task whose integration is already recorded merged', async () => {
+    const project = 'private-action-merged-review';
+    await installBaselineProjectSpec(project);
+    const conform = async () => JSON.stringify({ outcome: 'conforms', clauses: ['SCOPE-2'], rationale: 'test' });
+    const made = await createTask('Already merged but unreviewed', {
+      status: 'pending', value: 'v', acceptance: 'a', size_hint: 'small',
+      integration: { status: 'merged', branch: 'b', mergeCommit: 'm-pre', pullRequest: 'https://example.test/pr/4', updatedAt: 1 },
+    }, project, { specAssessmentCall: conform });
+    await updateTask(made, { status: 'in_progress' }, { session: 'sess-merged-review' });
+    const waiting = await runTaskAction({
+      collection: project, action: 'finish', taskId: made, sessionId: 'sess-merged-review',
+    });
+    expect(waiting).toMatchObject({ status: 'needs-evidence', required_action: 'review' });
+    expect(waiting.review_task_id).toBeTruthy();
+    expect(integration.run).not.toHaveBeenCalled();
   });
 });

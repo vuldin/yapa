@@ -322,8 +322,8 @@ export class FlowEnforcer {
       : next.id === 'outcome'
         ? 'record the experiment outcome with yapa_task_complete'
         : next.id === 'review'
-          ? 'run the independent review and record its evidence, then complete the task'
-          : 'satisfy it through the change lifecycle (yapa_task_integrate records the gates, review, PR and merge), then complete the task';
+          ? 'close the YAPA review task with evidence, then call yapa_act with action "finish"'
+          : 'satisfy it through the change lifecycle by calling yapa_act with action "finish"';
     return `YAPA task ${task.id} (${task.title}) still has required completion steps pending: ${listed}${more}. Next: ${action}. Do not end the turn while the task is open unless you have explicitly blocked it with the missing step as the reason.`;
   }
 

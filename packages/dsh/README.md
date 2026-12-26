@@ -65,10 +65,12 @@ need no database: memories and tasks live in `~/.local/share/yapa/store`.
   worktree and branch, named in the injected context, and its clean worktree
   is removed at session end (a dirty, locked or detached one is retained and
   reported).
-- Integration lifecycle and merge gate: `yapa_task_integrate` commits and
+- Integration lifecycle and merge gate: the action surface's `yapa_act` with
+  action `finish` runs the checks, requires the YAPA review task, commits and
   pushes the session worktree branch, opens a PR, evaluates gates, merges when
   the project spec's lifecycle policy allows, and verifies the merged commit;
   a human-required or failed merge blocks the task and tags it `needs-human`.
+  Direct `yapa_task_integrate` calls are legacy and refused by the hook.
 - Recall and open tasks injected at the turn seam, capture after each turn,
   compaction-summary harvest, and a daily contradiction janitor.
   Capture in a subagent session does not create follow-up tasks itself; its
