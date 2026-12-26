@@ -1271,17 +1271,14 @@ export function registerTools(server: McpServer): void {
 
   server.tool(
     'task_integrate',
-    'Run the task worktree through the project integration lifecycle: commit the session worktree, push the branch, open a pull request, evaluate gates, merge when the project lifecycle policy allows, and verify the merged commit on the remote base branch. The spec-check gate is read from the task; pass tests_passed and review_passed. A merged result records merge evidence; a human-required, conflicted, or failed merge blocks the task and tags it needs-human. A task cannot be completed before a verified merge.',
+    'Run the task worktree through the project integration lifecycle: commit the session worktree, push the branch, open a pull request, evaluate gates, merge when the project lifecycle policy allows, and verify the merged commit on the remote base branch. The spec-check gate is read from the task; agent-supplied test/review booleans are not accepted. Hosts with hooks refuse this direct path in favor of act finish. A merged result records merge evidence; a human-required, conflicted, or failed merge blocks the task and tags it needs-human. A task cannot be completed before a verified merge.',
     {
       id: z.string().describe('Task ID to integrate'),
-      tests_passed: z.boolean().describe('Whether the required tests for this change passed'),
-      review_passed: z.boolean().describe('Whether the independent review passed'),
-      has_conflicts: z.boolean().optional().describe('Whether the branch conflicts with the base branch'),
       base_branch: z.string().optional().describe('Base branch for the pull request (default: the remote HEAD or main)'),
       remote: z.string().optional().describe('Git remote (default: origin)'),
       body: z.string().optional().describe('Pull-request body (default: "Task <id>: <title>"); include any project-rule-required sections such as a release-note entry'),
     },
-    async ({ id, tests_passed, review_passed, has_conflicts, base_branch, remote, body }) => {
+    async ({ id, base_branch, remote, body }) => {
       try {
         const session = currentSession();
         if (!session) {
@@ -1290,11 +1287,6 @@ export function registerTools(server: McpServer): void {
         const result = await runTaskIntegration({
           taskId: id,
           sessionId: session,
-          gates: {
-            testsPassed: tests_passed,
-            reviewPassed: review_passed,
-            ...(has_conflicts !== undefined ? { hasConflicts: has_conflicts } : {}),
-          },
           ...(base_branch ? { baseBranch: base_branch } : {}),
           ...(remote ? { remote } : {}),
           ...(body ? { body } : {}),
@@ -1418,7 +1410,7 @@ export function registerTools(server: McpServer): void {
 
   server.tool(
     'act',
-    'List or invoke YAPA state-dependent actions. Omit action (or pass "list") for the actions valid for the current session or for `task`, with input schemas. plan.workstream creates a parented workstream from a plan. finish is the only path for integrating and completing code work; it runs the required checks, integrates the session worktree, records evidence, and completes the task. Direct integration/completion of code work is refused with this required action.',
+    'List or invoke YAPA state-dependent actions. Omit action (or pass "list") for the actions valid for the current session or for `task`, with input schemas. plan.workstream creates a parented workstream from a plan. finish is the only path for integrating and completing code work; it runs the required checks, creates and requires the YAPA review task, integrates the session worktree, records evidence, and completes the task. Direct integration/completion of code work is refused with this required action.',
     {
       action: z.string().optional().describe('Action name; omit or "list" to list valid actions.'),
       task: z.string().optional().describe('Task id whose current state selects the valid actions.'),

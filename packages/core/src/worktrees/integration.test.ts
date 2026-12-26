@@ -89,7 +89,7 @@ class FakePullRequests implements PullRequestService {
   }
 }
 
-const GATES = { specCheckConforms: true, testsPassed: true, reviewPassed: true };
+const GATES = { specCheckConforms: true };
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'yapa-integration-'));
@@ -243,11 +243,11 @@ describe('session worktree integration', () => {
       baseBranch: 'main',
       policy: YAPA_POLICY,
       pullRequests: pr,
-      gates: { ...GATES, testsPassed: false },
+      gates: { ...GATES, specCheckConforms: false },
     });
     expect(result).toMatchObject({ status: 'blocked', stage: 'gates' });
     if (result.status !== 'blocked') throw new Error('expected blocked');
-    expect(result.reason).toContain('required tests');
+    expect(result.reason).toContain('spec check');
     expect(pr.openCalls).toBe(1);
     expect(pr.mergeCalls).toBe(0);
   });

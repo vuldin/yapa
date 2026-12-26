@@ -128,8 +128,14 @@ person performs the merge. A project's own spec can add a machine-readable
 `yapa-lifecycle` block selecting which steps require a person; specs, releases
 and protected paths always require a person. Project-yapa's
 `YAPA-LIFECYCLE-1` delegates the merge of gate-passing code to agents.
-`yapa_task_integrate` (DSH) and `task_integrate` (MCP/Claude Code) run this
-lifecycle for the session worktree; a merged PR records its commit and merge
+The action surface's `finish` action (`yapa_act` in DSH, `act` in MCP) is the
+supported path that runs this lifecycle for the session worktree. It requires
+the YAPA-created independent-review task to be closed done with evidence and
+refuses direct completion/integration in hosts with hooks. Tests/CI evidence
+comes from the project command rules YAPA executes in the worktree, not from
+agent-supplied booleans. A spec-governed change must have at least one
+applicable block-mode command rule; if none applies, YAPA refuses the merge
+instead of accepting agent-reported tests. A merged PR records its commit and merge
 commit on the task, while a human-required, conflicted or failed merge blocks
 the task with `needs-human` and a reason. A task with unmerged integration
 state cannot complete.
@@ -191,7 +197,7 @@ the owner-approved revision that introduces those rules.
 
 At integration, YAPA evaluates each applicable rule: path rules against the
 branch's changed paths, pull-request rules against the body YAPA opens the PR
-with (pass `body` to `task_integrate` to supply it), and command rules in the
+with (pass `body` to `finish` to supply it), and command rules in the
 session worktree using the executable and arguments directly (no shell). The
 results are stored on the task's integration state. A failing `block` rule
 fails the merge gates and leaves the task paused at its stage with the rule id
@@ -801,8 +807,9 @@ keeps the full step set, and completion still refuses unintegrated changes.
 Step status is reconciled from recorded facts, not agent prose: verification
 becomes done from the verifying lane and evidence; lifecycle and rule steps
 become done from the task's merged `integration` state and its recorded rule
-results; an independent review result observed by the task supervisor marks
-the review step. Completion in strict mode is refused with the pending steps
+results; independent review is a YAPA-created review task, linked to the code
+task and closed done with evidence, which finish verifies before integrating
+and marks the review step done. Completion in strict mode is refused with the pending steps
 when `task_complete` / `task_update status: closed` runs while any required
 step is still pending.
 

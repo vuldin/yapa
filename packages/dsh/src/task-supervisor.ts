@@ -19,9 +19,7 @@ import {
   claimBeforeWork,
   completeSupervisedTask,
   createTaskWithMetadata,
-  ensureRequiredSteps,
   getTask,
-  getProjectRules,
   getWorkstreamFlow,
   isBookkeepingToolName,
   isWorkToolCall,
@@ -35,7 +33,6 @@ import {
   localClaimsFor,
   matchOpenTask,
   releaseActionBeforeWork,
-  recordCompletionStep,
   rulesBeforeWork,
   taskIdsInText,
   TaskClaimedError,
@@ -557,18 +554,6 @@ export class TaskSupervisor {
     const value = result?.value;
     const args = parseArgs(exec.arguments);
 
-    if (name === 'local_review') {
-      this.track(this.recordObservedCompletionStep(state, 'review', 'independent local_review completed', state.gateHolding));
-      return;
-    }
-    if (['bash', 'shell', 'exec', 'run_command', 'terminal'].includes(name)) {
-      const command = typeof args.command === 'string' ? args.command
-        : typeof args.cmd === 'string' ? args.cmd
-          : typeof args.script === 'string' ? args.script : '';
-      if (command) this.track(this.recordObservedCommand(state, command));
-      return;
-    }
-
     if (name === 'yapa_act') {
       const action = typeof args.action === 'string' ? args.action : '';
       if (action === 'plan.workstream' && typeof value?.parent_id === 'string') {
@@ -673,61 +658,6 @@ export class TaskSupervisor {
         if (!state.pendingAgentTaskId) state.pendingAgentTaskId = id;
         this.signal(state, 'adopt');
       }
-    }
-  }
-
-  private async recordObservedCompletionStep(
-    state: SessionState,
-    stepId: string,
-    evidence: string,
-    taskIdOverride?: string,
-  ): Promise<void> {
-    const taskId = taskIdOverride ?? state.primaryTaskId ?? this.flowRouter?.flowForSession(state.sessionId)?.id;
-    if (!taskId) return;
-    const task = await getTask(taskId).catch(() => null);
-    if (!task || isTaskClosed(task.metadata)) return;
-    const steps = await ensureRequiredSteps(task.collection, task.metadata).catch(() => []);
-    if (!steps.some(step => step.id === stepId)) return;
-    const next = recordCompletionStep(steps, stepId, evidence, 'supervisor');
-    if (JSON.stringify(next) === JSON.stringify(steps)) return;
-    try {
-      await updateTask(task.id, { required_steps: next }, { actor: 'supervisor', session: state.sessionId });
-    } catch (e) {
-      log(`could not record observed completion step ${stepId} on ${task.id}: ${e}`);
-    }
-  }
-
-  private async recordObservedCommand(state: SessionState, command: string): Promise<void> {
-    const taskId = state.primaryTaskId ?? this.flowRouter?.flowForSession(state.sessionId)?.id;
-    if (!taskId) return;
-    const task = await getTask(taskId).catch(() => null);
-    if (!task || isTaskClosed(task.metadata)) return;
-    const [rules, steps] = await Promise.all([
-      getProjectRules(task.collection).catch(() => ({ rules: [] as any[] })),
-      ensureRequiredSteps(task.collection, task.metadata).catch(() => []),
-    ]);
-    let next = steps;
-    let changed = false;
-    for (const rule of rules.rules as any[]) {
-      if (rule.kind !== 'command') continue;
-      const args: string[] = Array.isArray(rule.args) ? (rule.args as unknown[]).map(String) : [];
-      const tokens = (command.match(/(?:"[^"]*"|'[^']*'|\S+)/g) ?? [])
-        .map(token => token.replace(/^["']|["']$/g, ''));
-      const expected = [String(rule.command), ...args];
-      if (tokens.length < expected.length || !expected.every((token, index) => tokens[index] === token)) continue;
-      const stepId = `rule:${rule.id}`;
-      if (!next.some(step => step.id === stepId)) continue;
-      const updated = recordCompletionStep(next, stepId, `observed successful command: ${command}`, 'supervisor');
-      if (JSON.stringify(updated) !== JSON.stringify(next)) {
-        next = updated;
-        changed = true;
-      }
-    }
-    if (!changed) return;
-    try {
-      await updateTask(task.id, { required_steps: next }, { actor: 'supervisor', session: state.sessionId });
-    } catch (e) {
-      log(`could not record observed command completion steps on ${task.id}: ${e}`);
     }
   }
 

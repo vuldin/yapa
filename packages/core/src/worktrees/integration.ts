@@ -199,12 +199,12 @@ export function matchesProtectedPath(pattern: string, path: string): boolean {
 export interface IntegrationGateEvidence {
   /** The task's current spec check conforms. */
   specCheckConforms: boolean;
-  /** Required tests/CI passed for the change. */
-  testsPassed: boolean;
-  /** Independent review passed. */
-  reviewPassed: boolean;
-  /** The branch conflicts with the base branch. */
-  hasConflicts?: boolean;
+  /**
+   * YAPA is integrating a spec-governed change and must have run at least one
+   * applicable block-mode verification command rule. This is derived from the
+   * active project spec by runTaskIntegration, never supplied by an agent.
+   */
+  requireCommandEvidence?: boolean;
   /** Additional categories from the caller (for example a spec change). */
   categories?: LifecycleCategory[];
 }
@@ -425,10 +425,12 @@ export async function integrateWorktree(input: IntegrateWorktreeInput): Promise<
   const failures: string[] = ruleResults
     .filter(result => !result.passed && result.mode === 'block')
     .map(result => `project rule "${result.id}" failed: ${result.reason ?? 'failed'}`);
+  const ranVerificationCommand = ruleResults.some(result =>
+    result.kind === 'command' && result.mode === 'block' && result.trigger !== 'post_merge');
+  if (input.gates.requireCommandEvidence && !ranVerificationCommand) {
+    failures.push('no applicable YAPA-executed block-mode verification command rule');
+  }
   if (!input.gates.specCheckConforms) failures.push('spec check does not conform');
-  if (!input.gates.testsPassed) failures.push('required tests did not pass');
-  if (!input.gates.reviewPassed) failures.push('independent review did not pass');
-  if (input.gates.hasConflicts) failures.push('branch conflicts with the base branch');
   if (failures.length) {
     return {
       status: 'blocked', stage: 'gates', branch, commit: headCommit, pullRequest, categories, ruleResults,
