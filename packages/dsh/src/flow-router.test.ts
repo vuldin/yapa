@@ -42,7 +42,7 @@ vi.mock('./scope.js', async importOriginal => {
 });
 
 import {
-  briefQuestionsFor, createConfig, createLocalStore, createTask, ensureWorkstreamFlow, getTask, listTasks, resetConfig, resetStore,
+  addDependency, briefQuestionsFor, createConfig, createLocalStore, createTask, ensureWorkstreamFlow, getTask, listTasks, resetConfig, resetStore,
   completeTask, getStore, setConfig, setStore, updateTask,
 } from '@yapa/core';
 import { FlowRouter } from './flow-router.js';
@@ -56,6 +56,7 @@ let router: FlowRouter;
 let tasksEnabled = true;
 let scopeFile: string;
 const goalState: { current?: any; created: any[]; completed: any[] } = { created: [], completed: [] };
+const agentRegistry = new Map<string, any>();
 
 function agent(id: string, cwd: string, session?: any) {
   return { id, session: session ?? { id, header: { cwd } } };
@@ -171,6 +172,8 @@ beforeAll(() => {
         goalState.completed.push(ref);
         return goalState.current;
       }),
+    } : name === 'agents' ? {
+      get: (id: string) => agentRegistry.get(id),
     } : undefined,
   };
   router = new FlowRouter(ctx as any, () => resolveConfig({ tasksEnabled }));
@@ -192,6 +195,7 @@ beforeEach(() => {
   goalState.current = undefined;
   goalState.created.length = 0;
   goalState.completed.length = 0;
+  agentRegistry.clear();
 });
 
 afterAll(() => {
@@ -726,6 +730,44 @@ describe('DSH flow router', () => {
     expect(router.flowForSession('agent-select')).toMatchObject({ id: flow!.id });
     expect(goalState.created).toHaveLength(1);
     expect(goalState.created[0].objective).toContain(flow!.id);
+  });
+
+  it('activates a parent created outside routing and arms its goal only while it has non-human work', async () => {
+    const sid = 'agent-adopt-parent';
+    agentRegistry.set(sid, agent(sid, TEST_CWD()));
+    const parentId = await createTask('Hand-created plan parent', {
+      status: 'pending', program: true, value: 'v', acceptance: 'a', size_hint: 'small',
+    }, 'project-acme');
+    const childId = await createTask('Plan child', {
+      status: 'pending', value: 'v', acceptance: 'a', size_hint: 'small',
+    }, 'project-acme');
+    await addDependency(parentId, childId);
+    expect(await router.activateParent(sid, parentId)).toBe(true);
+    expect(router.flowForSession(sid)).toMatchObject({ kind: 'workstream', id: parentId });
+    expect(sessionParent(sid)).toBe(parentId);
+    expect(goalState.created).toHaveLength(1);
+    expect(goalState.created[0].objective).toContain(parentId);
+
+    goalState.current = undefined;
+    goalState.created.length = 0;
+    const humanSid = 'agent-adopt-human-parent';
+    agentRegistry.set(humanSid, agent(humanSid, TEST_CWD()));
+    const humanParent = await createTask('Human-only plan parent', {
+      status: 'pending', program: true, value: 'v', acceptance: 'a', size_hint: 'small',
+    }, 'project-acme');
+    const humanChild = await createTask('Human restart', {
+      status: 'pending', value: 'v', acceptance: 'a', size_hint: 'small', tags: ['needs-human'],
+    }, 'project-acme');
+    await addDependency(humanParent, humanChild);
+    expect(await router.activateParent(humanSid, humanParent)).toBe(true);
+    expect(sessionParent(humanSid)).toBe(humanParent);
+    expect(goalState.created).toHaveLength(0);
+
+    const proposed = await createTask('Proposed plan parent', {
+      status: 'proposed', program: true, value: 'v', acceptance: 'a', size_hint: 'small',
+    }, 'project-acme');
+    agentRegistry.set('agent-proposed-parent', agent('agent-proposed-parent', TEST_CWD()));
+    expect(await router.activateParent('agent-proposed-parent', proposed)).toBe(false);
   });
 
   it('lets several sessions select the same parent, and ends a linked goal once the last child closes', async () => {

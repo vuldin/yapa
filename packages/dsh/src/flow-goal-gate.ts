@@ -12,10 +12,11 @@ import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-tools';
 import {
   ensureRequiredSteps, getTask, incompleteRequiredSteps, isTaskClosed, isWorkstreamFlowParent, taskIdsInText,
-  workstreamOpenChildren, workstreamParentsOfTask, type TaskResult,
+  workstreamParentsOfTask, type TaskResult,
 } from '@yapa/core';
 import type { ResolvedConfig } from './config.js';
 import { detectCollection } from './scope.js';
+import { flowOpenWork } from './flow-obligations.js';
 
 const log = (msg: string): void => { process.stderr.write(`[yapa] Flow goal gate: ${msg}\n`); };
 
@@ -85,11 +86,21 @@ export function registerFlowGoalGate(ctx: Context, getResolved: () => ResolvedCo
       }
       for (const parentId of flowParents) {
         const parent = await getTask(parentId).catch(() => null);
-        const openChildren = await workstreamOpenChildren(parentId).catch(() => []);
-        if ((parent && !isTaskClosed(parent.metadata)) || openChildren.length) {
+        // Let a failure to read the flow itself reach the outer fail-open
+        // handler, as before; a failed child read is still reported as open.
+        const openWork = await flowOpenWork(parentId);
+        const openChildren = openWork.open.map(task => task.id);
+        const nonHumanChildren = openWork.nonHuman.map(task => task.id);
+        const unknown = openWork.unknown;
+        // Human-gated children keep the parent open, but they are not the
+        // agent's work and no longer keep the goal active. A parent with no
+        // children at all, or with unreadable children, still waits.
+        if (unknown || (parent && !isTaskClosed(parent.metadata) && openChildren.length === 0) || nonHumanChildren.length) {
           const title = parent ? ` (${parent.title})` : '';
-          const open = openChildren.length
-            ? ` with required children still open: ${openChildren.join(', ')}`
+          const open = nonHumanChildren.length
+            ? ` with required non-human children still open: ${nonHumanChildren.join(', ')}`
+            : openChildren.length
+              ? ` with required children still open: ${openChildren.join(', ')}`
             : ' and its flow parent is still open';
           return {
             kind: 'deny',

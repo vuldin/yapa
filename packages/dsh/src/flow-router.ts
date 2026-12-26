@@ -29,6 +29,7 @@ import type { FlowBrief, FlowBriefField } from '@yapa/core';
 import type { ResolvedConfig } from './config.js';
 import { detectCollection, ensureSessionScope } from './scope.js';
 import { completeFlowGoal, ensureFlowGoal, selectFlowParent } from './flow-goal.js';
+import { flowOpenWork } from './flow-obligations.js';
 import { clearSessionParent, sessionParent, setSessionParent } from './parent-scope.js';
 
 const log = (msg: string): void => { process.stderr.write(`[yapa] Flow router: ${msg}\n`); };
@@ -56,6 +57,12 @@ export interface ActiveFlow {
 export interface FlowStateViewer {
   flowForSession(sessionId: string): ActiveFlow | undefined;
   takeNotice?(sessionId: string): string | undefined;
+  /**
+   * Make an existing YAPA parent this session's selected scope, activating it
+   * and arming its goal when it still has non-human work. Returns whether the
+   * parent is active for the session.
+   */
+  activateParent?(sessionId: string, parentId: string): Promise<boolean>;
 }
 
 function messageText(message: UserMessage): string {
@@ -404,6 +411,37 @@ export class FlowRouter implements FlowStateViewer {
 
   flowForSession(sessionId: string): ActiveFlow | undefined {
     return this.active.get(sessionId);
+  }
+
+  /**
+   * Select a YAPA workstream parent created or named outside prompt routing
+   * (for example a parent the agent filed while planning). Selecting it is a
+   * session scope, not a claim; the goal is armed only while it has non-human
+   * children to work.
+   */
+  async activateParent(sessionId: string, parentId: string): Promise<boolean> {
+    let agent: Agent | undefined;
+    try {
+      const context = this.ctx as unknown as {
+        get?: (name: string) => any;
+        agents?: { get?: (id: string) => Agent | undefined };
+        reflect?: { get?: (name: string) => any };
+      };
+      const agents = context.get?.('agents') ?? context.agents ?? context.reflect?.get?.('agents');
+      agent = agents?.get?.(sessionId);
+    } catch {
+      agent = undefined;
+    }
+    if (!agent) return false;
+    const task = await getTask(parentId).catch(() => null);
+    if (!task || isTaskClosed(task.metadata) || task.metadata.status === 'proposed'
+        || !isWorkstreamFlowParent(task.metadata)) return false;
+    const flow: ActiveFlow = {
+      kind: 'workstream', id: task.id, title: task.title, collection: task.collection,
+    };
+    this.active.set(sessionId, flow);
+    await this.activateFlow(agent, flow, { resumePaused: true });
+    return this.active.get(sessionId)?.id === task.id;
   }
 
   takeNotice(sessionId: string): string | undefined {
@@ -906,6 +944,18 @@ export class FlowRouter implements FlowStateViewer {
     }
     if (!selectable) return;
     setSessionParent(agent.id, flow.id, parentTask?.collection ?? view.collection);
+    const openWork = await flowOpenWork(flow.id).catch(() => undefined);
+    if (!openWork || openWork.unknown || openWork.phase === 'clarify') {
+      if (openWork?.phase === 'clarify') this.activated.delete(agent.id);
+      return;
+    }
+    if (openWork.nonHuman.length === 0) {
+      this.activated.delete(agent.id);
+      if (openWork.open.length > 0) {
+        this.notices.set(agent.id, `Selected parent ${flow.id} as this session's scope; only human-gated children remain, so no goal was armed.`);
+      }
+      return;
+    }
     const result = await ensureFlowGoal(this.ctx, agent, flow.id, flow.title, opts);
     if (result === 'conflict') {
       this.notices.set(agent.id, 'A different goal is active; this flow goal was not armed. Complete or pause the current goal first.');

@@ -90,6 +90,20 @@ describe('flow goal completion gate', () => {
       .toEqual({ kind: 'allow' });
   });
 
+  it('allows goal completion when only human-gated flow children remain', async () => {
+    const C = 'private-goal-human-only';
+    const flow = await ensureWorkstreamFlow({ brief: BRIEF, collection: C, title: 'Human-only flow', key: 'goal-human-only' });
+    for (const id of Object.values(flow.final)) {
+      if (id) await updateTask(id, { tags: ['needs-human'] });
+    }
+    goals.set('s-human-only', { objective: `Complete YAPA flow ${flow.parentId}` });
+    const next = vi.fn(async () => ({ kind: 'allow' }));
+    expect(await preExecute({
+      name: 'update_goal', arguments: { action: 'complete' }, agent: { id: 's-human-only' },
+    }, next)).toEqual({ kind: 'allow' });
+    expect(next).toHaveBeenCalled();
+  });
+
   it('ignores a flow parent in a different collection from the session workspace', async () => {
     const flow = await ensureWorkstreamFlow({ brief: BRIEF, collection: 'project-other', title: 'Other project flow', key: 'goal-other-coll' });
     goals.set('s-cross', { objective: `Review notes from ${flow.parentId} while working here` });

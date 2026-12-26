@@ -366,7 +366,7 @@ describe('DSH flow enforcement', () => {
     expect(steer).not.toHaveBeenCalled();
   });
 
-  it('does not steer a human-gated active workstream child; blocks the goal instead', async () => {
+  it('ends the flow goal and clears host todos when only human-gated children remain', async () => {
     const C = 'private-enforce-flow-human-child';
     const flow = await ensureWorkstreamFlow({
       brief: BRIEF, collection: C, title: 'Human-gated active child', key: 'enforce-human-active-child',
@@ -386,7 +386,11 @@ describe('DSH flow enforcement', () => {
       goal = { ...goal, phase: 'blocked', revision: revision.revision + 1, blockedReason: reason };
       return goal;
     });
-    const goals = { get: vi.fn(() => goal), block };
+    const complete = vi.fn((_agent: any, ref: { revision: number }) => {
+      goal = { ...goal, phase: 'complete', revision: ref.revision + 1 };
+      return goal;
+    });
+    const goals = { get: vi.fn(() => goal), block, complete };
     const listeners: Array<(event: any) => void | Promise<void>> = [];
     const ctx = {
       on: (name: string, fn: any) => {
@@ -403,10 +407,148 @@ describe('DSH flow enforcement', () => {
     );
     enforcer.register();
     const steer = vi.fn();
-    await listeners[0]({ agent: { id: 'sess-flow-human-child', steer }, turn: 1, signal: new AbortController().signal });
+    const append = vi.fn();
+    await listeners[0]({ agent: { id: 'sess-flow-human-child', steer, session: { append } }, turn: 1, signal: new AbortController().signal });
     expect(steer).not.toHaveBeenCalled();
-    expect(block).toHaveBeenCalledTimes(1);
-    expect(goal.phase).toBe('blocked');
+    expect(block).not.toHaveBeenCalled();
+    expect(complete).toHaveBeenCalledTimes(1);
+    expect(goal.phase).toBe('complete');
+    expect(append).toHaveBeenCalledWith('todo/write', { todos: [] });
+  });
+
+  it('arms a new goal for the next non-human batch after the human step resolves', async () => {
+    const C = 'private-enforce-flow-rearm';
+    const flow = await ensureWorkstreamFlow({
+      brief: BRIEF, collection: C, title: 'Human then next batch', key: 'enforce-rearm',
+    });
+    const human = await createTaskWithMetadata('Restart the host for a person', {
+      ...DOR, tags: ['needs-human'],
+    }, C);
+    const impl = await createTask('Follow-up work for the agent', {
+      ...DOR, depends_on: [human.id],
+    }, C);
+    await attachImplementationChild(flow.parentId, impl);
+    let goal: any = {
+      id: 'goal-flow-rearm', revision: 1, objective: `Complete YAPA flow ${flow.parentId}`,
+      phase: 'complete', activation: 'armed',
+    };
+    const created: any[] = [];
+    const goals = {
+      get: vi.fn(() => goal),
+      create: vi.fn((_agent: any, request: any) => {
+        goal = { id: 'goal-flow-rearm', revision: 2, objective: request.objective, phase: 'active', activation: 'armed' };
+        created.push(goal);
+        return goal;
+      }),
+      resume: vi.fn(),
+    };
+    const listeners: Array<(event: any) => void | Promise<void>> = [];
+    const ctx = {
+      on: (name: string, fn: any) => {
+        if (name === 'agent/turn-stopping') listeners.push(fn);
+      },
+      get: (name: string) => name === 'goals' ? goals : undefined,
+    };
+    const enforcer = new FlowEnforcer(
+      ctx as any,
+      () => resolveConfig({ tasksEnabled: true }),
+      { flowForSession: id => id === 'sess-flow-rearm'
+        ? { kind: 'workstream', id: flow.parentId, title: flow.title }
+        : undefined } as any,
+    );
+    enforcer.register();
+    const agent = { id: 'sess-flow-rearm', steer: vi.fn() };
+    // The human step is open: no new goal is armed and the completed goal stays off.
+    await listeners[0]({ agent, turn: 1, signal: new AbortController().signal });
+    expect(goals.create).not.toHaveBeenCalled();
+    // The person resolves the restart; the dependent implementation child now
+    // becomes the next non-human batch, so a fresh goal is armed.
+    await updateTask(human.id, { status: 'complete' });
+    await listeners[0]({ agent, turn: 2, signal: new AbortController().signal });
+    expect(goals.create).toHaveBeenCalledTimes(1);
+    expect(goal.phase).toBe('active');
+    expect(goal.objective).toContain(flow.parentId);
+  });
+
+  it('leaves an unrelated active goal and its host todos alone when only human flow work remains', async () => {
+    const C = 'private-enforce-unrelated-goal';
+    const flow = await ensureWorkstreamFlow({
+      brief: BRIEF, collection: C, title: 'Selected flow with human work', key: 'enforce-unrelated-goal',
+    });
+    for (const id of Object.values(flow.final)) {
+      if (id) await updateTask(id, { tags: ['needs-human'] });
+    }
+    const goal = { id: 'goal-unrelated', revision: 1, objective: 'Think about the release', phase: 'active', activation: 'armed' };
+    const block = vi.fn();
+    const complete = vi.fn();
+    const goals = { get: vi.fn(() => goal), block, complete };
+    const listeners: Array<(event: any) => void | Promise<void>> = [];
+    const ctx = {
+      on: (name: string, fn: any) => {
+        if (name === 'agent/turn-stopping') listeners.push(fn);
+      },
+      get: (name: string) => name === 'goals' ? goals : undefined,
+    };
+    const enforcer = new FlowEnforcer(
+      ctx as any,
+      () => resolveConfig({ tasksEnabled: true }),
+      { flowForSession: id => id === 'sess-unrelated-goal'
+        ? { kind: 'workstream', id: flow.parentId, title: flow.title }
+        : undefined } as any,
+    );
+    enforcer.register();
+    const append = vi.fn();
+    await listeners[0]({
+      agent: { id: 'sess-unrelated-goal', steer: vi.fn(), session: { append } },
+      turn: 1, signal: new AbortController().signal,
+    });
+    expect(block).not.toHaveBeenCalled();
+    expect(complete).not.toHaveBeenCalled();
+    expect(append).not.toHaveBeenCalled();
+  });
+
+  it('ends a goal that names a flow child but does not clear an unrelated primary task todos', async () => {
+    const C = 'private-enforce-child-goal';
+    const flow = await ensureWorkstreamFlow({
+      brief: BRIEF, collection: C, title: 'Child-named human-only flow', key: 'enforce-child-goal',
+    });
+    for (const id of Object.values(flow.final)) {
+      if (id) await updateTask(id, { tags: ['needs-human'] });
+    }
+    const unrelated = await createTask('Unrelated primary work', DOR, C);
+    let goal: any = {
+      id: 'goal-child-named', revision: 1, objective: `Finish ${flow.final.tests}`,
+      phase: 'active', activation: 'armed',
+    };
+    const complete = vi.fn((_agent: any, ref: { revision: number }) => {
+      goal = { ...goal, phase: 'complete', revision: ref.revision + 1 };
+      return goal;
+    });
+    const goals = { get: vi.fn(() => goal), complete };
+    const listeners: Array<(event: any) => void | Promise<void>> = [];
+    const ctx = {
+      on: (name: string, fn: any) => {
+        if (name === 'agent/turn-stopping') listeners.push(fn);
+      },
+      get: (name: string) => name === 'goals' ? goals : undefined,
+    };
+    const enforcer = new FlowEnforcer(
+      ctx as any,
+      () => resolveConfig({ tasksEnabled: true }),
+      { flowForSession: id => id === 'sess-child-goal'
+        ? { kind: 'workstream', id: flow.parentId, title: flow.title }
+        : undefined } as any,
+      id => id === 'sess-child-goal' ? unrelated : undefined,
+    );
+    enforcer.register();
+    const append = vi.fn();
+    await listeners[0]({
+      agent: { id: 'sess-child-goal', steer: vi.fn(), session: { append } },
+      turn: 1, signal: new AbortController().signal,
+    });
+    expect(complete).toHaveBeenCalledTimes(1);
+    expect(goal.phase).toBe('complete');
+    expect(append).not.toHaveBeenCalled();
   });
 
   it('keeps steering when the parent read throws a transient store error', async () => {
@@ -425,7 +567,10 @@ describe('DSH flow enforcement', () => {
     const flow = await ensureWorkstreamFlow({ brief: BRIEF, collection: C, title: 'Missing flow', key: 'enforce-missing' });
     flows.set('sess-missing', { kind: 'workstream', id: flow.parentId, title: flow.title });
     const steer = vi.fn();
-    getTaskMocks.get.mockResolvedValueOnce(undefined);
+    const missingParent = flow.parentId;
+    getTaskMocks.get.mockImplementation(async (id: string) => (
+      id === missingParent ? undefined : getTaskMocks.real!(id)
+    ));
     await turnStopping({ agent: { id: 'sess-missing', steer }, turn: 1, signal: new AbortController().signal });
     expect(steer).not.toHaveBeenCalled();
   });

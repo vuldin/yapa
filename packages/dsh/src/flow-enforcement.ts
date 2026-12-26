@@ -15,11 +15,13 @@ import type {} from '@deepseek-ai/dsh-tools';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import {
   completeParentIfFinished, describeParentCompletion, ensureRequiredSteps, getTask, getWorkstreamFlow,
-  incompleteRequiredSteps, isProgramTask, isTaskClosed, isTaskPaused, isWorkstreamFlowParent, metadataList,
-  nextTasks, openWaits, taskIdsInText, type TaskResult,
+  incompleteRequiredSteps, isProgramTask, isTaskClosed, isWorkstreamFlowParent, metadataList,
+  nextTasks, taskIdsInText, workstreamParentsOfTask, type TaskResult,
 } from '@yapa/core';
 import type { ResolvedConfig } from './config.js';
 import type { FlowStateViewer } from './flow-router.js';
+import { completeFlowGoal, ensureFlowGoal, goalAssociatedWithFlow, isFlowGoalFor } from './flow-goal.js';
+import { flowOpenWork, specGateOf, taskNeedsHuman } from './flow-obligations.js';
 
 const log = (msg: string): void => { process.stderr.write(`[yapa] Flow enforcement: ${msg}\n`); };
 
@@ -54,54 +56,12 @@ interface GoalLike {
 interface GoalServiceLike {
   get?(agent: Agent): GoalLike | undefined;
   block?(agent: Agent, ref: { id: string; revision: number }, reason: { code: string; message: string }): unknown;
+  complete?(agent: Agent, ref: { id: string; revision: number }): unknown;
 }
 
 function goalService(ctx: Context): GoalServiceLike | undefined {
   const context = ctx as unknown as { get?: (name: string) => any; reflect?: { get?: (name: string) => any } };
   return context.get?.('goals') ?? context.reflect?.get?.('goals');
-}
-
-/** A task's stored spec gate, when it is present as an object or JSON text. */
-function specGateOf(metadata: Record<string, any>): Record<string, any> | undefined {
-  const raw = metadata?.spec_gate;
-  if (!raw) return undefined;
-  if (typeof raw === 'string') {
-    try { return JSON.parse(raw) as Record<string, any>; } catch { return undefined; }
-  }
-  return typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, any> : undefined;
-}
-
-/**
- * Whether this task waits on a person, following the same conditions as the
- * session panel's needsHuman classification. Used here to keep an automatic
- * goal from pressuring an agent through a human gate.
- */
-async function taskNeedsHuman(task: TaskResult, seen: Set<string>): Promise<boolean> {
-  if (seen.has(task.id)) return false;
-  seen.add(task.id);
-  const metadata = task.metadata;
-  // A pause with no recorded next actor defaults to a person, matching the
-  // lifecycle and the session panel's needsHuman rule. Only an explicit
-  // agent-next pause falls through to the other human-gate checks.
-  if (isTaskPaused(metadata) && metadata.blockedNextActor !== 'agent') return true;
-  const tags = metadataList(metadata.tags);
-  if (tags.includes('needs-human') || tags.some(tag => tag.startsWith('needs:'))) return true;
-  const gate = specGateOf(metadata);
-  if (gate?.next_actor === 'human') return true;
-  const request = metadata.spec_change_request;
-  if (request && typeof request === 'object' && !Array.isArray(request) && !request.publishedRevisionId) return true;
-  if (metadataList(metadata.waits_on).length
-      && (await openWaits(metadata, task.collection).catch(() => [])).length) return true;
-  for (const dependency of metadataList(metadata.depends_on)) {
-    const dependencyTask = await getTask(dependency).catch(() => null);
-    if (dependencyTask && !isTaskClosed(dependencyTask.metadata)
-        && await taskNeedsHuman(dependencyTask, seen)) return true;
-  }
-  if (gate?.kind === 'spec-change' && typeof gate.target === 'string') {
-    const target = await getTask(gate.target).catch(() => null);
-    if (target && !isTaskClosed(target.metadata) && await taskNeedsHuman(target, seen)) return true;
-  }
-  return false;
 }
 
 export class FlowEnforcer {
@@ -158,6 +118,15 @@ export class FlowEnforcer {
     const counts = this.steers.get(agent.id)!;
     let reason: string | undefined;
     if (flow?.kind === 'workstream') {
+      const openWork = await flowOpenWork(flow.id).catch(() => undefined);
+      if (openWork && !openWork.unknown && openWork.phase !== 'clarify') {
+        if (openWork.open.length > 0 && openWork.nonHuman.length === 0) {
+          await this.finishHumanOnlyFlow(agent, flow);
+          return;
+        } else if (openWork.nonHuman.length > 0) {
+          await this.armFlowGoal(agent, flow);
+        }
+      }
       reason = await this.steeringReason(flow.id, flow.title, agent.id);
     } else {
       // Change flows and the session's primary task have completion steps
@@ -185,6 +154,71 @@ export class FlowEnforcer {
       return;
     }
     counts.count += 1;
+  }
+
+  /**
+   * A parent-linked goal ends when no non-human child remains. Human-gated
+   * children keep the parent open, but they are not the agent's work and must
+   * not keep an automatic goal running. The host todo list is ephemeral: an
+   * incomplete list left behind by the agent would otherwise look like work
+   * still to do, so it is cleared at this deliberate stop.
+   */
+  private async finishHumanOnlyFlow(
+    agent: Agent,
+    flow: { id: string; title: string },
+  ): Promise<boolean> {
+    const goals = goalService(this.ctx);
+    let current: GoalLike | undefined;
+    if (goals?.get) {
+      try {
+        current = goals.get(agent);
+      } catch {
+        return false;
+      }
+    }
+    // Do not complete or clear around a goal that belongs to something else.
+    if (current && !(await goalAssociatedWithFlow(current, flow.id))) return false;
+    if (current && current.phase !== 'complete') {
+      if (isFlowGoalFor(current, flow.id)) {
+        if (!completeFlowGoal(this.ctx, agent, flow.id)) return false;
+      } else {
+        if (!goals?.complete) return false;
+        try {
+          goals.complete(agent, { id: current.id, revision: current.revision });
+        } catch (e) {
+          log(`could not complete goal ${current.id} for flow ${flow.id}: ${e}`);
+          return false;
+        }
+      }
+    }
+    // The todo list is ephemeral and session-wide. Clear it only when this
+    // flow is the session's only selected work; an unrelated primary task's
+    // list is not this flow's to discard.
+    const primary = this.getPrimaryTaskId?.(agent.id);
+    if (primary && primary !== flow.id) {
+      const parents = await workstreamParentsOfTask(primary).catch(() => []);
+      if (!parents.some(parent => parent.id === flow.id)) return true;
+    }
+    this.clearHostTodos(agent);
+    log(`parent ${flow.id} has only human-gated children left; ended the flow goal and stopped for a person`);
+    return true;
+  }
+
+  private async armFlowGoal(agent: Agent, flow: { id: string; title: string }): Promise<void> {
+    const result = await ensureFlowGoal(this.ctx, agent, flow.id, flow.title, { resumePaused: true });
+    if (result === 'failed') log(`could not arm the goal for flow ${flow.id}`);
+  }
+
+  private clearHostTodos(agent: Agent): void {
+    try {
+      const session = (agent as unknown as {
+        session?: { append?: (type: string, data: unknown) => unknown };
+      }).session;
+      if (!session || typeof session.append !== 'function') return;
+      session.append('todo/write', { todos: [] });
+    } catch (e) {
+      log(`could not clear host todos for ${agent.id}: ${e}`);
+    }
   }
 
   /**
