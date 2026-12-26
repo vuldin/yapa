@@ -697,7 +697,7 @@ describe('spec-change requests and publication', () => {
           clauses: ['AGENT-RELEASE-1'],
           ...(outcome === 'needs-spec-change' ? {
             revise: ['AGENT-RELEASE-1'],
-            edits: [{ clause_id: 'AGENT-RELEASE-1', action: 'replace', content: 'Agents may update release-note wording.' }],
+            edits: [{ clause_id: 'AGENT-RELEASE-1', action: 'replace', content: 'Agents may update release-note wording, and must record the wording change.' }],
           } : {}),
           rationale: 'Checked against the new revision.',
         });

@@ -37,7 +37,7 @@ import {
   type SpecChangeTarget,
 } from '../specs/target.js';
 import { addSpecChangeItem, attachWaitingTaskToBatch, specChangeReference, type SpecChangeBatch } from '../specs/batch.js';
-import { applySpecClauseEdits, readSpecClauseEdits, type SpecClauseEdit } from '../specs/edit.js';
+import { applySpecClauseEdits, generatedClauseEditsChange, readSpecClauseEdits, type SpecClauseEdit } from '../specs/edit.js';
 import { storeMemory } from '../memory/store.js';
 
 /** Who is creating the task, for the impact ledger (never used for behavior). */
@@ -382,12 +382,14 @@ export async function ensureSpecChangeTask(
     const read = readSpecClauseEdits(generatedEdits);
     const targets = new Set(normalized);
     const covered = new Set(read.ok ? read.edits.map(edit => edit.clauseId) : []);
+    const applied = reference && read.ok ? applySpecClauseEdits(reference.content, read.edits) : undefined;
     const applicable = reference
       && read.ok
       && read.edits.length === targets.size
       && covered.size === targets.size
       && [...targets].every(id => covered.has(id))
-      && applySpecClauseEdits(reference.content, read.edits).ok;
+      && applied?.ok === true
+      && generatedClauseEditsChange(reference.content, applied.content, read.edits);
     if (!applicable) generatedEdits = undefined;
   }
   // Every target keeps one open batch: a need becomes a change item there

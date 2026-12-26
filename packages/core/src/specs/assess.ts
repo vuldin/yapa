@@ -7,7 +7,7 @@ import {
   type TaskSpecGate,
 } from './admission.js';
 import { getActiveProjectSpec, type ProjectSpecRevision } from './store.js';
-import { applySpecClauseEdits, readSpecClauseEdits, type SpecClauseEdit } from './edit.js';
+import { applySpecClauseEdits, generatedClauseEditsChange, readSpecClauseEdits, type SpecClauseEdit } from './edit.js';
 
 /**
  * A safety net against a hung call, not a latency target: a large gateway
@@ -26,7 +26,7 @@ Return exactly these keys:
 - outcome: one of "conforms", "defect-fix", "auto-amendable", "needs-spec-change", "conflict", "unclear"
 - clauses: array of one or more clause IDs copied exactly from the spec that support the decision; for "defect-fix", the clause(s) the fix restores
 - revise: array of clause IDs copied exactly from the spec that the task would add, change or remove; use [] when none, and never list a clause only because it is cited as the basis of the decision
-- edits: when outcome is "needs-spec-change" or "auto-amendable", the generated clause edits for the revise list; an array of objects with clause_id, action ("replace", "add" or "remove") and, except for remove, content. Carry exactly one edit for every clause in revise: "replace" supplies the complete replacement body (no clause heading), "add" supplies the full clause definition including its heading and authority marker, and "remove" supplies the clause id alone. Use [] when there is no revise list. These are proposed clause text, not a diff, and must not cover clauses outside revise.
+- edits: when outcome is "needs-spec-change" or "auto-amendable", the generated clause edits for the revise list; an array of objects with clause_id, action ("replace", "add" or "remove") and, except for remove, content. Carry exactly one edit for every clause in revise: "replace" supplies the complete replacement body (no clause heading), "add" supplies the full clause definition including its heading and authority marker, and "remove" supplies the clause id alone. Use [] when there is no revise list. These are proposed clause text, not a diff, and must not cover clauses outside revise. Every edit must actually change the spec: a replace body must differ from the clause's current body and must carry the new behavior the task needs; never copy the current clause unchanged. Applying the edits to the active revision must produce a different spec.
 - rationale: one or two sentences explaining the decision and naming what the task would add, change, or preserve; for "defect-fix", name the current behavior that contradicts the restored clause(s)
 
 Outcome meanings:
@@ -245,6 +245,7 @@ export async function assessTaskSpec(
       }
       const editsRequired = (outcome === 'needs-spec-change' || outcome === 'auto-amendable') && revise.length > 0;
       let generatedEdits: SpecClauseEdit[] | undefined;
+      let editFailure: string | undefined;
       if (editsRequired && obj.edits === undefined) {
         lastReason = `automatic spec assessment needs generated clause edits for ${revise.join(', ')}`;
         continue;
@@ -256,11 +257,15 @@ export async function assessTaskSpec(
           const covered = new Set(read.edits.map(edit => edit.clauseId));
           if (read.edits.length === targets.size && covered.size === targets.size && [...targets].every(id => covered.has(id))) {
             const applied = applySpecClauseEdits(spec.content, read.edits);
-            if (applied.ok) generatedEdits = read.edits;
+            if (applied.ok && generatedClauseEditsChange(spec.content, applied.content, read.edits)) {
+              generatedEdits = read.edits;
+            } else if (applied.ok) {
+              editFailure = `automatic spec assessment returned generated clause edits that do not change the active spec for ${revise.join(', ')}`;
+            }
           }
         }
         if (editsRequired && !generatedEdits) {
-          lastReason = `automatic spec assessment returned invalid generated clause edits for ${revise.join(', ')}`;
+          lastReason = editFailure ?? `automatic spec assessment returned invalid generated clause edits for ${revise.join(', ')}`;
           continue;
         }
       }

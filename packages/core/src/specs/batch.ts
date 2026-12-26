@@ -27,7 +27,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { getActiveProjectSpec, baselineDerivedClauseIds } from './store.js';
 import { DEFAULT_PROJECT_SPEC, baselineSpecRevisionId, type BaselineRollout } from './baseline.js';
 import { parseSpecClauses } from './format.js';
-import { applySpecClauseEdits, readSpecClauseEdits, type SpecClauseEdit } from './edit.js';
+import { applySpecClauseEdits, generatedClauseEditsChange, readSpecClauseEdits, type SpecClauseEdit } from './edit.js';
 import { analyzeSpecRevision } from './change-policy.js';
 import { isSpecChangeRequestTask, type SpecChangeRequest } from './admission.js';
 import { assertSpecChangeRequestMutable } from './change-guard.js';
@@ -320,7 +320,7 @@ export async function materializeSpecChangeBatch(batchId: string): Promise<SpecC
   if (missing.length) return { ok: false, reason: `missing generated clause edits for ${missing.join(', ')}` };
   const applied = applySpecClauseEdits(reference.content, combined);
   if (!applied.ok) return { ok: false, reason: `the generated clause edits cannot be applied: ${applied.reason}` };
-  if (applied.content === reference.content) {
+  if (!generatedClauseEditsChange(reference.content, applied.content, combined)) {
     return { ok: false, reason: 'the generated clause edits do not change the active spec' };
   }
   return {
@@ -539,6 +539,9 @@ function validateGeneratedEdits(
   }
   const applied = applySpecClauseEdits(reference.content, read.edits);
   if (!applied.ok) throw new SpecChangeBatchError(`generated clause edits cannot be applied to the active spec: ${applied.reason}`);
+  if (!generatedClauseEditsChange(reference.content, applied.content, read.edits)) {
+    throw new SpecChangeBatchError('generated clause edits do not change the active spec');
+  }
   return read.edits;
 }
 

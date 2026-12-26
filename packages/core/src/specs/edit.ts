@@ -109,6 +109,32 @@ export type SpecClauseApplyResult =
   | { ok: false; reason: string };
 
 /**
+ * Whether a set of applied edits changes every clause it replaces. Compared on
+ * parsed clause bodies so CRLF and trailing-whitespace normalization alone are
+ * never mistaken for a change. Additions and removals necessarily change the
+ * clause set; a single no-op replacement rejects the whole set.
+ */
+export function generatedClauseEditsChange(
+  activeContent: string,
+  appliedContent: string,
+  edits: readonly SpecClauseEdit[],
+): boolean {
+  try {
+    const before = new Map(parseSpecDocument(activeContent).blocks.map(block => [block.id, block.body.trim()]));
+    const after = new Map(parseSpecDocument(appliedContent).blocks.map(block => [block.id, block.body.trim()]));
+    for (const edit of edits) {
+      if (edit.action !== 'replace') continue;
+      const previous = before.get(edit.clauseId);
+      if (previous === undefined) return false;
+      if (after.get(edit.clauseId) === previous) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Apply generated clause edits to an exact spec text, deterministically. All
  * edits are validated against the text they are applied to before anything is
  * changed; any refusal leaves the content untouched.
