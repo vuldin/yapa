@@ -129,6 +129,8 @@ export async function deriveRequiredSteps(
   // A decision task is a person's choice, not delivery work: verification is
   // the only step; code lifecycle, review and project-rule gates do not apply.
   if (isDecisionTask(metadata)) return universalCompletionSteps(metadata);
+  // A review task verifies another task; it is not itself a code change.
+  if (metadata.review_of) return universalCompletionSteps(metadata);
   if (
     metadata.status === 'complete'
     || metadata.program === true

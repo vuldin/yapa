@@ -28,7 +28,7 @@ describe('DSH sync-on-write wiring', () => {
 
     const writeTools = [...tools.keys()].filter(name => isSyncOnWriteTool(name));
     expect(writeTools).toEqual(expect.arrayContaining([
-      'yapa_task_create', 'yapa_task_update', 'yapa_task_complete', 'yapa_memory_store',
+      'yapa_act', 'yapa_task_create', 'yapa_task_update', 'yapa_task_complete', 'yapa_memory_store',
       'yapa_memory_expire', 'yapa_janitor_now', 'yapa_spec_propose', 'yapa_spec_publish',
     ]));
     for (const name of writeTools) expect(wrappedNames.has(name)).toBe(true);

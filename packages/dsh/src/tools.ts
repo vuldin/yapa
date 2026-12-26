@@ -109,6 +109,8 @@ import {
   waitingCount,
   formatWaiting,
   nextTasks,
+  listTaskActions,
+  runTaskAction,
   recordForTask,
   requestDecision,
   validateLearned,
@@ -554,7 +556,7 @@ function memoryLabel(r: { metadata: Record<string, any>; content: string }): str
 export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (name: string) => void): void {
   const registerTool = (def: any) => {
     const toolName = String(def?.name ?? '');
-    if (!tasksEnabled && (toolName.startsWith('yapa_task_') || toolName === 'yapa_project_spec')) return;
+    if (!tasksEnabled && (toolName.startsWith('yapa_task_') || toolName === 'yapa_project_spec' || toolName === 'yapa_act')) return;
     if (typeof def?.name === 'string') onRegister?.(def.name);
     ctx.tools.register(withSyncOnWrite(fenceTool(def)));
   };
@@ -1888,6 +1890,85 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
       return { summary: lines.join('\n').trim(), ...(r.claimed ? { claimed: r.claimed.id } : {}) };
     },
     presentCall: args => ({ card: 'generic', title: `Next task in ${args.collection}`, kind: 'read' }),
+  }));
+
+  registerTool(defineTool({
+    name: 'yapa_act',
+    description: 'List or invoke YAPA\'s state-dependent actions for the current session or task. Omit `action` (or use "list") to see only the actions valid right now with their input schemas. `plan.workstream` creates a parented workstream from a plan; `finish` is the only path for completing or integrating code work (it runs the required checks, integrates the session worktree, records evidence and completes the task). Direct completion or integration of code work is refused with this required action.',
+    parameters: {
+      action: { type: 'string', description: 'Action name; omit or "list" to list valid actions.' },
+      task: { type: 'string', description: 'Task id whose current state selects the valid actions.' },
+      collection: { type: 'string', description: 'Workspace collection; defaults to this session\'s collection.' },
+      inputs: { type: 'object', additionalProperties: true, description: 'Action inputs; the listed input_schema defines them.' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          summary: { type: 'string', required: true },
+          collection: { type: 'string', required: true },
+          action: { type: 'string' },
+          status: { type: 'string' },
+          task_id: { type: 'string' },
+          parent_id: { type: 'string' },
+          review_task_id: { type: 'string' },
+          required_action: { type: 'string' },
+          task: openObject,
+          actions: { type: 'array', items: openObject },
+          integration: openObject,
+          details: openObject,
+        },
+      },
+      render: (_args, v) => text(v.actions
+        ? [v.summary, '', 'Valid actions (JSON, with input schemas):', '```json', JSON.stringify(v.actions, null, 2), '```'].join('\n')
+        : v.summary),
+    },
+    async execute(args, exec) {
+      const sessionId = exec.agent?.id as string | undefined;
+      let collection = args.collection;
+      if (!collection) {
+        const target = args.task ? await getTask(args.task).catch(() => null) : null;
+        collection = target?.collection ?? await sessionCollection(exec);
+      }
+      if (!args.action || args.action === 'list') {
+        const listed = await listTaskActions(collection, args.task, sessionId);
+        const names = listed.actions.map(action => action.name);
+        return {
+          summary: listed.actions.length
+            ? `${listed.task ? `Valid actions for ${listed.task.id} (${listed.task.stage})` : `Valid actions for ${collection}`}: ${names.join(', ')}.`
+            : `No action is valid for ${listed.task?.id ?? 'this state'} in ${collection}; use the ordinary task tools appropriate to its stage.`,
+          collection,
+          ...(listed.task ? { task: listed.task } : {}),
+          actions: listed.actions as any,
+        };
+      }
+      const result = await runTaskAction({
+        collection,
+        action: args.action,
+        ...(args.task ? { taskId: args.task } : {}),
+        ...(args.inputs ? { inputs: args.inputs } : {}),
+        ...(sessionId ? { sessionId } : {}),
+        actor: 'agent',
+      });
+      return {
+        summary: result.summary,
+        collection: result.collection,
+        action: result.action,
+        status: result.status,
+        ...(result.task_id ? { task_id: result.task_id } : {}),
+        ...(result.parent_id ? { parent_id: result.parent_id } : {}),
+        ...(result.review_task_id ? { review_task_id: result.review_task_id } : {}),
+        ...(result.required_action ? { required_action: result.required_action } : {}),
+        ...(result.integration ? { integration: result.integration as any } : {}),
+        ...(result.result ? { details: result.result as any } : {}),
+      };
+    },
+    presentCall: args => ({
+      card: 'generic',
+      title: args.action && args.action !== 'list' ? `YAPA action ${args.action}` : 'List YAPA actions',
+      kind: 'other',
+    }),
   }));
 
   registerTool(defineTool({

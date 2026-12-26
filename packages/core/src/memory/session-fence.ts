@@ -79,7 +79,7 @@ export async function recordCollection(id: string): Promise<string | undefined> 
 }
 
 /** Arguments naming one record by id, in every tool that takes one. */
-const ID_KEYS = ['id', 'task_id', 'depends_on_id', 'supersedes', 'replaced_by', 'duplicate_of', 'superseded_by'] as const;
+const ID_KEYS = ['id', 'task_id', 'task', 'depends_on_id', 'supersedes', 'replaced_by', 'duplicate_of', 'superseded_by'] as const;
 /** Arguments naming several records by id. */
 const ID_LIST_KEYS = ['ids', 'member_ids', 'task_ids', 'disposition_ids'] as const;
 /** Arguments naming a collection to read, change or write into. */
@@ -101,6 +101,7 @@ function isWrite(name: string, args: Record<string, unknown>): boolean {
   if (name === 'trash') return (args.action ?? 'list') !== 'list';
   if (name === 'memory_expire' || name === 'memory_harvest_summaries' || name === 'memory_sweep_findings') return args.apply === true;
   if (name === 'task_next') return args.claim === true;
+  if (name === 'act') return args.action !== undefined && args.action !== 'list';
   return false;
 }
 

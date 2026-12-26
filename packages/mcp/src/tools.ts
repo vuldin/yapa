@@ -17,6 +17,10 @@ import {
   waitingOn,
   formatWaiting,
   recordForTask,
+  listTaskActions,
+  runTaskAction,
+  taskRequiresFinishBeforeCompletion,
+  taskRequiresFinishForIntegration,
   requestDecision,
   validateLearned,
   claimNote,
@@ -28,6 +32,8 @@ import {
   TaskWipCapError,
   TaskDefinitionOfDoneError,
   TaskCompletionStepsError,
+  TaskActionError,
+  TaskIntegrationError,
   TaskDefinitionOfReadyError,
   TaskExperimentError,
   TaskDependencyError,
@@ -199,6 +205,25 @@ function resultChars(result: unknown): number {
  * Wrap `server.tool` so every write tool schedules a debounced sync after its
  * handler resolves. One seam instead of a call in every handler's return paths.
  */
+async function codeActionBypass(name: string, input: Record<string, unknown> | undefined): Promise<string | undefined> {
+  const id = typeof input?.id === 'string' ? input.id : undefined;
+  if (!id) return undefined;
+  let required = false;
+  let verb: 'finish' | 'integrate' = 'finish';
+  if (name === 'task_integrate') {
+    required = await taskRequiresFinishForIntegration(id);
+    verb = 'integrate';
+  } else if (name === 'task_complete') {
+    required = await taskRequiresFinishBeforeCompletion(id, currentSession());
+  } else if (name === 'task_update' && typeof input?.status === 'string'
+      && taskStageFromInput(input.status) === 'closed') {
+    required = await taskRequiresFinishBeforeCompletion(id, currentSession());
+  }
+  if (!required) return undefined;
+  return `Direct ${verb === 'integrate' ? 'integration' : 'completion'} of code task ${id} is refused because code work must go through the finish action. `
+    + `Call act({ action: "finish", task: "${id}" }) instead; it runs the required checks, integrates, records evidence, and completes the task.`;
+}
+
 export function withSyncOnWrite(server: McpServer, onRegister?: (name: string) => void): McpServer {
   const register = server.tool.bind(server) as (...args: any[]) => any;
   (server as any).tool = (name: string, ...rest: any[]) => {
@@ -219,6 +244,9 @@ export function withSyncOnWrite(server: McpServer, onRegister?: (name: string) =
           }
           throw e;
         }
+        const actionInput = args[0] && typeof args[0] === 'object' ? args[0] as Record<string, unknown> : undefined;
+        const bypass = await codeActionBypass(name, actionInput).catch(() => undefined);
+        if (bypass) return { content: [{ type: 'text' as const, text: bypass }], isError: true };
         const result = await handler(...args);
         recordImpact({ kind: 'tool.called', tool: name });
         const chars = resultChars(result);
@@ -379,7 +407,7 @@ function memoryLabel(r: { metadata: Record<string, any>; content: string }): str
 }
 
 function typedError(e: unknown) {
-  if (e instanceof SessionFenceError || e instanceof TaskWipCapError || e instanceof TypedMemoryError || e instanceof MemoryNotFoundError || e instanceof RecordsElsewhereError || e instanceof RecurrenceError || e instanceof TaskResolutionError || e instanceof TaskDefinitionOfDoneError || e instanceof TaskCompletionStepsError || e instanceof TaskDefinitionOfReadyError || e instanceof TaskExperimentError || e instanceof TaskIntakeError || e instanceof TaskPausedError || e instanceof TaskReopenError || e instanceof TaskStageError || e instanceof TaskDependencyError || e instanceof TaskFlowError || e instanceof TaskSpecAdmissionError || e instanceof TaskParentClaimError || e instanceof SpecChangeError || e instanceof SpecChangeBatchError) {
+  if (e instanceof SessionFenceError || e instanceof TaskWipCapError || e instanceof TypedMemoryError || e instanceof MemoryNotFoundError || e instanceof RecordsElsewhereError || e instanceof RecurrenceError || e instanceof TaskResolutionError || e instanceof TaskActionError || e instanceof TaskIntegrationError || e instanceof TaskDefinitionOfDoneError || e instanceof TaskCompletionStepsError || e instanceof TaskDefinitionOfReadyError || e instanceof TaskExperimentError || e instanceof TaskIntakeError || e instanceof TaskPausedError || e instanceof TaskReopenError || e instanceof TaskStageError || e instanceof TaskDependencyError || e instanceof TaskFlowError || e instanceof TaskSpecAdmissionError || e instanceof TaskParentClaimError || e instanceof SpecChangeError || e instanceof SpecChangeBatchError) {
     return { content: [{ type: 'text' as const, text: e.message }], isError: true };
   }
   throw e;
@@ -1385,6 +1413,40 @@ export function registerTools(server: McpServer): void {
         if (r.skipped.length > 15) lines.push(`- _…${r.skipped.length - 15} more_`);
       }
       return { content: [{ type: 'text' as const, text: lines.join('\n').trim() }] };
+    },
+  );
+
+  server.tool(
+    'act',
+    'List or invoke YAPA state-dependent actions. Omit action (or pass "list") for the actions valid for the current session or for `task`, with input schemas. plan.workstream creates a parented workstream from a plan. finish is the only path for integrating and completing code work; it runs the required checks, integrates the session worktree, records evidence, and completes the task. Direct integration/completion of code work is refused with this required action.',
+    {
+      action: z.string().optional().describe('Action name; omit or "list" to list valid actions.'),
+      task: z.string().optional().describe('Task id whose current state selects the valid actions.'),
+      collection: z.string().optional().describe('Collection; defaults to this session\'s collection.'),
+      inputs: z.record(z.string(), z.unknown()).optional().describe('Action inputs; the listed input_schema defines them.'),
+    },
+    async ({ action, task, collection, inputs }) => {
+      try {
+        const session = currentSession();
+        const target = collection
+          ?? (task ? (await getTask(task).catch(() => null))?.collection : undefined)
+          ?? await sessionCollection();
+        if (!action || action === 'list') {
+          const listed = await listTaskActions(target, task, session);
+          return { content: [{ type: 'text' as const, text: JSON.stringify(listed, null, 2) }] };
+        }
+        const result = await runTaskAction({
+          collection: target,
+          action,
+          ...(task ? { taskId: task } : {}),
+          ...(inputs ? { inputs: inputs as Record<string, unknown> } : {}),
+          ...(session ? { sessionId: session } : {}),
+          actor: 'agent',
+        });
+        return { content: [{ type: 'text' as const, text: JSON.stringify(result, null, 2) }] };
+      } catch (e) {
+        return typedError(e);
+      }
     },
   );
 

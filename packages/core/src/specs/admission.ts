@@ -127,6 +127,7 @@ export function isSpecExemptTask(metadata: Record<string, any> | undefined | nul
   return !!metadata && (
     metadata.program === true
     || isDecisionTask(metadata)
+    || typeof metadata.review_of === 'string'
     || isRestartVerificationTask(metadata)
     || isSpecChangeRequestTask(metadata)
     || isSupervisorLedger(metadata)

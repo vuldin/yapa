@@ -399,6 +399,37 @@ ${JSON.stringify({ rules })}
     expect(tasks.filter(t => t.metadata.created_by_actor === 'supervisor')).toHaveLength(0);
   });
 
+  it('selects a workstream parent created by yapa_act plan.workstream', async () => {
+    const collection = 'project-action-parent';
+    const sid = 'sess-action-parent';
+    const parent = await createTaskWithMetadata('Action-created plan parent', {
+      program: true, created_by_session: sid, status: 'pending',
+    }, collection);
+    const child = await createTaskWithMetadata('Action-created plan child', {
+      created_by_session: sid,
+    }, collection);
+    await addDependency(parent.id, child.id);
+    const active = new Map<string, any>();
+    const activated: string[] = [];
+    const router = {
+      flowForSession: (id: string) => active.get(id),
+      activateParent: async (id: string, parentId: string) => {
+        activated.push(parentId);
+        active.set(id, { kind: 'workstream', id: parentId, title: parent.title, collection });
+        return true;
+      },
+    };
+    const { supervisor, toolResult, cwdOf } = setup(true, router);
+    const cwd = cwdOf('action-parent');
+    toolResult(sid, cwd, 'yapa_act', { action: 'plan.workstream' }, {
+      status: 'done', parent_id: parent.id, collection,
+    });
+    await supervisor.whenIdle();
+    expect(supervisor.activeTaskId(sid)).toBe(parent.id);
+    expect(sessionParent(sid)).toBe(parent.id);
+    expect(activated).toEqual([parent.id]);
+  });
+
   it('adopts an active flow parent from a goal signal as the session scope, without claiming it or creating an umbrella', async () => {
     const cwd = join(dir, 'projects', 'flow-goal');
     mkdirSync(cwd, { recursive: true });

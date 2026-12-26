@@ -166,6 +166,10 @@ export interface TaskOptions {
   restart_verification?: RestartVerificationMarker;
   /** Machine-checkable steps required before this task can complete as done. */
   required_steps?: CompletionStep[];
+  /** This task is the independent-review task for another task. */
+  review_of?: string;
+  /** The review task YAPA created for this task's independent review. */
+  review_task_id?: string;
   /** Who created it, for the audit trail (the DSH agent session, supervisor, capture, ...). */
   created_by_session?: string;
   created_by_actor?: string;
@@ -1066,6 +1070,8 @@ async function writeTask(collection: string, id: string, title: string, options:
     ...(options.spec_change_batch ? { spec_change_batch: options.spec_change_batch } : {}),
     ...(options.integration ? { integration: options.integration } : {}),
     ...(options.restart_verification ? { restart_verification: options.restart_verification } : {}),
+    ...(options.review_of ? { review_of: options.review_of } : {}),
+    ...(options.review_task_id ? { review_task_id: options.review_task_id } : {}),
     ...(required_steps.length ? { required_steps } : {}),
     ...(options.claim_scope?.length ? { claim_scope: options.claim_scope } : {}),
     is_recurring: recurring,

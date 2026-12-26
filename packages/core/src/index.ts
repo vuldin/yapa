@@ -123,6 +123,7 @@ export * from './tasks/integration-state.js';
 export * from './tasks/integration.js';
 export * from './tasks/restart.js';
 export * from './tasks/completion-steps.js';
+export * from './tasks/actions.js';
 export * from './worktrees/git.js';
 export * from './worktrees/registry.js';
 export * from './worktrees/integration.js';

@@ -42,6 +42,7 @@ describe('withSyncOnWrite', () => {
     for (const name of ['yapa_task_create', 'yapa_task_complete', 'yapa_memory_store', 'yapa_janitor_now', 'yapa_memory_expire', 'yapa_spec_publish']) {
       expect(isSyncOnWriteTool(name)).toBe(true);
     }
+    expect(isSyncOnWriteTool('yapa_act')).toBe(true);
     expect(isSyncOnWriteTool('task_create')).toBe(true);
     expect(isSyncOnWriteTool('yapa_task_list')).toBe(false);
     expect(isSyncOnWriteTool('yapa_memory_recall')).toBe(false);

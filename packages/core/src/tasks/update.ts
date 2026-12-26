@@ -723,7 +723,7 @@ async function updateTaskHere(
   const expectedAtWrite = ctx.expectedStatus === undefined ? undefined : task.metadata.status;
 
   // Structural fields that should trigger re-sync (not salience/accessed_at)
-  const structuralKeys = ['status', 'priority', 'title', 'notes', 'value', 'acceptance', 'non_goals', 'size_hint', 'task_type', 'program', 'flow_kind', 'flow_key', 'flow_role', 'flow_phase', 'flow_brief', 'hypothesis', 'discard_criteria', 'tags', 'due_date', 'reviewed_at', 'verified_commit', 'customer', 'project', 'depends_on', 'blocks', ...SERIES_PARAMS, 'completed_at', 'duration_minutes', 'claim_scope', 'blockedReason', 'blockedNextActor', 'paused', 'waits_on', 'memory_ids', 'started_at', 'blocked_at', 'evidence', 'verifying_at', 'verified_at', 'verified_by_actor', 'verified_by_session', 'spec_check', 'spec_gate', 'spec_change_request', 'spec_change_batch', 'integration', 'required_steps', ...CLOSURE_FIELDS];
+  const structuralKeys = ['status', 'priority', 'title', 'notes', 'value', 'acceptance', 'non_goals', 'size_hint', 'task_type', 'program', 'flow_kind', 'flow_key', 'flow_role', 'flow_phase', 'flow_brief', 'hypothesis', 'discard_criteria', 'tags', 'due_date', 'reviewed_at', 'verified_commit', 'customer', 'project', 'depends_on', 'blocks', ...SERIES_PARAMS, 'completed_at', 'duration_minutes', 'claim_scope', 'blockedReason', 'blockedNextActor', 'paused', 'waits_on', 'memory_ids', 'started_at', 'blocked_at', 'evidence', 'verifying_at', 'verified_at', 'verified_by_actor', 'verified_by_session', 'spec_check', 'spec_gate', 'spec_change_request', 'spec_change_batch', 'integration', 'required_steps', 'review_of', 'review_task_id', ...CLOSURE_FIELDS];
   const hasStructuralChange = getConfig().SYNC_ENABLED && Object.keys(updates).some(k => structuralKeys.includes(k));
 
   // The write itself, under the task's lock and over the task as it is now:
@@ -875,16 +875,19 @@ async function updateTaskHere(
         throw new TaskMergeRequiredError(t.id, integration);
       }
       if (!integration) {
-        const state = await sessionWorktreeState(ctx, cur.metadata.started_at);
-        if (state === 'dirty') {
-          throw new TaskMergeRequiredError(t.id, {
-            status: 'required',
-            reason: 'the session worktree has uncommitted or unintegrated changes',
-          });
+        if (!updatedMetadata.review_of) {
+          const state = await sessionWorktreeState(ctx, cur.metadata.started_at);
+          if (state === 'dirty') {
+            throw new TaskMergeRequiredError(t.id, {
+              status: 'required',
+              reason: 'the session worktree has uncommitted or unintegrated changes',
+            });
+          }
+          noTrackedFilesChanged = state === 'clean';
         }
-        noTrackedFilesChanged = state === 'clean';
       }
-    } else if (transitionTo === 'verifying' && transitionFrom !== 'verifying' && !updatedMetadata.integration) {
+    } else if (transitionTo === 'verifying' && transitionFrom !== 'verifying'
+        && !updatedMetadata.integration && !updatedMetadata.review_of) {
       noTrackedFilesChanged = (await sessionWorktreeState(ctx, cur.metadata.started_at)) === 'clean';
     }
     const experiment = isExperimentTask(updatedMetadata);

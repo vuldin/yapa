@@ -82,7 +82,7 @@ describe('withSyncOnWrite', () => {
   });
 
   it('covers every tool that mutates syncable state', () => {
-    for (const name of ['memory_store', 'memory_update', 'memory_forget', 'task_create', 'task_update', 'task_complete', 'task_close', 'task_delete', 'task_remove_dependency', 'collection_merge', 'journal_consolidate', 'compaction_apply']) {
+    for (const name of ['memory_store', 'memory_update', 'memory_forget', 'task_create', 'task_update', 'task_complete', 'task_close', 'task_delete', 'task_remove_dependency', 'act', 'collection_merge', 'journal_consolidate', 'compaction_apply']) {
       expect(SYNC_ON_WRITE_TOOLS.has(name)).toBe(true);
     }
   });
@@ -913,5 +913,22 @@ describe('registered tools over the local store', () => {
     expect(activeList.content[0].text).toContain('spec unavailable (active spec)');
     const activeDetail = await call('task_list', { id: secondId });
     expect(activeDetail.content[0].text).toContain('Spec unavailable (active spec revision could not be read)');
+  });
+
+  it('act lists and invokes the built-in action surface', async () => {
+    const C = 'private-mcp-actions';
+    const listed = await call('act', { collection: C });
+    const list = JSON.parse(listed.content[0].text as string);
+    expect(list.actions.map((action: any) => action.name)).toEqual(['plan.workstream']);
+    expect(list.actions[0].input_schema.required).toContain('items');
+
+    const created = await call('act', {
+      collection: C,
+      action: 'plan.workstream',
+      inputs: { title: 'MCP action plan', items: [{ title: 'MCP action child' }] },
+    });
+    const result = JSON.parse(created.content[0].text as string);
+    expect(result.status).toBe('done');
+    expect(result.parent_id).toMatch(/^tester-\d+$/);
   });
 });
