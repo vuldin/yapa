@@ -33,6 +33,7 @@ import {
   type ExperimentOutcome, type TaskResolution,
 } from './status.js';
 import type { TaskIntegrationState } from './integration-state.js';
+import { restartVerificationMarker } from './restart-contract.js';
 import { recordImpact } from '../impact/ledger.js';
 import {
   assertTaskSpecAdmission, assertTaskSpecAdmissionForWork, evaluateTaskSpecAdmission, isSpecExemptTask,
@@ -1228,6 +1229,26 @@ async function completeTaskHere(
   if (closed && closed !== 'done') {
     throw new TaskResolutionError(`${id} is closed as ${closed}; reopen it (status pending) before completing it`);
   }
+  const restartMarker = restartVerificationMarker(task.metadata);
+  if (restartMarker && !restartMarker.verified_at) {
+    const supplied = fields.restart_verification;
+    if (!supplied || !supplied.verified_at) {
+      throw new Error(`Task ${task.id} is a YAPA host restart/verification gate; it can only be completed by the DSH host startup verification`);
+    }
+  }
+  if (!isTaskClosed(task.metadata) && task.metadata.integration?.status === 'merged'
+    && typeof task.metadata.integration.mergeCommit === 'string' && task.metadata.integration.mergeCommit) {
+    try {
+      const { ensureRestartVerificationTask } = await import('./restart.js');
+      await ensureRestartVerificationTask({
+        taskId: task.id,
+        mergeCommit: task.metadata.integration.mergeCommit,
+        ...(typeof task.metadata.integration.pullRequest === 'string' ? { pullRequest: task.metadata.integration.pullRequest } : {}),
+      });
+    } catch (error) {
+      throw new Error(`Task ${task.id} has merged integration but its restart/verification task could not be ensured: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
   const prevStatus = String(task.metadata.status ?? 'pending');
   const claimed = await claimForCompletion(task, ctx);
   const claimNote = claimed?.note;
@@ -1406,6 +1427,10 @@ async function closeTaskHere(
   if (!CLOSE_RESOLUTIONS.includes(resolution)) throw new TaskResolutionError(`unknown task resolution: ${resolution}`);
   const task = await getTask(id);
   if (!task) throw new Error(`Task ${id} not found`);
+  const restartMarker = restartVerificationMarker(task.metadata);
+  if (restartMarker && !restartMarker.verified_at) {
+    throw new Error(`Task ${id} is a YAPA host restart/verification gate; it cannot be closed as ${resolution} before DSH host startup verification`);
+  }
   await resolveWriteCollection(task.collection);
 
   const link = resolution === 'duplicate' ? options.duplicate_of?.trim() : resolution === 'superseded' ? options.superseded_by?.trim() : undefined;

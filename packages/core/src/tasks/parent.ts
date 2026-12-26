@@ -17,6 +17,7 @@
  */
 import { metadataList } from '../metadata-adapter.js';
 import { isProgramTask, isTaskClosed, isTaskDone, taskResolution } from './status.js';
+import { restartVerificationMarker } from './restart-contract.js';
 import { getTask, completeTask, type TaskResult, type TaskUpdateContext } from './update.js';
 
 /** A parent task: a program or flow parent tracker. */
@@ -91,8 +92,13 @@ export async function completeParentIfFinished(parentId: string, ctx: TaskUpdate
   if (!parent || !isParentTask(parent.metadata) || isTaskClosed(parent.metadata)) return { status: 'not-applicable', parentId };
   const children = await parentChildren(parent);
   if (!children.length) return { status: 'no-children', parentId };
-  const open = children.filter(c => !isTaskClosed(c.metadata)).map(c => c.id);
-  if (open.length) return { status: 'open', parentId, open };
+  // A closed restart/verification gate without the host-verification marker
+  // is still unresolved: non-done closure must not satisfy the handoff.
+  const unresolved = children
+    .filter(c => !isTaskClosed(c.metadata)
+      || (!!restartVerificationMarker(c.metadata) && !restartVerificationMarker(c.metadata)!.verified_at))
+    .map(c => c.id);
+  if (unresolved.length) return { status: 'open', parentId, open: unresolved };
   const done = children.filter(c => isTaskDone(c.metadata));
   if (!done.length) return { status: 'nothing-done', parentId };
   const unevidenced = done.filter(c => !evidenceOf(c.metadata)).map(c => c.id);

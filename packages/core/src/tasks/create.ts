@@ -20,6 +20,7 @@ import { recordImpact } from '../impact/ledger.js';
 import type { FlowBrief } from '../flows/brief.js';
 import { isAdmittingTaskSpecOutcome, isSpecExemptTask, taskSpecAdmission, type SpecChangeRequest, type TaskAdmissionGate, type TaskSpecCheck } from '../specs/admission.js';
 import type { TaskIntegrationState } from './integration-state.js';
+import type { RestartVerificationMarker } from './restart-contract.js';
 import { deriveRequiredSteps, universalCompletionSteps, type CompletionStep } from './completion-steps.js';
 import { assessTaskSpec, type SpecAssessmentOptions } from '../specs/assess.js';
 import { DEFAULT_PROJECT_SPEC_VERSION } from '../specs/baseline.js';
@@ -161,6 +162,8 @@ export interface TaskOptions {
   spec_change_batch?: SpecChangeBatch;
   /** Integration lifecycle state: whether the task's change is merged, blocked, or waiting on a person. */
   integration?: TaskIntegrationState;
+  /** Internal marker: YAPA's post-merge host restart/verification gate for another task. */
+  restart_verification?: RestartVerificationMarker;
   /** Machine-checkable steps required before this task can complete as done. */
   required_steps?: CompletionStep[];
   /** Who created it, for the audit trail (the DSH agent session, supervisor, capture, ...). */
@@ -1060,6 +1063,7 @@ async function writeTask(collection: string, id: string, title: string, options:
     ...(options.spec_change_request ? { spec_change_request: options.spec_change_request } : {}),
     ...(options.spec_change_batch ? { spec_change_batch: options.spec_change_batch } : {}),
     ...(options.integration ? { integration: options.integration } : {}),
+    ...(options.restart_verification ? { restart_verification: options.restart_verification } : {}),
     ...(required_steps.length ? { required_steps } : {}),
     ...(options.claim_scope?.length ? { claim_scope: options.claim_scope } : {}),
     is_recurring: recurring,

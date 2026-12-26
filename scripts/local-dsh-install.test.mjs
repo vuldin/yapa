@@ -236,10 +236,11 @@ test('migrates a real plugin directory to a backup and installs the stable link'
 });
 
 test('installs a launcher hook and migrates the old machine-local hook', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'yapa-install-launcher-'));
+    const dir = mkdtempSync(join(tmpdir(), 'yapa-install-launcher-'));
   try {
     const hook = join(dir, 'dsh-next-launch');
     const newScript = join(dir, 'repo', 'scripts', 'local-dsh-install.mjs');
+    const stateRoot = join(dir, 'state');
     writeFileSync(hook, [
       '#!/usr/bin/env bash',
       'set -euo pipefail',
@@ -250,28 +251,30 @@ test('installs a launcher hook and migrates the old machine-local hook', () => {
       'exec "$newest" "$@"',
       '',
     ].join('\n'));
-    const migrated = installLauncherHook({ launcherPath: hook, scriptPath: newScript, now: NOW });
+    const migrated = installLauncherHook({ launcherPath: hook, scriptPath: newScript, stateRoot, now: NOW });
     assert.equal(migrated.changed, true);
     assert.ok(migrated.backup && existsSync(migrated.backup));
     const migratedText = readFileSync(hook, 'utf8');
     assert.ok(migratedText.includes(`YAPA_REFRESH='${newScript}'`));
+    assert.ok(migratedText.includes(`export YAPA_DSH_STATE_ROOT='${stateRoot}'`));
     assert.ok(!migratedText.includes('refresh-dsh-install.mjs'));
     assert.ok(migratedText.includes('exec "$newest" "$@"'));
     assert.ok(migratedText.includes('# >>> YAPA local install refresh (managed by scripts/local-dsh-install.mjs) >>>'));
     assert.ok(migratedText.includes('# <<< YAPA local install refresh <<<'));
     assert.equal(migratedText.split('YAPA_REFRESH=').length - 1, 1);
-    const again = installLauncherHook({ launcherPath: hook, scriptPath: newScript, now: NOW + 1000 });
+    const again = installLauncherHook({ launcherPath: hook, scriptPath: newScript, stateRoot, now: NOW + 1000 });
     assert.equal(again.changed, false);
     assert.equal(again.backup, undefined);
 
     const fresh = join(dir, 'fresh-launch');
     writeFileSync(fresh, '#!/usr/bin/env bash\nset -euo pipefail\nexec "$newest" "$@"\n');
-    const inserted = installLauncherHook({ launcherPath: fresh, scriptPath: newScript, now: NOW });
+    const inserted = installLauncherHook({ launcherPath: fresh, scriptPath: newScript, stateRoot, now: NOW });
     assert.equal(inserted.changed, true);
     const freshText = readFileSync(fresh, 'utf8');
     assert.ok(freshText.indexOf('# >>> YAPA local install refresh') >= 0);
     assert.ok(freshText.indexOf('# >>> YAPA local install refresh') < freshText.indexOf('exec "$newest" "$@"'));
     assert.ok(freshText.includes(`YAPA_REFRESH='${newScript}'`));
+    assert.ok(freshText.includes(`export YAPA_DSH_STATE_ROOT='${stateRoot}'`));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -282,6 +285,7 @@ test('updates a bare launcher assignment without deleting unrelated logic', () =
   try {
     const hook = join(dir, 'dsh-next-launch');
     const newScript = join(dir, 'repo', 'scripts', 'local-dsh-install.mjs');
+    const stateRoot = join(dir, 'state');
     writeFileSync(hook, [
       '#!/usr/bin/env bash',
       'YAPA_REFRESH="$HOME/.local/share/yapa/refresh-dsh-install.mjs"',
@@ -291,10 +295,11 @@ test('updates a bare launcher assignment without deleting unrelated logic', () =
       'exec "$newest" "$@"',
       '',
     ].join('\n'));
-    const result = installLauncherHook({ launcherPath: hook, scriptPath: newScript, now: NOW });
+    const result = installLauncherHook({ launcherPath: hook, scriptPath: newScript, stateRoot, now: NOW });
     assert.equal(result.changed, true);
     const text = readFileSync(hook, 'utf8');
     assert.ok(text.includes(`YAPA_REFRESH='${newScript}'`));
+    assert.ok(text.includes(`export YAPA_DSH_STATE_ROOT='${stateRoot}'`));
     assert.ok(text.includes('if [[ -n "${DSH_DEBUG:-}" ]]; then'));
     assert.ok(text.includes('  echo "debug"'));
     assert.ok(text.includes('fi\nexec "$newest" "$@"'));

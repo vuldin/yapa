@@ -951,6 +951,35 @@ Legacy tasks tagged `program` (from before the explicit marker) are treated
 as program parents too, including workstream flow reuse, final-child gating
 and the same plan/clarify handling as an explicit `program: true` parent.
 
+### Restart verification after a verified merge
+
+After a verified merge of a code task, YAPA adds a needs-human
+restart/verification child under the task's parent. A task without a parent
+gets an automatic delivery parent, so no merged change can close without the
+host handoff. The child records the merge commit and exact restart
+instructions; the parent cannot complete until the child is closed. A task
+that is already under a parent gets the restart child alongside its siblings.
+
+The child carries a YAPA-written structural marker (not a user-settable tag)
+naming the merged task and merge commit, and that marker makes it an
+operational spec-exempt gate. Gate creation is serialized per target task, so
+concurrent local calls share one child and one delivery parent; a cancelled or
+superseded gate does not satisfy the handoff even if it was closed out of band,
+and ordinary completion, cancellation or supersession of an unverified gate is
+refused. An older gate stays verifiable when the target's later merged commit
+contains its merge commit. If the handoff write is missed, retrying integration or
+completing the merged target repairs it first.
+
+On DSH startup, the plugin compares the loaded YAPA build with the installed
+release recorded in `~/.local/share/yapa/dsh-install-state.json`. A restart
+child closes with recorded evidence when the target task is stored as merged
+at the marker's commit, the child is linked under an open parent that also
+covers the target, the plugin file is inside the installed release, and the
+installed commit contains that merge commit. A mismatch, a stale install, a
+broken marker or a missing/unreadable state leaves the child and parent open
+and logs the reason, including the open child ids. The only required
+completion step is the recorded host verification.
+
 ## Parent tasks are scopes, not claims
 
 A parent task (a program or flow parent, including a legacy task tagged

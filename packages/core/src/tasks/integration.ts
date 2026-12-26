@@ -21,6 +21,7 @@ import {
 } from '../worktrees/integration.js';
 import type { LifecycleCategory, LifecyclePolicy } from '../specs/lifecycle.js';
 import type { TaskIntegrationState } from './integration-state.js';
+import { ensureRestartVerificationTask, type RestartVerification } from './restart.js';
 
 export class TaskIntegrationError extends Error {
   readonly code = 'task_integration';
@@ -56,6 +57,8 @@ export interface TaskIntegrationRun {
   taskTitle: string;
   outcome: IntegrationOutcome;
   integration?: TaskIntegrationState;
+  /** The needs-human restart/verification child created after a verified merge. */
+  restart?: RestartVerification;
 }
 
 /** Run the integration lifecycle for a task's session worktree and record the result. */
@@ -108,7 +111,12 @@ export async function runTaskIntegration(input: RunTaskIntegrationInput): Promis
     if (record) {
       writeSessionWorktreeRecord({ ...record, baseCommit: outcome.commit, createdAt: record.createdAt });
     }
-    return { taskId: task.id, taskTitle: task.title, outcome, integration };
+    const restart = await ensureRestartVerificationTask({
+      taskId: task.id,
+      mergeCommit: outcome.mergeCommit,
+      pullRequest: outcome.pullRequest.url,
+    });
+    return { taskId: task.id, taskTitle: task.title, outcome, integration, restart };
   }
   if (outcome.status === 'needs-human' || outcome.status === 'blocked') {
     const integration: TaskIntegrationState = {
@@ -130,6 +138,20 @@ export async function runTaskIntegration(input: RunTaskIntegrationInput): Promis
       integration,
     }, ctx);
     return { taskId: task.id, taskTitle: task.title, outcome, integration };
+  }
+  // A retry can find the branch already merged and produce no-changes. If the
+  // earlier run recorded the merge but failed before creating its restart
+  // child, this path repairs that missing handoff instead of leaving the
+  // parent free to close without verification.
+  const current = await getTask(task.id);
+  const stored = current?.metadata.integration as TaskIntegrationState | undefined;
+  if (stored?.status === 'merged' && typeof stored.mergeCommit === 'string' && stored.mergeCommit) {
+    const restart = await ensureRestartVerificationTask({
+      taskId: task.id,
+      mergeCommit: stored.mergeCommit,
+      ...(typeof stored.pullRequest === 'string' ? { pullRequest: stored.pullRequest } : {}),
+    });
+    return { taskId: task.id, taskTitle: task.title, outcome, integration: stored, restart };
   }
   return { taskId: task.id, taskTitle: task.title, outcome };
 }
