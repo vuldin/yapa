@@ -526,6 +526,19 @@ export async function assertTaskToolWorkspaceAccess(
 ): Promise<void> {
   if (!sessionWorkspace) return;
   const name = tool.replace(/^yapa_/, '');
+  if (name === 'act') {
+    const checkCollection = (collection: unknown): void => {
+      if (typeof collection === 'string' && collection.trim()) {
+        assertTaskWorkspaceAccess(sessionWorkspace, collection.trim(), opts);
+      }
+    };
+    checkCollection(args?.collection);
+    if (typeof args?.task === 'string' && args.task.trim()) {
+      const task = await getTask(args.task.trim()).catch(() => null);
+      if (task) checkCollection(task.collection);
+    }
+    return;
+  }
   if (!name.startsWith('task_') || name === 'task_create') return;
   const checkCollection = (collection: unknown): void => {
     if (typeof collection !== 'string' || !collection.trim()) return;

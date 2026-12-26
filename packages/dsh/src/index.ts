@@ -54,6 +54,7 @@ import { registerTaskReviewRoute } from './task-review-route.js';
 import { registerTaskSpecChangeRoute } from './task-spec-change-route.js';
 import { registerSpecRoute } from './spec-route.js';
 import { registerSpecPublish } from './spec-publish.js';
+import { registerActionGate } from './action-gate.js';
 import { registerImpact } from './impact.js';
 import { verifyHostBuildOnStartup } from './host-verification.js';
 import { RULES_SECTION_NAME, RULES_SECTION_ORDER, rulesText } from './rules.js';
@@ -149,6 +150,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     : undefined;
   flowEnforcer?.register();
   if (resolved.tasksEnabled) registerFlowGoalGate(ctx, getResolved);
+  if (resolved.tasksEnabled) registerActionGate(ctx, getResolved);
   if (resolved.tasksEnabled) {
     registerScheduleBridge(ctx, getResolved);
     registerTaskReconcileSchedule(ctx, getResolved);

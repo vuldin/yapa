@@ -10,9 +10,9 @@ export const SYNC_ON_WRITE_TOOL_NAMES: ReadonlySet<string> = new Set([
   // Memories and curation.
   'memory_store', 'memory_update', 'memory_forget', 'compaction_apply', 'journal_consolidate',
   'janitor_now', 'memory_expire', 'memory_harvest_summaries', 'memory_sweep_findings',
-  // Tasks.
+  // Tasks and the state-dependent action surface.
   'task_create', 'task_update', 'task_complete', 'task_close', 'task_delete',
-  'task_add_dependency', 'task_remove_dependency', 'task_next',
+  'task_add_dependency', 'task_remove_dependency', 'task_next', 'act',
   // Collections, trash and project specs.
   'collection_merge', 'trash', 'spec_propose', 'spec_publish', 'spec_request',
 ]);

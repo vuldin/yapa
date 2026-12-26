@@ -558,7 +558,7 @@ export class TaskSupervisor {
     const args = parseArgs(exec.arguments);
 
     if (name === 'local_review') {
-      this.track(this.recordObservedCompletionStep(state, 'review', 'independent local_review completed'));
+      this.track(this.recordObservedCompletionStep(state, 'review', 'independent local_review completed', state.gateHolding));
       return;
     }
     if (['bash', 'shell', 'exec', 'run_command', 'terminal'].includes(name)) {
@@ -566,6 +566,27 @@ export class TaskSupervisor {
         : typeof args.cmd === 'string' ? args.cmd
           : typeof args.script === 'string' ? args.script : '';
       if (command) this.track(this.recordObservedCommand(state, command));
+      return;
+    }
+
+    if (name === 'yapa_act') {
+      const action = typeof args.action === 'string' ? args.action : '';
+      if (action === 'plan.workstream' && typeof value?.parent_id === 'string') {
+        const parentId = value.parent_id;
+        state.primaryTaskId = parentId;
+        state.primarySource = 'flow';
+        state.workSignalSeen = true;
+        state.pendingAgentTaskId = undefined;
+        if (typeof value.collection === 'string') state.collection = value.collection;
+        // Selecting the plan parent scopes the session and arms its goal;
+        // claimPrimary never claims a parent.
+        this.track(this.claimPrimary(state));
+      } else if (action === 'finish' && value?.status === 'done' && typeof value?.task_id === 'string'
+          && state.primaryTaskId === value.task_id) {
+        state.primaryTaskId = undefined;
+        state.primarySource = undefined;
+        if (state.gateHolding === value.task_id) state.gateHolding = undefined;
+      }
       return;
     }
 
@@ -659,8 +680,9 @@ export class TaskSupervisor {
     state: SessionState,
     stepId: string,
     evidence: string,
+    taskIdOverride?: string,
   ): Promise<void> {
-    const taskId = state.primaryTaskId ?? this.flowRouter?.flowForSession(state.sessionId)?.id;
+    const taskId = taskIdOverride ?? state.primaryTaskId ?? this.flowRouter?.flowForSession(state.sessionId)?.id;
     if (!taskId) return;
     const task = await getTask(taskId).catch(() => null);
     if (!task || isTaskClosed(task.metadata)) return;

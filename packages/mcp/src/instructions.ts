@@ -111,6 +111,7 @@ already captured in git history or in an existing memory.
   making another; pass \`allow_duplicate\` only for genuinely separate work
 - On completion: \`task_complete\`, recording what the task produced in the same
   call: \`learned\` (typed memories linked to it) and \`follow_ups\` (new tasks)
+- For code work use the action surface: \`act\` with no action lists valid actions; \`act({action:"finish",task})\` runs the required checks, integrates, records evidence and completes the task; direct code completion or integration is refused. \`act({action:"plan.workstream",inputs})\` creates a parented plan.
 - On redundant or abandoned work: \`task_close\` with resolution \`cancelled\`,
   \`duplicate\` or \`superseded\` (with a \`reason\`, and \`duplicate_of\` /
   \`superseded_by\` for the linked resolutions). Closing keeps the task in
