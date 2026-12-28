@@ -62,6 +62,7 @@ import {
   withdrawSpecChangeItem,
   type SpecChangeTarget,
   type SpecRevalidationProgress,
+  type SpecApprovalPublished,
 } from '@yapa/core';
 import { effectivePolicy } from './approval-gate.js';
 import { SPEC_APPROVAL_CHANNEL } from './spec-route.js';
@@ -96,6 +97,18 @@ export interface SpecProposal {
   sessionId?: string;
   /** True when the proposal resolves a single-batch spec-change batch task. */
   batch?: boolean;
+  /** Set once the person's approval is recorded; the proposal stays until revalidation finishes. */
+  approval?: SpecProposalApproval;
+}
+
+export interface SpecProposalApproval {
+  target: SpecChangeTarget;
+  state: 'revalidating' | 'failed';
+  revisionId?: string;
+  approvalId?: string;
+  sequence?: number;
+  rollout?: 'not-offered' | 'offered';
+  error?: string;
 }
 
 /**
@@ -122,6 +135,8 @@ export interface SpecProposalView {
   sessionId?: string;
   /** Live revalidation progress while this proposal is being approved. */
   progress?: SpecRevalidationProgress;
+  /** Present after the approval is recorded, while post-publication revalidation continues. */
+  approval?: SpecProposalApproval;
 }
 
 /** Live progress entries for approvals currently running, keyed by proposal id. */
@@ -133,6 +148,7 @@ function proposalView(p: SpecProposal, progress?: SpecRevalidationProgress): Spe
     changeLine: p.changeLine, before: p.before, after: p.content,
     ...(p.sessionId ? { sessionId: p.sessionId } : {}),
     ...(progress ? { progress } : {}),
+    ...(p.approval ? { approval: { ...p.approval } } : {}),
   };
 }
 
@@ -166,7 +182,15 @@ export function proposalsForQuery(
 export type SpecProposals = Map<string, SpecProposal>;
 
 /** What the person decided on the composer card, so a later publish call explains instead of asking again. */
-export type SpecProposalDecisions = Map<string, { action: 'approved' | 'rejected'; revision?: string }>;
+export type SpecProposalDecisions = Map<string, {
+  action: 'approved' | 'rejected';
+  revision?: string;
+  baseline?: boolean;
+  sequence?: number;
+  collection?: string;
+  requestId?: string;
+  sessionId?: string;
+}>;
 
 interface ProposeArgs {
   request_id?: unknown;
@@ -294,6 +318,16 @@ export async function describeSpecPublish(
   const proposal = proposals.get(proposalId);
   if (!proposal) {
     return { ok: false, reason: `proposal ${proposalId} is not known in this DSH process (proposals end with a restart); propose it again with ${SPEC_PROPOSE_TOOL}` };
+  }
+  if (proposal.approval) {
+    return {
+      ok: false,
+      reason: `the person already approved ${proposalId} on the card; ${
+        proposal.approval.state === 'failed'
+          ? 'post-publication revalidation failed and can be retried from the card'
+          : 'post-publication revalidation is still running from the card'
+      }`,
+    };
   }
   if (proposal.target === 'baseline') {
     return {
@@ -707,6 +741,14 @@ function registerSpecDiffRoute(ctx: Context, proposals: SpecProposals): void {
             message: 'Could not generate the batch diff: the task is not in this collection.',
           }, { status: 400, headers });
         }
+        const approving = [...proposals.values()].find(p => p.requestId === taskId && p.approval);
+        if (approving) {
+          return Response.json({
+            code: 'spec_approval_in_progress',
+            error: 'This spec-change request is already approved; its revision is published and revalidation is not finished.',
+            message: 'This spec-change request is already approved; wait for its revalidation or retry the approval instead of generating a new diff.',
+          }, { status: 409, headers });
+        }
         const generated = await materializeBatchSpecProposal({ task_id: taskId, session }, { owner: session });
         if (!generated.ok || !generated.proposal) {
           return Response.json({
@@ -728,76 +770,203 @@ function registerSpecDiffRoute(ctx: Context, proposals: SpecProposals): void {
   });
 }
 
-/** Approve, reject or dismiss one proposal from the composer card. */
+/** The approval response once the person's decision is recorded and revalidation is still running. */
+function approvalResponse(p: SpecProposal, approval: SpecProposalApproval): Record<string, unknown> {
+  const baseline = approval.target === 'baseline';
+  return {
+    ok: true,
+    action: 'approve',
+    collection: p.collection,
+    requestCompleted: false,
+    revalidation: 'running',
+    ...(baseline
+      ? {
+        baseline: true, approvalId: approval.approvalId, revision: approval.approvalId,
+        ...(approval.rollout ? { rollout: approval.rollout } : {}),
+      }
+      : {
+        revision: approval.revisionId,
+        ...(approval.sequence !== undefined ? { sequence: approval.sequence } : {}),
+        ...(approval.approvalId ? { approvalId: approval.approvalId } : {}),
+      }),
+  };
+}
+
+/**
+ * Approve, reject or dismiss one proposal from the composer card.
+ *
+ * Approval itself is recorded (and a project revision published) before this
+ * resolves, but the post-publication revalidation sweep continues in the
+ * background. The proposal remains visible with live progress until that
+ * sweep finishes; a failed sweep leaves it in the failed state so the person
+ * can reconcile/retry without publishing a second revision.
+ */
 export async function decideSpecProposal(
   proposals: SpecProposals, decisions: SpecProposalDecisions,
   input: { session?: unknown; id?: unknown; action?: unknown },
   progress?: SpecRevalidationProgressMap,
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const id = typeof input.id === 'string' ? input.id : '';
+  const session = typeof input.session === 'string' ? input.session : '';
   const p = id ? proposals.get(id) : undefined;
-  if (!p || typeof input.session !== 'string' || p.sessionId !== input.session) {
-    return { status: 404, body: { error: 'This spec proposal is no longer pending.' } };
-  }
-  const action = input.action === 'approve' || input.action === 'reject' ? input.action : 'dismiss';
-  if (action !== 'approve') {
-    proposals.delete(p.id);
-    if (action === 'reject') decisions.set(p.id, { action: 'rejected' });
-    return { status: 200, body: { ok: true, action } };
-  }
-  const fresh = await buildSpecProposal({ request_id: p.requestId, content: p.content, evidence: p.evidence, expected_revision: p.parentRevisionId });
-  if (!fresh.ok) {
-    return {
-      status: 409,
-      body: {
-        error: `Not published: ${fresh.reason}. ${p.batch
-          ? 'Generate a fresh View Diff from the batch.'
-          : 'Ask the agent to propose it again.'}`,
-      },
-    };
-  }
-  const approvedBy = getConfig().USERNAME;
-  if (!approvedBy.trim()) return { status: 409, body: { error: 'A YAPA user identity is required to approve a spec change.' } };
-  progress?.set(p.id, { completed: 0, total: 0 });
-  const onRevalidationProgress = (value: SpecRevalidationProgress): void => {
-    progress?.set(p.id, { completed: value.completed, total: value.total });
-  };
-  try {
-    if (p.target === 'baseline') {
-      const result = await approveBaselineSpecChange(p.requestId, {
-        content: p.content, evidence: p.evidence, approvedBy, channel: SPEC_APPROVAL_CHANNEL,
-        rollout: 'not-offered',
-      }, { onRevalidationProgress });
-      proposals.delete(p.id);
-      decisions.set(p.id, { action: 'approved', revision: result.approvalId });
+  if (!p) {
+    const decided = id && session ? decisions.get(id) : undefined;
+    if (decided?.sessionId && decided.sessionId !== session) {
+      return { status: 404, body: { error: 'This spec proposal is no longer pending.' } };
+    }
+    if (decided?.action === 'approved' && input.action === 'approve') {
       return {
         status: 200,
         body: {
-          ok: true, action, baseline: true, approvalId: result.approvalId,
-          revision: result.approvalId, collection: p.collection, rollout: result.rollout,
-          requestCompleted: result.requestCompleted,
-          rechecked: Array.isArray(result.rechecked) ? result.rechecked.length : 0,
+          ok: true,
+          action: 'approve',
+          requestCompleted: true,
+          revalidation: 'complete',
+          idempotent: true,
+          ...(decided.baseline
+            ? { baseline: true, approvalId: decided.revision, revision: decided.revision }
+            : { revision: decided.revision, ...(decided.sequence !== undefined ? { sequence: decided.sequence } : {}) }),
+          ...(decided.collection ? { collection: decided.collection } : {}),
         },
       };
     }
-    const result = await publishHumanSpecChange(
-      p.requestId,
-      { content: p.content, evidence: p.evidence, approvedBy, channel: SPEC_APPROVAL_CHANNEL },
-      { onRevalidationProgress },
-    );
+    if (decided?.action === 'rejected' && input.action === 'reject') {
+      return { status: 200, body: { ok: true, action: 'reject', idempotent: true } };
+    }
+    return { status: 404, body: { error: 'This spec proposal is no longer pending.' } };
+  }
+  if (!session || p.sessionId !== session) {
+    return { status: 404, body: { error: 'This spec proposal is no longer pending.' } };
+  }
+  const action = input.action === 'approve' || input.action === 'reject' ? input.action : 'dismiss';
+  if (p.approval) {
+    if (action !== 'approve') {
+      return {
+        status: 409,
+        body: { error: `This proposal was already approved; revision ${p.approval.revisionId ?? p.approval.approvalId ?? 'pending'} is being revalidated.` },
+      };
+    }
+    if (p.approval.state === 'revalidating') {
+      return { status: 200, body: { ...approvalResponse(p, p.approval), idempotent: true } };
+    }
+  }
+  if (action !== 'approve') {
     proposals.delete(p.id);
-    decisions.set(p.id, { action: 'approved', revision: result.revision.id });
-    return {
-      status: 200,
-      body: {
-        ok: true, action, revision: result.revision.id, sequence: result.revision.sequence, collection: p.collection,
-        requestCompleted: result.requestCompleted, rechecked: Array.isArray(result.rechecked) ? result.rechecked.length : 0,
-      },
+    if (action === 'reject') decisions.set(p.id, { action: 'rejected', collection: p.collection, requestId: p.requestId, ...(p.sessionId ? { sessionId: p.sessionId } : {}) });
+    return { status: 200, body: { ok: true, action } };
+  }
+  const approvedBy = getConfig().USERNAME;
+  if (!approvedBy.trim()) return { status: 409, body: { error: 'A YAPA user identity is required to approve a spec change.' } };
+  const retry = p.approval?.state === 'failed';
+  if (!retry) {
+    const fresh = await buildSpecProposal({ request_id: p.requestId, content: p.content, evidence: p.evidence, expected_revision: p.parentRevisionId });
+    if (!fresh.ok) {
+      return {
+        status: 409,
+        body: {
+          error: `Not published: ${fresh.reason}. ${p.batch
+            ? 'Generate a fresh View Diff from the batch.'
+            : 'Ask the agent to propose it again.'}`,
+        },
+      };
+    }
+    if (p.approval?.state === 'revalidating') {
+      return { status: 200, body: { ...approvalResponse(p, p.approval), idempotent: true } };
+    }
+  }
+  if (retry && p.approval) {
+    p.approval = { ...p.approval, state: 'revalidating' };
+    delete p.approval.error;
+  }
+  const onRevalidationProgress = (value: SpecRevalidationProgress): void => {
+    progress?.set(p.id, { completed: value.completed, total: value.total });
+  };
+  let resolveApproval!: (approval: SpecProposalApproval) => void;
+  let rejectApproval!: (error: unknown) => void;
+  const approvedPromise = new Promise<SpecProposalApproval>((resolve, reject) => {
+    resolveApproval = resolve;
+    rejectApproval = reject;
+  });
+  void approvedPromise.catch(() => undefined);
+  let recordedByThisAttempt = false;
+  const markApproved = (published: SpecApprovalPublished): void => {
+    const approval: SpecProposalApproval = {
+      target: p.target,
+      state: 'revalidating',
+      ...(published.target === 'baseline'
+        ? { approvalId: published.approvalId, ...(published.rollout ? { rollout: published.rollout } : {}) }
+        : {
+          revisionId: published.revisionId,
+          ...(published.sequence !== undefined ? { sequence: published.sequence } : {}),
+          ...(published.approvalId ? { approvalId: published.approvalId } : {}),
+        }),
     };
+    p.approval = approval;
+    recordedByThisAttempt = true;
+    resolveApproval(approval);
+  };
+  // Do not await this: the HTTP approval response must not stay open through
+  // the full revalidation sweep. The publication lease and completion happen
+  // inside the background call.
+  const background = (async () => {
+    try {
+      if (p.target === 'baseline') {
+        const result = await approveBaselineSpecChange(p.requestId, {
+          content: p.content, evidence: p.evidence, approvedBy, channel: SPEC_APPROVAL_CHANNEL,
+          rollout: 'not-offered',
+        }, { onRevalidationProgress, onApproved: markApproved });
+        proposals.delete(p.id);
+        decisions.set(p.id, {
+          action: 'approved',
+          revision: result.approvalId,
+          baseline: true,
+          collection: p.collection,
+          requestId: p.requestId,
+          ...(p.sessionId ? { sessionId: p.sessionId } : {}),
+        });
+      } else {
+        const result = await publishHumanSpecChange(
+          p.requestId,
+          { content: p.content, evidence: p.evidence, approvedBy, channel: SPEC_APPROVAL_CHANNEL },
+          { onRevalidationProgress, onApproved: markApproved },
+        );
+        proposals.delete(p.id);
+        decisions.set(p.id, {
+          action: 'approved',
+          revision: result.revision.id,
+          sequence: result.revision.sequence,
+          collection: p.collection,
+          requestId: p.requestId,
+          ...(p.sessionId ? { sessionId: p.sessionId } : {}),
+        });
+      }
+    } catch (error) {
+      if ((recordedByThisAttempt || retry) && p.approval) {
+        p.approval = {
+          ...p.approval,
+          state: 'failed',
+          error: error instanceof Error ? error.message : String(error),
+        };
+      } else {
+        rejectApproval(error);
+      }
+    } finally {
+      if (recordedByThisAttempt || retry) progress?.delete(p.id);
+    }
+  })();
+  if (retry && p.approval) {
+    return { status: 200, body: { ...approvalResponse(p, p.approval), idempotent: true } };
+  }
+  try {
+    const approval = await Promise.race([
+      approvedPromise,
+      background.then(() => {
+        throw new Error('The approval finished without recording an approval.');
+      }),
+    ]);
+    return { status: 200, body: approvalResponse(p, approval) };
   } catch (error) {
     return { status: 409, body: { error: error instanceof Error ? error.message : 'Could not publish the revision.' } };
-  } finally {
-    progress?.delete(p.id);
   }
 }
 
@@ -829,6 +998,17 @@ function registerProposalsRoute(
         const params = new URL(request.url, 'http://localhost').searchParams;
         const session = params.get('session')?.trim().slice(0, 256);
         const requestId = params.get('request')?.trim().slice(0, 256);
+        const proposalId = params.get('proposal')?.trim().slice(0, 256);
+        if (proposalId) {
+          const proposal = proposals.get(proposalId);
+          const decision = decisions.get(proposalId);
+          const visibleProposal = proposal && session && proposal.sessionId === session ? proposal : undefined;
+          const visibleDecision = decision && session && (!decision.sessionId || decision.sessionId === session) ? decision : undefined;
+          return Response.json({
+            proposal: visibleProposal ? proposalView(visibleProposal, progress?.get(visibleProposal.id)) : null,
+            decision: visibleDecision ?? null,
+          }, { headers });
+        }
         return Response.json({
           proposals: proposalsForQuery(
             proposals,

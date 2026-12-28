@@ -188,6 +188,16 @@ export function wordSpansFor(lines: readonly DiffLine[]): Map<number, DiffSpan[]
   return spans;
 }
 
+export interface SpecProposalApproval {
+  target?: string;
+  state: 'revalidating' | 'failed' | 'completed';
+  revisionId?: string;
+  approvalId?: string;
+  sequence?: number;
+  rollout?: 'not-offered' | 'offered';
+  error?: string;
+}
+
 /** A proposal waiting for the person's decision, as the composer card lists it. */
 export interface PendingSpecProposal {
   id: string; requestId: string; collection: string; target?: string; parentRevisionId: string; changeLine: string; before: string; after: string;
@@ -195,6 +205,8 @@ export interface PendingSpecProposal {
   sessionId?: string;
   /** Live task revalidation progress while this proposal is being approved. */
   progress?: { completed: number; total: number };
+  /** Recorded approval while post-publication revalidation continues (or if it failed). */
+  approval?: SpecProposalApproval;
 }
 
 /** The message the card sends to the session's agent after the person decides, so it continues without being told. */
@@ -210,9 +222,10 @@ export function specDecisionMessage(p: PendingSpecProposal, action: 'approve' | 
       : `; ${body.rechecked} open task${body.rechecked === 1 ? '' : 's'} revalidated`)
     : '';
   const completed = body?.requestCompleted === true ? `; request ${p.requestId} completed` : '';
+  const revalidating = body?.requestCompleted === false ? '; post-publication revalidation is still running' : '';
   if (p.target === 'baseline' || body?.baseline === true) {
-    return `[YAPA spec card] I approved baseline spec proposal ${p.id}: approval ${body?.approvalId ?? body?.revision ?? '?'} recorded for ${p.collection}'s baseline spec change${completed}${rechecked}.`;
+    return `[YAPA spec card] I approved baseline spec proposal ${p.id}: approval ${body?.approvalId ?? body?.revision ?? '?'} recorded for ${p.collection}'s baseline spec change${completed}${rechecked}${revalidating}.`;
   }
   return `[YAPA spec card] I approved spec proposal ${p.id}: published revision ${body?.revision ?? '?'}`
-    + `${body?.sequence ? ` (sequence ${body.sequence})` : ''} of ${p.collection}'s own spec${completed}${rechecked}.`;
+    + `${body?.sequence ? ` (sequence ${body.sequence})` : ''} of ${p.collection}'s own spec${completed}${rechecked}${revalidating}.`;
 }

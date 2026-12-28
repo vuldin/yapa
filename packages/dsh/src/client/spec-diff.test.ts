@@ -71,4 +71,14 @@ describe('spec card decision message', () => {
     expect(message).not.toContain('published revision');
     expect(specDecisionMessage(baseline, 'reject', {})).toContain('Nothing was approved or published');
   });
+
+  it('says post-publication revalidation is still running when the approval response came first', async () => {
+    const { specDecisionMessage } = await import('./spec-diff.js');
+    expect(specDecisionMessage(p, 'approve', {
+      revision: 'r2', sequence: 4, requestCompleted: false, revalidation: 'running',
+    })).toBe('[YAPA spec card] I approved spec proposal spec-proposal-1: published revision r2 (sequence 4) of project-yapa\'s own spec; post-publication revalidation is still running.');
+    expect(specDecisionMessage({ ...p, target: 'baseline' }, 'approve', {
+      baseline: true, approvalId: 'baseline-spec-approval-2', requestCompleted: false,
+    })).toBe('[YAPA spec card] I approved baseline spec proposal spec-proposal-1: approval baseline-spec-approval-2 recorded for project-yapa\'s baseline spec change; post-publication revalidation is still running.');
+  });
 });

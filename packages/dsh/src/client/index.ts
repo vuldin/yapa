@@ -73,6 +73,7 @@ import {
 } from './spec-view-store.js';
 import { parseMarkdown, type MdInline } from './markdown.js';
 import { changedHunks, diffLines, diffStats, readProposalMeta, specDecisionMessage, wordSpansFor, type DiffLine, type DiffSpan, type PendingSpecProposal } from './spec-diff.js';
+import { requestSpecDecision } from './spec-approval.js';
 import { specSectionViews, type SpecSectionView } from './spec-sections.js';
 
 // The module loader provides the baseline React through this factory require.
@@ -789,12 +790,16 @@ export function YapaTaskDock(props: any): any {
   const tasksEnabled = useTasksEnabled();
   const cardAction = card ? taskCardAction(card.task) : undefined;
   const specTask = cardAction === 'spec';
-  const [pendingProposals, dropPendingProposal] = usePendingSpecProposals(
+  const [pendingProposals, dropPendingProposal, refreshPendingProposals] = usePendingSpecProposals(
     specTask ? sessionId : undefined,
     specTask ? card?.task.id : undefined,
   );
   const dockProposalIds = useDockProposalIds(sessionId);
   const specDecisionInFlight = React.useRef(false);
+  const observedApprovals = React.useRef(new Map<string, {
+    proposal: PendingSpecProposal;
+    approval: NonNullable<PendingSpecProposal['approval']>;
+  }>());
   const useSessions = typeof props.useSessions === 'function'
     ? props.useSessions
     : (_selector: (snapshot: any) => any) => undefined;
@@ -835,7 +840,9 @@ export function YapaTaskDock(props: any): any {
       : pendingProposals.find(p => p.requestId === card.task.id && p.collection === card.collection))
     : undefined;
   const specProposalInDock = !!specProposal && dockProposalIds.has(specProposal.id);
-  const ownSpecProposalId = specProposal && showSpecDiff && !specProposalInDock ? specProposal.id : undefined;
+  const ownSpecProposalId = specProposal && (showSpecDiff || specProposal.approval) && !specProposalInDock
+    ? specProposal.id
+    : undefined;
 
   React.useEffect(() => {
     setError(null);
@@ -874,6 +881,26 @@ export function YapaTaskDock(props: any): any {
       }
     });
   }, [sessionId, card?.task.id, generatedProposal, pendingProposals]);
+
+  React.useEffect(() => {
+    const present = new Set(pendingProposals.map(p => p.id));
+    for (const [id, record] of [...observedApprovals.current]) {
+      if (present.has(id)) continue;
+      observedApprovals.current.delete(id);
+      if (!sessionId || specDecisionInFlight.current) continue;
+      if (card?.task.id !== record.proposal.requestId) continue;
+      if (generatedProposal?.id === id) setGeneratedProposal(null);
+      setShowSpecDiff(false);
+      clearTaskCard(sessionId);
+      const decisionSession = record.proposal.sessionId ?? sessionId;
+      notifyProposalRemoved(decisionSession, id);
+      if (decisionSession !== sessionId) notifyProposalRemoved(sessionId, id);
+      notifyTaskStatusChanged();
+    }
+    for (const p of pendingProposals) {
+      if (p.approval) observedApprovals.current.set(p.id, { proposal: p, approval: p.approval });
+    }
+  }, [pendingProposals, card?.task.id, generatedProposal?.id, sessionId]);
 
   React.useEffect(() => {
     if (!sessionId) return undefined;
@@ -1108,24 +1135,95 @@ export function YapaTaskDock(props: any): any {
     specDecisionInFlight.current = true;
     setBusy(decision);
     setError(null);
-    const decisionSession = specProposal.sessionId ?? sessionId;
-    decideProposal(decisionSession, specProposal.id, decision).then((body: any) => {
-      const notify = props.taskActions?.notify;
-      setGeneratedProposal(null);
-      dropPendingProposal(specProposal.id);
+    const proposal = specProposal;
+    const decisionSession = proposal.sessionId ?? sessionId;
+    const notify = props.taskActions?.notify;
+    const notifyAgent = (body: any): void => {
+      if (typeof notify !== 'function') return;
+      notify(decisionSession, specDecisionMessage(proposal, decision, body)).catch(() => undefined);
+    };
+    const releaseProposal = (): void => {
+      setGeneratedProposal((prev: PendingSpecProposal | null) => (prev?.id === proposal.id ? null : prev));
+      dropPendingProposal(proposal.id);
+      notifyProposalRemoved(decisionSession, proposal.id);
+      if (decisionSession !== sessionId) notifyProposalRemoved(sessionId, proposal.id);
+    };
+    const finish = (body?: any): void => {
+      releaseProposal();
       clearTaskCard(sessionId);
-      notifyProposalRemoved(decisionSession, specProposal.id);
-      if (decisionSession !== sessionId) notifyProposalRemoved(sessionId, specProposal.id);
-      if (typeof notify === 'function') {
-        notify(decisionSession, specDecisionMessage(specProposal, decision, body)).catch(() => undefined);
-      }
+      if (body) notifyAgent(body);
       notifyTaskStatusChanged();
-    }).catch((decisionError: unknown) => {
-      setError(decisionError instanceof Error && decisionError.message ? decisionError.message : String(decisionError));
-    }).finally(() => {
-      specDecisionInFlight.current = false;
-      setBusy(null);
-    });
+    };
+    const showRecovered = (body: any, message: string, notifyNow: boolean): void => {
+      // Keep the task card open on its overview so the detailed transport
+      // report remains visible after the approval completed anyway.
+      observedApprovals.current.delete(proposal.id);
+      releaseProposal();
+      setShowSpecDiff(false);
+      setError(message);
+      if (notifyNow) notifyAgent(body);
+      notifyTaskStatusChanged();
+    };
+    if (decision === 'reject') {
+      decideProposal(decisionSession, proposal.id, 'reject')
+        .then((body: any) => finish(body))
+        .catch((rejectError: unknown) => {
+          setError(rejectError instanceof Error && rejectError.message ? rejectError.message : String(rejectError));
+        })
+        .finally(() => {
+          specDecisionInFlight.current = false;
+          setBusy(null);
+        });
+      return;
+    }
+    void requestSpecDecision({ sessionId, proposal })
+      .then(async (result) => {
+        switch (result.kind) {
+          case 'response': {
+            const body = result.body ?? {};
+            if (body.requestCompleted === false) {
+              notifyAgent(body);
+              const remaining = await refreshPendingProposals();
+              if (remaining && !remaining.some(item => item.id === proposal.id)) {
+                // Revalidation finished before the follow-up poll; the card can close.
+                releaseProposal();
+                clearTaskCard(sessionId);
+                notifyTaskStatusChanged();
+              }
+              break;
+            }
+            finish(body);
+            break;
+          }
+          case 'approved': {
+            showRecovered(result.body, result.message, true);
+            break;
+          }
+          case 'revalidating': {
+            notifyAgent(result.body);
+            setError(result.message);
+            const remaining = await refreshPendingProposals();
+            if (remaining && !remaining.some(item => item.id === proposal.id)) {
+              showRecovered(result.body, result.message, false);
+            }
+            break;
+          }
+          case 'failed':
+          case 'pending':
+          case 'unknown': {
+            setError(result.message);
+            await refreshPendingProposals();
+            break;
+          }
+        }
+      })
+      .catch((decisionError: unknown) => {
+        setError(decisionError instanceof Error && decisionError.message ? decisionError.message : String(decisionError));
+      })
+      .finally(() => {
+        specDecisionInFlight.current = false;
+        setBusy(null);
+      });
   };
   const runSpecProposalClose = (): void => {
     if (busy || specDecisionInFlight.current || !sessionId || !specProposal) return;
@@ -1149,37 +1247,56 @@ export function YapaTaskDock(props: any): any {
       });
   };
   const requestedClauses = card.task.specChangeRequest?.clauses ?? [];
-  if (specProposal && !specProposalInDock && showSpecDiff) {
+  if (specProposal && !specProposalInDock && (showSpecDiff || specProposal.approval)) {
+    const approval = specProposal.approval;
+    const cardError = error ?? (approval?.state === 'failed' ? approval.error : undefined);
     const footer = h(React.Fragment, null,
       specProgressNode(specProposal.progress),
-      error ? h('span', { className: 'yapa-spec-diff-error yapa-spec-foot-error', role: 'alert' }, error) : null,
-      h('button', {
-        type: 'button', className: 'yapa-spec-btn', disabled: !!busy, onClick: runSpecProposalClose,
-      }, busy === 'close' ? 'Closing…' : translate('tasks.spec.close')),
-      h('button', {
-        type: 'button', className: 'yapa-spec-btn', disabled: !!busy, onClick: () => runSpecProposalDecision('reject'),
-      }, busy === 'reject' ? 'Rejecting…' : 'Reject'),
-      h('button', {
-        type: 'button', className: 'yapa-spec-btn yapa-spec-btn-primary', disabled: !!busy, onClick: () => runSpecProposalDecision('approve'),
-      }, busy === 'approve' ? (specProposal.target === 'baseline' ? 'Approving…' : 'Publishing…') : 'Approve'));
-    const staleProposal = specProposal.target !== 'baseline' && activeSpec?.revision && specProposal.parentRevisionId !== activeSpec.revision
+      cardError ? h('span', { className: 'yapa-spec-diff-error yapa-spec-foot-error', role: 'alert' }, cardError) : null,
+      approval
+        ? (approval.state === 'failed'
+          ? h('button', {
+            type: 'button', className: 'yapa-spec-btn yapa-spec-btn-primary', disabled: !!busy,
+            onClick: () => runSpecProposalDecision('approve'),
+          }, busy === 'approve' ? 'Retrying…' : 'Retry')
+          : h('span', { className: 'yapa-spec-hint', role: 'status' },
+            approval.target === 'baseline' || specProposal.target === 'baseline'
+              ? 'Approval recorded; revalidating baseline tasks…'
+              : 'Approval recorded; revalidating open tasks…'))
+        : h(React.Fragment, null,
+          h('button', {
+            type: 'button', className: 'yapa-spec-btn', disabled: !!busy, onClick: runSpecProposalClose,
+          }, busy === 'close' ? 'Closing…' : translate('tasks.spec.close')),
+          h('button', {
+            type: 'button', className: 'yapa-spec-btn', disabled: !!busy, onClick: () => runSpecProposalDecision('reject'),
+          }, busy === 'reject' ? 'Rejecting…' : 'Reject'),
+          h('button', {
+            type: 'button', className: 'yapa-spec-btn yapa-spec-btn-primary', disabled: !!busy, onClick: () => runSpecProposalDecision('approve'),
+          }, busy === 'approve' ? (specProposal.target === 'baseline' ? 'Approving…' : 'Publishing…') : 'Approve')));
+    const staleProposal = !specProposal.approval && specProposal.target !== 'baseline' && activeSpec?.revision && specProposal.parentRevisionId !== activeSpec.revision
       ? translate('tasks.spec.staleProposal', {
         proposal: specProposal.parentRevisionId,
         active: activeSpec.revision,
       })
       : undefined;
     const baselineProposal = specProposal.target === 'baseline';
-    const proposalTitle = translate(baselineProposal ? 'tasks.spec.waitingBaselineTitle' : 'tasks.spec.waitingTitle', {
-      collection: specProposal.collection,
-    });
+    const proposalTitle = specProposal.approval
+      ? (baselineProposal
+        ? 'Baseline approval recorded; revalidating'
+        : `Approval recorded; revalidating ${specProposal.collection}'s spec`)
+      : translate(baselineProposal ? 'tasks.spec.waitingBaselineTitle' : 'tasks.spec.waitingTitle', {
+        collection: specProposal.collection,
+      });
     const proposalMeta = baselineProposal
       ? translate('tasks.spec.baselineProposalMeta', { revision: specProposal.parentRevisionId })
       : `before: ${specProposal.parentRevisionId} · after: proposed`;
-    const summary = translate(baselineProposal ? 'tasks.spec.proposalBaselineSummary' : 'tasks.spec.proposalSummary', {
-      id: specProposal.id,
-      request: specProposal.requestId,
-      changeLine: specProposal.changeLine,
-    }) + (staleProposal ? ` ${staleProposal}` : '');
+    const summary = (specProposal.approval
+      ? `${specProposal.id} for request ${specProposal.requestId}. ${specProposal.changeLine} Approval recorded; post-publication revalidation is still running.`
+      : translate(baselineProposal ? 'tasks.spec.proposalBaselineSummary' : 'tasks.spec.proposalSummary', {
+        id: specProposal.id,
+        request: specProposal.requestId,
+        changeLine: specProposal.changeLine,
+      })) + (staleProposal ? ` ${staleProposal}` : '');
     const changedSections = specSectionViews({
       requested: requestedClauses,
       before: specProposal.before,
@@ -1202,7 +1319,7 @@ export function YapaTaskDock(props: any): any {
       footer,
     });
   }
-  if (specProposal && specProposalInDock && showSpecDiff) {
+  if (specProposal && specProposalInDock && (showSpecDiff || specProposal.approval)) {
     return specReviewStateNode({
       title: specProposal.target === 'baseline'
         ? translate('tasks.spec.waitingBaselineTitle', { collection: card.collection })
@@ -1682,36 +1799,55 @@ function specProgressNode(progress?: { completed?: number; total?: number } | nu
 }
 
 /** Poll this session's pending spec proposals (cheap: an in-memory lookup on the Host). */
-function usePendingSpecProposals(sessionId: string | undefined, requestId?: string): [PendingSpecProposal[], (id: string) => void] {
+function usePendingSpecProposals(
+  sessionId: string | undefined, requestId?: string,
+): [PendingSpecProposal[], (id: string) => void, () => Promise<PendingSpecProposal[] | undefined>] {
   const [items, setItems] = React.useState([] as PendingSpecProposal[]);
   const sig = React.useRef('');
+  const refreshRef = React.useRef(async (): Promise<PendingSpecProposal[] | undefined> => undefined);
   const query = requestId
     ? `request=${encodeURIComponent(requestId)}`
     : sessionId ? `session=${encodeURIComponent(sessionId)}` : '';
   React.useEffect(() => {
     sig.current = '';
-    if (!query) { setItems([]); return undefined; }
+    if (!query) {
+      setItems([]);
+      refreshRef.current = async () => undefined;
+      return undefined;
+    }
     let stopped = false;
-    const load = () => {
-      fetch(`api/yapa.spec-proposals?${query}`, { headers: { accept: 'application/json' } })
-        .then(r => (r.ok ? r.json() : null))
-        .then((body: any) => {
-          if (stopped || !body) return;
-          const list: PendingSpecProposal[] = Array.isArray(body?.proposals) ? body.proposals : [];
-          const next = list.map(p => `${p.id}:${p.progress?.completed ?? ''}/${p.progress?.total ?? ''}`).join(',');
-          if (next !== sig.current) { sig.current = next; setItems(list); }
-        })
-        .catch(() => undefined);
+    const load = async (): Promise<PendingSpecProposal[] | undefined> => {
+      try {
+        const response = await fetch(`api/yapa.spec-proposals?${query}`, { headers: { accept: 'application/json' } });
+        if (!response.ok) return undefined;
+        const body: any = await response.json();
+        if (stopped || !body) return undefined;
+        const list: PendingSpecProposal[] = Array.isArray(body?.proposals) ? body.proposals : [];
+        const next = list.map(p =>
+          `${p.id}:${p.progress?.completed ?? ''}/${p.progress?.total ?? ''}:${p.approval?.state ?? ''}:${p.approval?.revisionId ?? p.approval?.approvalId ?? ''}:${p.approval?.error ?? ''}`,
+        ).join(',');
+        if (next !== sig.current) { sig.current = next; setItems(list); }
+        return list;
+      } catch {
+        // The next poll retries; a transient read failure keeps the last view.
+        return undefined;
+      }
     };
-    load();
+    refreshRef.current = load;
+    void load();
     const timer = setInterval(load, 2500);
-    return () => { stopped = true; clearInterval(timer); };
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+      refreshRef.current = async () => undefined;
+    };
   }, [query]);
   const drop = (id: string) => {
     sig.current = '';
     setItems((prev: PendingSpecProposal[]) => prev.filter(p => p.id !== id));
   };
-  return [items, drop];
+  const refresh = (): Promise<PendingSpecProposal[] | undefined> => refreshRef.current();
+  return [items, drop, refresh];
 }
 
 /** Ask the Host to approve, reject or dismiss one proposal; resolves to the route's JSON body or throws its error. */
@@ -1725,23 +1861,76 @@ async function decideProposal(sessionId: string, id: string, action: 'approve' |
 }
 
 /** One pending proposal: its diff and the person's Approve / Reject decision. */
-interface PublishedNotice { id: string; collection: string; revision: string; sequence?: number; rechecked?: number; baseline?: boolean }
+interface PublishedNotice {
+  id: string;
+  collection: string;
+  revision: string;
+  sequence?: number;
+  rechecked?: number;
+  baseline?: boolean;
+  /** The failure/reconciliation explanation when a lost approval response was recovered. */
+  detail?: string;
+}
+
+function noticeFromResponse(p: PendingSpecProposal, body: any, detail?: string): PublishedNotice {
+  return {
+    id: p.id,
+    collection: p.collection,
+    revision: String(body?.revision ?? body?.approvalId ?? ''),
+    sequence: body?.sequence,
+    rechecked: body?.rechecked,
+    ...(p.target === 'baseline' || body?.baseline === true ? { baseline: true } : {}),
+    ...(detail ? { detail } : {}),
+  };
+}
+
+function noticeFromApproval(
+  p: PendingSpecProposal,
+  approval: NonNullable<PendingSpecProposal['approval']>,
+): PublishedNotice {
+  return {
+    id: p.id,
+    collection: p.collection,
+    revision: approval.revisionId ?? approval.approvalId ?? '',
+    sequence: approval.sequence,
+    ...(p.target === 'baseline' || approval.target === 'baseline' ? { baseline: true } : {}),
+  };
+}
 
 /** Composer card: proposed spec changes waiting for the person's decision, each with its full diff. */
 export function YapaSpecProposalDock(props: any): any {
   const sessionId = typeof props.sessionId === 'string' ? props.sessionId : undefined;
-  const [items, drop] = usePendingSpecProposals(sessionId);
+  const [items, drop, refresh] = usePendingSpecProposals(sessionId);
   const taskCardProposalIds = useTaskCardProposalIds(sessionId);
   const visibleItems = items.filter(p => !taskCardProposalIds.has(p.id));
   const [notices, setNotices] = React.useState([] as PublishedNotice[]);
   const [busy, setBusy] = React.useState({} as Record<string, 'approve' | 'reject' | 'dismiss'>);
   const [errors, setErrors] = React.useState({} as Record<string, string>);
+  const observedApprovals = React.useRef(new Map<string, {
+    proposal: PendingSpecProposal;
+    approval: NonNullable<PendingSpecProposal['approval']>;
+  }>());
   const shownKey = visibleItems.map(p => p.id).join(',');
   React.useEffect(() => {
     setNotices([]);
     setBusy({});
     setErrors({});
+    observedApprovals.current.clear();
   }, [sessionId]);
+  React.useEffect(() => {
+    const present = new Set(items.map(p => p.id));
+    for (const [id, record] of [...observedApprovals.current]) {
+      if (present.has(id)) continue;
+      observedApprovals.current.delete(id);
+      setNotices((prev: PublishedNotice[]) => [
+        ...prev.filter((notice: PublishedNotice) => notice.id !== id),
+        noticeFromApproval(record.proposal, record.approval),
+      ]);
+    }
+    for (const p of items) {
+      if (p.approval) observedApprovals.current.set(p.id, { proposal: p, approval: p.approval });
+    }
+  }, [items]);
   React.useEffect(() => {
     if (!sessionId) return undefined;
     return subscribeProposalRemoved(sessionId, (id: string) => drop(id));
@@ -1760,6 +1949,7 @@ export function YapaSpecProposalDock(props: any): any {
     ? (id: string, text: string) => props.taskActions.notify(id, text) as Promise<void>
     : undefined;
   const remove = (id: string): void => {
+    observedApprovals.current.delete(id);
     notifyProposalRemoved(sessionId, id);
     drop(id);
   };
@@ -1779,30 +1969,83 @@ export function YapaSpecProposalDock(props: any): any {
       return next;
     });
   };
+  const addNotice = (p: PendingSpecProposal, body: any, detail?: string): void => {
+    const notice = noticeFromResponse(p, body, detail);
+    setNotices((prev: PublishedNotice[]) => [
+      ...prev.filter((existing: PublishedNotice) => existing.id !== p.id),
+      notice,
+    ]);
+  };
+  const notifyAgent = (p: PendingSpecProposal, action: 'approve' | 'reject', body: any): void => {
+    if (typeof notify !== 'function') return;
+    notify(p.sessionId ?? sessionId, specDecisionMessage(p, action, body)).catch(() => undefined);
+  };
   const act = (p: PendingSpecProposal, action: 'approve' | 'reject'): void => {
     if (busy[p.id]) return;
+    if (p.approval && p.approval.state !== 'failed') return;
     setCardBusy(p.id, action);
     setCardError(p.id, null);
-    decideProposal(sessionId, p.id, action)
-      .then((body: any) => {
-        if (action === 'approve') {
-          setNotices((prev: PublishedNotice[]) => [...prev.filter((x: PublishedNotice) => x.id !== p.id), {
-            id: p.id, collection: p.collection, revision: String(body.revision ?? ''),
-            sequence: body.sequence, rechecked: body.rechecked,
-            ...(p.target === 'baseline' ? { baseline: true } : {}),
-          }]);
+    if (action === 'reject') {
+      decideProposal(sessionId, p.id, 'reject')
+        .then((body: any) => {
+          remove(p.id);
+          notifyAgent(p, 'reject', body);
+        })
+        .catch((e: unknown) => {
+          setCardError(p.id, e instanceof Error ? e.message : String(e));
+        })
+        .finally(() => setCardBusy(p.id, null));
+      return;
+    }
+    void requestSpecDecision({ sessionId, proposal: p })
+      .then(async (result) => {
+        switch (result.kind) {
+          case 'response': {
+            const body = result.body ?? {};
+            if (body.requestCompleted === false) {
+              notifyAgent(p, 'approve', body);
+              const remaining = await refresh();
+              if (remaining && !remaining.some(item => item.id === p.id)) {
+                addNotice(p, body);
+              }
+              break;
+            }
+            addNotice(p, body);
+            remove(p.id);
+            notifyAgent(p, 'approve', body);
+            break;
+          }
+          case 'approved': {
+            addNotice(p, result.body, result.message);
+            remove(p.id);
+            notifyAgent(p, 'approve', result.body);
+            break;
+          }
+          case 'revalidating': {
+            setCardError(p.id, result.message);
+            notifyAgent(p, 'approve', result.body);
+            const remaining = await refresh();
+            if (remaining && !remaining.some(item => item.id === p.id)) {
+              addNotice(p, result.body, result.message);
+            }
+            break;
+          }
+          case 'failed':
+          case 'pending':
+          case 'unknown': {
+            setCardError(p.id, result.message);
+            await refresh();
+            break;
+          }
         }
-        remove(p.id);
-        // The decision is recorded either way; telling the agent is best effort.
-        notify?.(sessionId, specDecisionMessage(p, action, body)).catch(() => undefined);
       })
       .catch((e: unknown) => {
         setCardError(p.id, e instanceof Error ? e.message : String(e));
-        setCardBusy(p.id, null);
-      });
+      })
+      .finally(() => setCardBusy(p.id, null));
   };
   const close = (p: PendingSpecProposal): void => {
-    if (busy[p.id]) return;
+    if (busy[p.id] || p.approval) return;
     setCardBusy(p.id, 'dismiss');
     setCardError(p.id, null);
     decideProposal(sessionId, p.id, 'dismiss')
@@ -1818,34 +2061,53 @@ export function YapaSpecProposalDock(props: any): any {
       ? `Approved: baseline change approval ${n.revision} recorded for ${n.collection}'s baseline spec`
         + `${typeof n.rechecked === 'number' ? `; ${n.rechecked} waiting task${n.rechecked === 1 ? '' : 's'} re-checked` : ''}.`
       : `Approved: published revision ${n.revision}${n.sequence ? ` (sequence ${n.sequence})` : ''} of ${n.collection}'s spec`
-        + `${typeof n.rechecked === 'number' ? `; ${n.rechecked} open task${n.rechecked === 1 ? '' : 's'} revalidated` : ''}.`),
+        + `${typeof n.rechecked === 'number' ? `; ${n.rechecked} open task${n.rechecked === 1 ? '' : 's'} revalidated` : ''}.`,
+    n.detail ? ` ${n.detail}` : null),
     h('button', {
       type: 'button', className: 'yapa-spec-btn',
       onClick: () => setNotices((prev: PublishedNotice[]) => prev.filter(x => x.id !== n.id)),
     }, 'Close')));
   const proposalRows = visibleItems.map((p: PendingSpecProposal) => {
     const cardBusy = busy[p.id];
-    const cardError = errors[p.id];
+    const approval = p.approval;
+    const cardError = errors[p.id] ?? (approval?.state === 'failed' ? approval.error : undefined);
     const footer = h(React.Fragment, null,
       specProgressNode(p.progress),
       cardError ? h('span', { className: 'yapa-spec-diff-error yapa-spec-foot-error', role: 'alert' }, cardError) : null,
-      h('button', {
-        type: 'button', className: 'yapa-spec-btn', disabled: !!cardBusy, onClick: () => close(p),
-      }, cardBusy === 'dismiss' ? 'Closing…' : 'Close'),
-      h('button', {
-        type: 'button', className: 'yapa-spec-btn', disabled: !!cardBusy, onClick: () => act(p, 'reject'),
-      }, cardBusy === 'reject' ? 'Rejecting…' : 'Reject'),
-      h('button', {
-        type: 'button', className: 'yapa-spec-btn yapa-spec-btn-primary', disabled: !!cardBusy, onClick: () => act(p, 'approve'),
-      }, cardBusy === 'approve' ? (p.target === 'baseline' ? 'Approving…' : 'Publishing…') : 'Approve'));
+      approval
+        ? (approval.state === 'failed'
+          ? h('button', {
+            type: 'button', className: 'yapa-spec-btn yapa-spec-btn-primary', disabled: !!cardBusy,
+            onClick: () => act(p, 'approve'),
+          }, cardBusy === 'approve' ? 'Retrying…' : 'Retry')
+          : h('span', { className: 'yapa-spec-hint', role: 'status' },
+            approval.target === 'baseline' || p.target === 'baseline'
+              ? 'Approval recorded; revalidating baseline tasks…'
+              : 'Approval recorded; revalidating open tasks…'))
+        : h(React.Fragment, null,
+          h('button', {
+            type: 'button', className: 'yapa-spec-btn', disabled: !!cardBusy, onClick: () => close(p),
+          }, cardBusy === 'dismiss' ? 'Closing…' : 'Close'),
+          h('button', {
+            type: 'button', className: 'yapa-spec-btn', disabled: !!cardBusy, onClick: () => act(p, 'reject'),
+          }, cardBusy === 'reject' ? 'Rejecting…' : 'Reject'),
+          h('button', {
+            type: 'button', className: 'yapa-spec-btn yapa-spec-btn-primary', disabled: !!cardBusy, onClick: () => act(p, 'approve'),
+          }, cardBusy === 'approve' ? (p.target === 'baseline' ? 'Approving…' : 'Publishing…') : 'Approve')));
     return h(React.Fragment, { key: p.id }, specDiffCardNode({
-      title: p.target === 'baseline'
-        ? 'Baseline spec change waiting for your approval'
-        : `Spec change waiting for your approval: ${p.collection}'s own spec`,
+      title: p.approval
+        ? (p.target === 'baseline'
+          ? 'Baseline approval recorded; revalidating'
+          : `Approval recorded; revalidating ${p.collection}'s spec`)
+        : (p.target === 'baseline'
+          ? 'Baseline spec change waiting for your approval'
+          : `Spec change waiting for your approval: ${p.collection}'s own spec`),
       parent: p.parentRevisionId,
-      summary: p.target === 'baseline'
-        ? `${p.id} for request ${p.requestId}. ${p.changeLine} Approve records the baseline change and its rollout, approved by you; Reject discards it.`
-        : `${p.id} for request ${p.requestId}. ${p.changeLine} Approve publishes it as a new revision, approved by you; Reject discards it.`,
+      summary: p.approval
+        ? `${p.id} for request ${p.requestId}. ${p.changeLine} Approval recorded; post-publication revalidation is still running.`
+        : (p.target === 'baseline'
+          ? `${p.id} for request ${p.requestId}. ${p.changeLine} Approve records the baseline change and its rollout, approved by you; Reject discards it.`
+          : `${p.id} for request ${p.requestId}. ${p.changeLine} Approve publishes it as a new revision, approved by you; Reject discards it.`),
       model: buildSpecDiffModel(p.before, p.after),
       footer,
     }));

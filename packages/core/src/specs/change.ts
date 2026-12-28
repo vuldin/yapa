@@ -243,8 +243,26 @@ export interface SpecChangePublishOptions {
    * Hosts use it to report live progress instead of leaving a static wait.
    */
   onRevalidationProgress?: (progress: SpecRevalidationProgress) => void;
+  /**
+   * Called once the human approval (and, for a project spec, the published
+   * revision) is recorded, before the post-publication revalidation sweep.
+   * A host serving the approval over HTTP can return that result immediately
+   * and keep the approval call alive while revalidation continues.
+   */
+  onApproved?: (published: SpecApprovalPublished) => void;
   /** Task context used when the request task is completed (a claim session when it is claimed). */
   ctx?: TaskUpdateContext;
+}
+
+export interface SpecApprovalPublished {
+  requestId: string;
+  collection: string;
+  target: 'project' | 'baseline';
+  revisionId?: string;
+  approvalId?: string;
+  sequence?: number;
+  /** Baseline changes only: whether the approved baseline is offered to existing project copies. */
+  rollout?: BaselineRollout;
 }
 
 /** How many open tasks have been checked out of a revalidation sweep's total. */
@@ -1007,6 +1025,14 @@ export async function publishHumanSpecChange(
       if (resolved.content !== input.content) {
         throw new SpecChangeError(`request ${requestId} was already published as revision ${resolved.id} with different content`);
       }
+      options.onApproved?.({
+        requestId,
+        collection: task.collection,
+        target: 'project',
+        revisionId: resolved.id,
+        ...(resolved.approvalId ? { approvalId: resolved.approvalId } : {}),
+        sequence: resolved.sequence,
+      });
       const rechecked = await revalidateOpenTasks(task.collection, resolved, { ...options, resolvedRequestId: requestId });
       await completeRequestAfterPublish(requestId, resolved, ctx);
       return { requestId, revision: resolved, ...(resolved.approvalId ? { approvalId: resolved.approvalId } : {}), requestCompleted: true, rechecked };
@@ -1031,6 +1057,14 @@ export async function publishHumanSpecChange(
       approvalId: approval.id,
       requestId,
       createdBy: input.createdBy ?? approval.approvedBy,
+    });
+    options.onApproved?.({
+      requestId,
+      collection: task.collection,
+      target: 'project',
+      revisionId: revision.id,
+      approvalId: approval.id,
+      sequence: revision.sequence,
     });
     const rechecked = await revalidateOpenTasks(task.collection, revision, { ...options, resolvedRequestId: requestId });
     await completeRequestAfterPublish(requestId, revision, ctx);
@@ -1108,10 +1142,40 @@ async function approveBaselineSpecChangeAfterClaim(
     throw new SpecChangeError(`spec-change batch ${batchId} is already closed`);
   }
   const request = task.metadata.spec_change_request as SpecChangeRequest;
+  const contentHash = createHash('sha256').update(input.content).digest('hex');
+  if (batch.state === 'published' && batch.baselineApprovalId) {
+    // The approval was recorded but the post-publication checks did not
+    // finish (for example, a plugin/process failure). Finish that same
+    // approval instead of asking the person to approve a second time.
+    const [approval] = await getDocumentsByIds(task.collection, [batch.baselineApprovalId]);
+    if (!approval || approval.metadata?.type !== BASELINE_SPEC_APPROVAL_TYPE) {
+      throw new SpecChangeError(`baseline approval ${batch.baselineApprovalId} for batch ${batchId} was not found`);
+    }
+    if (approval.metadata.content_hash !== contentHash) {
+      throw new SpecChangeError('the approved content does not match the recorded baseline approval; do not record a second approval');
+    }
+    const approvalId = batch.baselineApprovalId;
+    const rollout: BaselineRollout = batch.baselineRollout ?? 'not-offered';
+    options.onApproved?.({
+      requestId: batchId,
+      collection: task.collection,
+      target: 'baseline',
+      approvalId,
+      rollout,
+    });
+    const activeProject = await getActiveProjectSpec(task.collection);
+    const rechecked = activeProject
+      ? await recheckWaitingTasks(task.collection, batchId, activeProject, options)
+      : [];
+    const evidence = typeof task.metadata.evidence === 'string' && task.metadata.evidence.trim()
+      ? task.metadata.evidence
+      : `Baseline spec change approved by ${String(approval.metadata.approved_by ?? input.approvedBy)} via ${String(approval.metadata.channel ?? input.channel)} (approval ${approvalId}); rollout ${rollout}.`;
+    await completeTask(batchId, undefined, ctx, {}, { evidence });
+    return { batchId, approvalId, contentHash, rollout, requestCompleted: true, rechecked };
+  }
   if (batch.state !== 'frozen' || !batch.proposal) {
     throw new SpecChangeError(`the batch is not frozen for a pending proposal; propose the revision again from the batch (${batchId})`);
   }
-  const contentHash = createHash('sha256').update(input.content).digest('hex');
   if (batch.proposal.contentHash !== contentHash) {
     throw new SpecChangeError('the approved content does not match the pending proposal; propose the revision again from the batch');
   }
@@ -1185,6 +1249,13 @@ async function approveBaselineSpecChangeAfterClaim(
       baselineApprovedAt: now,
     },
   }, ctx);
+  options.onApproved?.({
+    requestId: batchId,
+    collection: task.collection,
+    target: 'baseline',
+    approvalId,
+    rollout,
+  });
   const activeProject = await getActiveProjectSpec(task.collection);
   const rechecked = activeProject
     ? await recheckWaitingTasks(task.collection, batchId, activeProject, options)
