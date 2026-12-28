@@ -40,6 +40,8 @@ export interface ActiveSpecView {
   revision: string;
   sequence?: number;
   parentRevisionId?: string;
+  requestId?: string;
+  approvalId?: string;
   origin?: string;
   authorityBasis?: string;
   content: string;

@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  addDependency,
   addSpecChangeItem,
   baselineSpecRevisionId,
   createConfig,
@@ -14,6 +15,7 @@ import {
   getTask,
   installBaselineProjectSpec,
   publishHumanSpecEdit,
+  removeDependency,
   resetConfig,
   resetStore,
   setConfig,
@@ -23,7 +25,7 @@ import {
   withdrawSpecChangeItem,
   type TaskSpecCheck,
 } from '@yapa/core';
-import { SPEC_DIFF_PATH, SPEC_PROPOSE_TOOL, SPEC_PUBLISH_CHANNEL, SPEC_PUBLISH_TOOL, SPEC_REQUEST_TOOL, SPEC_WITHDRAW_TOOL, decideSpecProposal, materializeBatchSpecProposal, proposalsForQuery, proposalsForRequest, proposalsForSession, registerSpecPublish, type SpecProposalDecisions, type SpecProposals } from './spec-publish.js';
+import { SPEC_DIFF_PATH, SPEC_PROPOSE_TOOL, SPEC_PROPOSALS_PATH, SPEC_PUBLISH_CHANNEL, SPEC_PUBLISH_TOOL, SPEC_REQUEST_TOOL, SPEC_WITHDRAW_TOOL, decideSpecProposal, materializeBatchSpecProposal, proposalsForQuery, proposalsForRequest, proposalsForSession, registerSpecPublish, type SpecProposalDecisions, type SpecProposals } from './spec-publish.js';
 import { SPEC_APPROVAL_CHANNEL } from './spec-route.js';
 
 let dir: string;
@@ -126,6 +128,15 @@ async function proposed(h: ReturnType<typeof harness>, args: unknown) {
   return { proposal: p, publish: { proposal_id: p.proposal_id } };
 }
 
+async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 3000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await check()) return;
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  if (!(await check())) throw new Error('timed out waiting for the expected state');
+}
+
 describe('spec publication through the harness approval prompt', () => {
   it('shows the before/after diff in the session when proposing, and changes nothing', async () => {
     const { args, project, installed, content } = await openRequest();
@@ -210,6 +221,8 @@ describe('spec publication through the harness approval prompt', () => {
       session: 'session-1', id: both.proposal.proposal_id, action: 'approve',
     });
     expect(decided.status).toBe(200);
+    expect(decided.body).toMatchObject({ requestCompleted: false, revalidation: 'running' });
+    await waitFor(async () => (await getTask(requestId))?.metadata.status === 'complete');
     expect((await getTask(requestId))?.metadata).toMatchObject({ status: 'complete', spec_change_batch: { state: 'published' } });
   });
 
@@ -242,6 +255,7 @@ describe('spec publication through the harness approval prompt', () => {
       session: 'session-1', id: proposal.proposal_id, action: 'approve',
     });
     expect(decided.status).toBe(200);
+    await waitFor(async () => (await getTask(requestId))?.metadata.status === 'complete');
     expect((await getTask(requestId))?.metadata.status).toBe('complete');
   });
 
@@ -509,10 +523,14 @@ describe('spec publication through the harness approval prompt', () => {
     const { proposal, publish } = await proposed(h, args);
     expect((await decideSpecProposal(h.proposals, h.decisions, { session: 'session-2', id: proposal.proposal_id, action: 'approve' })).status).toBe(404);
     const decided = await decideSpecProposal(h.proposals, h.decisions, { session: 'session-1', id: proposal.proposal_id, action: 'approve' });
-    expect(decided).toMatchObject({ status: 200, body: { action: 'approve', collection: project } });
+    expect(decided).toMatchObject({
+      status: 200,
+      body: { action: 'approve', collection: project, requestCompleted: false, revalidation: 'running' },
+    });
     const active = await getActiveProjectSpec(project);
     expect(active).toMatchObject({ content, origin: 'human-approved', parentRevisionId: installed.revision.id });
     expect(await getProjectSpecApproval(project, active!.approvalId!)).toMatchObject({ approvedBy: 'tester', channel: SPEC_APPROVAL_CHANNEL, requestId });
+    await waitFor(() => proposalsForSession(h.proposals, 'session-1').length === 0);
     expect(proposalsForSession(h.proposals, 'session-1')).toEqual([]);
     expect(await h.preExecute(publish)).toMatchObject({ kind: 'deny', reason: expect.stringContaining('already approved') });
   });
@@ -587,40 +605,85 @@ describe('spec publication through the harness approval prompt', () => {
     await expect(h.execute(publish, 'call-1')).rejects.toThrow(/not approved/);
   });
 
-  it('exposes live revalidation progress on the pending proposal and clears it after approval', async () => {
-    const { args, project } = await openRequest('project-progress');
+  it('returns the approval response before revalidation ends, keeps live progress and is idempotent', async () => {
+    const { args, project, requestId } = await openRequest('project-progress');
     const h = harness();
     const { proposal } = await proposed(h, args);
     let release: (() => void) | undefined;
+    let autoRelease = false;
     setHostLLMCaller(async () => {
-      await new Promise<void>(resolve => { release = resolve; });
+      if (!autoRelease) await new Promise<void>(resolve => { release = resolve; });
       return JSON.stringify({ outcome: 'conforms', clauses: ['DEMO-RELEASE-1'], rationale: 'Fits now.' });
     });
     const progress = new Map<string, { completed: number; total: number }>();
-    const decision = decideSpecProposal(h.proposals, h.decisions, {
+    const decided = await decideSpecProposal(h.proposals, h.decisions, {
       session: 'session-1', id: proposal.proposal_id, action: 'approve',
     }, progress);
-    let observed: { completed: number; total: number } | undefined;
-    for (let i = 0; i < 200; i++) {
-      observed = progress.get(proposal.proposal_id);
-      if (observed?.total) break;
-      await new Promise(resolve => setTimeout(resolve, 0));
-    }
-    expect(observed).toBeTruthy();
-    expect(observed!.total).toBeGreaterThan(0);
-    expect(observed!.completed).toBe(0);
+    expect(decided).toMatchObject({
+      status: 200,
+      body: {
+        action: 'approve', requestCompleted: false, revalidation: 'running',
+        revision: expect.stringMatching(/^spec-rev-/),
+      },
+    });
+    const active = await getActiveProjectSpec(project);
+    expect(active?.id).toBe(decided.body.revision);
+    expect((await getTask(requestId))?.metadata.status).not.toBe('complete');
+    await waitFor(() => !!progress.get(proposal.proposal_id)?.total);
+    const observed = progress.get(proposal.proposal_id)!;
+    expect(observed.total).toBeGreaterThan(0);
+    expect(observed.completed).toBe(0);
     expect(proposalsForQuery(h.proposals, { session: 'session-1' }, progress)
-      .find(p => p.id === proposal.proposal_id)?.progress).toEqual(observed);
-    for (let i = 0; i < 200 && !release; i++) {
-      await new Promise(resolve => setTimeout(resolve, 0));
-    }
-    expect(typeof release).toBe('function');
-
-    release?.();
-    const decided = await decision;
-    expect(decided.status).toBe(200);
+      .find(p => p.id === proposal.proposal_id)?.approval).toMatchObject({
+        state: 'revalidating',
+        revisionId: decided.body.revision,
+      });
+    const proposalsRoute = h.routes.find(entry => entry.path === SPEC_PROPOSALS_PATH)!;
+    const lookup = await proposalsRoute.fetch(new Request(
+      `http://localhost${SPEC_PROPOSALS_PATH}?proposal=${proposal.proposal_id}&session=session-1`,
+    ));
+    expect(await lookup.json()).toMatchObject({
+      proposal: { id: proposal.proposal_id, approval: { state: 'revalidating', revisionId: decided.body.revision } },
+      decision: null,
+    });
+    const diffRoute = h.routes.find(entry => entry.path === SPEC_DIFF_PATH)!;
+    const diffWhileApproved = await diffRoute.fetch(new Request(`http://localhost${SPEC_DIFF_PATH}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ taskId: requestId, collection: project, session: 'session-1' }),
+    }));
+    expect(diffWhileApproved.status).toBe(409);
+    expect(await diffWhileApproved.json()).toMatchObject({ code: 'spec_approval_in_progress' });
+    const duplicate = await decideSpecProposal(h.proposals, h.decisions, {
+      session: 'session-1', id: proposal.proposal_id, action: 'approve',
+    }, progress);
+    expect(duplicate).toMatchObject({
+      status: 200,
+      body: { idempotent: true, revision: decided.body.revision, requestCompleted: false },
+    });
+    expect((await getActiveProjectSpec(project))?.id).toBe(active?.id);
+    await waitFor(() => typeof release === 'function');
+    autoRelease = true;
+    release!();
+    await waitFor(() => proposalsForSession(h.proposals, 'session-1').length === 0);
     expect(progress.has(proposal.proposal_id)).toBe(false);
-    expect((await getActiveProjectSpec(project))?.id).toBeTruthy();
+    expect(await getProjectSpecApproval(project, active!.approvalId!)).toBeTruthy();
+    await waitFor(async () => (await getTask(requestId))?.metadata.status === 'complete');
+    const lookupDone = await proposalsRoute.fetch(new Request(
+      `http://localhost${SPEC_PROPOSALS_PATH}?proposal=${proposal.proposal_id}&session=session-1`,
+    ));
+    expect(await lookupDone.json()).toMatchObject({
+      proposal: null,
+      decision: { action: 'approved', revision: decided.body.revision, sessionId: 'session-1' },
+    });
+    const retryAfterCompletion = await decideSpecProposal(h.proposals, h.decisions, {
+      session: 'session-1', id: proposal.proposal_id, action: 'approve',
+    });
+    expect(retryAfterCompletion).toMatchObject({
+      status: 200,
+      body: { idempotent: true, revision: decided.body.revision, requestCompleted: true },
+    });
+    expect((await getActiveProjectSpec(project))?.id).toBe(active?.id);
   });
 });
 
@@ -651,14 +714,72 @@ describe('baseline batches and change-item withdrawal through DSH tools', () => 
     });
     expect(decided).toMatchObject({
       status: 200,
-      body: { baseline: true, action: 'approve', requestCompleted: true, rollout: 'not-offered' },
+      body: {
+        baseline: true, action: 'approve', requestCompleted: false, revalidation: 'running',
+        rollout: 'not-offered',
+        approvalId: expect.stringMatching(/^baseline-spec-approval-/),
+      },
     });
+    await waitFor(async () => (await getTask(created.batch_id))?.metadata.status === 'complete');
     const task = await getTask(created.batch_id);
     expect(task?.metadata.status).toBe('complete');
     expect(task?.metadata.spec_change_batch).toMatchObject({
       target: 'baseline', state: 'published', baselineApprovalId: (decided.body as any).approvalId,
       baselineRollout: 'not-offered',
     });
+    expect(proposalsForRequest(h.proposals, created.batch_id)).toEqual([]);
+  });
+
+  it('retries a recorded baseline approval when its post-publication finish was interrupted', async () => {
+    const project = 'project-yapa';
+    const installed = await installBaselineProjectSpec(project);
+    setConfig(createConfig({
+      YAPA_SYNC_HEALTH_FILE: join(dir, 'sync-health.json'),
+      YAPA_SCOPE_FILE: join(dir, 'scope.json'),
+      YAPA_LEASE_STATE_DIR: join(dir, 'leases'),
+      YAPA_LOCAL_COORD_DIR: join(dir, 'coord'),
+      YAPA_USERNAME: 'tester',
+      YAPA_SYNC_ENABLED: 'false',
+      YAPA_UPDATE_CHECK: 'false',
+      YAPA_DEVICE_ID: 'test-device',
+      YAPA_TASK_DEPENDENCY_STRICT: 'true',
+    }));
+    const h = harness();
+    const created = await h.tools.get(SPEC_REQUEST_TOOL).execute({
+      collection: project, clauses: ['SCOPE-2'], title: 'Clarify baseline scope',
+      reason: 'Make the baseline scope rule explicit.',
+      clause_edits: [{ clause_id: 'SCOPE-2', action: 'replace', content: 'Clarified baseline scope rule.' }],
+    }, { agent: { id: 'session-1' } });
+    const content = setBody(installed.revision.content, 'SCOPE-2', 'Clarified baseline scope rule.');
+    const p = await h.propose({ request_id: created.batch_id, content, evidence: 'Owner decided the baseline scope wording.' });
+    const blocker = await createTaskWithMetadata('Temporary open dependency', {
+      status: 'pending',
+      value: 'Blocks the baseline batch completion for this test.',
+      acceptance: 'Removed before retry.',
+      size_hint: 'small',
+    }, project);
+    await addDependency(created.batch_id, blocker.id);
+
+    const decided = await decideSpecProposal(h.proposals, h.decisions, {
+      session: 'session-1', id: p.proposal_id, action: 'approve',
+    });
+    expect(decided).toMatchObject({ status: 200, body: { baseline: true, requestCompleted: false } });
+    await waitFor(() => h.proposals.get(p.proposal_id)?.approval?.state === 'failed');
+    expect((await getTask(created.batch_id))?.metadata).toMatchObject({
+      status: 'verifying',
+      spec_change_batch: { target: 'baseline', state: 'published' },
+    });
+
+    await removeDependency(created.batch_id, blocker.id);
+    const retried = await decideSpecProposal(h.proposals, h.decisions, {
+      session: 'session-1', id: p.proposal_id, action: 'approve',
+    });
+    expect(retried).toMatchObject({
+      status: 200,
+      body: { baseline: true, approvalId: (decided.body as any).approvalId, requestCompleted: false },
+    });
+    await waitFor(async () => (await getTask(created.batch_id))?.metadata.status === 'complete');
+    expect(proposalsForRequest(h.proposals, created.batch_id)).toEqual([]);
   });
 
   it('withdraws a change item with a reason through the exposed tool', async () => {
