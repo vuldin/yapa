@@ -5,6 +5,11 @@ decision mem-vuldin-1797545374-bmf2yb), with the owner decisions below;
 implemented by vuldin-820, vuldin-822, vuldin-823, vuldin-825 and vuldin-827
 (see the implementation follow-ups at the end).
 
+The current state, its evolution, external practice and recommendations are in
+[Spec management assessment](spec-management-assessment.md),
+[external practice](spec-management-research.md) and
+[recommendations](spec-management-recommendation.md).
+
 YAPA deals with two kinds of spec. When it asks a person to change one, it has to
 say which. This page sets out the rule for choosing, and the changes to spec
 checks, spec-change requests and approval prompts that make the target explicit.

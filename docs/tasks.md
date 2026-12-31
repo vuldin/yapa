@@ -116,6 +116,10 @@ commitments to project-specific clauses. The generic baseline is
 `packages/core/specs/default-project-spec.md`; project specs are copies of it,
 not edits to it. A proposed design for keeping baseline changes and a
 project's own spec changes apart is in [Spec targets](spec-targets.md).
+The current model, its evolution, external practice and recommendations for
+improving it are in [Spec management assessment](spec-management-assessment.md),
+[external practice](spec-management-research.md) and
+[recommendations](spec-management-recommendation.md).
 The baseline's `WORKTREE-1` clause requires concurrent sessions on a
 git-backed project to work in separate git worktrees and branches;
 `YAPA-WORKTREE-1` records YAPA's session-worktree behavior (see
