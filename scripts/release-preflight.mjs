@@ -8,10 +8,14 @@
 //
 // Read-only. Exits 1 when a check fails, so it can gate a public action.
 import { spawnSync } from 'node:child_process';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { checkDshCompatibility } from './check-dsh-compat.mjs';
 
 const REPO = 'vuldin/yapa';
 const PACKAGE = '@vuldin/yapa';
 const TOPIC = 'dsh-plugin';
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
 const knownFlags = new Set(['--listing']);
 const unknown = args.filter((arg) => arg.startsWith('--') && !knownFlags.has(arg));
@@ -77,6 +81,12 @@ await check(`GitHub topic ${TOPIC}`, () => {
   const topics = out.split('\n').map((topic) => topic.trim()).filter(Boolean);
   if (!topics.includes(TOPIC)) throw new Error(`missing; add it with: gh repo edit ${REPO} --add-topic ${TOPIC}`);
   return 'present';
+});
+
+await check('DSH compatibility', () => {
+  const result = checkDshCompatibility({ root, latest: true, requireTested: true });
+  if (result.errors.length) throw new Error(result.errors.join('; '));
+  return `latest @deepseek-ai/dsh@${result.latest} is tested (${result.tested.join(', ')}) inside engines.dsh ${result.range}`;
 });
 
 if (listing) {

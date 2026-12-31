@@ -2,7 +2,8 @@
 
 What the DeepSeek Harness bundle covers relative to the Claude Code plugin,
 what was found while making `@vuldin/yapa` a first-class DSH bundle on DSH
-0.3.0-rc.1, and what is deliberately different. Keep this current when either
+0.4.0-rc.1 (verified against 0.4.0-rc.2), and what is deliberately different.
+Keep this current when either
 frontend gains a capability: a gap here is a bug report against the bundle, not
 a documentation preference.
 
@@ -33,8 +34,8 @@ a documentation preference.
 | `yapa capture status` | CLI | `yapa_capture_status` | Parity (new in this change) |
 | `yapa janitor status` | CLI | `yapa_janitor_status` | Parity (new in this change) |
 | `yapa janitor run` | CLI | `yapa_janitor_now` | Parity |
-| Automatic findings sweep | MCP background timer | `ctx.interval` (lifecycle) | Parity: conservative, daily, one run per machine |
-| Automatic compaction | MCP background timer | `ctx.interval` (lifecycle) | Parity: daily, one group, recoverable |
+| Automatic findings sweep | MCP background timer | effect-scoped native interval (lifecycle) | Parity: conservative, daily, one run per machine |
+| Automatic compaction | MCP background timer | effect-scoped native interval (lifecycle) | Parity: daily, one group, recoverable |
 | Tasks from capture | extractor + `capture` | extractor + `capture` | Parity: same policy, dedupe and cap |
 | Task supervisor (auto create/claim/close) | `UserPromptSubmit` + `PostToolUse` + `Stop` + `SessionEnd` hooks | DSH plugin (`tasksEnabled`, default on) | Parity for session-task adoption/claim, todo and tool context, work-item application and session-end release. Claude Code has no goal or DSH flow-router signal; flow adoption uses a named workstream parent or the primary task's parent |
 | Claim before work (claim gate) | `PreToolUse` hook claims the session's task and denies via `permissionDecision: deny` when no admissible claim exists; in `YAPA_CLAIM_GATE=warn` mode a warning reaches the agent through `PostToolUse` `additionalContext` | `tools/pre-execute` claims and denies; in `YAPA_CLAIM_GATE=warn` mode the warning is attached to the tool result in `tools/post-execute` | Parity: one core decision (`claimBeforeWork`), same candidates, same `YAPA_CLAIM_GATE` setting (default `deny`; explicit `warn` and `off` modes). Claude Code has no goal signal, so its candidates are the primary, prompt-named ids and the task created this turn |
@@ -51,7 +52,7 @@ a documentation preference.
 ## 2. What changed to make it a first-class bundle
 
 - `packages/dsh/package.json` now declares `dsh.bundle.patch =
-  ./cordis.patch.yml`, `engines.dsh: ^0.3.0-rc.1`, the display exports, and its
+  ./cordis.patch.yml`, `engines.dsh: ^0.4.0-rc.1`, the display exports, and its
   own `repository`/`homepage`.
 - `cordis.patch.yml` inserts the `yapa` row. Users no longer edit the profile
   patch by hand.
@@ -59,12 +60,69 @@ a documentation preference.
 - `scripts/build-dsh-plugin.mjs` bundles `@yapa/core` into `dist/index.js`, so
   the published package needs no unpublished workspace dependency. `pg` and
   `@huggingface/transformers` stay external and are declared as dependencies.
-- DSH peer ranges were moved to `^0.3.0-rc.1`, with the prerelease branch
+- DSH peer ranges were moved to `^0.4.0-rc.1`, with the prerelease branch
   explicit (the guide's node-semver warning).
-- The plugin was ported to DSH 0.3 APIs (issues 1–6 below) and five
-  maintenance tools plus the `repush` action were added (section 1).
+- The plugin was ported to the DSH 0.3 APIs (section 3) and then to 0.4, and
+  five maintenance tools plus the `repush` action were added (section 1).
 
-## 3. DSH 0.3 API changes and how YAPA adapted
+## 3. DSH API changes and how YAPA adapted
+
+### DSH 0.4 (0.3.0-rc.1 → 0.4.0-rc.2)
+
+- **Timer service moved to `std:timer`.** A hard `timer` injection would now
+  prevent activation. YAPA no longer injects a timer service at all: the five
+  maintenance loops (decay, janitor, findings sweep, auto-compaction, summary
+  harvest) use effect-scoped native intervals, unref'd and cleared on plugin
+  disposal. The unused hard `agents` injection was dropped too; the service is
+  read opportunistically through `ctx.get('agents')`, so the inject list now
+  contains only services YAPA requires to run.
+- **LLM type maps moved to `@deepseek-ai/dsh-llm/types`.** The
+  `MessageSourceMap` augmentation for YAPA's durable `yapa` messages and the
+  synthetic `aux` kind now declares on that module, per the 0.4 guide; runtime
+  message contents and logs are unchanged.
+- **Client slots are compile-time checked.** Exact-pinned, type-only devDependencies on
+  `dsh-client-ui-slots`, `-session-panel`, `-conversation`, `-tool` and
+  `-plugin-manager` pull their `SlotMap` merges into the TypeScript program;
+  `packages/dsh/src/client/contracts.ts` uses `PropsRuntime` for the four slots
+  YAPA registers into (`conversation.session.panel.section`,
+  `conversation.input.dock`, `tool.call.toolview`, `plugins.bundle.config`).
+  No DSH client package is imported at runtime (the browser bundle still
+  depends only on the provided React).
+- **Compatibility guard.** The `@deepseek-ai/dsh-*` devDependencies are exact
+  pins of the tested release; the committed lockfile pins the tree.
+  `npm run check:dsh` fails when a DSH devDependency is not an exact pin or
+  does not match the installed package, when `engines.dsh` or a peer range no
+  longer covers the installed DSH packages, or when those packages disagree;
+  it is part of `npm test`. `npm run check:dsh:latest` also requires the
+  latest published `@deepseek-ai/dsh` (its `latest` dist-tag) to be inside the
+  declared range; `npm run check:dsh:canary` additionally requires that newest
+  release to be the tested one. Release preflight runs the strict check, and
+  `.github/workflows/dsh-compat.yml` runs the canary weekly.
+- **Guide items reviewed, not reaching YAPA:** Cordis boolean listener options,
+  `agent/request-finish`, agent factories and `agentCarrier`, the
+  auxiliary-model settings move (YAPA's own auxiliary calls still read
+  `agent-default-model`), Cordis associated `:` keys, jobs detach, workspace
+  environment / identity-by-id changes (YAPA passes `workspaceId` and reads the
+  session cwd; the worktree and working-directory services are looked up
+  dynamically), workspace files, session search, subagent fork, team mode,
+  session-stop ids, transcript width variables, Forge service domains, PTC
+  runtime, input-trigger composition, CUA, credentials-at-startup,
+  compaction-basic, session persistence, SSH hosts, and the workflow/Ralph
+  removal.
+- **0.4.0-rc.2:** its guide adds only the default new-text-file mode for DSH's
+  `write` / `apply_patch` tools, which YAPA does not use; the 0.4.0-rc.2 type
+  packages build and test cleanly.
+
+**Updating for a new DSH release:** bump the exact-pinned `@deepseek-ai/dsh-*`
+devDependencies and the `engines.dsh` and peer ranges in
+`packages/dsh/package.json`, read the new version's DSH upgrade guide for
+items touching the surfaces in section 1, run
+`npm install && npm run build:all && npm test`, and finish with
+`npm run check:dsh:canary`. A DSH version outside `engines.dsh` is skipped by
+DSH; a version inside it that has not been tested is what the canary flags,
+and a loose devDependency range is refused by `check:dsh`.
+
+### DSH 0.3
 
 1. **Settings namespaces are gone.** `settingsNamespace` and
    `ctx.settings.register(ns, Config, {applies:'live'})` no longer exist;
@@ -245,6 +303,38 @@ a documentation preference.
   `@vuldin/yapa@1.22.0` is published (public) and installs from the registry
   in a fresh profile with the documented `allowBuilds`; the listing preflight
   passes.
+
+### DSH 0.4 port (2026-12-31)
+
+- `npm run build:all` and `npm test` pass at the repo root: core 1,347
+  passed / 33 skipped, DSH 635 passed, MCP 260 passed, release-asset tests 23
+  passed, and DSH-compatibility tests 17 passed; the offline `check:dsh`
+  guard passes.
+- The `@deepseek-ai/*` devDependencies are exact pins at 0.4.0-rc.2 (Cordis
+  4.3.0, Schemastery 3.21.0), the committed lockfile pins the full tree, and
+  `npm ci --ignore-scripts` succeeds.
+- `packages/dsh` `tsc` and both bundles compile against DSH 0.4.0-rc.2
+  packages; the type-only client slot contracts compile. The 0.4.0-rc.2
+  package's upgrade guide adds only the default new-text-file mode for DSH's
+  `write` / `apply_patch`, which does not apply to YAPA.
+- `npm run check:dsh` and `npm run check:dsh:canary` pass: `engines.dsh:
+  ^0.4.0-rc.1` covers the 14 installed DSH packages at 0.4.0-rc.2, and the
+  latest published `@deepseek-ai/dsh` is 0.4.0-rc.2.
+- The rebuilt bundle activated in an isolated DSH 0.4.0-rc.1 host (temporary
+  `DSH_HOME` and `HOME`, a copy of the Desktop profile with YAPA linked to
+  this checkout, sync disabled): `GET /api/yapa.status` returned 200 with
+  `version: "1.24.0"`, `tasksEnabled: true` and `sync.state: "disabled"`. The
+  isolated host reported three Desktop-only bundles missing (agent bridge,
+  tokens, market); none is YAPA. The client browser section was not rendered
+  in a real browser (no browser control); its bundle compiled and its slot
+  names are checked against the 0.4 client type packages.
+- Claude Code side rebuilt into `plugin/dist` (v1.24.0); the built MCP bundle
+  answered an `initialize` request with `serverInfo: yapa 1.24.0`. The
+  generated `plugin/dist` changes were restored: they are release artifacts,
+  not part of this feature commit.
+- Not verified in this pass: a full Desktop restart with the rebuilt bundle
+  installed into the live profile (the running session cannot restart
+  itself); the isolated host above is the equivalent activation check.
 
 ## 6. Deliberate differences
 

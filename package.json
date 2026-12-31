@@ -14,19 +14,24 @@
     "build": "npm run build --workspaces --if-present",
     "dev": "npm run dev --workspaces --if-present",
     "pretest": "npm run build",
-    "test": "npm run test --workspaces --if-present && npm run test:release-assets",
+    "test": "npm run check:dsh && npm run test --workspaces --if-present && npm run test:release-assets && npm run test:dsh-compat",
     "start": "node packages/mcp/dist/index.js",
     "build:plugin": "node scripts/build-plugin.mjs",
     "build:all": "npm run build && npm run build:plugin",
+    "check:dsh": "node scripts/check-dsh-compat.mjs",
+    "check:dsh:latest": "node scripts/check-dsh-compat.mjs --latest",
+    "check:dsh:canary": "node scripts/check-dsh-compat.mjs --latest --require-tested",
     "release:assets": "node scripts/build-release-assets.mjs",
     "release:preflight": "node scripts/release-preflight.mjs",
-    "test:release-assets": "node --test scripts/build-release-assets.test.mjs"
+    "test:release-assets": "node --test scripts/build-release-assets.test.mjs",
+    "test:dsh-compat": "node --test scripts/check-dsh-compat.test.mjs"
   },
   "devDependencies": {
     "@modelcontextprotocol/sdk": "^1.32.1",
     "@types/node": "^25.9.9",
     "@types/pg": "^8.23.1",
     "esbuild": "^0.28.2",
+    "semver": "^7.8.6",
     "typescript": "^7.0.2",
     "vitest": "^5.0.3"
   },

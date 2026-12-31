@@ -7,8 +7,6 @@
  * @module yapa/lifecycle
  */
 import type { Context } from '@deepseek-ai/cordis';
-// ctx.interval augmentation.
-import type {} from '@deepseek-ai/cordis-plugin-timer';
 import {
   runJanitorIfDue,
   runFindingsSweepIfDue,
@@ -36,6 +34,20 @@ const COMPACTION_CHECK_INTERVAL_MS = 60 * 60 * 1000;
 const SUMMARY_HARVEST_CHECK_INTERVAL_MS = 60 * 60 * 1000;
 
 const log = (msg: string) => process.stderr.write(`[yapa] ${msg}\n`);
+
+/**
+ * Run a background job on a fixed interval for this plugin's lifetime.
+ * Native timers keep the plugin independent of the harness's timer service,
+ * whose key moved to `std:timer` in DSH 0.4. The timer is unref'd and cleared
+ * when the plugin's Cordis effect is disposed.
+ */
+function every(ctx: Context, fn: () => void, ms: number, label: string): void {
+  ctx.effect(() => {
+    const timer = setInterval(fn, ms);
+    timer.unref?.();
+    return () => clearInterval(timer);
+  }, label);
+}
 
 export interface LifecycleHandle {
   /** Re-apply sync start/stop against the current resolved config. */
@@ -70,7 +82,7 @@ export function registerLifecycle(ctx: Context, getResolved: () => ResolvedConfi
     }
   };
   void runDecayIfDue();
-  ctx.interval(() => void runDecayIfDue(), DECAY_CHECK_INTERVAL_MS);
+  every(ctx, () => void runDecayIfDue(), DECAY_CHECK_INTERVAL_MS, 'yapa: decay sweep timer');
 
   // --- Contradiction janitor ----------------------------------------------------
   // Daily sweep for duplicate/contradictory pairs that predate (or bypass) the
@@ -93,7 +105,7 @@ export function registerLifecycle(ctx: Context, getResolved: () => ResolvedConfi
       janitorRunning = false;
     }
   };
-  ctx.interval(() => void runJanitor(), JANITOR_CHECK_INTERVAL_MS);
+  every(ctx, () => void runJanitor(), JANITOR_CHECK_INTERVAL_MS, 'yapa: janitor timer');
 
   // --- Findings sweep -----------------------------------------------------------
   // Daily, conservative: only progress notes and findings superseded by a newer
@@ -112,7 +124,7 @@ export function registerLifecycle(ctx: Context, getResolved: () => ResolvedConfi
       findingsSweepRunning = false;
     }
   };
-  ctx.interval(() => void runFindingsSweep(), FINDINGS_SWEEP_CHECK_INTERVAL_MS);
+  every(ctx, () => void runFindingsSweep(), FINDINGS_SWEEP_CHECK_INTERVAL_MS, 'yapa: findings sweep timer');
 
   // --- Automatic compaction -----------------------------------------------------
   // Daily, only above COMPACTION_THRESHOLD and only for groups the existing
@@ -132,7 +144,7 @@ export function registerLifecycle(ctx: Context, getResolved: () => ResolvedConfi
       compactionRunning = false;
     }
   };
-  ctx.interval(() => void runCompaction(), COMPACTION_CHECK_INTERVAL_MS);
+  every(ctx, () => void runCompaction(), COMPACTION_CHECK_INTERVAL_MS, 'yapa: auto-compaction timer');
 
   // --- Session-summary harvest -------------------------------------------------
   // Retries summaries whose facts aren't harvested yet (compaction-capture
@@ -151,7 +163,7 @@ export function registerLifecycle(ctx: Context, getResolved: () => ResolvedConfi
       harvestRunning = false;
     }
   };
-  ctx.interval(() => void runHarvest(), SUMMARY_HARVEST_CHECK_INTERVAL_MS);
+  every(ctx, () => void runHarvest(), SUMMARY_HARVEST_CHECK_INTERVAL_MS, 'yapa: summary harvest timer');
   // Legacy summaries stamped in the background, soon after start.
   void normalizeAllSummaries().catch(e => log(`Summary normalization skipped: ${e}`));
 

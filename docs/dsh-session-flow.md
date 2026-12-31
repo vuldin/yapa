@@ -152,9 +152,9 @@ flowchart LR
 | `tools/pre-execute` (approval-gate) | `ask` verdict for gated tools under ask-policy | GUI approval prompt / fail-closed headless |
 | `session/disposed` (lifecycle) | Consolidates the session's journal drafts into one `journal` memory | Recalled by future sessions |
 | `session/disposed` (session-worktree) | Removes the session's worktree (or all worktrees in its multi-repository view) and its record when clean; retains a dirty, locked or detached checkout and reports why; disposes writable-root grants registered for the session | stderr log; retained checkout remains for the user |
-| `ctx.interval` hourly (lifecycle) | Salience decay sweep when due | — |
-| `ctx.interval` daily (lifecycle) | Contradiction janitor (bounded, conservative); `yapa_janitor_status` reports it | — |
-| `ctx.interval` daily (lifecycle) | Findings sweep (progress notes/superseded only) and automatic compaction; `yapa_capture_status` reports both | — |
+| effect-scoped native interval hourly (lifecycle) | Salience decay sweep when due | — |
+| effect-scoped native interval daily (lifecycle) | Contradiction janitor (bounded, conservative); `yapa_janitor_status` reports it | — |
+| effect-scoped native interval daily (lifecycle) | Findings sweep (progress notes/superseded only) and automatic compaction; `yapa_capture_status` reports both | — |
 | core `startSync` interval (lifecycle) | Push/pull against remote PostgreSQL+pgvector when enabled | — |
 | `systemPrompt.section` order 190 (rules) | Standing behavioral rules (replaces the CLAUDE.md install block), including the task-ownership default across projects: owning workspace collection, routing from references/project names, explicit `collection` for cross-project work, readable-task merge vs unreadable-task new task/handoff, permissioned cross-workspace reads/claims, accepted duplicate risk without losing requirements, and direct text/instructions requests not becoming workstreams | Always in system prompt |
 

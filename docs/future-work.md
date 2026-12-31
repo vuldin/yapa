@@ -3,7 +3,7 @@
 What we learned about DSH while building the plugin, what we shipped on top of
 it, what is blocked upstream, and what could come next. Written so nobody has
 to re-derive the seams. The original investigation ran against DSH
-0.1.0-rc.7/rc.8; the plugin now targets DSH 0.3.0-rc.1, and the API changes
+0.1.0-rc.7/rc.8; the plugin now targets DSH 0.4.0-rc.1 (tested on 0.4.0-rc.2), and the API changes
 and current parity gaps are tracked in [dsh-parity.md](dsh-parity.md).
 
 ## Part 1 — The DSH extension map (as discovered)
@@ -27,7 +27,7 @@ and bundles):
 | Settings | `ctx.settings.register(ns, schema, {base, applies})` → `SettingsScope.get/watch/update/replace` | 0.1 only. 0.3 has `SettingsForms` (native config forms) and no plugin-owned namespace; the `yapa` row's `config:` is the source and edits restart the plugin. |
 | LLM routes | `ctx.llm.stream({provider, model, messages, system?, temperature, maxTokens, signal})` | Aux calls (capture extraction, follow-through, janitor, compaction, findings sweep, summary harvest) via `setHostLLMCaller` in core. Route: the harness `agent-default-model` settings value. |
 | Approval | `tools/pre-execute → {kind:'ask'}`; policy `ask`\|`never`; `effectiveApprovalPolicy(session.events)` | 0.1 helper; 0.3 exposes `ctx.approval.overrideOf(session)`. Gate only under `ask`; `never` = user opted out of prompts; headless with no answerer fails closed. |
-| Background work | `ctx.interval` (cordis-plugin-timer, effect-scoped); `ctx.jobs` (`dsh-jobs-local`) | Decay/sync timers. Jobs (agent-visible, GUI-listed) are available for sync cycles if desired. |
+| Background work | effect-scoped native intervals; `ctx.jobs` (`dsh-jobs-local`) | Decay/sync timers. Jobs (agent-visible, GUI-listed) are available for sync cycles if desired. |
 | Goals | `dsh-goal` + `tool-goal` + `/goal` | One persisted same-session objective with autonomous continuation rounds. Distinct from yapa tasks (durable, cross-session, passive). |
 | Todos | `todo_write` (`dsh-tool-todo`) | Session-scoped ephemeral checklist; session-log-owned. |
 | Schedule | `schedule_create` tools on root agents; session-log-owned durable reminders | Due-task bridging target. |

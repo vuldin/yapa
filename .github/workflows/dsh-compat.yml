@@ -1,0 +1,23 @@
+name: DSH compatibility canary
+
+on:
+  schedule:
+    # Weekly: the newest published DSH must still be a tested version.
+    - cron: '0 13 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  latest-dsh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Require the latest published DSH to be tested
+        run: npm run check:dsh:canary

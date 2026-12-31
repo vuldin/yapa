@@ -7,7 +7,9 @@ no CLAUDE.md/AGENTS.md block, no MCP subprocess.
 
 ## Prerequisites
 
-- DSH 0.3.0-rc.1 or later (`@vuldin/yapa` declares `engines.dsh: ^0.3.0-rc.1`)
+- DSH 0.4.0-rc.1 or a compatible 0.4.x release (`@vuldin/yapa` declares
+  `engines.dsh: ^0.4.0-rc.1`; DSH skips the bundle when the running version is
+  outside the declared range)
 - Node.js 20+
 - **Storage** — nothing to install. The embedded local store and in-process
   MiniLM embeddings are the only storage path; documents and vectors live in

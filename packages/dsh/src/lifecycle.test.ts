@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Context } from '@deepseek-ai/cordis';
 
 const core = vi.hoisted(() => ({
   runJanitorIfDue: vi.fn(async () => ({ superseded: 0, skippedDuplicates: 0, pairsConsidered: 0 })),
@@ -27,25 +28,33 @@ import { resolveConfig } from './config.js';
 
 function setup(resolved = resolveConfig({})) {
   const on: Record<string, any> = {};
-  const intervals: Array<() => unknown> = [];
-  let dispose: (() => void) | undefined;
+  const disposers: Array<() => void> = [];
   const ctx = {
     on: (name: string, fn: any) => { on[name] = fn; },
-    interval: (fn: () => unknown) => { intervals.push(fn); },
     effect: (fn: () => unknown) => {
       const result = fn();
-      if (typeof result === 'function') dispose = result as () => void;
+      if (typeof result === 'function') disposers.push(result as () => void);
     },
   };
   registerLifecycle(ctx as any, () => resolved);
-  return { on, intervals, dispose: () => dispose?.() };
+  return {
+    on,
+    dispose: () => {
+      for (const dispose of disposers.splice(0).reverse()) dispose();
+    },
+  };
 }
 
 describe('DSH maintenance lifecycle', () => {
   beforeEach(() => {
+    vi.useFakeTimers();
     vi.clearAllMocks();
     core.shouldRunDecay.mockResolvedValue(false);
     core.isSyncConfigured.mockReturnValue(false);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   it('runs maintenance and journal/decay jobs even when old off switches are present', async () => {
@@ -59,7 +68,7 @@ describe('DSH maintenance lifecycle', () => {
         autoJournalConsolidate: false,
         decayOnStartup: false,
       } as any);
-      const { on, intervals, dispose } = setup(resolved);
+      const { on, dispose } = setup(resolved);
       try {
         await Promise.resolve();
         expect(core.shouldRunDecay).toHaveBeenCalled();
@@ -67,7 +76,7 @@ describe('DSH maintenance lifecycle', () => {
         (on['session/disposed'] as any)({ id: 'sess-1' });
         expect(core.journalConsolidate).toHaveBeenCalledWith({ sessionId: 'sess-1' });
 
-        for (const run of intervals) await run();
+        await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
         expect(core.runJanitorIfDue).toHaveBeenCalled();
         expect(core.runJanitorIfDue.mock.calls[0][0]).toMatchObject({
           maxPairs: resolved.core.JANITOR_MAX_PAIRS,
@@ -96,9 +105,9 @@ describe('DSH maintenance lifecycle', () => {
       expect(resolved.core.FINDINGS_SWEEP_ENABLED).toBe(false);
       expect(resolved.core.COMPACTION_AUTO_ENABLED).toBe(false);
       expect(resolved.core.SUMMARY_HARVEST_ENABLED).toBe(false);
-      const { intervals, dispose } = setup(resolved);
+      const { dispose } = setup(resolved);
       try {
-        for (const run of intervals) await run();
+        await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
         expect(core.runJanitorIfDue).not.toHaveBeenCalled();
         expect(core.runFindingsSweepIfDue).not.toHaveBeenCalled();
         expect(core.runCompactionIfDue).not.toHaveBeenCalled();
@@ -113,5 +122,28 @@ describe('DSH maintenance lifecycle', () => {
         else process.env[key] = value;
       }
     }
+  });
+
+  it('clears background timers when the plugin is disposed', async () => {
+    const { dispose } = setup(resolveConfig({}));
+    await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+    const calls = core.runJanitorIfDue.mock.calls.length;
+    expect(calls).toBeGreaterThan(0);
+
+    dispose();
+    await vi.advanceTimersByTimeAsync(4 * 60 * 60 * 1000);
+    expect(core.runJanitorIfDue).toHaveBeenCalledTimes(calls);
+  });
+
+  it('clears background timers when the real Cordis fiber is disposed', async () => {
+    const root = new Context();
+    registerLifecycle(root, () => resolveConfig({}));
+    await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+    const calls = core.runJanitorIfDue.mock.calls.length;
+    expect(calls).toBeGreaterThan(0);
+
+    await root.fiber.dispose();
+    await vi.advanceTimersByTimeAsync(4 * 60 * 60 * 1000);
+    expect(core.runJanitorIfDue).toHaveBeenCalledTimes(calls);
   });
 });
