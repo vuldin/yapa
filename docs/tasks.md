@@ -116,6 +116,10 @@ commitments to project-specific clauses. The generic baseline is
 `packages/core/specs/default-project-spec.md`; project specs are copies of it,
 not edits to it. A proposed design for keeping baseline changes and a
 project's own spec changes apart is in [Spec targets](spec-targets.md).
+The current model, its evolution, external practice and recommendations for
+improving it are in [Spec management assessment](spec-management-assessment.md),
+[external practice](spec-management-research.md) and
+[recommendations](spec-management-recommendation.md).
 The baseline's `WORKTREE-1` clause requires concurrent sessions on a
 git-backed project to work in separate git worktrees and branches;
 `YAPA-WORKTREE-1` records YAPA's session-worktree behavior (see
@@ -978,14 +982,22 @@ contains its merge commit. If the handoff write is missed, retrying integration 
 completing the merged target repairs it first.
 
 On DSH startup, the plugin compares the loaded YAPA build with the installed
-release recorded in `~/.local/share/yapa/dsh-install-state.json`. A restart
-child closes with recorded evidence when the target task is stored as merged
-at the marker's commit, the child is linked under an open parent that also
-covers the target, the plugin file is inside the installed release, and the
-installed commit contains that merge commit. A mismatch, a stale install, a
-broken marker or a missing/unreadable state leaves the child and parent open
-and logs the reason, including the open child ids. The only required
-completion step is the recorded host verification.
+release recorded in `~/.local/share/yapa/dsh-install-state.json`. When the
+running host loads a build outside that release from a development checkout
+linked into its DSH profile (the profile's `@vuldin/yapa` dependency is a
+`link:` or `file:` path to the loaded package), it compares that checkout's
+HEAD commit with the merge commit instead and names the checkout and commit in
+the result. A linked development checkout supplies that comparison even when
+the install state is missing. A restart child closes with recorded evidence
+when the target task is stored as merged at the marker's commit, the child is
+linked under an open parent that also covers the target, and the installed
+commit or the linked checkout's HEAD contains that merge commit. A mismatch
+under either comparison, a linked checkout without a readable HEAD, a stale
+install, a broken marker or a missing/unreadable state with no linked
+development checkout leaves the child and parent open and logs the reason,
+including the open child ids; when only an installed-release match is possible,
+the report also says how to refresh the install or link the development
+checkout. The only required completion step is the recorded host verification.
 
 ## Parent tasks are scopes, not claims
 

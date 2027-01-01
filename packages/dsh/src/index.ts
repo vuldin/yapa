@@ -114,17 +114,28 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     try {
       const verification = await verifyHostBuildOnStartup();
       if (verification.closed.length) {
+        const verified = verification.comparison === 'dev-checkout' && verification.devCheckout
+          ? `development checkout ${verification.devCheckout}`
+            + `${verification.devCommit ? ` at HEAD ${verification.devCommit}` : ''}`
+            + `${verification.devProfile ? ` (DSH profile ${verification.devProfile})` : ''}`
+          : `installed build ${verification.installedCommit}`;
         (ctx as any).logger?.('yapa')?.info?.(
-          `YAPA host startup verified the installed build ${verification.installedCommit} and closed restart task(s) ${verification.closed.join(', ')}`,
+          `YAPA host startup verified the ${verified} and closed restart task(s) ${verification.closed.join(', ')}`,
         );
       }
       if (['loaded-build-mismatch', 'unverified', 'no-install-state'].includes(verification.status) && verification.open.length) {
         const details = verification.errors?.length
           ? `; ${verification.errors.map(error => `${error.taskId}: ${error.reason}`).join('; ')}`
           : '';
+        const fallback = verification.comparison === 'dev-checkout'
+          ? `the loaded development checkout ${verification.devCheckout ?? verification.loadedBuild ?? 'unknown'}`
+            + `${verification.devCommit ? ` at HEAD ${verification.devCommit}` : ''}`
+            + `${verification.devProfile ? ` (DSH profile ${verification.devProfile})` : ''}`
+            + ' did not verify the open restart task(s)'
+          : 'the loaded build does not match the installed release or the installed release does not contain the merge';
         (ctx as any).logger?.('yapa')?.warn?.(
           `YAPA host startup left restart task(s) open (${verification.open.join(', ') || 'none'}): `
-          + `${verification.reason ?? 'the loaded build does not match the installed release or the installed release does not contain the merge'}${details}`,
+          + `${verification.reason ?? fallback}${details}`,
         );
       }
     } catch (error) {
