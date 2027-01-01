@@ -16,6 +16,7 @@ import {
   claimBeforeWork,
   createTaskWithMetadata,
   detectCollection,
+  getSpecRevalidation,
   getTask,
   getWorkstreamFlow,
   isBookkeepingToolName,
@@ -29,6 +30,7 @@ import {
   matchOpenTask,
   releaseActionBeforeWork,
   rulesBeforeWork,
+  specRevalidationHoldMessage,
   taskIdsInText,
   TaskClaimedError,
   updateTask,
@@ -551,6 +553,12 @@ export async function hookClaimGate(
   toolInput?: unknown,
 ): Promise<{ deny?: string }> {
   if (!isWorkToolCall(toolName, toolInput)) return {};
+  const hold = getSpecRevalidation(collection);
+  if (hold) {
+    return {
+      deny: specRevalidationHoldMessage(hold, 'file changes and state-changing git or gh commands'),
+    };
+  }
   const state = readSupervisorState(sessionId);
   state.cwd = cwd ?? state.cwd;
   state.collection = collection;

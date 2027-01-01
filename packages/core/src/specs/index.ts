@@ -14,3 +14,4 @@ export * from './migration.js';
 export * from './change.js';
 export * from './change-policy.js';
 export * from './change-guard.js';
+export * from './revalidation.js';

@@ -34,6 +34,7 @@ import { isWorkstreamFlowParent } from '../flows/workstream.js';
 import { TaskWipCapError, wipCapFor, wipCapSkipReason, wipUsage } from './wip.js';
 import { evaluateTaskSpecAdmission, isDecisionTask, isSpecExemptTask, TaskSpecAdmissionError } from '../specs/admission.js';
 import { getActiveProjectSpec, getProjectSpecHead, type ProjectSpecRevision } from '../specs/store.js';
+import { getSpecRevalidation, specRevalidationHoldMessage, SpecRevalidationHoldError } from '../specs/revalidation.js';
 import { taskSpecSurfaceView, type TaskSpecSurfaceView } from '../specs/surface.js';
 
 const PRIORITY_RANK: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
@@ -171,6 +172,10 @@ function lapsedInProgress(
 }
 
 export async function nextTasks(opts: NextOptions): Promise<NextResult> {
+  if (opts.claim) {
+    const hold = getSpecRevalidation(opts.collection);
+    if (hold) throw new SpecRevalidationHoldError(hold, specRevalidationHoldMessage(hold, 'task claims'));
+  }
   // Several remotes: under the remote its collection syncs to (its username, claims and counters).
   return withCollectionRemote(opts.collection, () => nextTasksHere(opts));
 }

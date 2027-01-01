@@ -40,6 +40,7 @@ import {
   isTaskSpecCheck, TaskSpecAdmissionError, validateTaskSpecCheck, type TaskAdmissionGate,
 } from '../specs/admission.js';
 import { getActiveProjectSpec } from '../specs/store.js';
+import { getSpecRevalidation, specRevalidationHoldMessage, SpecRevalidationHoldError } from '../specs/revalidation.js';
 import { taskSpecSurfaceView } from '../specs/surface.js';
 import { assertSpecChangeRequestCompletionAllowed, assertSpecChangeRequestMutable } from '../specs/change-guard.js';
 import {
@@ -549,6 +550,24 @@ async function updateTaskHere(
     const stage = taskStageFromInput(updates.status);
     if (!stage) throw new TaskStageError();
     updates = { ...updates, status: storedStatusForStage(stage) as TaskStatus };
+  }
+  if (updates.status !== undefined) {
+    const target = String(updates.status);
+    const current = String(task.metadata.status ?? '');
+    // These target stages always try to take or renew a claim, even when the
+    // task already sits at that stage (for example a lapsed-claim reclaim).
+    const claiming = target === 'in_progress' || target === 'verifying';
+    const admitting = target === 'pending' && target !== current && current !== 'in_progress' && current !== 'verifying';
+    if (claiming || admitting) {
+      // The publication's own finalization (status verifying) runs while the
+      // hold is live; its internal approval context is the only bypass.
+      const hold = ctx.specChangeApprovalWrite ? undefined : getSpecRevalidation(task.collection);
+      if (hold) {
+        throw new SpecRevalidationHoldError(hold, specRevalidationHoldMessage(
+          hold, target === 'pending' ? 'task admission and task claims' : 'task claims',
+        ));
+      }
+    }
   }
   if (updates.paused !== undefined && typeof updates.paused !== 'boolean') {
     throw new Error('paused must be a boolean');

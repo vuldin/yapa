@@ -1,5 +1,6 @@
 import { withCollectionRemote } from '../sync/remotes.js';
 import { specContentHash } from './spec-content.js';
+import { getSpecRevalidation, specRevalidationHoldMessage, SpecRevalidationHoldError } from '../specs/revalidation.js';
 import { getConfig } from '../config.js';
 import { addDocument, getOrCreateCollection, getDocumentsByFilter, getDocumentsByIds, listCollections } from '../store/index.js';
 import { getSyncBackend, isSyncConfigured } from '../sync/backend.js';
@@ -898,6 +899,19 @@ async function createTaskWithMetadataHere(
           ...(duplicate.distance !== undefined ? { distance: duplicate.distance } : {}),
         },
       };
+    }
+  }
+  // Starting at a ready/working stage is task admission. Every host and
+  // internal creator goes through here, so the hold belongs in core rather
+  // than only in one frontend's create tool. Internal spec-change trackers
+  // are admitted by the spec machinery and stay unclaimable under the hold.
+  const internalSpecTracker = !!(options.spec_change_request || options.spec_change_batch);
+  const trackerAdmission = internalSpecTracker && options.status === 'pending';
+  if (!earlyDuplicate && !trackerAdmission
+    && (options.status === 'pending' || options.status === 'in_progress' || options.status === 'verifying')) {
+    const hold = getSpecRevalidation(collection);
+    if (hold) {
+      throw new SpecRevalidationHoldError(hold, specRevalidationHoldMessage(hold, 'task admission and task claims'));
     }
   }
   if (!earlyDuplicate) {

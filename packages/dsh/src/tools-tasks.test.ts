@@ -2,7 +2,11 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { addDependency, createConfig, createLocalStore, createTask, ensureWorkstreamFlow, getConfig, getTask, installBaselineProjectSpec, patchDocument, projectSpecHeadDocumentId, resetConfig, resetStore, setConfig, setStore, storeMemory, updateTask } from '@yapa/core';
+import {
+  addDependency, beginSpecRevalidation, createConfig, createLocalStore, createTask, endSpecRevalidation,
+  ensureWorkstreamFlow, getConfig, getTask, installBaselineProjectSpec, patchDocument, projectSpecHeadDocumentId,
+  resetConfig, resetStore, setConfig, setStore, storeMemory, updateTask,
+} from '@yapa/core';
 import { registerTools } from './tools.js';
 
 let dir: string;
@@ -18,7 +22,10 @@ const createReady = (args: Record<string, any>, ex: any = exec) => run('yapa_tas
 
 beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), 'yapa-dsh-tasks-'));
-  setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_TASK_VERIFICATION_STRICT: 'false' }));
+  setConfig(createConfig({
+    YAPA_USERNAME: 'tester', YAPA_TASK_VERIFICATION_STRICT: 'false',
+    YAPA_LOCAL_STORE_PATH: join(dir, 'store'), YAPA_LOCAL_COORD_DIR: join(dir, 'coord'),
+  }));
   setStore(createLocalStore(join(dir, 'store')));
   registerTools({ tools: { register: (def: any) => { tools.set(def.name, def); return () => {}; } } } as any);
 });
@@ -419,6 +426,34 @@ describe('DSH task intake', () => {
     expect((await getTask(id))?.metadata).toMatchObject({ status: 'pending' });
     expect((await getTask(id))?.metadata.depends_on?.length).toBe(1);
     expect((await getTask(id))?.metadata.waits_on).toBeUndefined();
+  });
+});
+
+describe('DSH task creation during spec revalidation', () => {
+  it('refuses to create an admitted task while its collection is revalidating', async () => {
+    const C = 'private-revalidating-create';
+    beginSpecRevalidation({ collection: C, batchId: 'vuldin-1653' });
+    try {
+      await expect(createReady({ title: 'blocked ready task', collection: C }))
+        .rejects.toThrow(/vuldin-1653/);
+      const intake = await run('yapa_task_create', { title: 'intake still allowed', collection: C });
+      expect(intake.value.created).toBe(true);
+      expect((await getTask(intake.value.id))?.metadata.status).toBe('proposed');
+    } finally {
+      endSpecRevalidation(C, 'vuldin-1653');
+    }
+  });
+
+  it('returns the hold message when an explicit claim is refused', async () => {
+    const C = 'private-revalidating-claim';
+    const made = await createReady({ title: 'Claim held by revalidation', collection: C });
+    beginSpecRevalidation({ collection: C, batchId: 'vuldin-1653' });
+    try {
+      await expect(run('yapa_task_update', { id: made.value.id, status: 'in_progress' }))
+        .rejects.toThrow(/waiting for spec revalidation of batch vuldin-1653/);
+    } finally {
+      endSpecRevalidation(C, 'vuldin-1653');
+    }
   });
 });
 

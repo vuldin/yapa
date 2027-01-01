@@ -32,7 +32,10 @@ const DOR = {
 
 beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), 'yapa-mcp-spec-tools-'));
-  setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'false' }));
+  setConfig(createConfig({
+    YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'false',
+    YAPA_LOCAL_STORE_PATH: join(dir, 'store'), YAPA_LOCAL_COORD_DIR: join(dir, 'coord'),
+  }));
   setStore(createLocalStore(join(dir, 'store')));
   const server: any = {
     tool: (name: string, ...rest: any[]) => { tools.set(name, { handler: rest[rest.length - 1] }); },

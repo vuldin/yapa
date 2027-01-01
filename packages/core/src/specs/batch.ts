@@ -173,7 +173,7 @@ export interface SpecChangeBrief {
   updatedBy?: string;
 }
 
-export type SpecChangeBatchState = 'collecting' | 'frozen' | 'published';
+export type SpecChangeBatchState = 'collecting' | 'frozen' | 'revalidating' | 'published';
 
 /** The frozen proposal record while a proposal is pending. */
 export interface SpecChangeProposalRecord {

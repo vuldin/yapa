@@ -31,6 +31,7 @@ const ENV_KEYS = [
   'YAPA_SCOPE_FILE',
   'YAPA_LEASE_STATE_DIR',
   'YAPA_LOCAL_COORD_DIR',
+  'YAPA_LOCAL_STORE_PATH',
   'YAPA_USERNAME',
   'YAPA_SYNC_ENABLED',
   'YAPA_UPDATE_CHECK',
@@ -47,6 +48,7 @@ beforeEach(() => {
   process.env.YAPA_SCOPE_FILE = join(dir, 'scope.json');
   process.env.YAPA_LEASE_STATE_DIR = join(dir, 'leases');
   process.env.YAPA_LOCAL_COORD_DIR = join(dir, 'coord');
+  process.env.YAPA_LOCAL_STORE_PATH = join(dir, 'store');
   process.env.YAPA_USERNAME = 'tester';
   process.env.YAPA_SYNC_ENABLED = 'false';
   process.env.YAPA_UPDATE_CHECK = 'false';
@@ -56,6 +58,7 @@ beforeEach(() => {
     YAPA_SCOPE_FILE: join(dir, 'scope.json'),
     YAPA_LEASE_STATE_DIR: join(dir, 'leases'),
     YAPA_LOCAL_COORD_DIR: join(dir, 'coord'),
+    YAPA_LOCAL_STORE_PATH: join(dir, 'store'),
     YAPA_USERNAME: 'tester',
     YAPA_SYNC_ENABLED: 'false',
     YAPA_UPDATE_CHECK: 'false',

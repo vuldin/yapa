@@ -87,6 +87,7 @@ import {
   describeProjectRule,
   SpecChangeBatchError,
   SpecChangeError,
+  SpecRevalidationHoldError,
   recordedSpecChangeTarget,
   specChangeTargetPlainText,
   taskSpecSurfaceView,
@@ -407,7 +408,7 @@ function memoryLabel(r: { metadata: Record<string, any>; content: string }): str
 }
 
 function typedError(e: unknown) {
-  if (e instanceof SessionFenceError || e instanceof TaskWipCapError || e instanceof TypedMemoryError || e instanceof MemoryNotFoundError || e instanceof RecordsElsewhereError || e instanceof RecurrenceError || e instanceof TaskResolutionError || e instanceof TaskActionError || e instanceof TaskIntegrationError || e instanceof TaskDefinitionOfDoneError || e instanceof TaskCompletionStepsError || e instanceof TaskDefinitionOfReadyError || e instanceof TaskExperimentError || e instanceof TaskIntakeError || e instanceof TaskPausedError || e instanceof TaskReopenError || e instanceof TaskStageError || e instanceof TaskDependencyError || e instanceof TaskFlowError || e instanceof TaskSpecAdmissionError || e instanceof TaskParentClaimError || e instanceof SpecChangeError || e instanceof SpecChangeBatchError) {
+  if (e instanceof SessionFenceError || e instanceof TaskWipCapError || e instanceof TypedMemoryError || e instanceof MemoryNotFoundError || e instanceof RecordsElsewhereError || e instanceof RecurrenceError || e instanceof TaskResolutionError || e instanceof TaskActionError || e instanceof TaskIntegrationError || e instanceof TaskDefinitionOfDoneError || e instanceof TaskCompletionStepsError || e instanceof TaskDefinitionOfReadyError || e instanceof TaskExperimentError || e instanceof TaskIntakeError || e instanceof TaskPausedError || e instanceof TaskReopenError || e instanceof TaskStageError || e instanceof TaskDependencyError || e instanceof TaskFlowError || e instanceof TaskSpecAdmissionError || e instanceof TaskParentClaimError || e instanceof SpecChangeError || e instanceof SpecChangeBatchError || e instanceof SpecRevalidationHoldError) {
     return { content: [{ type: 'text' as const, text: e.message }], isError: true };
   }
   throw e;
