@@ -127,6 +127,8 @@ export interface SpecProposalView {
   requestId: string;
   collection: string;
   target: SpecChangeTarget;
+  /** True when the proposal resolves a single-batch spec-change batch task. */
+  batch?: boolean;
   parentRevisionId: string;
   changeLine: string;
   before: string;
@@ -145,6 +147,7 @@ export type SpecRevalidationProgressMap = Map<string, SpecRevalidationProgress>;
 function proposalView(p: SpecProposal, progress?: SpecRevalidationProgress): SpecProposalView {
   return {
     id: p.id, requestId: p.requestId, collection: p.collection, target: p.target, parentRevisionId: p.parentRevisionId,
+    ...(p.batch ? { batch: true } : {}),
     changeLine: p.changeLine, before: p.before, after: p.content,
     ...(p.sessionId ? { sessionId: p.sessionId } : {}),
     ...(progress ? { progress } : {}),
@@ -190,6 +193,9 @@ export type SpecProposalDecisions = Map<string, {
   collection?: string;
   requestId?: string;
   sessionId?: string;
+  batch?: boolean;
+  requestCompleted?: boolean;
+  rechecked?: number;
 }>;
 
 interface ProposeArgs {
@@ -827,6 +833,8 @@ export async function decideSpecProposal(
             ? { baseline: true, approvalId: decided.revision, revision: decided.revision }
             : { revision: decided.revision, ...(decided.sequence !== undefined ? { sequence: decided.sequence } : {}) }),
           ...(decided.collection ? { collection: decided.collection } : {}),
+          ...(decided.batch ? { batch: true } : {}),
+          ...(typeof decided.rechecked === 'number' ? { rechecked: decided.rechecked } : {}),
         },
       };
     }
@@ -923,6 +931,9 @@ export async function decideSpecProposal(
           collection: p.collection,
           requestId: p.requestId,
           ...(p.sessionId ? { sessionId: p.sessionId } : {}),
+          ...(p.batch ? { batch: true } : {}),
+          requestCompleted: result.requestCompleted,
+          rechecked: result.rechecked.length,
         });
       } else {
         const result = await publishHumanSpecChange(
@@ -938,6 +949,9 @@ export async function decideSpecProposal(
           collection: p.collection,
           requestId: p.requestId,
           ...(p.sessionId ? { sessionId: p.sessionId } : {}),
+          ...(p.batch ? { batch: true } : {}),
+          requestCompleted: result.requestCompleted,
+          rechecked: result.rechecked.length,
         });
       }
     } catch (error) {

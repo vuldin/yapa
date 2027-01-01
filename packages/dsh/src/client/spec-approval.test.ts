@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { requestSpecDecision } from './spec-approval.js';
+import { fetchSpecProposalCompletion, requestSpecDecision } from './spec-approval.js';
 import type { PendingSpecProposal } from './spec-diff.js';
 
 function reply(body: unknown, status = 200): Response {
@@ -87,6 +87,7 @@ describe('browser spec approval', () => {
           decision: {
             action: 'approved', revision: 'r2', sequence: 2,
             collection: 'project-demo', requestId: 'batch-1', sessionId: 'session-1',
+            requestCompleted: true, rechecked: 4, batch: true,
           },
         });
       }
@@ -102,9 +103,80 @@ describe('browser spec approval', () => {
     expect(result.kind).toBe('approved');
     if (result.kind !== 'approved') return;
     expect(result.completed).toBe(true);
-    expect(result.body).toMatchObject({ revision: 'r2', requestCompleted: true, revalidation: 'complete' });
+    expect(result.body).toMatchObject({
+      revision: 'r2', requestCompleted: true, revalidation: 'complete', rechecked: 4,
+    });
     expect(result.message).toContain('Approving spec proposal spec-proposal-1 for project-demo failed after 5.0s: Failed to fetch.');
     expect(result.message).toContain('The revision was published: r2 (sequence 2) is active and the request is complete. No retry is needed.');
+  });
+
+  it('reads the final completed decision with its rechecked count', async () => {
+    const fetchImpl = vi.fn(async (url: any) => {
+      if (String(url).startsWith('api/yapa.spec-proposals?proposal=')) {
+        return reply({
+          proposal: null,
+          decision: {
+            action: 'approved', revision: 'r2', sequence: 2,
+            collection: 'project-demo', requestId: 'batch-1', sessionId: 'session-1',
+            requestCompleted: true, rechecked: 5, batch: true,
+          },
+        });
+      }
+      throw new Error(`unexpected ${String(url)}`);
+    });
+    const completion = await fetchSpecProposalCompletion({
+      proposal, decisionSession: 'session-1', fetchImpl: fetchImpl as any,
+    });
+    expect(completion?.body).toMatchObject({
+      action: 'approve', requestCompleted: true, revalidation: 'complete',
+      revision: 'r2', sequence: 2, rechecked: 5,
+    });
+  });
+
+  it('does not treat a decision that is still revalidating as the final outcome', async () => {
+    const fetchImpl = vi.fn(async (url: any) => {
+      if (String(url).startsWith('api/yapa.spec-proposals?proposal=')) {
+        return reply({
+          proposal: null,
+          decision: {
+            action: 'approved', revision: 'r2', sequence: 2,
+            requestCompleted: false, rechecked: 0,
+          },
+        });
+      }
+      throw new Error(`unexpected ${String(url)}`);
+    });
+    const completion = await fetchSpecProposalCompletion({
+      proposal, decisionSession: 'session-1', fetchImpl: fetchImpl as any,
+    });
+    expect(completion).toBeNull();
+  });
+
+  it('reconciles a lost connection to a failed approval', async () => {
+    const failed = proposalState(proposal, {
+      target: 'project:project-demo', state: 'failed', revisionId: 'r2', sequence: 2,
+      approvalId: 'approval-2', error: 'Post-publication revalidation failed.',
+    });
+    const fetchImpl = vi.fn(async (url: any, init?: any) => {
+      if (String(url) === 'api/yapa.spec-proposals' && init?.method === 'POST') {
+        throw new TypeError('Failed to fetch');
+      }
+      if (String(url).startsWith('api/yapa.spec-proposals?proposal=')) {
+        return reply({ proposal: failed, decision: null });
+      }
+      if (String(url).startsWith('api/yapa.spec?')) {
+        return reply({ spec: { revision: 'r2', sequence: 2, requestId: 'batch-1' } });
+      }
+      throw new Error(`unexpected ${String(url)}`);
+    });
+    const times = [0, 6_000];
+    const result = await requestSpecDecision({
+      sessionId: 'session-1', proposal, fetchImpl: fetchImpl as any, now: () => times.shift() ?? 6_000,
+    });
+    expect(result.kind).toBe('failed');
+    if (result.kind !== 'failed') return;
+    expect(result.message).toContain('post-publication revalidation failed: Post-publication revalidation failed.');
+    expect(result.approval.state).toBe('failed');
   });
 
   it('does not mistake another revision for approval of a stale proposal', async () => {

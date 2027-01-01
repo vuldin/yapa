@@ -201,6 +201,8 @@ export interface SpecProposalApproval {
 /** A proposal waiting for the person's decision, as the composer card lists it. */
 export interface PendingSpecProposal {
   id: string; requestId: string; collection: string; target?: string; parentRevisionId: string; changeLine: string; before: string; after: string;
+  /** True when the proposal resolves a single-batch spec-change batch task. */
+  batch?: boolean;
   /** Session that proposed it, when known; a request task card can act on it from another session. */
   sessionId?: string;
   /** Live task revalidation progress while this proposal is being approved. */
@@ -221,11 +223,21 @@ export function specDecisionMessage(p: PendingSpecProposal, action: 'approve' | 
       ? `; ${body.rechecked} waiting task${body.rechecked === 1 ? '' : 's'} re-checked`
       : `; ${body.rechecked} open task${body.rechecked === 1 ? '' : 's'} revalidated`)
     : '';
-  const completed = body?.requestCompleted === true ? `; request ${p.requestId} completed` : '';
+  const completed = body?.requestCompleted === true
+    ? `; ${p.batch ? `batch ${p.requestId} closed` : `request ${p.requestId} completed`}`
+    : '';
   const revalidating = body?.requestCompleted === false ? '; post-publication revalidation is still running' : '';
+  const proceed = body?.requestCompleted === true ? ' — proceed' : '';
   if (p.target === 'baseline' || body?.baseline === true) {
-    return `[YAPA spec card] I approved baseline spec proposal ${p.id}: approval ${body?.approvalId ?? body?.revision ?? '?'} recorded for ${p.collection}'s baseline spec change${completed}${rechecked}${revalidating}.`;
+    return `[YAPA spec card] I approved baseline spec proposal ${p.id}: approval ${body?.approvalId ?? body?.revision ?? '?'} recorded for ${p.collection}'s baseline spec change${completed}${rechecked}${revalidating}${proceed}.`;
   }
   return `[YAPA spec card] I approved spec proposal ${p.id}: published revision ${body?.revision ?? '?'}`
-    + `${body?.sequence ? ` (sequence ${body.sequence})` : ''} of ${p.collection}'s own spec${completed}${rechecked}${revalidating}.`;
+    + `${body?.sequence ? ` (sequence ${body.sequence})` : ''} of ${p.collection}'s own spec${completed}${rechecked}${revalidating}${proceed}.`;
+}
+
+/** The agent-targeted notice for a lost approval response that reconciled to a failed outcome. */
+export function specApprovalFailureMessage(p: PendingSpecProposal, detail?: string): string {
+  const explanation = typeof detail === 'string' && detail.trim() ? ` ${detail.trim()}` : '';
+  const proposalLabel = p.target === 'baseline' ? 'baseline spec proposal' : 'spec proposal';
+  return `[YAPA spec card] Approval of ${proposalLabel} ${p.id} for request ${p.requestId} did not complete; the request remains gated.${explanation}`;
 }

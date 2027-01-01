@@ -1242,6 +1242,7 @@ describe('spec proposal diff windows', () => {
   const proposalFor = (sessionId: string, taskId: string) => ({
     id: `spec-proposal-${sessionId}`, requestId: taskId, collection: 'project-test',
     target: 'project:project-test', parentRevisionId: 'spec-rev-1',
+    ...(taskId.startsWith('batch-') ? { batch: true } : {}),
     changeLine: 'Changes: SCOPE-2.', before, after, sessionId,
   });
 
@@ -1321,8 +1322,18 @@ describe('spec proposal diff windows', () => {
       target: 'project:project-test', state: 'revalidating', revisionId: 'spec-rev-2', sequence: 2, approvalId: 'approval-2',
     };
     let hostProposals: any[] = [];
+    let hostDecision: any = null;
     const fetchMock = vi.fn(async (url: any, init?: any) => {
       const u = String(url);
+      if (u.startsWith('api/yapa.spec-proposals?proposal=') && !init?.method) {
+        return {
+          ok: true,
+          json: async () => ({
+            proposal: hostProposals.find(p => p.id === proposal.id) ?? null,
+            decision: hostDecision,
+          }),
+        };
+      }
       if (u.startsWith('api/yapa.spec-proposals?') && !init?.method) {
         return { ok: true, json: async () => ({ proposals: hostProposals }) };
       }
@@ -1366,12 +1377,19 @@ describe('spec proposal diff windows', () => {
     await until(() => textOf(taskDock.tree).includes('Approval recorded; revalidating open tasks'));
     expect(textOf(taskDock.tree)).toContain('Revalidating open tasks 1/3');
     expect(findAll(taskDock.tree, node => node.type === 'button' && textOf(node) === 'Approve')).toHaveLength(0);
-    expect(notify).toHaveBeenCalledTimes(1);
-    expect(notify.mock.calls[0][1]).toContain('post-publication revalidation is still running');
+    expect(notify).not.toHaveBeenCalled();
 
+    hostDecision = {
+      action: 'approved', revision: 'spec-rev-2', sequence: 2, collection: 'project-test',
+      requestId: taskId, sessionId, batch: true, requestCompleted: true, rechecked: 2,
+    };
     hostProposals = [];
     for (const poll of polls) poll();
     await until(() => taskDock.tree === null);
+    await until(() => notify.mock.calls.length === 1);
+    expect(notify.mock.calls[0][0]).toBe(sessionId);
+    expect(notify.mock.calls[0][1]).toContain('batch batch-task-early-approval closed');
+    expect(notify.mock.calls[0][1]).toContain('2 open tasks revalidated — proceed.');
   });
 
   it('closes a composer proposal window the host no longer knows about', async () => {
@@ -1435,6 +1453,7 @@ describe('spec proposal diff windows', () => {
     expect(findAll(dock.tree, node => node.type === 'button' && textOf(node) === 'Reject')).toHaveLength(0);
     expect(notify).toHaveBeenCalledTimes(1);
     expect(notify.mock.calls[0][1]).toContain('published revision spec-rev-2');
+    expect(notify.mock.calls[0][1]).toContain('— proceed');
     expect(hostProposals).toEqual([]);
   });
 
@@ -1451,8 +1470,18 @@ describe('spec proposal diff windows', () => {
       target: 'project:project-test', state: 'revalidating', revisionId: 'spec-rev-2', sequence: 2, approvalId: 'approval-2',
     };
     let hostProposals: any[] = [proposal];
+    let hostDecision: any = null;
     const fetchMock = vi.fn(async (url: any, init?: any) => {
       const u = String(url);
+      if (u.startsWith('api/yapa.spec-proposals?proposal=') && !init?.method) {
+        return {
+          ok: true,
+          json: async () => ({
+            proposal: hostProposals.find(item => item.id === proposal.id) ?? null,
+            decision: hostDecision,
+          }),
+        };
+      }
       if (u.startsWith('api/yapa.spec-proposals?') && !init?.method) {
         return { ok: true, json: async () => ({ proposals: hostProposals }) };
       }
@@ -1478,13 +1507,19 @@ describe('spec proposal diff windows', () => {
     await until(() => textOf(dock.tree).includes('Approval recorded; revalidating open tasks'));
     expect(textOf(dock.tree)).toContain('Revalidating open tasks 1/3');
     expect(findAll(dock.tree, node => node.type === 'button' && textOf(node) === 'Approve')).toHaveLength(0);
-    expect(notify).toHaveBeenCalledTimes(1);
-    expect(notify.mock.calls[0][1]).toContain('post-publication revalidation is still running');
+    expect(notify).not.toHaveBeenCalled();
 
+    hostDecision = {
+      action: 'approved', revision: 'spec-rev-2', sequence: 2, collection: 'project-test',
+      requestId: taskId, sessionId, requestCompleted: true, rechecked: 3,
+    };
     hostProposals = [];
     for (const poll of polls) poll();
     await until(() => textOf(dock.tree).includes('Approved: published revision spec-rev-2'));
+    await until(() => notify.mock.calls.length === 1);
     expect(textOf(dock.tree)).toContain('Approved: published revision spec-rev-2 (sequence 2)');
+    expect(notify.mock.calls[0][1]).toContain('request request-early-response completed');
+    expect(notify.mock.calls[0][1]).toContain('3 open tasks revalidated — proceed.');
   });
 
   it('keeps approval progress in the composer dock when both surfaces see an approved proposal', async () => {
@@ -1510,8 +1545,18 @@ describe('spec proposal diff windows', () => {
       { ...proposal, approval, progress: { completed: 1, total: 3 } },
       other,
     ];
+    let hostDecision: any = null;
     const fetchMock = vi.fn(async (url: any, init?: any) => {
       const u = String(url);
+      if (u.startsWith('api/yapa.spec-proposals?proposal=') && !init?.method) {
+        return {
+          ok: true,
+          json: async () => ({
+            proposal: hostProposals.find(item => item.id === proposal.id) ?? null,
+            decision: hostDecision,
+          }),
+        };
+      }
       if (u.startsWith('api/yapa.spec-proposals?') && !init?.method) {
         return { ok: true, json: async () => ({ proposals: hostProposals }) };
       }
@@ -1522,10 +1567,11 @@ describe('spec proposal diff windows', () => {
     });
     globalThis.fetch = fetchMock as any;
     const baseActions = taskDockCall.options.inject().taskActions;
-    const taskActions = { ...baseActions, notify: vi.fn(async () => {}) };
+    const notify = vi.fn(async () => {});
+    const taskActions = { ...baseActions, notify };
     await baseActions.open({ task: batchTask(sessionId, taskId), collection: 'project-test', currentSessionId: sessionId });
     const taskDock = new MiniRenderer(YapaTaskDock, { sessionId, t, taskActions });
-    const proposalDock = new MiniRenderer(YapaSpecProposalDock, { sessionId, t });
+    const proposalDock = new MiniRenderer(YapaSpecProposalDock, { sessionId, t, taskActions });
 
     await until(() => textOf(proposalDock.tree).includes('New silence.'));
     await until(() => textOf(taskDock.tree).includes('revalidation progress is shown in the card above'));
@@ -1551,13 +1597,22 @@ describe('spec proposal diff windows', () => {
     expect(textOf(taskDock.tree)).not.toContain('New silence.');
     expect(textOf(taskDock.tree)).not.toContain('Revalidating open tasks');
 
+    hostDecision = {
+      action: 'approved', revision: 'spec-rev-2', sequence: 2, collection: 'project-test',
+      requestId: taskId, sessionId, batch: true, requestCompleted: true, rechecked: 1,
+    };
     hostProposals = [other];
     for (const poll of polls) poll();
     await until(() => textOf(proposalDock.tree).includes('Approved: published revision spec-rev-2'));
     await until(() => taskDock.tree === null);
+    await until(() => notify.mock.calls.length === 1);
     expect(findAll(proposalDock.tree, node => node.props?.className === 'yapa-spec-diff yapa-spec-done')).toHaveLength(1);
     expect(textOf(proposalDock.tree)).toContain('Other silence.');
     expect(findAll(proposalDock.tree, node => node.type === 'button' && textOf(node) === 'Approve')).toHaveLength(1);
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify.mock.calls[0][0]).toBe(sessionId);
+    expect(notify.mock.calls[0][1]).toContain('batch batch-approved-both-surfaces closed');
+    expect(notify.mock.calls[0][1]).toContain('1 open task revalidated — proceed.');
   });
 
   it('points a failed approval to the composer dock without duplicating its diff', async () => {
@@ -1611,8 +1666,18 @@ describe('spec proposal diff windows', () => {
       target: 'project:project-test', state: 'revalidating', revisionId: 'spec-rev-2', sequence: 2, approvalId: 'approval-2',
     };
     let hostProposals: any[] = [];
+    let hostDecision: any = null;
     const fetchMock = vi.fn(async (url: any, init?: any) => {
       const u = String(url);
+      if (u.startsWith('api/yapa.spec-proposals?proposal=') && !init?.method) {
+        return {
+          ok: true,
+          json: async () => ({
+            proposal: hostProposals.find(item => item.id === proposal.id) ?? null,
+            decision: hostDecision,
+          }),
+        };
+      }
       if (u.startsWith('api/yapa.spec-proposals?') && !init?.method) {
         return { ok: true, json: async () => ({ proposals: hostProposals }) };
       }
@@ -1657,6 +1722,7 @@ describe('spec proposal diff windows', () => {
     await until(() => textOf(taskDock.tree).includes('Approval recorded; revalidating open tasks'));
     await until(() => textOf(taskDock.tree).includes('Revalidating open tasks 1/3'));
     expect(proposalDock.tree).toBeNull();
+    expect(notify).not.toHaveBeenCalled();
     hostProposals = [{ ...proposal, approval, progress: { completed: 2, total: 3 } }];
     for (const poll of polls) poll();
     await until(() => textOf(taskDock.tree).includes('Revalidating open tasks 2/3'));
@@ -1668,12 +1734,77 @@ describe('spec proposal diff windows', () => {
     expect(textOf(taskDock.tree)).toContain('New silence.');
     expect(textOf(taskDock.tree)).not.toContain('Approved: published revision');
 
+    hostDecision = {
+      action: 'approved', revision: 'spec-rev-2', sequence: 2, collection: 'project-test',
+      requestId: taskId, sessionId, batch: true, requestCompleted: true, rechecked: 2,
+    };
     hostProposals = [];
     for (const poll of polls) poll();
     await until(() => taskDock.tree === null);
     await until(() => textOf(proposalDock.tree).includes('Approved: published revision spec-rev-2'));
+    await until(() => notify.mock.calls.length === 1);
     expect(findAll(proposalDock.tree, node => node.props?.className === 'yapa-spec-diff yapa-spec-done')).toHaveLength(1);
     expect(findAll(proposalDock.tree, node => node.type === 'button' && textOf(node) === 'Approve')).toHaveLength(0);
+    expect(notify.mock.calls[0][0]).toBe(sessionId);
+    expect(notify.mock.calls[0][1]).toContain('batch batch-task-card-approval-dock closed');
+    expect(notify.mock.calls[0][1]).toContain('2 open tasks revalidated — proceed.');
+  });
+
+  it('notifies the agent distinctly when a task-card approval response is lost and revalidation failed', async () => {
+    vi.stubGlobal('setInterval', () => 1);
+    const sessionId = 'session-task-card-lost-failure';
+    const taskId = 'batch-task-card-lost-failure';
+    const proposal = proposalFor(sessionId, taskId);
+    const approval = {
+      target: 'project:project-test', state: 'failed', revisionId: 'spec-rev-2', sequence: 2,
+      approvalId: 'approval-2', error: 'Post-publication revalidation failed.',
+    };
+    const failedProposal = { ...proposal, approval, progress: { completed: 2, total: 3 } };
+    let hostProposals: any[] = [proposal];
+    const fetchMock = vi.fn(async (url: any, init?: any) => {
+      const u = String(url);
+      if (u.startsWith('api/yapa.spec-proposals?proposal=')) {
+        return { ok: true, json: async () => ({ proposal: failedProposal, decision: null }) };
+      }
+      if (u.startsWith('api/yapa.spec-proposals?') && !init?.method) {
+        return { ok: true, json: async () => ({ proposals: hostProposals }) };
+      }
+      if (u === 'api/yapa.spec-proposals' && init?.method === 'POST') {
+        hostProposals = [failedProposal];
+        throw new TypeError('Failed to fetch');
+      }
+      if (u === 'api/yapa.task-spec-change' && init?.method === 'POST') {
+        return { ok: true, json: async () => ({ ok: true, briefVersion: 4 }) };
+      }
+      if (u === 'api/yapa.task-spec-diff' && init?.method === 'POST') {
+        return { ok: true, json: async () => ({ proposal }) };
+      }
+      if (u.startsWith('api/yapa.spec?')) {
+        return { ok: true, json: async () => ({ spec: { revision: 'spec-rev-2', sequence: 2, requestId: taskId } }) };
+      }
+      return { ok: false, json: async () => ({}) };
+    });
+    globalThis.fetch = fetchMock as any;
+    const baseActions = taskDockCall.options.inject().taskActions;
+    const notify = vi.fn(async () => {});
+    const taskActions = { ...baseActions, notify };
+    await baseActions.open({ task: batchTask(sessionId, taskId), collection: 'project-test', currentSessionId: sessionId });
+    const taskDock = new MiniRenderer(YapaTaskDock, { sessionId, t, taskActions });
+    await until(() => textOf(taskDock.tree).includes(t('tasks.spec.viewDiff')));
+    findAll(taskDock.tree, node => node.type === 'button' && textOf(node) === t('tasks.spec.viewDiff'))[0]
+      .props.onClick();
+    await until(() => textOf(taskDock.tree).includes('New silence.'));
+    const approve = findAll(taskDock.tree, node => node.type === 'button' && textOf(node) === 'Approve');
+    expect(approve).toHaveLength(1);
+    approve[0].props.onClick();
+    await until(() => textOf(taskDock.tree).includes('Post-publication revalidation failed.'));
+    await until(() => notify.mock.calls.length === 1);
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify.mock.calls[0][0]).toBe(sessionId);
+    const message = notify.mock.calls[0][1];
+    expect(message).toContain('did not complete; the request remains gated.');
+    expect(message).toContain('Post-publication revalidation failed.');
+    expect(message).not.toContain('proceed');
   });
 
   it('shows the reconciled approval state and elapsed failure when the approval connection is lost', async () => {
@@ -1718,8 +1849,98 @@ describe('spec proposal diff windows', () => {
     expect(text).toContain('Approval recorded; revalidating open tasks');
     expect(text).toContain('Revalidating open tasks 2/3');
     expect(findAll(dock.tree, node => node.type === 'button' && textOf(node) === 'Approve')).toHaveLength(0);
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it('notifies once when a lost approval response reconciles to a completed approval', async () => {
+    vi.stubGlobal('setInterval', () => 1);
+    const sessionId = 'session-lost-success';
+    const taskId = 'request-lost-success';
+    const proposal = proposalFor(sessionId, taskId);
+    let hostProposals: any[] = [proposal];
+    const decision = {
+      action: 'approved', revision: 'spec-rev-2', sequence: 25, collection: 'project-test',
+      requestId: taskId, sessionId, requestCompleted: true, rechecked: 3,
+    };
+    const fetchMock = vi.fn(async (url: any, init?: any) => {
+      const u = String(url);
+      if (u === 'api/yapa.spec-proposals' && init?.method === 'POST') {
+        hostProposals = [];
+        throw new TypeError('Failed to fetch');
+      }
+      if (u.startsWith('api/yapa.spec-proposals?proposal=')) {
+        return { ok: true, json: async () => ({ proposal: null, decision }) };
+      }
+      if (u.startsWith('api/yapa.spec-proposals?') && !init?.method) {
+        return { ok: true, json: async () => ({ proposals: hostProposals }) };
+      }
+      if (u.startsWith('api/yapa.spec?')) {
+        return { ok: true, json: async () => ({ spec: { revision: 'spec-rev-2', sequence: 25, requestId: taskId } }) };
+      }
+      return { ok: false, json: async () => ({}) };
+    });
+    globalThis.fetch = fetchMock as any;
+    const notify = vi.fn(async () => {});
+    const taskActions = { ...taskDockCall.options.inject().taskActions, notify };
+    const dock = new MiniRenderer(YapaSpecProposalDock, { sessionId, t, taskActions });
+    await until(() => textOf(dock.tree).includes('Approve'));
+    findAll(dock.tree, node => node.type === 'button' && textOf(node) === 'Approve')[0]
+      .props.onClick();
+    await until(() => textOf(dock.tree).includes('Approved: published revision spec-rev-2'));
+    await until(() => notify.mock.calls.length === 1);
+    await new Promise(resolve => setTimeout(resolve, 0));
     expect(notify).toHaveBeenCalledTimes(1);
-    expect(notify.mock.calls[0][1]).toContain('post-publication revalidation is still running');
+    expect(notify.mock.calls[0][0]).toBe(sessionId);
+    const message = notify.mock.calls[0][1];
+    expect(message).toContain('published revision spec-rev-2 (sequence 25)');
+    expect(message).toContain('request request-lost-success completed');
+    expect(message).toContain('3 open tasks revalidated — proceed.');
+    expect(message).not.toContain('post-publication revalidation is still running');
+  });
+
+  it('notifies the agent distinctly when a lost approval response resolves to failure', async () => {
+    vi.stubGlobal('setInterval', () => 1);
+    const sessionId = 'session-lost-failure';
+    const taskId = 'request-lost-failure';
+    const proposal = proposalFor(sessionId, taskId);
+    const approval = {
+      target: 'project:project-test', state: 'failed', revisionId: 'spec-rev-2', sequence: 2,
+      approvalId: 'approval-2', error: 'Post-publication revalidation failed.',
+    };
+    const failedProposal = { ...proposal, approval, progress: { completed: 2, total: 3 } };
+    let hostProposals: any[] = [proposal];
+    const fetchMock = vi.fn(async (url: any, init?: any) => {
+      const u = String(url);
+      if (u === 'api/yapa.spec-proposals' && init?.method === 'POST') {
+        hostProposals = [failedProposal];
+        throw new TypeError('Failed to fetch');
+      }
+      if (u.startsWith('api/yapa.spec-proposals?proposal=')) {
+        return { ok: true, json: async () => ({ proposal: failedProposal, decision: null }) };
+      }
+      if (u.startsWith('api/yapa.spec-proposals?') && !init?.method) {
+        return { ok: true, json: async () => ({ proposals: hostProposals }) };
+      }
+      if (u.startsWith('api/yapa.spec?')) {
+        return { ok: true, json: async () => ({ spec: { revision: 'spec-rev-2', sequence: 2, requestId: taskId } }) };
+      }
+      return { ok: false, json: async () => ({}) };
+    });
+    globalThis.fetch = fetchMock as any;
+    const notify = vi.fn(async () => {});
+    const taskActions = { ...taskDockCall.options.inject().taskActions, notify };
+    const dock = new MiniRenderer(YapaSpecProposalDock, { sessionId, t, taskActions });
+    await until(() => textOf(dock.tree).includes('Approve'));
+    findAll(dock.tree, node => node.type === 'button' && textOf(node) === 'Approve')[0]
+      .props.onClick();
+    await until(() => textOf(dock.tree).includes('Post-publication revalidation failed.'));
+    await until(() => notify.mock.calls.length === 1);
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify.mock.calls[0][0]).toBe(sessionId);
+    const message = notify.mock.calls[0][1];
+    expect(message).toContain('did not complete; the request remains gated.');
+    expect(message).toContain('Post-publication revalidation failed.');
+    expect(message).not.toContain('proceed');
   });
 
   it('shows live task revalidation progress while a proposal is publishing', async () => {

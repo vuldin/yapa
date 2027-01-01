@@ -28,6 +28,9 @@ interface DecisionRecord {
   sequence?: number;
   collection?: string;
   requestId?: string;
+  batch?: boolean;
+  requestCompleted?: boolean;
+  rechecked?: number;
 }
 
 export type SpecDecisionResult =
@@ -175,6 +178,7 @@ function decisionBody(proposal: PendingSpecProposal, decision: DecisionRecord, c
     collection: proposal.collection,
     requestCompleted: completed,
     revalidation: completed ? 'complete' : 'running',
+    ...(typeof decision.rechecked === 'number' ? { rechecked: decision.rechecked } : {}),
     ...(baseline
       ? { baseline: true, approvalId: decision.revision, revision: decision.revision }
       : {
@@ -182,6 +186,37 @@ function decisionBody(proposal: PendingSpecProposal, decision: DecisionRecord, c
         ...(decision.sequence !== undefined ? { sequence: decision.sequence } : {}),
       }),
   };
+}
+
+/**
+ * Read the final decision for a completed approval. Returns the notification
+ * body only after the Host recorded the completed decision, so a caller cannot
+ * mistake the earlier publish response for the end of revalidation.
+ */
+export async function fetchSpecProposalCompletion(input: {
+  proposal: PendingSpecProposal;
+  decisionSession: string;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<{ body: any } | null> {
+  const fetchImpl = input.fetchImpl ?? (globalThis.fetch as typeof fetch);
+  const timeoutMs = input.timeoutMs ?? RECONCILE_TIMEOUT_MS;
+  const query = new URLSearchParams({ proposal: input.proposal.id, session: input.decisionSession });
+  try {
+    const response = await fetchWithTimeout(
+      fetchImpl,
+      `api/yapa.spec-proposals?${query.toString()}`,
+      { headers: { accept: 'application/json' } },
+      timeoutMs,
+    );
+    if (!response.ok) return null;
+    const payload = await readJsonWithTimeout(response, timeoutMs) as { decision?: DecisionRecord | null } | null;
+    const decision = payload?.decision;
+    if (!decision || decision.action !== 'approved' || decision.requestCompleted === false) return null;
+    return { body: decisionBody(input.proposal, decision, true) };
+  } catch {
+    return null;
+  }
 }
 
 function approvalBody(proposal: PendingSpecProposal, approval: SpecProposalApproval, completed: boolean): any {
@@ -285,7 +320,7 @@ function reconciledResult(
 ): SpecDecisionResult {
   const proposal = input.proposal;
   const decision = state.decision;
-  if (decision?.action === 'approved') {
+  if (decision?.action === 'approved' && decision.requestCompleted !== false) {
     const body = decisionBody(proposal, decision, true);
     return {
       kind: 'approved',
