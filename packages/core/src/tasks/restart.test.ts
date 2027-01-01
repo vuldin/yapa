@@ -1,6 +1,6 @@
 import { describe, expect, it, beforeEach, afterEach } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createConfig, resetConfig, setConfig } from '../config.js';
@@ -46,6 +46,40 @@ async function markMerged(taskId: string, mergeCommit = SHA): Promise<void> {
   await updateTask(taskId, {
     integration: { status: 'merged', branch: 'branch', mergeCommit },
   }, { actor: 'agent' });
+}
+
+function gitIn(repo: string, args: string[]): string {
+  return execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+}
+
+function initGitRepo(repo: string): void {
+  mkdirSync(repo, { recursive: true });
+  gitIn(repo, ['init', '-q', '-b', 'main']);
+  gitIn(repo, ['config', 'user.email', 'test@example.com']);
+  gitIn(repo, ['config', 'user.name', 'Test']);
+}
+
+function commitText(repo: string, text: string, message: string): string {
+  writeFileSync(join(repo, 'file.txt'), text);
+  gitIn(repo, ['add', 'file.txt']);
+  gitIn(repo, ['commit', '-q', '-m', message]);
+  return gitIn(repo, ['rev-parse', 'HEAD']);
+}
+
+function writeDevPackage(repo: string): string {
+  const packageDir = join(repo, 'packages', 'dsh');
+  mkdirSync(join(packageDir, 'dist'), { recursive: true });
+  writeFileSync(join(packageDir, 'package.json'), JSON.stringify({ name: '@vuldin/yapa' }) + '\n');
+  writeFileSync(join(packageDir, 'dist', 'index.js'), 'loaded\n');
+  return packageDir;
+}
+
+function writeDevProfile(profilesRoot: string, packageDir: string, name = 'desktop'): void {
+  const profileDir = join(profilesRoot, name);
+  mkdirSync(profileDir, { recursive: true });
+  writeFileSync(join(profileDir, 'package.json'), JSON.stringify({
+    dependencies: { '@vuldin/yapa': `link:${packageDir}` },
+  }) + '\n');
 }
 
 describe('host restart verification', () => {
@@ -157,6 +191,119 @@ describe('host restart verification', () => {
     writeFileSync(stateFile, JSON.stringify({ installedCommit: SHA, releaseDir, repoRoot: root }));
     const result = await verifyRestartVerificationTasks({ loadedBuildPath: loadedBuild, stateFile });
     expect(result).toMatchObject({ status: 'loaded-build-mismatch', closed: [], open: [restart.childId] });
+    expect(result.reason).toMatch(/local-dsh-install\.mjs/);
+    expect((await getTask(restart.childId))?.metadata.status).not.toBe('complete');
+  });
+
+  it('closes a restart child when a dev-linked checkout HEAD contains the merge', async () => {
+    const repo = join(root, 'devrepo');
+    initGitRepo(repo);
+    commitText(repo, 'base\n', 'base');
+    const merge = commitText(repo, 'merge\n', 'merge');
+    const head = commitText(repo, 'after\n', 'after');
+    const packageDir = writeDevPackage(repo);
+    const profilesRoot = join(root, 'profiles');
+    writeDevProfile(profilesRoot, packageDir);
+    const taskId = await createTask('Dev-linked merged change', DOR, C);
+    await markMerged(taskId, merge);
+    const restart = await ensureRestartVerificationTask({ taskId, mergeCommit: merge, now: 1_800_000_000 });
+    await updateTask(taskId, { status: 'verifying', evidence: 'merged' }, { actor: 'agent' });
+    await completeTask(taskId, undefined, { actor: 'agent' });
+    const releaseDir = join(root, 'release');
+    mkdirSync(releaseDir, { recursive: true });
+    const stateFile = join(root, 'dsh-install-state.json');
+    writeFileSync(stateFile, JSON.stringify({ installedCommit: 'c'.repeat(40), releaseDir, repoRoot: repo }));
+
+    const result = await verifyRestartVerificationTasks({
+      loadedBuildPath: join(packageDir, 'dist', 'index.js'),
+      stateFile,
+      dshProfilesRoot: profilesRoot,
+      now: 1_800_000_100,
+    });
+    expect(result).toMatchObject({
+      status: 'verified',
+      comparison: 'dev-checkout',
+      devProfile: 'desktop',
+      devCheckout: realpathSync(repo),
+      devCommit: head,
+      closed: [restart.childId],
+      open: [],
+    });
+    const child = await getTask(restart.childId);
+    expect(child?.metadata.status).toBe('complete');
+    const evidence = String(child?.metadata.evidence);
+    expect(evidence).toContain(realpathSync(repo));
+    expect(evidence).toContain(head);
+    expect(evidence).toContain(merge);
+    expect((await getTask(restart.parentIds[0]))?.metadata.status).toBe('complete');
+  });
+
+  it('uses a linked development checkout when the install state is missing', async () => {
+    const repo = join(root, 'devrepo');
+    initGitRepo(repo);
+    commitText(repo, 'base\n', 'base');
+    const merge = commitText(repo, 'merge\n', 'merge');
+    const head = commitText(repo, 'after\n', 'after');
+    const packageDir = writeDevPackage(repo);
+    const profilesRoot = join(root, 'profiles');
+    writeDevProfile(profilesRoot, packageDir);
+    const taskId = await createTask('Dev-linked change without install state', DOR, C);
+    await markMerged(taskId, merge);
+    const restart = await ensureRestartVerificationTask({ taskId, mergeCommit: merge, now: 1_800_000_000 });
+
+    const result = await verifyRestartVerificationTasks({
+      loadedBuildPath: join(packageDir, 'dist', 'index.js'),
+      stateFile: join(root, 'missing-dsh-install-state.json'),
+      dshProfilesRoot: profilesRoot,
+    });
+    expect(result).toMatchObject({
+      status: 'verified',
+      comparison: 'dev-checkout',
+      devProfile: 'desktop',
+      devCheckout: realpathSync(repo),
+      devCommit: head,
+      closed: [restart.childId],
+      open: [],
+    });
+    expect((await getTask(restart.childId))?.metadata.status).toBe('complete');
+  });
+
+  it('leaves a restart child open when a dev-linked checkout HEAD does not contain the merge', async () => {
+    const repo = join(root, 'devrepo');
+    initGitRepo(repo);
+    commitText(repo, 'base\n', 'base');
+    gitIn(repo, ['checkout', '-q', '-b', 'feature']);
+    const merge = commitText(repo, 'feature\n', 'feature merge');
+    gitIn(repo, ['checkout', '-q', 'main']);
+    const head = commitText(repo, 'main\n', 'main after');
+    const packageDir = writeDevPackage(repo);
+    const profilesRoot = join(root, 'profiles');
+    writeDevProfile(profilesRoot, packageDir);
+    const taskId = await createTask('Dev-linked unmerged feature', DOR, C);
+    await markMerged(taskId, merge);
+    const restart = await ensureRestartVerificationTask({ taskId, mergeCommit: merge, now: 1_800_000_000 });
+    const releaseDir = join(root, 'release');
+    mkdirSync(releaseDir, { recursive: true });
+    const stateFile = join(root, 'dsh-install-state.json');
+    writeFileSync(stateFile, JSON.stringify({ installedCommit: 'c'.repeat(40), releaseDir, repoRoot: repo }));
+
+    const result = await verifyRestartVerificationTasks({
+      loadedBuildPath: join(packageDir, 'dist', 'index.js'),
+      stateFile,
+      dshProfilesRoot: profilesRoot,
+    });
+    expect(result).toMatchObject({
+      status: 'unverified',
+      comparison: 'dev-checkout',
+      devProfile: 'desktop',
+      devCheckout: realpathSync(repo),
+      devCommit: head,
+      closed: [],
+      open: [restart.childId],
+    });
+    expect(result.errors?.[0]?.reason).toContain(realpathSync(repo));
+    expect(result.errors?.[0]?.reason).toContain(head);
+    expect(result.errors?.[0]?.reason).toContain(merge);
     expect((await getTask(restart.childId))?.metadata.status).not.toBe('complete');
   });
 
@@ -176,6 +323,7 @@ describe('host restart verification', () => {
       contains: () => false,
     });
     expect(result).toMatchObject({ status: 'unverified', closed: [], open: [restart.childId] });
+    expect(result.errors?.[0]?.reason).toMatch(/local-dsh-install\.mjs/);
     expect((await getTask(restart.childId))?.metadata.status).not.toBe('complete');
   });
 
@@ -189,6 +337,7 @@ describe('host restart verification', () => {
     });
     expect(result).toMatchObject({ status: 'no-install-state', open: [restart.childId], closed: [] });
     expect(result.reason).toContain(stateFile);
+    expect(result.reason).toMatch(/local-dsh-install\.mjs/);
   });
 
   it('creates the restart child before completing a merged task that lacks one', async () => {
