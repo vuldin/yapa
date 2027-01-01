@@ -50,12 +50,9 @@ import {
 } from './task-card-store.js';
 import { getTasksEnabled, setTasksEnabled, subscribeTasksEnabled } from './task-ui-state.js';
 import {
-  getDockProposalIds,
   getTaskCardProposalIds,
   notifyProposalRemoved,
-  setDockProposalIds,
   setTaskCardProposalIds,
-  subscribeDockProposals,
   subscribeProposalRemoved,
   subscribeTaskCardProposals,
 } from './spec-proposal-store.js';
@@ -271,16 +268,6 @@ function useSpecView(sessionId: string | undefined): SpecViewState | undefined {
     return subscribeSpecView(sessionId, () => setView(getSpecView(sessionId)));
   }, [sessionId]);
   return view;
-}
-
-function useDockProposalIds(sessionId: string | undefined): ReadonlySet<string> {
-  const [ids, setIds] = React.useState(() => getDockProposalIds(sessionId));
-  React.useEffect(() => {
-    setIds(getDockProposalIds(sessionId));
-    if (!sessionId) return undefined;
-    return subscribeDockProposals(sessionId, () => setIds(getDockProposalIds(sessionId)));
-  }, [sessionId]);
-  return ids;
 }
 
 function useTaskCardProposalIds(sessionId: string | undefined): ReadonlySet<string> {
@@ -799,7 +786,6 @@ export function YapaTaskDock(props: any): any {
     specTask ? sessionId : undefined,
     specTask ? card?.task.id : undefined,
   );
-  const dockProposalIds = useDockProposalIds(sessionId);
   const specDecisionInFlight = React.useRef(false);
   const observedApprovals = React.useRef(new Map<string, {
     proposal: PendingSpecProposal;
@@ -844,10 +830,11 @@ export function YapaTaskDock(props: any): any {
       ? pendingProposals.find(p => p.id === matchingGenerated.id) ?? matchingGenerated
       : pendingProposals.find(p => p.requestId === card.task.id && p.collection === card.collection))
     : undefined;
-  const specProposalInDock = !!specProposal && dockProposalIds.has(specProposal.id);
-  const ownSpecProposalId = specProposal && (showSpecDiff || specProposal.approval) && !specProposalInDock
-    ? specProposal.id
-    : undefined;
+  // The task card claims a proposal only while its View Diff is open here.
+  // Pending and approved proposals otherwise belong to the composer dock; the
+  // card never reads the dock's ownership, so neither surface can claim and
+  // release the same proposal in a loop.
+  const ownSpecProposalId = specProposal && showSpecDiff ? specProposal.id : undefined;
 
   React.useEffect(() => {
     setError(null);
@@ -1252,7 +1239,7 @@ export function YapaTaskDock(props: any): any {
       });
   };
   const requestedClauses = card.task.specChangeRequest?.clauses ?? [];
-  if (specProposal && !specProposalInDock && (showSpecDiff || specProposal.approval)) {
+  if (specProposal && showSpecDiff) {
     const approval = specProposal.approval;
     const cardError = error ?? (approval?.state === 'failed' ? approval.error : undefined);
     const footer = h(React.Fragment, null,
@@ -1287,8 +1274,8 @@ export function YapaTaskDock(props: any): any {
     const baselineProposal = specProposal.target === 'baseline';
     const proposalTitle = specProposal.approval
       ? (baselineProposal
-        ? 'Baseline approval recorded; revalidating'
-        : `Approval recorded; revalidating ${specProposal.collection}'s spec`)
+        ? translate('tasks.spec.baselineApprovalRecordedTitle')
+        : translate('tasks.spec.approvalRecordedTitle', { collection: specProposal.collection }))
       : translate(baselineProposal ? 'tasks.spec.waitingBaselineTitle' : 'tasks.spec.waitingTitle', {
         collection: specProposal.collection,
       });
@@ -1324,15 +1311,18 @@ export function YapaTaskDock(props: any): any {
       footer,
     });
   }
-  if (specProposal && specProposalInDock && (showSpecDiff || specProposal.approval)) {
+  if (specProposal && specProposal.approval) {
+    const approval = specProposal.approval;
     return specReviewStateNode({
-      title: specProposal.target === 'baseline'
-        ? translate('tasks.spec.waitingBaselineTitle', { collection: card.collection })
-        : translate('tasks.spec.requestTitle', { collection: card.collection }),
+      title: approval.state === 'failed'
+        ? translate('tasks.spec.approvalDidNotCompleteTitle')
+        : specProposal.target === 'baseline' || approval.target === 'baseline'
+          ? translate('tasks.spec.baselineApprovalRecordedTitle')
+          : translate('tasks.spec.approvalRecordedTitle', { collection: specProposal.collection }),
       meta: specProposal.target === 'baseline'
         ? translate('tasks.spec.baselineProposalMeta', { revision: specProposal.parentRevisionId })
         : `before: ${specProposal.parentRevisionId} · after: proposed`,
-      summary: translate('tasks.spec.shownInDock', {
+      summary: translate(approval.state === 'failed' ? 'tasks.spec.approvalDidNotCompleteInDock' : 'tasks.spec.approvalShownInDock', {
         id: specProposal.id,
         request: specProposal.requestId,
       }),
@@ -1915,7 +1905,6 @@ export function YapaSpecProposalDock(props: any): any {
     proposal: PendingSpecProposal;
     approval: NonNullable<PendingSpecProposal['approval']>;
   }>());
-  const shownKey = visibleItems.map(p => p.id).join(',');
   React.useEffect(() => {
     setNotices([]);
     setBusy({});
@@ -1939,14 +1928,6 @@ export function YapaSpecProposalDock(props: any): any {
   React.useEffect(() => {
     if (!sessionId) return undefined;
     return subscribeProposalRemoved(sessionId, (id: string) => drop(id));
-  }, [sessionId]);
-  React.useEffect(() => {
-    if (!sessionId) return;
-    setDockProposalIds(sessionId, shownKey ? shownKey.split(',') : []);
-  }, [sessionId, shownKey]);
-  React.useEffect(() => {
-    if (!sessionId) return undefined;
-    return () => setDockProposalIds(sessionId, []);
   }, [sessionId]);
   if ((!visibleItems.length && !notices.length) || !sessionId) return null;
 

@@ -1,39 +1,8 @@
-/** Which pending spec proposals the composer proposal dock is currently showing. */
-const shown = new Map<string, Set<string>>();
-const listeners = new Map<string, Set<() => void>>();
 /** Which pending spec proposals a session's task card is currently showing itself. */
 const taskCardShown = new Map<string, Set<string>>();
 const taskCardListeners = new Map<string, Set<() => void>>();
 const removedListeners = new Map<string, Set<(id: string) => void>>();
 const EMPTY: ReadonlySet<string> = new Set();
-
-function notify(sessionId: string): void {
-  for (const listener of listeners.get(sessionId) ?? []) listener();
-}
-
-export function getDockProposalIds(sessionId: string | undefined): ReadonlySet<string> {
-  return sessionId ? shown.get(sessionId) ?? EMPTY : EMPTY;
-}
-
-/** Record the proposal ids the composer dock currently renders for a session. */
-export function setDockProposalIds(sessionId: string, ids: readonly string[]): void {
-  const next = new Set(ids);
-  const previous = shown.get(sessionId);
-  if (previous && previous.size === next.size && [...next].every(id => previous.has(id))) return;
-  if (next.size) shown.set(sessionId, next);
-  else shown.delete(sessionId);
-  notify(sessionId);
-}
-
-export function subscribeDockProposals(sessionId: string, listener: () => void): () => void {
-  const bucket = listeners.get(sessionId) ?? new Set<() => void>();
-  bucket.add(listener);
-  listeners.set(sessionId, bucket);
-  return () => {
-    bucket.delete(listener);
-    if (bucket.size === 0) listeners.delete(sessionId);
-  };
-}
 
 export function getTaskCardProposalIds(sessionId: string | undefined): ReadonlySet<string> {
   return sessionId ? taskCardShown.get(sessionId) ?? EMPTY : EMPTY;
