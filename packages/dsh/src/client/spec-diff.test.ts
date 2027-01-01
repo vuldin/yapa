@@ -55,8 +55,15 @@ describe('spec card decision message', () => {
   it('names the published revision on approve and says nothing was published on reject', async () => {
     const { specDecisionMessage } = await import('./spec-diff.js');
     expect(specDecisionMessage(p, 'approve', { revision: 'r2', sequence: 4, rechecked: 3, requestCompleted: true }))
-      .toBe('[YAPA spec card] I approved spec proposal spec-proposal-1: published revision r2 (sequence 4) of project-yapa\'s own spec; request vuldin-819 completed; 3 open tasks revalidated.');
+      .toBe('[YAPA spec card] I approved spec proposal spec-proposal-1: published revision r2 (sequence 4) of project-yapa\'s own spec; request vuldin-819 completed; 3 open tasks revalidated — proceed.');
     expect(specDecisionMessage(p, 'reject', {})).toContain('Nothing was published');
+  });
+
+  it('names the closed batch and tells the agent to proceed only after completion', async () => {
+    const { specDecisionMessage } = await import('./spec-diff.js');
+    expect(specDecisionMessage({ ...p, batch: true }, 'approve', {
+      revision: 'r2', sequence: 4, rechecked: 3, requestCompleted: true,
+    })).toBe('[YAPA spec card] I approved spec proposal spec-proposal-1: published revision r2 (sequence 4) of project-yapa\'s own spec; batch vuldin-819 closed; 3 open tasks revalidated — proceed.');
   });
 
   it('carries a baseline approval without claiming a project spec revision was published', async () => {
@@ -68,8 +75,19 @@ describe('spec card decision message', () => {
     expect(message).toContain('approved baseline spec proposal spec-proposal-1');
     expect(message).toContain('approval baseline-spec-approval-1 recorded');
     expect(message).toContain('2 waiting tasks re-checked');
+    expect(message).toContain('— proceed.');
     expect(message).not.toContain('published revision');
     expect(specDecisionMessage(baseline, 'reject', {})).toContain('Nothing was approved or published');
+  });
+
+  it('notifies the agent distinctly when a lost approval response resolves to failure', async () => {
+    const { specApprovalFailureMessage } = await import('./spec-diff.js');
+    const message = specApprovalFailureMessage(p, 'The approval request lost its response; the revision was not published.');
+    expect(message).toContain('Approval of spec proposal spec-proposal-1 for request vuldin-819 did not complete; the request remains gated.');
+    expect(message).toContain('The approval request lost its response; the revision was not published.');
+    expect(message).not.toContain('proceed');
+    expect(specApprovalFailureMessage({ ...p, target: 'baseline' }, 'Post-publication checks failed.'))
+      .toContain('Approval of baseline spec proposal spec-proposal-1');
   });
 
   it('says post-publication revalidation is still running when the approval response came first', async () => {

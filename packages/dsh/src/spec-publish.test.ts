@@ -417,8 +417,8 @@ describe('spec publication through the harness approval prompt', () => {
       body: JSON.stringify({ taskId: created.batchId, collection: project, session: 'session-1' }),
     }));
     expect(response.status).toBe(200);
-    const body = await response.json() as { proposal: { id: string; target: string; sessionId: string } };
-    expect(body.proposal).toMatchObject({ target: `project:${project}`, sessionId: 'session-1' });
+    const body = await response.json() as { proposal: { id: string; target: string; sessionId: string; batch?: boolean } };
+    expect(body.proposal).toMatchObject({ target: `project:${project}`, sessionId: 'session-1', batch: true });
     expect(h.proposals.get(body.proposal.id)).toMatchObject({ requestId: created.batchId, sessionId: 'session-1', batch: true });
     expect((await getActiveProjectSpec(project))?.id).toBe(seeded.revision.id);
 
@@ -674,14 +674,20 @@ describe('spec publication through the harness approval prompt', () => {
     ));
     expect(await lookupDone.json()).toMatchObject({
       proposal: null,
-      decision: { action: 'approved', revision: decided.body.revision, sessionId: 'session-1' },
+      decision: {
+        action: 'approved', revision: decided.body.revision, sessionId: 'session-1',
+        requestCompleted: true, rechecked: expect.any(Number),
+      },
     });
     const retryAfterCompletion = await decideSpecProposal(h.proposals, h.decisions, {
       session: 'session-1', id: proposal.proposal_id, action: 'approve',
     });
     expect(retryAfterCompletion).toMatchObject({
       status: 200,
-      body: { idempotent: true, revision: decided.body.revision, requestCompleted: true },
+      body: {
+        idempotent: true, revision: decided.body.revision, requestCompleted: true,
+        rechecked: expect.any(Number),
+      },
     });
     expect((await getActiveProjectSpec(project))?.id).toBe(active?.id);
   });
@@ -728,6 +734,10 @@ describe('baseline batches and change-item withdrawal through DSH tools', () => 
       baselineRollout: 'not-offered',
     });
     expect(proposalsForRequest(h.proposals, created.batch_id)).toEqual([]);
+    expect(h.decisions.get(p.proposal_id)).toMatchObject({
+      action: 'approved', baseline: true, revision: (decided.body as any).approvalId,
+      requestCompleted: true, rechecked: expect.any(Number),
+    });
   });
 
   it('retries a recorded baseline approval when its post-publication finish was interrupted', async () => {

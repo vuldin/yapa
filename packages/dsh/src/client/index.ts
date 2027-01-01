@@ -71,6 +71,12 @@ import {
 import { parseMarkdown, type MdInline } from './markdown.js';
 import { changedHunks, diffLines, diffStats, readProposalMeta, specDecisionMessage, wordSpansFor, type DiffLine, type DiffSpan, type PendingSpecProposal } from './spec-diff.js';
 import { requestSpecDecision } from './spec-approval.js';
+import {
+  confirmSpecApprovalCompletion,
+  notifySpecApprovalCompleted,
+  notifySpecApprovalFailure,
+  type SpecAgentNotifier,
+} from './spec-approval-notify.js';
 import { specSectionViews, type SpecSectionView } from './spec-sections.js';
 
 // The module loader provides the baseline React through this factory require.
@@ -778,6 +784,9 @@ export function YapaSection(props: YapaSectionProps): any {
 export function YapaTaskDock(props: any): any {
   const { translate, locale } = useYapaTranslation(props);
   const sessionId = typeof props.sessionId === 'string' ? props.sessionId : undefined;
+  const notify = typeof props.taskActions?.notify === 'function'
+    ? props.taskActions.notify as SpecAgentNotifier
+    : undefined;
   const card = useTaskCard(sessionId);
   const tasksEnabled = useTasksEnabled();
   const cardAction = card ? taskCardAction(card.task) : undefined;
@@ -879,7 +888,12 @@ export function YapaTaskDock(props: any): any {
     for (const [id, record] of [...observedApprovals.current]) {
       if (present.has(id)) continue;
       observedApprovals.current.delete(id);
-      if (!sessionId || specDecisionInFlight.current) continue;
+      if (!sessionId) continue;
+      // The agent learns about completion here, or in the action handler if
+      // the proposal vanished before a poll observed the approval. Both paths
+      // share the one-notification guard.
+      void confirmSpecApprovalCompletion(record.proposal, notify, sessionId);
+      if (specDecisionInFlight.current) continue;
       if (card?.task.id !== record.proposal.requestId) continue;
       if (generatedProposal?.id === id) setGeneratedProposal(null);
       setShowSpecDiff(false);
@@ -892,7 +906,7 @@ export function YapaTaskDock(props: any): any {
     for (const p of pendingProposals) {
       if (p.approval) observedApprovals.current.set(p.id, { proposal: p, approval: p.approval });
     }
-  }, [pendingProposals, card?.task.id, generatedProposal?.id, sessionId]);
+  }, [pendingProposals, card?.task.id, generatedProposal?.id, sessionId, notify]);
 
   React.useEffect(() => {
     if (!sessionId) return undefined;
@@ -1129,10 +1143,9 @@ export function YapaTaskDock(props: any): any {
     setError(null);
     const proposal = specProposal;
     const decisionSession = proposal.sessionId ?? sessionId;
-    const notify = props.taskActions?.notify;
-    const notifyAgent = (body: any): void => {
+    const notifyRejected = (body: any): void => {
       if (typeof notify !== 'function') return;
-      notify(decisionSession, specDecisionMessage(proposal, decision, body)).catch(() => undefined);
+      void Promise.resolve(notify(decisionSession, specDecisionMessage(proposal, 'reject', body))).catch(() => undefined);
     };
     const releaseProposal = (): void => {
       setGeneratedProposal((prev: PendingSpecProposal | null) => (prev?.id === proposal.id ? null : prev));
@@ -1143,7 +1156,10 @@ export function YapaTaskDock(props: any): any {
     const finish = (body?: any): void => {
       releaseProposal();
       clearTaskCard(sessionId);
-      if (body) notifyAgent(body);
+      if (body) {
+        if (decision === 'reject') notifyRejected(body);
+        else void notifySpecApprovalCompleted(proposal, notify, body, sessionId);
+      }
       notifyTaskStatusChanged();
     };
     const showRecovered = (body: any, message: string, notifyNow: boolean): void => {
@@ -1153,8 +1169,14 @@ export function YapaTaskDock(props: any): any {
       releaseProposal();
       setShowSpecDiff(false);
       setError(message);
-      if (notifyNow) notifyAgent(body);
+      if (notifyNow) void notifySpecApprovalCompleted(proposal, notify, body, sessionId);
       notifyTaskStatusChanged();
+    };
+    const confirmIfGone = async (): Promise<boolean> => {
+      const remaining = await refreshPendingProposals();
+      if (!remaining || remaining.some(item => item.id === proposal.id)) return false;
+      await confirmSpecApprovalCompletion(proposal, notify, sessionId);
+      return true;
     };
     if (decision === 'reject') {
       decideProposal(decisionSession, proposal.id, 'reject')
@@ -1174,9 +1196,7 @@ export function YapaTaskDock(props: any): any {
           case 'response': {
             const body = result.body ?? {};
             if (body.requestCompleted === false) {
-              notifyAgent(body);
-              const remaining = await refreshPendingProposals();
-              if (remaining && !remaining.some(item => item.id === proposal.id)) {
+              if (await confirmIfGone()) {
                 // Revalidation finished before the follow-up poll; the card can close.
                 releaseProposal();
                 clearTaskCard(sessionId);
@@ -1188,23 +1208,28 @@ export function YapaTaskDock(props: any): any {
             break;
           }
           case 'approved': {
-            showRecovered(result.body, result.message, true);
+            showRecovered(result.body, result.message, result.completed);
             break;
           }
           case 'revalidating': {
-            notifyAgent(result.body);
             setError(result.message);
-            const remaining = await refreshPendingProposals();
-            if (remaining && !remaining.some(item => item.id === proposal.id)) {
+            if (await confirmIfGone()) {
               showRecovered(result.body, result.message, false);
             }
             break;
           }
-          case 'failed':
+          // requestSpecDecision produces 'failed' only after a lost or invalid
+          // approval response is reconciled to a failed approval.
+          case 'failed': {
+            setError(result.message);
+            await notifySpecApprovalFailure(proposal, notify, result.message, sessionId);
+            await refreshPendingProposals();
+            break;
+          }
           case 'pending':
           case 'unknown': {
             setError(result.message);
-            await refreshPendingProposals();
+            await confirmIfGone();
             break;
           }
         }
@@ -1895,6 +1920,9 @@ function noticeFromApproval(
 /** Composer card: proposed spec changes waiting for the person's decision, each with its full diff. */
 export function YapaSpecProposalDock(props: any): any {
   const sessionId = typeof props.sessionId === 'string' ? props.sessionId : undefined;
+  const notify = typeof props.taskActions?.notify === 'function'
+    ? props.taskActions.notify as SpecAgentNotifier
+    : undefined;
   const [items, drop, refresh] = usePendingSpecProposals(sessionId);
   const taskCardProposalIds = useTaskCardProposalIds(sessionId);
   const visibleItems = items.filter(p => !taskCardProposalIds.has(p.id));
@@ -1920,20 +1948,18 @@ export function YapaSpecProposalDock(props: any): any {
         ...prev.filter((notice: PublishedNotice) => notice.id !== id),
         noticeFromApproval(record.proposal, record.approval),
       ]);
+      if (sessionId) void confirmSpecApprovalCompletion(record.proposal, notify, sessionId);
     }
     for (const p of items) {
       if (p.approval) observedApprovals.current.set(p.id, { proposal: p, approval: p.approval });
     }
-  }, [items]);
+  }, [items, notify, sessionId]);
   React.useEffect(() => {
     if (!sessionId) return undefined;
     return subscribeProposalRemoved(sessionId, (id: string) => drop(id));
   }, [sessionId]);
   if ((!visibleItems.length && !notices.length) || !sessionId) return null;
 
-  const notify = typeof props.taskActions?.notify === 'function'
-    ? (id: string, text: string) => props.taskActions.notify(id, text) as Promise<void>
-    : undefined;
   const remove = (id: string): void => {
     observedApprovals.current.delete(id);
     notifyProposalRemoved(sessionId, id);
@@ -1962,9 +1988,9 @@ export function YapaSpecProposalDock(props: any): any {
       notice,
     ]);
   };
-  const notifyAgent = (p: PendingSpecProposal, action: 'approve' | 'reject', body: any): void => {
+  const notifyRejected = (p: PendingSpecProposal, body: any): void => {
     if (typeof notify !== 'function') return;
-    notify(p.sessionId ?? sessionId, specDecisionMessage(p, action, body)).catch(() => undefined);
+    void Promise.resolve(notify(p.sessionId ?? sessionId, specDecisionMessage(p, 'reject', body))).catch(() => undefined);
   };
   const act = (p: PendingSpecProposal, action: 'approve' | 'reject'): void => {
     if (busy[p.id]) return;
@@ -1975,7 +2001,7 @@ export function YapaSpecProposalDock(props: any): any {
       decideProposal(sessionId, p.id, 'reject')
         .then((body: any) => {
           remove(p.id);
-          notifyAgent(p, 'reject', body);
+          notifyRejected(p, body);
         })
         .catch((e: unknown) => {
           setCardError(p.id, e instanceof Error ? e.message : String(e));
@@ -1989,38 +2015,49 @@ export function YapaSpecProposalDock(props: any): any {
           case 'response': {
             const body = result.body ?? {};
             if (body.requestCompleted === false) {
-              notifyAgent(p, 'approve', body);
               const remaining = await refresh();
               if (remaining && !remaining.some(item => item.id === p.id)) {
-                addNotice(p, body);
+                const completion = await confirmSpecApprovalCompletion(p, notify, sessionId);
+                addNotice(p, completion?.body ?? body);
               }
               break;
             }
             addNotice(p, body);
             remove(p.id);
-            notifyAgent(p, 'approve', body);
+            void notifySpecApprovalCompleted(p, notify, body, sessionId);
             break;
           }
           case 'approved': {
             addNotice(p, result.body, result.message);
             remove(p.id);
-            notifyAgent(p, 'approve', result.body);
+            void notifySpecApprovalCompleted(p, notify, result.body, sessionId);
             break;
           }
           case 'revalidating': {
             setCardError(p.id, result.message);
-            notifyAgent(p, 'approve', result.body);
             const remaining = await refresh();
             if (remaining && !remaining.some(item => item.id === p.id)) {
-              addNotice(p, result.body, result.message);
+              const completion = await confirmSpecApprovalCompletion(p, notify, sessionId);
+              addNotice(p, completion?.body ?? result.body, result.message);
             }
             break;
           }
-          case 'failed':
+          // requestSpecDecision produces 'failed' only after a lost or invalid
+          // approval response is reconciled to a failed approval.
+          case 'failed': {
+            setCardError(p.id, result.message);
+            await notifySpecApprovalFailure(p, notify, result.message, sessionId);
+            await refresh();
+            break;
+          }
           case 'pending':
           case 'unknown': {
             setCardError(p.id, result.message);
-            await refresh();
+            const remaining = await refresh();
+            if (remaining && !remaining.some(item => item.id === p.id)) {
+              const completion = await confirmSpecApprovalCompletion(p, notify, sessionId);
+              if (completion) addNotice(p, completion.body);
+            }
             break;
           }
         }
