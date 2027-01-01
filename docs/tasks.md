@@ -144,6 +144,13 @@ commit on the task, while a human-required, conflicted or failed merge blocks
 the task with `needs-human` and a reason. A task with unmerged integration
 state cannot complete.
 
+A project's `yapa-lifecycle` block may also set `pre_push_local_branch` to a
+local branch name. When set, the finish action refuses to push unless the
+repository-root checkout is on that branch, has a clean working tree, and is at
+the session branch HEAD. Project-yapa sets it to `main`, so every change is
+built and verified from local main before a push; see
+[Local-main verification](local-development.md).
+
 ### Project rules (`yapa-rules`)
 
 A project spec may add machine-readable `yapa-rules` fenced blocks next to its

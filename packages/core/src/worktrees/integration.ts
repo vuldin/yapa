@@ -209,7 +209,8 @@ export interface IntegrationGateEvidence {
   categories?: LifecycleCategory[];
 }
 
-export type IntegrationBlockedStage = 'commit' | 'fetch-base' | 'push' | 'pull-request' | 'gates' | 'merge' | 'verify-merged';
+export type IntegrationBlockedStage =
+  | 'commit' | 'fetch-base' | 'local-verification' | 'push' | 'pull-request' | 'gates' | 'merge' | 'verify-merged';
 
 export type IntegrationOutcome =
   | { status: 'no-changes' }
@@ -281,6 +282,61 @@ function categorySet(changedPaths: readonly string[], policy: LifecyclePolicy, e
     categories.add('protected_paths');
   }
   return [...categories];
+}
+
+/**
+ * Verify the configured local branch checkout before a push. The checkout at
+ * the repository root must be the configured branch, clean, and at exactly the
+ * session branch HEAD, so the pushed branch contains every commit that was
+ * built and verified locally.
+ */
+async function verifyPrePushLocalBranch(input: {
+  repositoryRoot: string;
+  branch: string;
+  headCommit: string;
+  run: IntegrationCommandRunner;
+}): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const { repositoryRoot, branch, headCommit, run } = input;
+  const issues: string[] = [];
+
+  const current = await git(run, ['symbolic-ref', '--quiet', '--short', 'HEAD'], repositoryRoot);
+  const currentBranch = current.code === 0 ? current.stdout.trim() : '';
+  if (!currentBranch) {
+    issues.push(`the repository-root checkout at ${repositoryRoot} is not on a local branch`);
+  } else if (currentBranch !== branch) {
+    issues.push(`the repository-root checkout at ${repositoryRoot} is on "${currentBranch}", not "${branch}"`);
+  }
+
+  const localHead = await git(run, ['rev-parse', '--verify', 'HEAD'], repositoryRoot);
+  const localCommit = localHead.code === 0 ? localHead.stdout.trim() : '';
+  if (!localCommit) {
+    issues.push(`could not resolve the repository-root HEAD at ${repositoryRoot}`);
+  } else if (localCommit !== headCommit) {
+    issues.push(`"${branch}" at ${repositoryRoot} is at ${localCommit}, but the session branch HEAD is ${headCommit}`);
+  }
+
+  const status = await git(run, ['status', '--porcelain'], repositoryRoot);
+  if (status.code !== 0) {
+    issues.push(`could not read the working tree at ${repositoryRoot}`);
+  } else {
+    const dirty = status.stdout
+      .split(/\r?\n/)
+      .map(line => line.slice(3).trim())
+      .filter(Boolean);
+    if (dirty.length) {
+      const shown = dirty.slice(0, 3).join(', ');
+      const more = dirty.length > 3 ? `, and ${dirty.length - 3} more` : '';
+      issues.push(`the "${branch}" working tree at ${repositoryRoot} is not clean (${shown}${more})`);
+    }
+  }
+
+  if (!issues.length) return { ok: true };
+  return {
+    ok: false,
+    reason: `local-${branch} verification is required before push: ${issues.join('; ')}. `
+      + `Commit the session branch, check out and advance the repository-root ${branch} checkout to that commit with a clean working tree, `
+      + 'build and verify the change locally, then finish again.',
+  };
 }
 
 /**
@@ -357,6 +413,21 @@ export async function integrateWorktree(input: IntegrateWorktreeInput): Promise<
       status: 'blocked', stage: 'gates', branch, commit: headCommit, categories,
       reason: `could not read project rules: ${e instanceof Error ? e.message : String(e)}`,
     };
+  }
+
+  if (policy.prePushLocalBranch) {
+    const local = await verifyPrePushLocalBranch({
+      repositoryRoot: input.repositoryRoot,
+      branch: policy.prePushLocalBranch,
+      headCommit,
+      run,
+    });
+    if (!local.ok) {
+      return {
+        status: 'blocked', stage: 'local-verification', branch, commit: headCommit, categories,
+        reason: local.reason,
+      };
+    }
   }
 
   try {

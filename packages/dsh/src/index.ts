@@ -26,6 +26,7 @@ import type {} from '@deepseek-ai/dsh-skill';
 import type {} from '@deepseek-ai/dsh-user-approval';
 import { getConfig, setConfig, readScopeSettings, remoteUrlEnv, setRemoteUrlSecret, setStore, createLocalStore, isSyncConfigured, recordImpact, refreshSyncHealthNames, migrateLegacyTaskStages } from '@yapa/core';
 import { Config, recordActiveSettings, resolveConfig } from './config.js';
+import { VERSION } from './version.js';
 import { SETTING_FIELDS } from './client/settings-model.js';
 import { registerTools } from './tools.js';
 import { registerAdvancedTools } from './tools-advanced.js';
@@ -64,8 +65,12 @@ export { Config } from './config.js';
 /** Cordis plugin name used by loader diagnostics. */
 export const name = 'yapa';
 
-/** Services required by this plugin (all composed by dsh-base). */
-export const inject = ['tools', 'systemPrompt', 'settings', 'sessions', 'timer', 'llm', 'skills', 'approval', 'agents'];
+/**
+ * Services required by this plugin (all composed by dsh-base). Background
+ * timers use effect-scoped native intervals, and the agents service is
+ * optional lookup, so neither is a hard activation requirement.
+ */
+export const inject = ['tools', 'systemPrompt', 'settings', 'sessions', 'llm', 'skills', 'approval'];
 
 /** The named remotes in the folder rules, or none when they can't be read. */
 function safeRemotes(): Array<{ name: string; username: string }> {
@@ -272,4 +277,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   } catch {
     // no such event in this composition
   }
+  (ctx as any).logger?.('yapa')?.info?.(
+    `YAPA ${VERSION} loaded: ${toolNames.size} tools, tasks ${resolved.tasksEnabled ? 'on' : 'off'}`,
+  );
 }

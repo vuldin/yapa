@@ -78,6 +78,38 @@ describe('finish action', () => {
     expect(String(done?.metadata.evidence)).toContain('m1');
   });
 
+  it('returns blocked without completing when integration refuses the push for local verification', async () => {
+    const made = await createTaskWithMetadata('Local verification required', {
+      status: 'pending', value: 'v', acceptance: 'a', size_hint: 'small',
+    }, C);
+    await updateTask(made.id, { status: 'in_progress' }, { session: 'sess-local-check' });
+    writeSessionWorktreeRecord({
+      sessionId: 'sess-local-check',
+      path: join(root, 'local-worktree'),
+      branch: 'yapa-local',
+      repositoryRoot: root,
+      baseCommit: 'base',
+      createdAt: 1,
+    });
+    integration.run.mockResolvedValue({
+      taskId: made.id,
+      taskTitle: made.title,
+      outcome: {
+        status: 'blocked',
+        stage: 'local-verification',
+        branch: 'yapa-local',
+        reason: 'local-main verification is required before push: main is behind the session branch HEAD',
+      },
+    });
+    const result = await runTaskAction({
+      collection: C, action: 'finish', taskId: made.id, sessionId: 'sess-local-check',
+    });
+    expect(result).toMatchObject({ action: 'finish', status: 'blocked', task_id: made.id });
+    expect(result.summary).toContain('local-main verification is required before push');
+    expect(integration.run).toHaveBeenCalledTimes(1);
+    expect((await getTask(made.id))?.metadata.status).not.toBe('complete');
+  });
+
   it('resumes completion from a recorded merge when the session has no worktree', async () => {
     const made = await createTaskWithMetadata('Already merged code task', {
       status: 'pending', value: 'v', acceptance: 'a', size_hint: 'small',

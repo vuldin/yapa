@@ -141,6 +141,7 @@ const CSS = `
 .yapa-task-stages { display: inline-flex; align-items: center; gap: 1px; color: var(--dsw-alias-label-secondary); font-family: ui-sans-serif, system-ui, sans-serif; font-size: 10px; line-height: 15px; white-space: nowrap; }
 .yapa-task-stage { opacity: .5; }
 .yapa-task-stage-current { opacity: 1; }
+.yapa-task-stage-filled { opacity: 1; }
 .yapa-task-auto { padding: 0 4px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm); color: var(--dsw-alias-label-secondary); font-size: 10px; line-height: 15px; letter-spacing: .04em; text-transform: uppercase; white-space: nowrap; }
 .yapa-task-claim { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; line-height: 17px; color: var(--dsw-alias-label-secondary); }
 .yapa-task-actions { display: inline-flex; align-items: center; justify-self: stretch; gap: 4px; width: 100%; min-width: 0; padding: 0; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 17px; white-space: nowrap; }
@@ -572,10 +573,14 @@ export function YapaSection(props: YapaSectionProps): any {
           'aria-label': stageAria,
           title: stageAria,
         }, OPEN_TASK_STAGES.map((stage, index) => h('span', {
-          className: index === openStageIndex ? 'yapa-task-stage yapa-task-stage-current' : 'yapa-task-stage',
+          className: index === openStageIndex
+            ? 'yapa-task-stage yapa-task-stage-current'
+            : index < openStageIndex
+              ? 'yapa-task-stage yapa-task-stage-filled'
+              : 'yapa-task-stage',
           key: stage,
           'aria-hidden': true,
-        }, index === openStageIndex ? '◼' : '□')))
+        }, index <= openStageIndex ? '◼' : '□')))
         : null;
       const idCell = h('span', { className: 'yapa-task-id-cell', key: 'id-cell' }, [taskIdNode, stageMarks, autoMark]);
       const tail = group === 'claimed' || group === 'parent'

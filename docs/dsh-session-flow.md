@@ -131,7 +131,7 @@ flowchart LR
 | 29 | `yapa_janitor_status` | ⑦ | agent/user | Last janitor run, next due, and the enabled/interval/max-pairs settings (Claude Code: `yapa janitor status`) |
 | 30 | `yapa_memory_sweep_findings` | ⑦ | agent/user | The `cleanup:findings` step: judge open findings for progress-note/superseded verdicts; `save` → review → `from` (Claude Code: `yapa memory sweep-findings`) |
 | 31 | `yapa_task_audit` | ③ | agent | Read-only task-accuracy report for the weekly flow review and scheduled reconciliation; lists drift counts and task ids |
-| 32 | `yapa_task_integrate` | ③ | agent | Legacy direct lifecycle call; hosts with hooks refuse it in favor of `yapa_act` `finish`. The finish action creates a review task, runs checks, commits/pushes the worktree, opens the PR, evaluates gates, merges when allowed, and records merged evidence or blocks with `needs-human` |
+| 32 | `yapa_task_integrate` | ③ | agent | Legacy direct lifecycle call; hosts with hooks refuse it in favor of `yapa_act` `finish`. The finish action creates a review task, runs checks, commits/pushes the worktree after the active project's pre-push local-branch gate passes, opens the PR, evaluates gates, merges when allowed, and records merged evidence or blocks with `needs-human` |
 
 ## Automatic hooks that never appear as tool calls
 
@@ -152,9 +152,9 @@ flowchart LR
 | `tools/pre-execute` (approval-gate) | `ask` verdict for gated tools under ask-policy | GUI approval prompt / fail-closed headless |
 | `session/disposed` (lifecycle) | Consolidates the session's journal drafts into one `journal` memory | Recalled by future sessions |
 | `session/disposed` (session-worktree) | Removes the session's worktree (or all worktrees in its multi-repository view) and its record when clean; retains a dirty, locked or detached checkout and reports why; disposes writable-root grants registered for the session | stderr log; retained checkout remains for the user |
-| `ctx.interval` hourly (lifecycle) | Salience decay sweep when due | — |
-| `ctx.interval` daily (lifecycle) | Contradiction janitor (bounded, conservative); `yapa_janitor_status` reports it | — |
-| `ctx.interval` daily (lifecycle) | Findings sweep (progress notes/superseded only) and automatic compaction; `yapa_capture_status` reports both | — |
+| effect-scoped native interval hourly (lifecycle) | Salience decay sweep when due | — |
+| effect-scoped native interval daily (lifecycle) | Contradiction janitor (bounded, conservative); `yapa_janitor_status` reports it | — |
+| effect-scoped native interval daily (lifecycle) | Findings sweep (progress notes/superseded only) and automatic compaction; `yapa_capture_status` reports both | — |
 | core `startSync` interval (lifecycle) | Push/pull against remote PostgreSQL+pgvector when enabled | — |
 | `systemPrompt.section` order 190 (rules) | Standing behavioral rules (replaces the CLAUDE.md install block), including the task-ownership default across projects: owning workspace collection, routing from references/project names, explicit `collection` for cross-project work, readable-task merge vs unreadable-task new task/handoff, permissioned cross-workspace reads/claims, accepted duplicate risk without losing requirements, and direct text/instructions requests not becoming workstreams | Always in system prompt |
 

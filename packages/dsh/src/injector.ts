@@ -23,11 +23,13 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { UserMessage } from '@deepseek-ai/dsh-session';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import type { ContextFormed } from '@deepseek-ai/dsh-llm';
+import type {} from '@deepseek-ai/dsh-llm/types';
 
 // DSH 0.3 removed the shared catch-all `plugin` source kind: each producer
 // declares its own. YAPA's injected context is durable session data, so the
-// kind is registered here and survives resume.
-declare module '@deepseek-ai/dsh-llm' {
+// kind is registered here and survives resume. DSH 0.4 moved the LLM type maps
+// to `@deepseek-ai/dsh-llm/types`; augment there so both map groups survive.
+declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap {
     yapa: { kind: 'yapa' } & ContextFormed;
     /** Synthetic messages built for an auxiliary LLM request (never persisted). */

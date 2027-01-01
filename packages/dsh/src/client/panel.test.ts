@@ -372,7 +372,7 @@ describe('client Session panel rendering', () => {
     expect(textOf(panel.tree)).toContain(t('tasks.waiting', { reason: 'waiting on an agent gate' }));
   });
 
-  it('marks which of the four open lifecycle stages a task is in, next to the ID', async () => {
+  it('fills every lifecycle stage up to the current one next to the ID', async () => {
     snapshotBody = {
       ...baseSnapshot,
       lists: taskLists({
@@ -390,16 +390,26 @@ describe('client Session panel rendering', () => {
       .find(node => textOf(node).includes(t('tasks.readyCount', { count: 4 })))!.props.onClick();
     const stages = findAll(panel.tree, node => node.props?.className === 'yapa-task-stages');
     expect(stages).toHaveLength(4);
-    expect(stages.map(textOf)).toEqual(['◼□□□', '□◼□□', '□□◼□', '□□□◼']);
+    expect(stages.map(textOf)).toEqual(['◼□□□', '◼◼□□', '◼◼◼□', '◼◼◼◼']);
     expect(stages.map(node => node.props['aria-label'])).toEqual([
       t('tasks.stageAria', { stage: t('taskStatus.intake'), position: 1 }),
       t('tasks.stageAria', { stage: t('taskStatus.ready'), position: 2 }),
       t('tasks.stageAria', { stage: t('taskStatus.in_progress'), position: 3 }),
       t('tasks.stageAria', { stage: t('taskStatus.verifying'), position: 4 }),
     ]);
+    const stageClasses = [
+      ['yapa-task-stage yapa-task-stage-current', 'yapa-task-stage', 'yapa-task-stage', 'yapa-task-stage'],
+      ['yapa-task-stage yapa-task-stage-filled', 'yapa-task-stage yapa-task-stage-current', 'yapa-task-stage', 'yapa-task-stage'],
+      ['yapa-task-stage yapa-task-stage-filled', 'yapa-task-stage yapa-task-stage-filled', 'yapa-task-stage yapa-task-stage-current', 'yapa-task-stage'],
+      ['yapa-task-stage yapa-task-stage-filled', 'yapa-task-stage yapa-task-stage-filled', 'yapa-task-stage yapa-task-stage-filled', 'yapa-task-stage yapa-task-stage-current'],
+    ];
+    expect(stages.map(stage => findAll(stage, node =>
+      typeof node.props?.className === 'string'
+      && node.props.className.split(' ').includes('yapa-task-stage'))
+      .map(node => node.props.className))).toEqual(stageClasses);
     const readyCell = findAll(panel.tree, node =>
       node.props?.className === 'yapa-task-id-cell' && textOf(node).startsWith('ready-1'))[0];
-    expect(textOf(readyCell)).toBe(`ready-1□◼□□${t('tasks.autoBadge')}`);
+    expect(textOf(readyCell)).toBe(`ready-1◼◼□□${t('tasks.autoBadge')}`);
   });
 
   it('makes each task ID a button that opens the card, with no Expand link (vuldin-1157)', async () => {

@@ -6,7 +6,7 @@ YAPA gives your AI agent memory and tasks that last across sessions. It remember
 - **Tasks** — priorities, due dates, dependencies, recurring tasks, and claims so two sessions (or two people) don't start the same work.
 - **Project specs** — each project gets its own copy of a generic baseline spec; task admission is checked against the project's active spec, and changes are immutable, authorized revisions.
 - **Session worktrees** — in a git project each session works in its own git worktree and branch, so concurrent sessions don't change each other's files or branches; a clean worktree is removed when its session ends.
-- **Integration lifecycle** — a session's branch can be pushed, turned into a pull request and merged through a declared lifecycle: by default a person merges; a project's spec can let agents merge code that passes every gate, while specs, releases and protected paths stay human.
+- **Integration lifecycle** — a session's branch can be pushed, turned into a pull request and merged through a declared lifecycle: by default a person merges; a project's spec can let agents merge code that passes every gate, while specs, releases and protected paths stay human; project-yapa verifies changes from the local `main` checkout before pushing.
 - **Collections by folder** — a session's folder decides where its notes go (`project-api`, `customer-acme`, `private-notes`, `global`), from rules you set once.
 - **Capture as you work** — after each turn YAPA stores what was learned, and records answers to open decisions and questions.
 - **Team sync** (optional) — shared collections sync with a remote; private ones never leave your machine.
@@ -119,6 +119,8 @@ In DSH the plugin creates and enters the session's worktree before its first ste
 
 The baseline spec's `LIFECYCLE-1` defines the integration lifecycle: per-session worktree, commit, push, pull request, gates (spec check, tests/CI, independent review, protected-path check), merge, verify merged, cleanup. By default a person performs the merge. A project's own spec can add a machine-readable `yapa-lifecycle` block selecting which steps require a person; specs, releases and protected paths always require a person, and a project cannot delegate those. A project's spec can also add a `yapa-rules` block declaring machine-readable path, command and pull-request rules; YAPA validates it and shows the parsed rules with the active spec (see [Project rules](docs/tasks.md#project-rules-yapa-rules)).
 
+Project-yapa's `YAPA-LIFECYCLE-1` requires local-main verification before any push. Its `yapa-lifecycle` block sets `pre_push_local_branch` to `main`, so `finish` refuses to push unless the repository-root checkout is clean, on `main`, and at the session branch HEAD. The pushed branch therefore contains exactly the commits built and verified from local main. The end-to-end workflow is in [Local-main verification](docs/local-development.md).
+
 Project-yapa opts in to agent merge for code that passes every gate (`YAPA-LIFECYCLE-1` lists its protected paths). Use the action surface (`yapa_act` in DSH, `act` in MCP/Claude Code) with action `finish`: it runs the project checks, creates and requires the YAPA review task, commits and pushes the session worktree branch, opens a pull request, evaluates the gates (including the project's `yapa-rules` path, command and pull-request checks), merges when the project policy allows, and verifies the merge commit on the remote base branch. A merged result records the PR and merge commit on the task; a human-required, conflicted or failed merge leaves the task paused at its stage, tags it `needs-human`, and records the reason. A task with integration state cannot complete until it is merged. Direct `yapa_task_integrate`/`task_integrate` calls are legacy and refused by hosts with hooks.
 
 ### Memory
@@ -209,6 +211,7 @@ Folder rules aren't options: they're in the scope file above. Everything else, i
 - [Collections and folder rules](docs/collections.md): folder rules, private collections, the recall fence, merging and redirects
 - [Memory](docs/memory.md): salience, chunking, contradictions, journals, compaction, embeddings
 - [Tasks, claims, and what waits on people](docs/tasks.md): claims, ready-queue and spec admission, project specs, recurring tasks, local coordination, typed memories
+- [Local-main verification](docs/local-development.md): the project-yapa workflow that verifies changes from local main before pushing
 - [Spec management](docs/spec-management-assessment.md): the current spec model, its evolution, [external practice](docs/spec-management-research.md) and [recommendations](docs/spec-management-recommendation.md)
 - [Functionality use cases](docs/use-cases.md): the canonical catalogue of YAPA use cases and the tests covering each one
 - [Sync](docs/sync.md): connecting, the status line, how a cycle works, deletes and purges, a direct database, testing

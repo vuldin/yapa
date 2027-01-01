@@ -7,7 +7,9 @@ no CLAUDE.md/AGENTS.md block, no MCP subprocess.
 
 ## Prerequisites
 
-- DSH 0.3.0-rc.1 or later (`@vuldin/yapa` declares `engines.dsh: ^0.3.0-rc.1`)
+- DSH 0.4.0-rc.1 or a compatible 0.4.x release (`@vuldin/yapa` declares
+  `engines.dsh: ^0.4.0-rc.1`; DSH skips the bundle when the running version is
+  outside the declared range)
 - Node.js 20+
 - **Storage** — nothing to install. The embedded local store and in-process
   MiniLM embeddings are the only storage path; documents and vectors live in
@@ -222,6 +224,10 @@ in a later owner-approved revision. After a refresh, restart DSH to load the
 new `installedCommit` recorded in `~/.local/share/yapa/dsh-install-state.json`.
 Use `--help` for the path options (`--repo`, `--state-root`,
 `--dsh-profiles-root`, `--launcher`) and `--quiet`.
+
+For project-yapa's own development, verify changes from the local `main`
+checkout before pushing; see
+[Local-main verification](../../docs/local-development.md).
 
 ## Verify
 
