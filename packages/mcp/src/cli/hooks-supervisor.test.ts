@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,9 +16,11 @@ vi.mock('@yapa/core', async importOriginal => {
 });
 
 import {
-  claimsFor, createConfig, createLocalStore, createTaskWithMetadata, getTask, resetConfig, resetStore, setConfig, setStore, updateTask,
+  claimsFor, createConfig, createLocalStore, createTaskWithMetadata, endSpecRevalidation, getTask,
+  resetConfig, resetStore, setConfig, setStore, updateTask,
+  specRevalidationStatePath,
 } from '@yapa/core';
-import { clearSupervisorState, readSupervisorState, recordHookPrompt, releaseSessionWork } from './hooks-supervisor.js';
+import { clearSupervisorState, hookClaimGate, readSupervisorState, recordHookPrompt, releaseSessionWork } from './hooks-supervisor.js';
 
 let dir: string;
 let previousPluginData: string | undefined;
@@ -92,5 +95,58 @@ describe('Claude Code hook SessionEnd release', () => {
     expect((await getTask(task.id))?.metadata.status).toBe('pending');
     expect((await claimsFor(collection))?.get(task.id)).toBeUndefined();
     expect(readSupervisorState(sid).primaryTaskId).toBeUndefined();
+  });
+});
+
+describe('Claude Code hook claim gate revalidation hold', () => {
+  it('denies file-changing work and git commands for a session already holding a claim', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'yapa-hooks-supervisor-hold-'));
+    previousPluginData = process.env.CLAUDE_PLUGIN_DATA;
+    process.env.CLAUDE_PLUGIN_DATA = join(dir, 'plugin-data');
+    setConfig(createConfig({
+      YAPA_USERNAME: 'tester',
+      YAPA_SYNC_ENABLED: 'false',
+      YAPA_LOCAL_STORE_PATH: join(dir, 'store'),
+      YAPA_SYNC_HEALTH_FILE: 'off',
+    }));
+    setStore(createLocalStore(join(dir, 'store')));
+    const collection = 'project-hook-revalidating';
+    const sid = 'sess-hook-hold';
+    const task = await createTaskWithMetadata('Work under revalidation', {
+      status: 'pending', value: 'v', acceptance: 'a', size_hint: 'small',
+    }, collection);
+    await updateTask(task.id, { status: 'in_progress' }, { session: sid });
+    expect(await hookClaimGate(sid, '/tmp', collection, 'edit')).toEqual({});
+
+    // The DSH host runs in another process; it writes the shared hold file.
+    execFileSync(process.execPath, ['-e',
+      'const fs = require("node:fs"); const path = require("node:path");'
+      + 'fs.mkdirSync(path.dirname(process.env.STATE_PATH), { recursive: true });'
+      + 'fs.writeFileSync(process.env.STATE_PATH, process.env.STATE_JSON)',
+    ], {
+      env: {
+        ...process.env,
+        STATE_PATH: specRevalidationStatePath(collection),
+        STATE_JSON: JSON.stringify({
+          state: 'revalidating', collection, batchId: 'vuldin-1653', completed: 0, total: 0,
+        }),
+      },
+      timeout: 10_000,
+    });
+    try {
+      const edit = await hookClaimGate(sid, '/tmp', collection, 'edit');
+      expect(edit.deny).toContain('vuldin-1653');
+      expect(edit.deny).toContain('waiting for spec revalidation');
+      const commit = await hookClaimGate(
+        sid, '/tmp', collection, 'bash', { command: 'git commit -m hold' },
+      );
+      expect(commit.deny).toContain('vuldin-1653');
+      const read = await hookClaimGate(sid, '/tmp', collection, 'read');
+      expect(read.deny).toBeUndefined();
+    } finally {
+      endSpecRevalidation(collection, 'vuldin-1653');
+    }
+    expect((await hookClaimGate(sid, '/tmp', collection, 'edit')).deny).toBeUndefined();
+    clearSupervisorState(sid);
   });
 });

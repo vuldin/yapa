@@ -8,7 +8,7 @@ const { scheduleSyncSoon } = vi.hoisted(() => ({ scheduleSyncSoon: vi.fn() }));
 vi.mock('@yapa/core', async importOriginal => ({ ...(await importOriginal<any>()), scheduleSyncSoon }));
 
 import {
-  createConfig, createLocalStore, createNewCollection, createTask as createTaskRaw, ensureWorkstreamFlow, getActiveProjectSpec, getCollectionCount, getConfig, getTask, listCollections, patchDocument,
+  beginSpecRevalidation, createConfig, createLocalStore, createNewCollection, createTask as createTaskRaw, endSpecRevalidation, ensureWorkstreamFlow, getActiveProjectSpec, getCollectionCount, getConfig, getTask, listCollections, patchDocument,
   installBaselineProjectSpec, projectSpecHeadDocumentId, publishProjectSpecRevision, recordHumanSpecApproval,
   readImpactEvents, readLastWrite, resetConfig, resetStore, setConfig, setStore, claimsFor, updateTask,
 } from '@yapa/core';
@@ -108,7 +108,11 @@ describe('registered tools over the local store', () => {
     await writeFile(join(dir, 'scope.json'), JSON.stringify({ project_roots: [join(dir, 'projects')] }));
     savedProjectDir = process.env.CLAUDE_PROJECT_DIR;
     process.env.CLAUDE_PROJECT_DIR = join(dir, 'projects', 'acme');
-    setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'true', YAPA_SCOPE_FILE: join(dir, 'scope.json'), YAPA_TASK_VERIFICATION_STRICT: 'false' }));
+    setConfig(createConfig({
+      YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'true', YAPA_SCOPE_FILE: join(dir, 'scope.json'),
+      YAPA_LOCAL_STORE_PATH: dir, YAPA_LOCAL_COORD_DIR: join(dir, 'coord'),
+      YAPA_TASK_VERIFICATION_STRICT: 'false',
+    }));
     setStore(createLocalStore(dir));
     const server: any = {
       tool: (name: string, ...rest: any[]) => {
@@ -643,6 +647,30 @@ describe('registered tools over the local store', () => {
     const separate = await createReady({ title: 'Repair the podcast feed timeout', collection: C, allow_duplicate: true });
     expect(separate.content[0].text).toMatch(/^Created task tester-\d+/);
     expect((await call('task_list', { collection: C })).content[0].text.match(/tester-\d+/g)).toHaveLength(2);
+  });
+
+  it('task_create refuses ready tasks while the collection is revalidating and still allows intake', async () => {
+    const C = 'private-mcp-revalidating-create';
+    const previous = getConfig();
+    setConfig(createConfig({
+      YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'false', YAPA_SCOPE_FILE: join(dir, 'scope.json'),
+      YAPA_LOCAL_STORE_PATH: join(dir, 'store'), YAPA_LOCAL_COORD_DIR: join(dir, 'coord'),
+      YAPA_TASK_VERIFICATION_STRICT: 'false',
+    }));
+    beginSpecRevalidation({ collection: C, batchId: 'vuldin-1653' });
+    try {
+      const refused = await createReady({ title: 'Ready task held by revalidation', collection: C, allow_duplicate: true });
+      expect(refused.isError).toBe(true);
+      expect(refused.content[0].text).toContain('vuldin-1653');
+      const intake = await call('task_create', {
+        title: 'Intake task allowed during revalidation', collection: C, allow_duplicate: true,
+      });
+      expect(intake.isError).not.toBe(true);
+      expect(intake.content[0].text).toMatch(/^Created task/);
+    } finally {
+      endSpecRevalidation(C, 'vuldin-1653');
+      setConfig(previous);
+    }
   });
 
   it('task_create surfaces reworded possible duplicates without creating', async () => {

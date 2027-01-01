@@ -16,6 +16,7 @@
  */
 import { getConfig } from '../config.js';
 import { getActiveProjectSpec } from '../specs/store.js';
+import { getSpecRevalidation, specRevalidationHoldMessage } from '../specs/revalidation.js';
 import { isProgramTask, isTaskClosed } from './status.js';
 import { listTasks } from './list.js';
 import { getTask, updateTask } from './update.js';
@@ -93,6 +94,13 @@ function heldBy(meta: Record<string, any>, sessionId: string): boolean {
  */
 export async function claimBeforeWork(input: ClaimGateInput): Promise<ClaimGateResult> {
   const { collection, sessionId } = input;
+  const hold = getSpecRevalidation(collection);
+  if (hold) {
+    return {
+      action: 'deny',
+      reason: specRevalidationHoldMessage(hold, 'file changes and state-changing git or gh commands'),
+    };
+  }
   if (getConfig().CLAIM_GATE === 'off') return { action: 'allow', inactive: true };
   // Without an active spec the session's task is still claimed when work
   // starts, but nothing warns or denies: the gate's enforcement is for

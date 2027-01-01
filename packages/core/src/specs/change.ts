@@ -50,6 +50,7 @@ import { isTaskClosed, missingDefinitionOfReady } from '../tasks/status.js';
 import { isMemorySettled } from '../tasks/close.js';
 import { specContentHash } from '../tasks/spec-content.js';
 import { publicationMarkerLive, SpecChangeRequestBusyError } from './change-guard.js';
+import { beginSpecRevalidation, endSpecRevalidation, recordSpecRevalidationProgress } from './revalidation.js';
 import {
   addSpecChangeItem,
   attachWaitingTaskToBatch,
@@ -58,6 +59,7 @@ import {
   specChangeBatchClauses,
   specChangeReference,
   type SpecChangeBatch,
+  type SpecChangeBatchState,
   type SpecChangeItem,
 } from './batch.js';
 import type { SpecClauseEdit } from './edit.js';
@@ -285,6 +287,80 @@ export interface SpecChangePublication {
   approvalId?: string;
   requestCompleted: boolean;
   rechecked: RecheckedTask[];
+}
+
+/**
+ * Revalidate a published revision and, for a spec-change batch, hold the
+ * collection busy until every open task's check has been refreshed. The hold
+ * stays live through finalization, so the batch cannot say `revalidating`
+ * without a hold; a failed sweep or finalization restores its prior state.
+ */
+async function revalidatePublishedRevision(
+  task: { collection: string; metadata: Record<string, any> },
+  revision: ProjectSpecRevision,
+  requestId: string,
+  options: SpecChangePublishOptions,
+  finalize: () => Promise<void>,
+): Promise<RecheckedTask[]> {
+  if (!isSpecChangeBatchTask(task.metadata)) {
+    const rechecked = await revalidateOpenTasks(task.collection, revision, { ...options, resolvedRequestId: requestId });
+    await finalize();
+    return rechecked;
+  }
+  const batch = task.metadata.spec_change_batch as SpecChangeBatch;
+  const previousState: SpecChangeBatchState = batch.state === 'revalidating'
+    ? (batch.proposal ? 'frozen' : 'collecting')
+    : batch.state;
+  beginSpecRevalidation({ collection: task.collection, batchId: requestId });
+  let clearHold = true;
+  try {
+    // The batch itself records the live state; the shared file below gives
+    // every local YAPA process (hooks, MCP, another host) the same hold.
+    await updateTask(requestId, {
+      spec_change_batch: { ...batch, state: 'revalidating' as const },
+    }, { ...(options.ctx ?? {}), specChangeApprovalWrite: true });
+    const rechecked = await revalidateOpenTasks(task.collection, revision, {
+      ...options,
+      resolvedRequestId: requestId,
+      onRevalidationProgress: value => {
+        recordSpecRevalidationProgress(task.collection, requestId, value);
+        options.onRevalidationProgress?.(value);
+      },
+    });
+    await finalize();
+    return rechecked;
+  } catch (error) {
+    try {
+      await restoreBatchRevalidationState(requestId, previousState, options);
+    } catch (restoreError) {
+      // Do not drop the hold when the batch still says revalidating: hold
+      // and batch state must agree even when recovery itself is unavailable.
+      clearHold = false;
+      const original = error instanceof Error ? error.message : String(error);
+      const restore = restoreError instanceof Error ? restoreError.message : String(restoreError);
+      throw new SpecChangeError(
+        `the post-publication failure could not be reconciled (${original}; batch restore: ${restore}); `
+        + 'the collection remains held until the batch can be recovered',
+      );
+    }
+    throw error;
+  } finally {
+    if (clearHold) endSpecRevalidation(task.collection, requestId);
+  }
+}
+
+/** Put a batch back to its pre-revalidation state only while it still says revalidating. */
+async function restoreBatchRevalidationState(
+  requestId: string,
+  state: SpecChangeBatchState,
+  options: SpecChangePublishOptions,
+): Promise<void> {
+  const current = await getTask(requestId);
+  const batch = current?.metadata.spec_change_batch as SpecChangeBatch | undefined;
+  if (!batch || batch.state !== 'revalidating') return;
+  await updateTask(requestId, {
+    spec_change_batch: { ...batch, state },
+  }, { ...(options.ctx ?? {}), specChangeApprovalWrite: true });
 }
 
 function normalizeClauses(clauses: string[]): string[] {
@@ -960,8 +1036,8 @@ export async function publishAgentSpecChange(
       if (resolved.content !== input.content) {
         throw new SpecChangeError(`request ${requestId} was already published as revision ${resolved.id} with different content`);
       }
-      const rechecked = await revalidateOpenTasks(task.collection, resolved, { ...options, resolvedRequestId: requestId });
-      await completeRequestAfterPublish(requestId, resolved, ctx);
+      const rechecked = await revalidatePublishedRevision(task, resolved, requestId, options,
+        () => completeRequestAfterPublish(requestId, resolved, ctx));
       return { requestId, revision: resolved, requestCompleted: true, rechecked };
     }
     let changed: string[];
@@ -988,8 +1064,8 @@ export async function publishAgentSpecChange(
     // Revalidate while this request is still open: if the process stops here,
     // the active revision's requestId still lets a retry recover; complete the
     // request only after every open task has its check and gate updated.
-    const rechecked = await revalidateOpenTasks(task.collection, revision, { ...options, resolvedRequestId: requestId });
-    await completeRequestAfterPublish(requestId, revision, ctx);
+    const rechecked = await revalidatePublishedRevision(task, revision, requestId, options,
+      () => completeRequestAfterPublish(requestId, revision, ctx));
     return { requestId, revision, requestCompleted: true, rechecked };
   });
 }
@@ -1033,8 +1109,8 @@ export async function publishHumanSpecChange(
         ...(resolved.approvalId ? { approvalId: resolved.approvalId } : {}),
         sequence: resolved.sequence,
       });
-      const rechecked = await revalidateOpenTasks(task.collection, resolved, { ...options, resolvedRequestId: requestId });
-      await completeRequestAfterPublish(requestId, resolved, ctx);
+      const rechecked = await revalidatePublishedRevision(task, resolved, requestId, options,
+        () => completeRequestAfterPublish(requestId, resolved, ctx));
       return { requestId, revision: resolved, ...(resolved.approvalId ? { approvalId: resolved.approvalId } : {}), requestCompleted: true, rechecked };
     }
     const approval = await recordHumanSpecApproval({
@@ -1066,8 +1142,8 @@ export async function publishHumanSpecChange(
       approvalId: approval.id,
       sequence: revision.sequence,
     });
-    const rechecked = await revalidateOpenTasks(task.collection, revision, { ...options, resolvedRequestId: requestId });
-    await completeRequestAfterPublish(requestId, revision, ctx);
+    const rechecked = await revalidatePublishedRevision(task, revision, requestId, options,
+      () => completeRequestAfterPublish(requestId, revision, ctx));
     return { requestId, revision, approvalId: approval.id, requestCompleted: true, rechecked };
   });
 }

@@ -19,7 +19,8 @@ vi.mock('@yapa/core', async importOriginal => {
   };
 });
 import {
-  addDependency, captureTurn, claimsFor, closeTask, createConfig, createLocalStore, createTaskWithMetadata as createTaskWithMetadataRaw, getTask, listTasks,
+  addDependency, beginSpecRevalidation, captureTurn, claimsFor, closeTask, createConfig, createLocalStore,
+  createTaskWithMetadata as createTaskWithMetadataRaw, endSpecRevalidation, getTask, listTasks,
   editScopeSettings, ensureWorkstreamFlow, getActiveProjectSpec, getConfig, installBaselineProjectSpec, resetConfig, resetStore, setConfig, setStore, updateTask,
   publishProjectSpecRevision, recordHumanSpecApproval,
 } from '@yapa/core';
@@ -48,6 +49,7 @@ beforeAll(() => {
   setConfig(createConfig({
     YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'false', YAPA_SCOPE_FILE: scopeFile,
     YAPA_LOCAL_COORD_DIR: join(dir, 'coord'), YAPA_LEASE_STATE_DIR: join(dir, 'leases'),
+    YAPA_LOCAL_STORE_PATH: join(dir, 'store'),
     YAPA_TASK_VERIFICATION_STRICT: 'false',
   }));
   setStore(createLocalStore(join(dir, 'store')));
@@ -739,6 +741,36 @@ ${JSON.stringify({ rules })}
       setConfig(previous);
     }
     await supervisor.whenIdle();
+  });
+
+  it('holds file changes during batch revalidation even while the session holds a claim', async () => {
+    const { supervisor, toolResult, send, session, cwdOf, runTool } = setup();
+    const cwdName = 'gate-revalidation';
+    const project = `project-${cwdName}`;
+    const cwd = cwdOf(cwdName);
+    const sid = 'sess-gate-revalidation';
+    const task = await createTaskWithMetadata('Work while revalidating', { created_by_session: sid, status: 'pending' }, project);
+    send(session(sid, cwd), 'turn/start', { turn: 1 });
+    toolResult(sid, cwd, 'yapa_task_create', { title: 'Work while revalidating' }, { id: task.id, created: true });
+    await supervisor.whenIdle();
+    expect((await runTool(sid, cwd, 'edit')).pre.kind).toBe('allow');
+    await supervisor.whenIdle();
+    expect((await getTask(task.id))?.metadata.status).toBe('in_progress');
+
+    beginSpecRevalidation({ collection: project, batchId: 'vuldin-test-hold' });
+    try {
+      const denied = await runTool(sid, cwd, 'edit');
+      expect(denied.pre).toMatchObject({
+        kind: 'deny', reason: expect.stringContaining('vuldin-test-hold'),
+      });
+      const deniedCommand = await runTool(sid, cwd, 'bash', { command: 'git commit -m hold' });
+      expect(deniedCommand.pre).toMatchObject({
+        kind: 'deny', reason: expect.stringContaining('vuldin-test-hold'),
+      });
+    } finally {
+      endSpecRevalidation(project, 'vuldin-test-hold');
+    }
+    expect((await runTool(sid, cwd, 'edit')).pre.kind).toBe('allow');
   });
 
   it('claims the active flow-router change task before the first file-changing tool', async () => {

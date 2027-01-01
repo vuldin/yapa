@@ -2,9 +2,10 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createConfig, resetConfig, setConfig } from '../config.js';
+import { createConfig, getConfig, resetConfig, setConfig } from '../config.js';
 import { createLocalStore, resetStore, setStore } from '../store/index.js';
 import { installBaselineProjectSpec } from '../specs/store.js';
+import { beginSpecRevalidation, endSpecRevalidation } from '../specs/revalidation.js';
 import { setHostLLMCaller } from '../curation/provider.js';
 import { createTaskWithMetadata } from './create.js';
 import { getTask, updateTask } from './update.js';
@@ -103,5 +104,37 @@ describe('claim before work (vuldin-780)', () => {
     await updateTask(task.id, { status: 'in_progress' }, { session: 'sess-other' });
     const r = await claimBeforeWork({ collection: project, sessionId: 'sess-d', candidateIds: [task.id] });
     expect(r).toMatchObject({ action: 'deny', reason: expect.stringContaining('already in progress for another session') });
+  });
+
+  it('holds file changes while a batch revalidates, even with a claim held or the gate off', async () => {
+    const project = 'private-gate-revalidating';
+    await installBaselineProjectSpec(project);
+    setHostLLMCaller(conforms);
+    const task = await createTaskWithMetadata('Work under revalidation', { status: 'pending', ...dor }, project);
+    await updateTask(task.id, { status: 'in_progress' }, { session: 'sess-r' });
+    beginSpecRevalidation({ collection: project, batchId: 'vuldin-test-hold' });
+    try {
+      const denied = await claimBeforeWork({ collection: project, sessionId: 'sess-r', candidateIds: [task.id] });
+      expect(denied).toMatchObject({
+        action: 'deny',
+        reason: expect.stringContaining('vuldin-test-hold'),
+      });
+      expect(denied).toMatchObject({
+        action: 'deny',
+        reason: expect.stringContaining('waiting for spec revalidation'),
+      });
+      const previous = getConfig();
+      setConfig({ ...previous, CLAIM_GATE: 'off' });
+      try {
+        expect(await claimBeforeWork({ collection: project, sessionId: 'sess-r', candidateIds: [task.id] }))
+          .toMatchObject({ action: 'deny', reason: expect.stringContaining('vuldin-test-hold') });
+      } finally {
+        setConfig(previous);
+      }
+    } finally {
+      endSpecRevalidation(project, 'vuldin-test-hold');
+    }
+    expect(await claimBeforeWork({ collection: project, sessionId: 'sess-r', candidateIds: [task.id] }))
+      .toMatchObject({ action: 'allow', holding: task.id });
   });
 });

@@ -27,10 +27,21 @@ import type { TaskSpecCheck, TaskSpecCheckOutcome } from './admission.js';
 import { createTaskWithMetadata } from '../tasks/create.js';
 import { closeTask, completeTask, getTask, updateTask } from '../tasks/update.js';
 import { nextTasks } from '../tasks/next.js';
+import { claimBeforeWork } from '../tasks/claim-gate.js';
 import { waitingOn } from '../tasks/waiting.js';
 import { LOCK_HOST } from '../fs-lock.js';
+import { getSpecRevalidation, SpecRevalidationHoldError } from './revalidation.js';
 
 let root: string;
+
+async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await check()) return;
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  if (!(await check())) throw new Error('timed out waiting for the expected state');
+}
 
 beforeAll(() => {
   root = mkdtempSync(join(tmpdir(), 'yapa-spec-change-'));
@@ -608,6 +619,180 @@ describe('spec-change requests and publication', () => {
     expect(again).toEqual([]);
   });
 
+  it('holds admission, claims and file gates while a batch revision is revalidating, then clears', async () => {
+    const project = 'private-spec-revalidation-hold';
+    const base = await install(project);
+    const seeded = await publishHumanRevision(project, base,
+      `${DEFAULT_PROJECT_SPEC.content}\n### DEMO-HOLD-1 — Project hold rule {authority=human-only}\nThe original hold rule.\n`);
+    const waiting = await createTaskWithMetadata('Waiting for the hold change', {
+      status: 'proposed', ...dor,
+      spec_check: check(seeded, 'needs-spec-change', ['SCOPE-2'], ['DEMO-HOLD-1']),
+    }, project);
+    const requestId = waiting.metadata.spec_gate.target as string;
+    const bystander = await createTaskWithMetadata('Bystander during revalidation', {
+      status: 'pending', ...dor, spec_check: check(seeded),
+    }, project);
+    const proposed = await createTaskWithMetadata('Proposed work during revalidation', {
+      status: 'proposed', ...dor, spec_check: check(seeded),
+    }, project);
+    const held = await createTaskWithMetadata('Already claimed before revalidation', {
+      status: 'pending', ...dor, spec_check: check(seeded),
+    }, project);
+    await updateTask(held.id, { status: 'in_progress' }, { session: 'sess-already-claimed' });
+    expect((await getTask(requestId))?.metadata.spec_change_batch).toBeTruthy();
+    const content = setClauseBody(seeded.content, 'DEMO-HOLD-1', 'The revised hold rule.');
+
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
+    let releaseSecond!: () => void;
+    const secondGate = new Promise<void>(resolve => { releaseSecond = resolve; });
+    let assessmentCalls = 0;
+    let holding: ReturnType<typeof publishHumanSpecChange> | undefined;
+    let publicationError: unknown;
+    try {
+      holding = publishHumanSpecChange(requestId, {
+        content, evidence: 'owner approved the hold rule', approvedBy: 'owner', channel: 'dsh-web',
+      }, {
+        assessmentCall: async () => {
+          assessmentCalls += 1;
+          if (assessmentCalls === 1) await firstGate;
+          else if (assessmentCalls === 2) await secondGate;
+          return JSON.stringify({ outcome: 'conforms', clauses: ['SCOPE-2'], rationale: 'Fits after publication.' });
+        },
+      });
+      await waitFor(async () => {
+        const hold = getSpecRevalidation(project);
+        return hold?.state === 'revalidating' && hold.total > 0
+          && (await getTask(requestId))?.metadata.spec_change_batch?.state === 'revalidating';
+      });
+
+      expect(getSpecRevalidation(project)).toMatchObject({
+        state: 'revalidating', collection: project, batchId: requestId, completed: 0,
+      });
+      expect(getSpecRevalidation(project)?.total).toBeGreaterThan(1);
+      expect((await getTask(requestId))?.metadata.spec_change_batch).toMatchObject({ state: 'revalidating' });
+
+      // Let one real assessment finish and pause the next: the shared state
+      // must report the live 1/N progress, not only the initial count.
+      releaseFirst();
+      await waitFor(() => {
+        const hold = getSpecRevalidation(project);
+        return hold?.completed === 1 && hold.total > 1;
+      });
+      expect(getSpecRevalidation(project)).toMatchObject({ state: 'revalidating', completed: 1 });
+      expect(await claimBeforeWork({
+        collection: 'private-spec-not-held', sessionId: 'sess-other-project', candidateIds: [],
+      })).toMatchObject({ action: 'allow' });
+
+      await expect(updateTask(bystander.id, { status: 'in_progress' }, { session: 'sess-hold' }))
+        .rejects.toBeInstanceOf(SpecRevalidationHoldError);
+      await expect(updateTask(bystander.id, { status: 'in_progress' }, { session: 'sess-hold' }))
+        .rejects.toThrow(new RegExp(requestId));
+      await expect(updateTask(held.id, { status: 'in_progress' }, { session: 'sess-already-claimed' }))
+        .rejects.toThrow(new RegExp(requestId));
+      await expect(updateTask(proposed.id, { status: 'ready' }))
+        .rejects.toThrow(new RegExp(requestId));
+      await expect(nextTasks({ collection: project, claim: true, session: 'sess-next' }))
+        .rejects.toThrow(new RegExp(requestId));
+
+      const heldClaim = await claimBeforeWork({
+        collection: project, sessionId: 'sess-already-claimed', candidateIds: [],
+      });
+      expect(heldClaim).toMatchObject({
+        action: 'deny',
+        reason: expect.stringContaining(requestId),
+      });
+      expect(heldClaim).toMatchObject({
+        action: 'deny',
+        reason: expect.stringMatching(/waiting for spec revalidation/),
+      });
+      await expect(createTaskWithMetadata('Ready work created during revalidation', {
+        status: 'pending', ...dor, spec_check: check(seeded),
+      }, project, { allowDuplicate: true })).rejects.toBeInstanceOf(SpecRevalidationHoldError);
+      const intake = await createTaskWithMetadata('Intake item created during revalidation', {
+        status: 'proposed', ...dor, spec_check: check(seeded),
+      }, project, { allowDuplicate: true });
+      expect(intake.metadata.status).toBe('proposed');
+      const trackerRequest = {
+        revisionId: seeded.id, clauses: ['DEMO-HOLD-1'], target: `project:${project}`,
+        proposedChange: 'Track a hold-scoped spec change.',
+      };
+      const tracker = await createTaskWithMetadata('Spec tracker created during revalidation', {
+        status: 'pending', ...dor, spec_change_request: trackerRequest,
+      }, project, { allowDuplicate: true });
+      expect(tracker.metadata.status).toBe('pending');
+      await expect(updateTask(tracker.id, { status: 'in_progress' }, { session: 'sess-tracker' }))
+        .rejects.toBeInstanceOf(SpecRevalidationHoldError);
+      await expect(createTaskWithMetadata('Spec tracker admitted in progress during revalidation', {
+        status: 'in_progress', ...dor, spec_change_request: trackerRequest,
+      }, project, { allowDuplicate: true })).rejects.toBeInstanceOf(SpecRevalidationHoldError);
+    } finally {
+      releaseFirst();
+      releaseSecond();
+      if (holding) {
+        try { await holding; } catch (error) { publicationError = error; }
+      }
+    }
+    if (publicationError) throw publicationError;
+
+    expect(getSpecRevalidation(project)).toBeUndefined();
+    const claimed = await updateTask(bystander.id, { status: 'in_progress' }, { session: 'sess-after-hold' });
+    expect(claimed.metadata?.status).toBe('in_progress');
+    expect(await claimBeforeWork({
+      collection: project, sessionId: 'sess-after-hold', candidateIds: [bystander.id],
+    })).toMatchObject({ action: 'allow', holding: bystander.id });
+    // The batch and its waiting task were finalized by the completed revalidation.
+    expect((await getTask(requestId))?.metadata.status).toBe('complete');
+    expect((await getTask(requestId))?.metadata.spec_change_batch).toMatchObject({ state: 'published' });
+    expect((await getTask(waiting.id))?.metadata.spec_check).toMatchObject({
+      revision: (await getTask(requestId))?.metadata.spec_change_request?.publishedRevisionId,
+    });
+  });
+
+  it('restores the batch state and clears the hold when finalization fails', async () => {
+    const project = 'private-spec-revalidation-finalization-failure';
+    const active = await installLanes(project);
+    const batch = await addSpecChangeItem({
+      project, clauses: ['AGENT-RELEASE-1'], goal: 'Publish a change whose finalization fails',
+      details: 'Exercise the batch-state restoration path.', source: 'task:finalization-failure',
+    });
+    expect(batch.batch.state).toBe('collecting');
+    await createTaskWithMetadata('Open task during failed finalization', {
+      status: 'pending', ...dor,
+      spec_check: { ...check(active, 'conforms', ['AGENT-RELEASE-1']), revision: 'spec-rev-old' },
+    }, project);
+    const content = setClauseBody(active.content, 'AGENT-RELEASE-1', 'Agents may update release-note wording.');
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const publication = publishAgentSpecChange(batch.batchId, {
+      content, lane: 'agent-delegated', evidence: 'Exercise finalization failure.',
+    }, {
+      assessmentCall: async () => {
+        await gate;
+        return JSON.stringify({ outcome: 'conforms', clauses: ['AGENT-RELEASE-1'], rationale: 'Approved.' });
+      },
+    });
+    try {
+      await waitFor(async () => {
+        const hold = getSpecRevalidation(project);
+        return hold?.batchId === batch.batchId && hold.total > 0
+          && (await getTask(batch.batchId))?.metadata.spec_change_batch?.state === 'revalidating';
+      });
+      // Break finalization while the sweep is paused. `program` keeps the
+      // task spec-exempt so this update does not trigger a fresh assessment.
+      await updateTask(batch.batchId, { spec_change_request: undefined, program: true }, {
+        actor: 'agent', specChangeApprovalWrite: true,
+      });
+      release();
+      await expect(publication).rejects.toThrow(/lost its spec-change request metadata/);
+    } finally {
+      release();
+      await publication.catch(() => undefined);
+    }
+    expect((await getTask(batch.batchId))?.metadata.spec_change_batch).toMatchObject({ state: 'collecting' });
+    expect(getSpecRevalidation(project)).toBeUndefined();
+  });
+
   it('preserves an open human-decision gate when the new revision still conflicts', async () => {
     const project = 'private-spec-revalidate-human-gate';
     const active = await installLanes(project);
@@ -728,6 +913,8 @@ describe('spec-change requests and publication', () => {
     const result = await publishAgentSpecChange(requestId, {
       content, lane: 'agent-delegated', evidence: 'Retry a failed assessment.',
     }, { assessmentCall });
+    expect(getSpecRevalidation(project)).toBeUndefined();
+    expect((await getTask(requestId))?.metadata.spec_change_batch).toMatchObject({ state: 'published' });
     const failed = await getTask(pending.id);
     expect(failed?.metadata.status).toBe('pending');
     expect(failed?.metadata.spec_check).toBeUndefined();

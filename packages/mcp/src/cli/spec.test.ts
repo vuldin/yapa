@@ -30,7 +30,10 @@ const DOR = {
 
 beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), 'yapa-cli-spec-'));
-  setConfig(createConfig({ YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'false' }));
+  setConfig(createConfig({
+    YAPA_USERNAME: 'tester', YAPA_SYNC_ENABLED: 'false',
+    YAPA_LOCAL_STORE_PATH: join(dir, 'store'), YAPA_LOCAL_COORD_DIR: join(dir, 'coord'),
+  }));
   setStore(createLocalStore(join(dir, 'store')));
 });
 

@@ -37,6 +37,7 @@ beforeEach(() => {
     YAPA_SCOPE_FILE: join(dir, 'scope.json'),
     YAPA_LEASE_STATE_DIR: join(dir, 'leases'),
     YAPA_LOCAL_COORD_DIR: join(dir, 'coord'),
+    YAPA_LOCAL_STORE_PATH: join(dir, 'store'),
     YAPA_USERNAME: 'tester',
     YAPA_SYNC_ENABLED: 'false',
     YAPA_UPDATE_CHECK: 'false',
@@ -727,6 +728,8 @@ describe('baseline batches and change-item withdrawal through DSH tools', () => 
       },
     });
     await waitFor(async () => (await getTask(created.batch_id))?.metadata.status === 'complete');
+    await waitFor(() => proposalsForRequest(h.proposals, created.batch_id).length === 0
+      && h.decisions.has(p.proposal_id));
     const task = await getTask(created.batch_id);
     expect(task?.metadata.status).toBe('complete');
     expect(task?.metadata.spec_change_batch).toMatchObject({
@@ -748,6 +751,7 @@ describe('baseline batches and change-item withdrawal through DSH tools', () => 
       YAPA_SCOPE_FILE: join(dir, 'scope.json'),
       YAPA_LEASE_STATE_DIR: join(dir, 'leases'),
       YAPA_LOCAL_COORD_DIR: join(dir, 'coord'),
+      YAPA_LOCAL_STORE_PATH: join(dir, 'store'),
       YAPA_USERNAME: 'tester',
       YAPA_SYNC_ENABLED: 'false',
       YAPA_UPDATE_CHECK: 'false',

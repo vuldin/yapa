@@ -19,6 +19,7 @@ import {
   claimBeforeWork,
   completeSupervisedTask,
   createTaskWithMetadata,
+  getSpecRevalidation,
   getTask,
   getWorkstreamFlow,
   isBookkeepingToolName,
@@ -28,6 +29,7 @@ import {
   isWorkstreamFlowParent,
   isProgramTask,
   listTasks,
+  listSpecRevalidations,
   metadataList,
   taskStageOf,
   localClaimsFor,
@@ -35,6 +37,7 @@ import {
   releaseActionBeforeWork,
   rulesBeforeWork,
   taskIdsInText,
+  specRevalidationHoldMessage,
   TaskClaimedError,
   updateTask,
   workstreamParentsOfTask,
@@ -247,6 +250,19 @@ export class TaskSupervisor {
     if (!sessionId) return undefined;
     const state = this.stateFor(sessionId, exec.agent?.session?.header?.cwd);
     if (state.disposed) return undefined;
+    // A collection that is revalidating an approved spec change holds every
+    // file or state-changing work call, even when this session already holds
+    // a claim for it. Checked before the cheap "still holding" path below.
+    if (listSpecRevalidations().length) {
+      const { collection } = await this.collectionFor(state);
+      const hold = getSpecRevalidation(collection);
+      if (hold) {
+        return {
+          kind: 'deny',
+          reason: specRevalidationHoldMessage(hold, 'file changes and state-changing git or gh commands'),
+        };
+      }
+    }
 
     // Cheap path: the claim we found last time is still ours.
     if (state.gateHolding) {

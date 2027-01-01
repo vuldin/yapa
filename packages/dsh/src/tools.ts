@@ -30,6 +30,7 @@ import {
   deleteTask,
   forgetMemory,
   getStore,
+  getSpecRevalidation,
   ensureProjectSpec,
   formatTaskDate,
   type RecurrencePattern,
@@ -60,6 +61,8 @@ import {
   describeProjectRule,
   recordedSpecChangeTarget,
   specChangeTargetPlainText,
+  specRevalidationHoldMessage,
+  SpecRevalidationHoldError,
   taskSpecSurfaceView,
   taskSpecOutcomeLabel,
   taskSpecClausesText,
@@ -69,6 +72,7 @@ import {
   journalConsolidate,
   listCollections,
   listCollectionsWithCounts,
+  listSpecRevalidations,
   listMemories,
   mergeCollections,
   mergeReportLines,
@@ -565,7 +569,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
   registerTool(defineTool({
     name: 'yapa_status',
     description:
-      'Check YAPA health and configuration: embedded store path, username, sync state. '
+      'Check YAPA health and configuration: embedded store path, username, sync state, and any spec-change batch currently revalidating with its progress. '
       + 'Use this first when any yapa_* tool fails with a storage error.',
     parameters: {},
     output: {
@@ -577,18 +581,37 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
           storePath: { type: 'string' },
           username: { type: 'string', required: true },
           syncEnabled: { type: 'boolean', required: true },
+          revalidating: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                state: { type: 'string', required: true },
+                collection: { type: 'string', required: true },
+                batchId: { type: 'string', required: true },
+                completed: { type: 'number', required: true },
+                total: { type: 'number', required: true },
+              },
+            },
+          },
         },
       },
       render: (_args, v) => {
+        const revalidating = Array.isArray(v.revalidating) ? v.revalidating : [];
+        const progress = revalidating.length
+          ? '\n' + revalidating.map((item: any) =>
+            `Revalidating spec-change batch ${item.batchId} in ${item.collection}: ${item.completed}/${item.total} tasks revalidated.`).join('\n')
+          : '';
         if (!v.healthy) {
           return text(
             `⚠ YAPA could not read the embedded local store at ${v.storePath} — check disk permissions, space, and the store files. `
-            + `(user: ${v.username}, sync: ${v.syncEnabled ? 'enabled' : 'disabled'})`,
+            + `(user: ${v.username}, sync: ${v.syncEnabled ? 'enabled' : 'disabled'})${progress}`,
           );
         }
         return text(
           `✅ YAPA using the embedded local store at ${v.storePath} `
-          + `(embeddings: in-process MiniLM, user: ${v.username}, sync: ${v.syncEnabled ? 'enabled' : 'disabled'})`,
+          + `(embeddings: in-process MiniLM, user: ${v.username}, sync: ${v.syncEnabled ? 'enabled' : 'disabled'})${progress}`,
         );
       },
     },
@@ -606,6 +629,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
         storePath: cfg.LOCAL_STORE_PATH,
         username: cfg.USERNAME,
         syncEnabled: cfg.SYNC_ENABLED,
+        revalidating: listSpecRevalidations(),
       };
     },
     presentCall: () => ({ card: 'generic', title: 'Check YAPA status', kind: 'other' }),
@@ -1282,6 +1306,12 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
         chosen = route.collection;
       }
       const target = await writeTarget(chosen, exec);
+      if (createStage === 'ready') {
+        const hold = getSpecRevalidation(target.collection);
+        if (hold) {
+          throw new SpecRevalidationHoldError(hold, specRevalidationHoldMessage(hold, 'task admission and task claims'));
+        }
+      }
       const allowDuplicate = args.allow_duplicate === true;
       const liveGrants = liveWorkspaceGrants(exec?.agent?.id, sessionColl);
       const workspaceUnreadable = target.collection !== sessionColl
