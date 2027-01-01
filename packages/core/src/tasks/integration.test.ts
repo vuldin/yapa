@@ -1,6 +1,6 @@
 import { describe, expect, it, beforeEach, afterEach } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createConfig, resetConfig, setConfig } from '../config.js';
@@ -10,12 +10,13 @@ import { completeTask, getTask, updateTask } from './update.js';
 import { addDependency } from './dependencies.js';
 import { TaskMergeRequiredError } from './status.js';
 import { runTaskIntegration } from './integration.js';
+import { runTaskAction } from './actions.js';
 import { ensureSessionWorktree } from '../worktrees/git.js';
 import { writeSessionWorktreeRecord } from '../worktrees/registry.js';
 import { DEFAULT_PROJECT_SPEC_CONTENT } from '../specs/default-project-spec.generated.js';
 import { parseLifecyclePolicy } from '../specs/lifecycle.js';
 import { installBaselineProjectSpec, publishProjectSpecRevision, recordHumanSpecApproval } from '../specs/store.js';
-import type { PullRequestService } from '../worktrees/integration.js';
+import type { PullRequestService, PullRequestState } from '../worktrees/integration.js';
 
 let root: string;
 let repo: string;
@@ -67,6 +68,62 @@ class FakePr implements PullRequestService {
 }
 
 const DOR = { status: 'pending' as const, value: 'v', acceptance: 'a', size_hint: '<= 1 day' };
+const RECORDED_PR_URL = 'https://example.test/pull/9';
+
+class RecordedPr implements PullRequestService {
+  openCalls = 0;
+  mergeCalls = 0;
+  viewCalls = 0;
+  constructor(private readonly state: PullRequestState) {}
+  async open() {
+    this.openCalls += 1;
+    return { url: RECORDED_PR_URL, number: 9 };
+  }
+  async merge() {
+    this.mergeCalls += 1;
+  }
+  async view() {
+    this.viewCalls += 1;
+    return this.state;
+  }
+}
+
+async function recordedPersonMergeTask(sessionId: string) {
+  const id = await createTask('Person-merged change', DOR, C);
+  const worktree = await ensureSessionWorktree({ folder: repo, sessionId });
+  if (!worktree) throw new Error('expected a session worktree');
+  writeFileSync(join(worktree.path, 'code.txt'), 'change\n');
+  git(['add', 'code.txt'], worktree.path);
+  git(['commit', '-q', '-m', 'change'], worktree.path);
+  const head = git(['rev-parse', 'HEAD'], worktree.path);
+  await updateTask(id, { status: 'in_progress' }, { session: sessionId, actor: 'agent' });
+  writeSessionWorktreeRecord({
+    sessionId, path: worktree.path, branch: worktree.branch, repositoryRoot: repo, createdAt: 1,
+  });
+  await updateTask(id, {
+    paused: true,
+    blockedNextActor: 'human',
+    tags: ['needs-human'],
+    blockedReason: 'the project lifecycle requires a human merge',
+    integration: {
+      status: 'needs-human',
+      branch: worktree.branch,
+      worktree: worktree.path,
+      commit: head,
+      pullRequest: RECORDED_PR_URL,
+      reason: 'the project lifecycle requires a human merge',
+      updatedAt: 1,
+    },
+  }, { session: sessionId, actor: 'agent' });
+  return { id, worktree, head };
+}
+
+function personMergeToBase(branch: string): string {
+  git(['merge', '--no-ff', '-q', '-m', 'Person merged the pull request', branch], repo);
+  const mergeCommit = git(['rev-parse', 'HEAD'], repo);
+  git(['push', '-q', 'origin', 'main'], repo);
+  return mergeCommit;
+}
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'yapa-task-integration-'));
@@ -276,5 +333,92 @@ describe('merge-gated task lifecycle', () => {
     await updateTask(id, { status: 'verifying', evidence: 'tests pass' }, { session: 'sess', actor: 'agent' });
     await expect(updateTask(id, { integration: { status: 'merged' as any } }, { session: 'sess', actor: 'agent' }))
       .rejects.toThrow(/merge evidence|branch and mergeCommit/);
+  });
+});
+
+describe('recorded person-performed merges', () => {
+  it('records a merged stored pull request and clears the needs-human gate', async () => {
+    const sessionId = 'sess-recorded-merged';
+    const { id, worktree, head } = await recordedPersonMergeTask(sessionId);
+    const mergeCommit = personMergeToBase(worktree.branch);
+    const pr = new RecordedPr({
+      merged: true, mergeCommit, state: 'MERGED', url: RECORDED_PR_URL, headRefOid: head, baseRefName: 'main',
+    });
+    const result = await runTaskIntegration({
+      taskId: id,
+      sessionId,
+      pullRequests: pr,
+      worktree: { path: worktree.path, branch: worktree.branch, repositoryRoot: repo },
+    });
+    expect(result.outcome).toMatchObject({ status: 'merged', mergeCommit });
+    expect(result.personMerged).toBe(true);
+    const task = await getTask(id);
+    expect(task?.metadata.integration).toMatchObject({
+      status: 'merged', mergeCommit, commit: head, pullRequest: RECORDED_PR_URL, branch: worktree.branch,
+    });
+    expect(task?.metadata.paused).toBeUndefined();
+    expect(task?.metadata.tags).not.toContain('needs-human');
+    expect(result.restart?.created).toBe(true);
+    expect(pr.openCalls).toBe(0);
+    expect(pr.mergeCalls).toBe(0);
+    await updateTask(id, { status: 'verifying', evidence: 'merged by a person' }, { session: sessionId, actor: 'agent' });
+    await expect(completeTask(id, undefined, { session: sessionId, actor: 'agent' })).resolves.toMatchObject({
+      metadata: { status: 'complete' },
+    });
+  });
+
+  it('finishes a person-merged stored pull request without opening another PR', async () => {
+    const sessionId = 'sess-recorded-finish';
+    const { id, worktree, head } = await recordedPersonMergeTask(sessionId);
+    const mergeCommit = personMergeToBase(worktree.branch);
+    const bin = join(root, 'fake-bin');
+    mkdirSync(bin, { recursive: true });
+    const calls = join(root, 'gh-calls.log');
+    const state = {
+      state: 'MERGED', mergeCommit: { oid: mergeCommit }, url: RECORDED_PR_URL, headRefOid: head, baseRefName: 'main',
+    };
+    const gh = join(bin, 'gh');
+    writeFileSync(gh, `#!/bin/sh\necho "$@" >> "${calls}"\nif [ "$1" = "pr" ] && [ "$2" = "view" ]; then\n  printf '%s\\n' '${JSON.stringify(state)}'\n  exit 0\nfi\nexit 1\n`);
+    chmodSync(gh, 0o755);
+    const oldPath = process.env.PATH;
+    process.env.PATH = `${bin}:${oldPath ?? ''}`;
+    try {
+      const result = await runTaskAction({ collection: C, action: 'finish', taskId: id, sessionId, inputs: {} });
+      expect(result).toMatchObject({ action: 'finish', status: 'done', task_id: id });
+      expect(result.summary).toContain('person-performed merge');
+    } finally {
+      if (oldPath === undefined) delete process.env.PATH;
+      else process.env.PATH = oldPath;
+    }
+    const task = await getTask(id);
+    expect(task?.metadata.status).toBe('complete');
+    expect(task?.metadata.integration).toMatchObject({ status: 'merged', mergeCommit, commit: head });
+    expect(String(task?.metadata.evidence)).toContain('person-performed merge');
+    const log = readFileSync(calls, 'utf8');
+    expect(log).toContain('pr view');
+    expect(log).not.toContain('pr create');
+    expect(log).not.toContain('pr merge');
+  });
+
+  it('leaves an open recorded pull request in needs-human without opening a duplicate', async () => {
+    const sessionId = 'sess-recorded-open';
+    const { id, worktree, head } = await recordedPersonMergeTask(sessionId);
+    const pr = new RecordedPr({
+      merged: false, state: 'OPEN', url: RECORDED_PR_URL, headRefOid: head, baseRefName: 'main',
+    });
+    const result = await runTaskIntegration({
+      taskId: id,
+      sessionId,
+      pullRequests: pr,
+      worktree: { path: worktree.path, branch: worktree.branch, repositoryRoot: repo },
+    });
+    expect(result.outcome).toMatchObject({ status: 'needs-human' });
+    if (result.outcome.status === 'needs-human') expect(result.outcome.reason).toContain('not merged yet');
+    expect(pr.openCalls).toBe(0);
+    expect(pr.mergeCalls).toBe(0);
+    const task = await getTask(id);
+    expect(task?.metadata.integration).toMatchObject({ status: 'needs-human', pullRequest: RECORDED_PR_URL });
+    expect(task?.metadata.paused).toBe(true);
+    expect(task?.metadata.tags).toContain('needs-human');
   });
 });

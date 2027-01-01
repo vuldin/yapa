@@ -9,6 +9,7 @@ import {
   ghPullRequestService,
   integrateWorktree,
   matchesProtectedPath,
+  reconcileRecordedPullRequestMerge,
   type IntegrationCommandRunner,
   type PullRequestService,
 } from './integration.js';
@@ -67,6 +68,9 @@ class FakePullRequests implements PullRequestService {
   failMerge = false;
   merged = false;
   mergeCommit?: string;
+  headRefOid?: string;
+  baseRefName?: string;
+  url = 'https://example.test/pull/1';
   private branch = '';
   private baseBranch = '';
 
@@ -74,7 +78,7 @@ class FakePullRequests implements PullRequestService {
     this.openCalls += 1;
     this.branch = input.branch;
     this.baseBranch = input.baseBranch;
-    return { url: 'https://example.test/pull/1', number: 1 };
+    return { url: this.url, number: 1 };
   }
 
   async merge(input: { cwd: string; number?: number; url?: string; headCommit?: string }) {
@@ -92,6 +96,9 @@ class FakePullRequests implements PullRequestService {
       merged: this.merged,
       ...(this.mergeCommit ? { mergeCommit: this.mergeCommit } : {}),
       state: this.merged ? 'MERGED' : 'OPEN',
+      url: this.url,
+      ...(this.headRefOid ? { headRefOid: this.headRefOid } : {}),
+      ...(this.baseRefName ? { baseRefName: this.baseRefName } : {}),
     };
   }
 }
@@ -135,7 +142,10 @@ describe('session worktree integration', () => {
       if (args[0] === 'pr' && args[1] === 'view') {
         return {
           code: 0,
-          stdout: JSON.stringify({ state: 'MERGED', mergeCommit: { oid: 'abc123' }, url: 'https://github.com/example/repo/pull/42', headRefOid: 'def456' }),
+          stdout: JSON.stringify({
+            state: 'MERGED', mergeCommit: { oid: 'abc123' }, url: 'https://github.com/example/repo/pull/42',
+            headRefOid: 'def456', baseRefName: 'main',
+          }),
           stderr: '',
         };
       }
@@ -148,6 +158,7 @@ describe('session worktree integration', () => {
     expect(calls[1].args).toEqual(['pr', 'merge', '42', '--merge', '--match-head-commit', 'def456']);
     expect(await service.view({ cwd: repo, number: 42 })).toMatchObject({
       merged: true, mergeCommit: 'abc123', url: 'https://github.com/example/repo/pull/42', headRefOid: 'def456',
+      baseRefName: 'main',
     });
   });
 
@@ -480,6 +491,155 @@ describe('session worktree integration', () => {
     });
     expect(result).toMatchObject({ status: 'blocked', stage: 'gates' });
     expect(postMergeRuns).toBe(0);
+  });
+
+  it('verifies a recorded person-merged pull request and runs post_merge warnings', async () => {
+    const worktree = await committedWorktree('recorded-person-merge');
+    git(['merge', '--no-ff', '-q', '-m', 'Person merge', worktree.branch], repo);
+    const mergeCommit = git(['rev-parse', 'HEAD'], repo);
+    git(['push', '-q', 'origin', 'main'], repo);
+    const pr = new FakePullRequests();
+    pr.merged = true;
+    pr.mergeCommit = mergeCommit;
+    pr.headRefOid = worktree.head;
+    pr.baseRefName = 'main';
+    let ancestorChecked = false;
+    let postMergeSawVerifiedMerge = false;
+    const result = await reconcileRecordedPullRequestMerge({
+      collection: 'project-test',
+      worktreePath: worktree.path,
+      repositoryRoot: repo,
+      branch: worktree.branch,
+      pullRequest: pr.url,
+      commit: worktree.head,
+      rules: rulesWith([
+        { id: 'post', kind: 'command', mode: 'warn', trigger: 'post_merge', command: 'check-post' },
+      ]),
+      pullRequests: pr,
+      run: async (command, args, cwd, options) => {
+        if (command === 'check-post') {
+          postMergeSawVerifiedMerge = ancestorChecked;
+          return { code: 0, stdout: 'post ok\n', stderr: '' };
+        }
+        const result = await defaultIntegrationCommandRunner(command, args, cwd, options);
+        if (command === 'git' && args[0] === 'merge-base' && args[1] === '--is-ancestor') ancestorChecked = true;
+        return result;
+      },
+    });
+    expect(result).toMatchObject({
+      status: 'merged', mergeCommit, branch: worktree.branch, commit: worktree.head,
+    });
+    if (result.status !== 'merged') throw new Error('expected merged');
+    expect(postMergeSawVerifiedMerge).toBe(true);
+    expect(result.postMergeRuleResults).toEqual([
+      expect.objectContaining({ id: 'post', kind: 'command', trigger: 'post_merge', passed: true, output: 'post ok' }),
+    ]);
+    expect(pr.openCalls).toBe(0);
+    expect(pr.mergeCalls).toBe(0);
+    expect(pr.viewCalls).toBe(1);
+  });
+
+  it('leaves an open recorded pull request waiting without running post_merge rules', async () => {
+    const worktree = await committedWorktree('recorded-person-merge-waiting');
+    const pr = new FakePullRequests();
+    pr.headRefOid = worktree.head;
+    pr.baseRefName = 'main';
+    let postMergeRuns = 0;
+    const result = await reconcileRecordedPullRequestMerge({
+      collection: 'project-test',
+      worktreePath: worktree.path,
+      repositoryRoot: repo,
+      branch: worktree.branch,
+      pullRequest: pr.url,
+      commit: worktree.head,
+      rules: rulesWith([
+        { id: 'post', kind: 'command', mode: 'warn', trigger: 'post_merge', command: 'check-post' },
+      ]),
+      pullRequests: pr,
+      run: async (command, args, cwd, options) => {
+        if (command === 'check-post') {
+          postMergeRuns += 1;
+          return { code: 0, stdout: 'should not run\n', stderr: '' };
+        }
+        return defaultIntegrationCommandRunner(command, args, cwd, options);
+      },
+    });
+    expect(result).toMatchObject({ status: 'waiting' });
+    if (result.status !== 'waiting') throw new Error('expected waiting');
+    expect(result.reason).toContain('not merged yet');
+    expect(postMergeRuns).toBe(0);
+    expect(pr.openCalls).toBe(0);
+    expect(pr.mergeCalls).toBe(0);
+  });
+
+  it('refuses a recorded person-merged pull request whose merge commit is not on the remote base', async () => {
+    const worktree = await committedWorktree('recorded-person-merge-off-base');
+    const pr = new FakePullRequests();
+    pr.merged = true;
+    pr.mergeCommit = worktree.head;
+    pr.headRefOid = worktree.head;
+    pr.baseRefName = 'main';
+    const result = await reconcileRecordedPullRequestMerge({
+      collection: 'project-test',
+      worktreePath: worktree.path,
+      repositoryRoot: repo,
+      branch: worktree.branch,
+      pullRequest: pr.url,
+      commit: worktree.head,
+      pullRequests: pr,
+    });
+    expect(result).toMatchObject({ status: 'blocked', stage: 'verify-merged' });
+    if (result.status !== 'blocked') throw new Error('expected blocked');
+    expect(result.reason).toBe(`merge commit ${worktree.head} is not on origin/main`);
+  });
+
+  it('refuses a recorded pull request whose head changed after YAPA verified it', async () => {
+    const worktree = await committedWorktree('recorded-person-merge-head');
+    git(['merge', '--no-ff', '-q', '-m', 'Person merge', worktree.branch], repo);
+    const mergeCommit = git(['rev-parse', 'HEAD'], repo);
+    git(['push', '-q', 'origin', 'main'], repo);
+    const pr = new FakePullRequests();
+    pr.merged = true;
+    pr.mergeCommit = mergeCommit;
+    pr.headRefOid = 'a-different-head';
+    pr.baseRefName = 'main';
+    const result = await reconcileRecordedPullRequestMerge({
+      collection: 'project-test',
+      worktreePath: worktree.path,
+      repositoryRoot: repo,
+      branch: worktree.branch,
+      pullRequest: pr.url,
+      commit: worktree.head,
+      pullRequests: pr,
+    });
+    expect(result).toMatchObject({ status: 'blocked', stage: 'verify-merged' });
+    if (result.status !== 'blocked') throw new Error('expected blocked');
+    expect(result.reason).toContain(`does not match the commit ${worktree.head}`);
+  });
+
+  it('refuses a recorded pull request when the caller names a different base branch', async () => {
+    const worktree = await committedWorktree('recorded-person-merge-base');
+    git(['merge', '--no-ff', '-q', '-m', 'Person merge', worktree.branch], repo);
+    const mergeCommit = git(['rev-parse', 'HEAD'], repo);
+    git(['push', '-q', 'origin', 'main'], repo);
+    const pr = new FakePullRequests();
+    pr.merged = true;
+    pr.mergeCommit = mergeCommit;
+    pr.headRefOid = worktree.head;
+    pr.baseRefName = 'main';
+    const result = await reconcileRecordedPullRequestMerge({
+      collection: 'project-test',
+      worktreePath: worktree.path,
+      repositoryRoot: repo,
+      branch: worktree.branch,
+      pullRequest: pr.url,
+      commit: worktree.head,
+      baseBranch: 'release/2.0',
+      pullRequests: pr,
+    });
+    expect(result).toMatchObject({ status: 'blocked', stage: 'verify-merged' });
+    if (result.status !== 'blocked') throw new Error('expected blocked');
+    expect(result.reason).toBe('the recorded pull request targets main, not the requested base branch release/2.0');
   });
 
   it('validates pull-request body rules against the supplied PR body', async () => {

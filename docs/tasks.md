@@ -143,6 +143,14 @@ instead of accepting agent-reported tests. A merged PR records its commit and me
 commit on the task, while a human-required, conflicted or failed merge blocks
 the task with `needs-human` and a reason. A task with unmerged integration
 state cannot complete.
+When a human-merge gate left the task `needs-human` after finish opened its PR,
+a person can merge that PR outside YAPA and the agent calls finish again. No
+new input is needed: finish reads the stored PR, requires its head to still be
+the commit YAPA recorded and its merge commit to be on the remote base branch,
+records the merge evidence, runs the applicable `post_merge` rules, clears
+`needs-human`, and continues the same post-merge path (including the
+restart-verification child). An open PR leaves the task `needs-human`; a
+closed, mismatched or off-base PR is refused.
 
 A project's `yapa-lifecycle` block may also set `pre_push_local_branch` to a
 local branch name. When set, the finish action refuses to push unless the
@@ -216,9 +224,11 @@ and reason;
 a failing `warn` rule is recorded and surfaced without blocking. After the
 merge commit is verified on the remote base branch, applicable `post_merge`
 command rules run and their results/output are recorded with the merged
-outcome; their failures are warnings only. They do not run when the lifecycle
-routes the merge to a person (`needs-human`). Task tags and the change's
-lifecycle categories (including `protected_paths`) select which rules apply.
+outcome; their failures are warnings only. They do not run when YAPA opens a
+PR for a person to merge (`needs-human`); when finish later records that
+person-performed merge from the stored PR, they run after the merge commit is
+verified, as for an agent merge. Task tags and the change's lifecycle
+categories (including `protected_paths`) select which rules apply.
 
 Where the host has hooks (DeepSeek Harness and Claude Code), YAPA also
 evaluates path rules before file edits and before git commit or push: a

@@ -151,7 +151,7 @@ const PLAN_WORKSTREAM = descriptor(
 );
 const FINISH = descriptor(
   'finish',
-  'Run the required code checks, create and require the YAPA review task for independent review, enforce the active project\'s pre-push local-branch requirement, integrate the session worktree, create any restart/verification step, and complete the code task.',
+  'Run the required code checks, create and require the YAPA review task for independent review, enforce the active project\'s pre-push local-branch requirement, integrate the session worktree, create any restart/verification step, and complete the code task. When a previous finish left the task needs-human with a stored pull request that a person has since merged, finish instead reads that pull request, verifies the recorded head and merge commit on the remote base branch, records the merge evidence, and continues the same post-merge path.',
 );
 
 function actionError(action: string, message: string, taskId?: string, available: readonly string[] = []): TaskActionError {
@@ -442,13 +442,17 @@ function generatedEvidence(
   pullRequest: string | undefined,
   ruleResults: readonly { id: string; passed: boolean; trigger?: string }[] = [],
   resumed = false,
+  personMerged = false,
 ): string {
   const rules = ruleResults
     .filter(rule => rule.trigger !== 'post_merge')
     .map(rule => `${rule.id}:${rule.passed ? 'passed' : 'failed'}`);
   const extra = nonEmptyString(input.inputs?.evidence);
+  const verb = personMerged
+    ? 'recorded the person-performed merge of'
+    : resumed ? 'confirmed the prior merge of' : 'merged';
   return [
-    `Finish action ${resumed ? 'confirmed the prior merge of' : 'merged'} ${mergeCommit}${pullRequest ? ` (${pullRequest})` : ''}.`,
+    `Finish action ${verb} ${mergeCommit}${pullRequest ? ` (${pullRequest})` : ''}.`,
     rules.length ? `Recorded gates: ${rules.join('; ')}.` : '',
     extra ?? '',
   ].filter(Boolean).join(' ');
@@ -552,6 +556,7 @@ async function runFinish(input: TaskActionRunInput): Promise<TaskActionRunResult
   let ruleResults: TaskIntegrationState['ruleResults'] = [];
   let integration: TaskIntegrationState | undefined;
   let resumed = false;
+  let personMerged = false;
   if (storedMerged) {
     // Integration already merged but completion was refused or interrupted:
     // finish resumes from the recorded merge instead of wedging the task.
@@ -574,6 +579,7 @@ async function runFinish(input: TaskActionRunInput): Promise<TaskActionRunResult
       mergeCommit = outcome.mergeCommit;
       pullRequest = outcome.pullRequest.url;
       ruleResults = outcome.ruleResults ?? [];
+      personMerged = run.personMerged === true;
     } else if (integration?.status === 'merged' && typeof integration.mergeCommit === 'string' && integration.mergeCommit) {
       // A retry can find the branch already merged; the stored merge is the
       // verified result and finish still completes the task.
@@ -598,7 +604,7 @@ async function runFinish(input: TaskActionRunInput): Promise<TaskActionRunResult
     }
   }
   if (!mergeCommit) throw actionError('finish', `Task ${task.id} has no verified merge commit to finish.`, task.id);
-  const evidence = generatedEvidence(input, mergeCommit, pullRequest, ruleResults, resumed);
+  const evidence = generatedEvidence(input, mergeCommit, pullRequest, ruleResults, resumed, personMerged);
   await updateTask(task.id, {
     status: 'verifying',
     evidence,
@@ -617,7 +623,9 @@ async function runFinish(input: TaskActionRunInput): Promise<TaskActionRunResult
   return {
     action: 'finish',
     status: 'done',
-    summary: `Finished ${task.id}: ${resumed ? 'confirmed the prior merge of' : 'merged'} ${mergeCommit} and recorded completion evidence.`,
+    summary: `Finished ${task.id}: ${personMerged
+      ? 'recorded the person-performed merge of'
+      : resumed ? 'confirmed the prior merge of' : 'merged'} ${mergeCommit} and recorded completion evidence.`,
     collection: task.collection,
     task_id: task.id,
     integration: (await getTask(task.id))?.metadata.integration as TaskIntegrationState | undefined ?? integration,
