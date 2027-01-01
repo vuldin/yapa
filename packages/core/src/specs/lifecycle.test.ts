@@ -64,6 +64,20 @@ describe('lifecycle policy', () => {
     expect(lifecycleStepRequiresHuman(policy, 'merge', ['code'])).toBe(false);
   });
 
+  it('parses an opt-in pre-push local-branch requirement', () => {
+    const policy = parseLifecyclePolicy('```yapa-lifecycle\n{"pre_push_local_branch":"main"}\n```');
+    expect(policy.prePushLocalBranch).toBe('main');
+    expect(defaultLifecyclePolicy().prePushLocalBranch).toBeUndefined();
+    expect(parseLifecyclePolicy('# no policy here').prePushLocalBranch).toBeUndefined();
+  });
+
+  it('rejects malformed or conflicting pre-push local-branch values', () => {
+    expect(() => parseLifecyclePolicy('```yapa-lifecycle\n{"pre_push_local_branch":""}\n```')).toThrow(/pre_push_local_branch/);
+    expect(() => parseLifecyclePolicy('```yapa-lifecycle\n{"pre_push_local_branch":"two words"}\n```')).toThrow(/pre_push_local_branch/);
+    expect(() => parseLifecyclePolicy('```yapa-lifecycle\n{"pre_push_local_branch":"main"}\n```\n```yapa-lifecycle\n{"pre_push_local_branch":"release"}\n```')).toThrow(/pre_push_local_branch/);
+    expect(parseLifecyclePolicy('```yapa-lifecycle\n{"pre_push_local_branch":"main"}\n```\n```yapa-lifecycle\n{"pre_push_local_branch":"main"}\n```').prePushLocalBranch).toBe('main');
+  });
+
   it('resolves a project with no active spec to the safe default', async () => {
     const policy = await getProjectLifecyclePolicy('project-without-a-spec-in-this-test');
     expect(policy).toEqual(defaultLifecyclePolicy());

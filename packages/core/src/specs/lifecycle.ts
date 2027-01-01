@@ -32,6 +32,8 @@ export interface LifecyclePolicy {
   alwaysHuman: LifecycleCategory[];
   /** Repository-relative globs whose changes always require a person at merge. */
   protectedPaths: string[];
+  /** Local branch that must be checked out clean at the session HEAD before a push. */
+  prePushLocalBranch?: string;
 }
 
 export class LifecyclePolicyError extends Error {
@@ -62,6 +64,25 @@ function stringList(value: unknown, field: string): string[] {
     throw new LifecyclePolicyError(`lifecycle policy field "${field}" must be an array of non-empty strings`);
   }
   return value.map(item => item.trim());
+}
+
+function localBranchName(value: unknown): string {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new LifecyclePolicyError('lifecycle policy field "pre_push_local_branch" must be a non-empty string');
+  }
+  const branch = value.trim();
+  const invalid = /\s/.test(branch)
+    || branch.startsWith('-')
+    || branch.startsWith('/')
+    || branch.endsWith('/')
+    || branch.endsWith('.')
+    || branch.includes('..')
+    || branch.includes('@{')
+    || ['~', '^', ':', '?', '*', '[', '\\'].some(char => branch.includes(char));
+  if (invalid) {
+    throw new LifecyclePolicyError(`lifecycle policy field "pre_push_local_branch" must be a valid branch name, got "${branch}"`);
+  }
+  return branch;
 }
 
 function validateStep(step: string, field: string): LifecycleStep {
@@ -108,6 +129,7 @@ export function parseLifecyclePolicy(content: string): LifecyclePolicy {
   const agent: string[] = [];
   const alwaysHuman = new Set<LifecycleCategory>(ALWAYS_HUMAN_CATEGORIES);
   const protectedPaths = new Set<string>();
+  let prePushLocalBranch: string | undefined;
   for (const raw of blocks) {
     let parsed: unknown;
     try {
@@ -120,7 +142,7 @@ export function parseLifecyclePolicy(content: string): LifecyclePolicy {
     }
     const obj = parsed as Record<string, unknown>;
     for (const key of Object.keys(obj)) {
-      if (!['steps', 'human', 'agent', 'always_human', 'protected_paths'].includes(key)) {
+      if (!['steps', 'human', 'agent', 'always_human', 'protected_paths', 'pre_push_local_branch'].includes(key)) {
         throw new LifecyclePolicyError(`unknown lifecycle policy field "${key}"`);
       }
     }
@@ -147,6 +169,13 @@ export function parseLifecyclePolicy(content: string): LifecyclePolicy {
       }
       protectedPaths.add(value);
     }
+    if (obj.pre_push_local_branch !== undefined) {
+      const branch = localBranchName(obj.pre_push_local_branch);
+      if (prePushLocalBranch !== undefined && prePushLocalBranch !== branch) {
+        throw new LifecyclePolicyError('lifecycle policy field "pre_push_local_branch" has conflicting values');
+      }
+      prePushLocalBranch = branch;
+    }
   }
   return {
     steps,
@@ -154,6 +183,7 @@ export function parseLifecyclePolicy(content: string): LifecyclePolicy {
     agent: [...new Set(agent)],
     alwaysHuman: [...alwaysHuman],
     protectedPaths: [...protectedPaths],
+    ...(prePushLocalBranch !== undefined ? { prePushLocalBranch } : {}),
   };
 }
 

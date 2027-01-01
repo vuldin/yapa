@@ -46,6 +46,13 @@ const YAPA_POLICY = parseLifecyclePolicy(`${DEFAULT_PROJECT_SPEC_CONTENT}
 \`\`\`
 `);
 
+const LOCAL_MAIN_POLICY = parseLifecyclePolicy(`${DEFAULT_PROJECT_SPEC_CONTENT}
+### YAPA-LIFECYCLE-1 — YAPA test local-main policy {authority=human-only}
+\`\`\`yapa-lifecycle
+{"human":["merge:spec","merge:release","merge:protected_paths"],"agent":["merge:code"],"pre_push_local_branch":"main"}
+\`\`\`
+`);
+
 const rulesWith = (rules: unknown[]) => parseProjectRules(`# spec
 
 \`\`\`yapa-rules
@@ -90,6 +97,15 @@ class FakePullRequests implements PullRequestService {
 }
 
 const GATES = { specCheckConforms: true };
+
+async function committedWorktree(sessionId: string) {
+  const worktree = await ensureSessionWorktree({ folder: repo, sessionId });
+  if (!worktree) throw new Error('expected a session worktree');
+  writeFileSync(join(worktree.path, 'feature.txt'), 'code\n');
+  git(['add', 'feature.txt'], worktree.path);
+  git(['commit', '-q', '-m', 'feature'], worktree.path);
+  return { ...worktree, head: git(['rev-parse', 'HEAD'], worktree.path) };
+}
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'yapa-integration-'));
@@ -557,5 +573,121 @@ describe('session worktree integration', () => {
     });
     expect(blocked).toMatchObject({ status: 'blocked', stage: 'gates' });
     if (blocked.status === 'blocked') expect(blocked.reason).toContain('project rule "release-only" failed');
+  });
+
+  describe('pre-push local-main verification', () => {
+    it('refuses to push until local main is at the session branch HEAD, then allows it', async () => {
+      const worktree = await committedWorktree('integration-local-main-head');
+      const pr = new FakePullRequests();
+      const first = await integrateWorktree({
+        collection: 'project-test',
+        taskId: 't-local-main-head',
+        taskTitle: 'Add a feature',
+        worktreePath: worktree.path,
+        branch: worktree.branch,
+        repositoryRoot: repo,
+        baseBranch: 'main',
+        policy: LOCAL_MAIN_POLICY,
+        pullRequests: pr,
+        gates: GATES,
+      });
+      expect(first).toMatchObject({ status: 'blocked', stage: 'local-verification' });
+      if (first.status !== 'blocked') throw new Error('expected blocked');
+      expect(first.reason).toContain('local-main verification is required before push');
+      expect(first.reason).toContain('session branch HEAD');
+      expect(first.commit).toBe(worktree.head);
+      expect(pr.openCalls).toBe(0);
+      expect(pr.mergeCalls).toBe(0);
+
+      git(['merge', '--ff-only', worktree.branch], repo);
+      const second = await integrateWorktree({
+        collection: 'project-test',
+        taskId: 't-local-main-head',
+        taskTitle: 'Add a feature',
+        worktreePath: worktree.path,
+        branch: worktree.branch,
+        repositoryRoot: repo,
+        baseBranch: 'main',
+        policy: LOCAL_MAIN_POLICY,
+        pullRequests: pr,
+        gates: GATES,
+      });
+      expect(second.status).toBe('merged');
+      expect(pr.openCalls).toBe(1);
+      expect(pr.mergeCalls).toBe(1);
+    });
+
+    it('refuses to push when the local main working tree is dirty', async () => {
+      const worktree = await committedWorktree('integration-local-main-dirty');
+      git(['merge', '--ff-only', worktree.branch], repo);
+      writeFileSync(join(repo, 'local-dirty.txt'), 'uncommitted\n');
+      const pr = new FakePullRequests();
+      const result = await integrateWorktree({
+        collection: 'project-test',
+        taskId: 't-local-main-dirty',
+        taskTitle: 'Add a feature',
+        worktreePath: worktree.path,
+        branch: worktree.branch,
+        repositoryRoot: repo,
+        baseBranch: 'main',
+        policy: LOCAL_MAIN_POLICY,
+        pullRequests: pr,
+        gates: GATES,
+      });
+      expect(result).toMatchObject({ status: 'blocked', stage: 'local-verification' });
+      if (result.status !== 'blocked') throw new Error('expected blocked');
+      expect(result.reason).toContain('not clean');
+      expect(result.reason).toContain('local-dirty.txt');
+      expect(pr.openCalls).toBe(0);
+      expect(pr.mergeCalls).toBe(0);
+    });
+
+    it('refuses to push when the repository-root checkout is not on main', async () => {
+      const worktree = await committedWorktree('integration-local-main-branch');
+      git(['merge', '--ff-only', worktree.branch], repo);
+      git(['checkout', '-q', '-b', 'other'], repo);
+      const pr = new FakePullRequests();
+      const result = await integrateWorktree({
+        collection: 'project-test',
+        taskId: 't-local-main-branch',
+        taskTitle: 'Add a feature',
+        worktreePath: worktree.path,
+        branch: worktree.branch,
+        repositoryRoot: repo,
+        baseBranch: 'main',
+        policy: LOCAL_MAIN_POLICY,
+        pullRequests: pr,
+        gates: GATES,
+      });
+      expect(result).toMatchObject({ status: 'blocked', stage: 'local-verification' });
+      if (result.status !== 'blocked') throw new Error('expected blocked');
+      expect(result.reason).toContain('on "other", not "main"');
+      expect(pr.openCalls).toBe(0);
+      expect(pr.mergeCalls).toBe(0);
+    });
+
+    it('refuses to push when the repository-root checkout is detached', async () => {
+      const worktree = await committedWorktree('integration-local-main-detached');
+      git(['merge', '--ff-only', worktree.branch], repo);
+      git(['checkout', '-q', '--detach', 'HEAD'], repo);
+      const pr = new FakePullRequests();
+      const result = await integrateWorktree({
+        collection: 'project-test',
+        taskId: 't-local-main-detached',
+        taskTitle: 'Add a feature',
+        worktreePath: worktree.path,
+        branch: worktree.branch,
+        repositoryRoot: repo,
+        baseBranch: 'main',
+        policy: LOCAL_MAIN_POLICY,
+        pullRequests: pr,
+        gates: GATES,
+      });
+      expect(result).toMatchObject({ status: 'blocked', stage: 'local-verification' });
+      if (result.status !== 'blocked') throw new Error('expected blocked');
+      expect(result.reason).toContain('not on a local branch');
+      expect(pr.openCalls).toBe(0);
+      expect(pr.mergeCalls).toBe(0);
+    });
   });
 });

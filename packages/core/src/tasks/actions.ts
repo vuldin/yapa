@@ -151,7 +151,7 @@ const PLAN_WORKSTREAM = descriptor(
 );
 const FINISH = descriptor(
   'finish',
-  'Run the required code checks, create and require the YAPA review task for independent review, integrate the session worktree, create any restart/verification step, and complete the code task.',
+  'Run the required code checks, create and require the YAPA review task for independent review, enforce the active project\'s pre-push local-branch requirement, integrate the session worktree, create any restart/verification step, and complete the code task.',
 );
 
 function actionError(action: string, message: string, taskId?: string, available: readonly string[] = []): TaskActionError {

@@ -225,6 +225,10 @@ new `installedCommit` recorded in `~/.local/share/yapa/dsh-install-state.json`.
 Use `--help` for the path options (`--repo`, `--state-root`,
 `--dsh-profiles-root`, `--launcher`) and `--quiet`.
 
+For project-yapa's own development, verify changes from the local `main`
+checkout before pushing; see
+[Local-main verification](../../docs/local-development.md).
+
 ## Verify
 
 In any session:

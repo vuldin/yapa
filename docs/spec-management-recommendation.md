@@ -143,7 +143,8 @@ it) for:
   current TypeScript validators already reject unknown fields — the schema
   documents the same contract for editors and other tools).
 - `yapa-lifecycle`: required/allowed `steps`, `human`, `agent`, `always_human`,
-  `protected_paths`; enum values for steps/categories; safe-path rule.
+  `protected_paths`, `pre_push_local_branch`; enum values for steps/categories;
+  safe-path rule.
 
 Add a `schema_version` to each block (or to the schema file and the block, if
 the owner prefers versioned blocks) and make the schema files the reference
