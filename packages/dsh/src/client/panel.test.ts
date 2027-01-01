@@ -1487,6 +1487,195 @@ describe('spec proposal diff windows', () => {
     expect(textOf(dock.tree)).toContain('Approved: published revision spec-rev-2 (sequence 2)');
   });
 
+  it('keeps approval progress in the composer dock when both surfaces see an approved proposal', async () => {
+    const polls: Array<() => void> = [];
+    vi.stubGlobal('setInterval', (fn: () => void) => {
+      polls.push(fn);
+      return polls.length;
+    });
+    const sessionId = 'session-approved-both-surfaces';
+    const taskId = 'batch-approved-both-surfaces';
+    const proposal = proposalFor(sessionId, taskId);
+    const other = {
+      ...proposalFor(sessionId, 'request-other-dock'),
+      id: 'spec-proposal-other-dock',
+      changeLine: 'Changes: SCOPE-3.',
+      before: '### SCOPE-3 — Other {authority=human-only}\nOther.',
+      after: '### SCOPE-3 — Other {authority=human-only}\nOther silence.',
+    };
+    const approval = {
+      target: 'project:project-test', state: 'revalidating', revisionId: 'spec-rev-2', sequence: 2, approvalId: 'approval-2',
+    };
+    let hostProposals: any[] = [
+      { ...proposal, approval, progress: { completed: 1, total: 3 } },
+      other,
+    ];
+    const fetchMock = vi.fn(async (url: any, init?: any) => {
+      const u = String(url);
+      if (u.startsWith('api/yapa.spec-proposals?') && !init?.method) {
+        return { ok: true, json: async () => ({ proposals: hostProposals }) };
+      }
+      if (u.startsWith('api/yapa.spec?')) {
+        return { ok: true, json: async () => ({ spec: { revision: 'spec-rev-1', content: before } }) };
+      }
+      return { ok: false, json: async () => ({}) };
+    });
+    globalThis.fetch = fetchMock as any;
+    const baseActions = taskDockCall.options.inject().taskActions;
+    const taskActions = { ...baseActions, notify: vi.fn(async () => {}) };
+    await baseActions.open({ task: batchTask(sessionId, taskId), collection: 'project-test', currentSessionId: sessionId });
+    const taskDock = new MiniRenderer(YapaTaskDock, { sessionId, t, taskActions });
+    const proposalDock = new MiniRenderer(YapaSpecProposalDock, { sessionId, t });
+
+    await until(() => textOf(proposalDock.tree).includes('New silence.'));
+    await until(() => textOf(taskDock.tree).includes('revalidation progress is shown in the card above'));
+    expect(textOf(proposalDock.tree)).toContain('Revalidating open tasks 1/3');
+    expect(textOf(proposalDock.tree)).toContain('Other silence.');
+    expect(textOf(taskDock.tree)).not.toContain('New silence.');
+    expect(textOf(taskDock.tree)).not.toContain('Revalidating open tasks');
+    expect(findAll(proposalDock.tree, node => node.type === 'button' && textOf(node) === 'Approve')).toHaveLength(1);
+
+    hostProposals = [
+      { ...proposal, approval, progress: { completed: 2, total: 3 } },
+      other,
+    ];
+    for (const poll of polls) poll();
+    await until(() => textOf(proposalDock.tree).includes('Revalidating open tasks 2/3'));
+    for (let i = 0; i < 3; i++) {
+      for (const poll of polls) poll();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    expect(textOf(proposalDock.tree)).toContain('New silence.');
+    expect(textOf(proposalDock.tree)).toContain('Revalidating open tasks 2/3');
+    expect(textOf(proposalDock.tree)).toContain('Other silence.');
+    expect(textOf(taskDock.tree)).not.toContain('New silence.');
+    expect(textOf(taskDock.tree)).not.toContain('Revalidating open tasks');
+
+    hostProposals = [other];
+    for (const poll of polls) poll();
+    await until(() => textOf(proposalDock.tree).includes('Approved: published revision spec-rev-2'));
+    await until(() => taskDock.tree === null);
+    expect(findAll(proposalDock.tree, node => node.props?.className === 'yapa-spec-diff yapa-spec-done')).toHaveLength(1);
+    expect(textOf(proposalDock.tree)).toContain('Other silence.');
+    expect(findAll(proposalDock.tree, node => node.type === 'button' && textOf(node) === 'Approve')).toHaveLength(1);
+  });
+
+  it('points a failed approval to the composer dock without duplicating its diff', async () => {
+    vi.stubGlobal('setInterval', () => 1);
+    const sessionId = 'session-failed-approval-pointer';
+    const taskId = 'batch-failed-approval-pointer';
+    const proposal = proposalFor(sessionId, taskId);
+    const approval = {
+      target: 'project:project-test', state: 'failed', revisionId: 'spec-rev-2', sequence: 2, approvalId: 'approval-2',
+      error: 'Post-publication revalidation failed.',
+    };
+    const hostProposals = [{ ...proposal, approval, progress: { completed: 1, total: 3 } }];
+    const fetchMock = vi.fn(async (url: any, init?: any) => {
+      const u = String(url);
+      if (u.startsWith('api/yapa.spec-proposals?') && !init?.method) {
+        return { ok: true, json: async () => ({ proposals: hostProposals }) };
+      }
+      if (u.startsWith('api/yapa.spec?')) {
+        return { ok: true, json: async () => ({ spec: { revision: 'spec-rev-1', content: before } }) };
+      }
+      return { ok: false, json: async () => ({}) };
+    });
+    globalThis.fetch = fetchMock as any;
+    const baseActions = taskDockCall.options.inject().taskActions;
+    const taskActions = { ...baseActions, notify: vi.fn(async () => {}) };
+    await baseActions.open({ task: batchTask(sessionId, taskId), collection: 'project-test', currentSessionId: sessionId });
+    const taskDock = new MiniRenderer(YapaTaskDock, { sessionId, t, taskActions });
+    const proposalDock = new MiniRenderer(YapaSpecProposalDock, { sessionId, t });
+
+    await until(() => textOf(proposalDock.tree).includes('Retry'));
+    await until(() => textOf(taskDock.tree).includes('did not complete'));
+    expect(textOf(taskDock.tree)).toContain('Approval did not complete; retry in the card above');
+    expect(textOf(taskDock.tree)).toContain('Close');
+    expect(textOf(taskDock.tree)).not.toContain('New silence.');
+    expect(textOf(taskDock.tree)).not.toContain('Retry');
+    expect(textOf(proposalDock.tree)).toContain('New silence.');
+    expect(textOf(proposalDock.tree)).toContain('Post-publication revalidation failed.');
+    expect(findAll(proposalDock.tree, node => node.type === 'button' && textOf(node) === 'Retry')).toHaveLength(1);
+  });
+
+  it('keeps a task-card approval in the task card until it completes, then leaves one dock notice', async () => {
+    const polls: Array<() => void> = [];
+    vi.stubGlobal('setInterval', (fn: () => void) => {
+      polls.push(fn);
+      return polls.length;
+    });
+    const sessionId = 'session-task-card-approval-dock';
+    const taskId = 'batch-task-card-approval-dock';
+    const proposal = proposalFor(sessionId, taskId);
+    const approval = {
+      target: 'project:project-test', state: 'revalidating', revisionId: 'spec-rev-2', sequence: 2, approvalId: 'approval-2',
+    };
+    let hostProposals: any[] = [];
+    const fetchMock = vi.fn(async (url: any, init?: any) => {
+      const u = String(url);
+      if (u.startsWith('api/yapa.spec-proposals?') && !init?.method) {
+        return { ok: true, json: async () => ({ proposals: hostProposals }) };
+      }
+      if (u === 'api/yapa.spec-proposals' && init?.method === 'POST') {
+        hostProposals = [{ ...proposal, approval, progress: { completed: 1, total: 3 } }];
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true, action: 'approve', revision: 'spec-rev-2', sequence: 2,
+            requestCompleted: false, revalidation: 'running',
+          }),
+        };
+      }
+      if (u === 'api/yapa.task-spec-change' && init?.method === 'POST') {
+        return { ok: true, json: async () => ({ ok: true, briefVersion: 4 }) };
+      }
+      if (u === 'api/yapa.task-spec-diff' && init?.method === 'POST') {
+        return { ok: true, json: async () => ({ proposal }) };
+      }
+      if (u.startsWith('api/yapa.spec?')) {
+        return { ok: true, json: async () => ({ spec: { revision: 'spec-rev-1', content: before } }) };
+      }
+      return { ok: false, json: async () => ({}) };
+    });
+    globalThis.fetch = fetchMock as any;
+    const baseActions = taskDockCall.options.inject().taskActions;
+    const notify = vi.fn(async () => {});
+    const taskActions = { ...baseActions, notify };
+    await baseActions.open({ task: batchTask(sessionId, taskId), collection: 'project-test', currentSessionId: sessionId });
+    const taskDock = new MiniRenderer(YapaTaskDock, { sessionId, t, taskActions });
+    const proposalDock = new MiniRenderer(YapaSpecProposalDock, { sessionId, t });
+    await until(() => textOf(taskDock.tree).includes(t('tasks.spec.viewDiff')));
+    findAll(taskDock.tree, node => node.type === 'button' && textOf(node) === t('tasks.spec.viewDiff'))[0]
+      .props.onClick();
+    hostProposals = [proposal];
+    for (const poll of polls) poll();
+    await until(() => textOf(taskDock.tree).includes('New silence.'));
+    expect(proposalDock.tree).toBeNull();
+    expect(findAll(taskDock.tree, node => node.type === 'button' && textOf(node) === 'Approve')).toHaveLength(1);
+
+    findAll(taskDock.tree, node => node.type === 'button' && textOf(node) === 'Approve')[0].props.onClick();
+    await until(() => textOf(taskDock.tree).includes('Approval recorded; revalidating open tasks'));
+    await until(() => textOf(taskDock.tree).includes('Revalidating open tasks 1/3'));
+    expect(proposalDock.tree).toBeNull();
+    hostProposals = [{ ...proposal, approval, progress: { completed: 2, total: 3 } }];
+    for (const poll of polls) poll();
+    await until(() => textOf(taskDock.tree).includes('Revalidating open tasks 2/3'));
+    for (let i = 0; i < 3; i++) {
+      for (const poll of polls) poll();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    expect(proposalDock.tree).toBeNull();
+    expect(textOf(taskDock.tree)).toContain('New silence.');
+    expect(textOf(taskDock.tree)).not.toContain('Approved: published revision');
+
+    hostProposals = [];
+    for (const poll of polls) poll();
+    await until(() => taskDock.tree === null);
+    await until(() => textOf(proposalDock.tree).includes('Approved: published revision spec-rev-2'));
+    expect(findAll(proposalDock.tree, node => node.props?.className === 'yapa-spec-diff yapa-spec-done')).toHaveLength(1);
+    expect(findAll(proposalDock.tree, node => node.type === 'button' && textOf(node) === 'Approve')).toHaveLength(0);
+  });
+
   it('shows the reconciled approval state and elapsed failure when the approval connection is lost', async () => {
     vi.stubGlobal('setInterval', () => 1);
     const sessionId = 'session-transport-failure';
