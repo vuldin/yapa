@@ -50,7 +50,7 @@ import { isTaskClosed, missingDefinitionOfReady } from '../tasks/status.js';
 import { isMemorySettled } from '../tasks/close.js';
 import { specContentHash } from '../tasks/spec-content.js';
 import { publicationMarkerLive, SpecChangeRequestBusyError } from './change-guard.js';
-import { beginSpecRevalidation, endSpecRevalidation, recordSpecRevalidationProgress } from './revalidation.js';
+import { beginSpecRevalidationLease, endSpecRevalidation, recordSpecRevalidationProgress } from './revalidation.js';
 import {
   addSpecChangeItem,
   attachWaitingTaskToBatch,
@@ -311,7 +311,7 @@ async function revalidatePublishedRevision(
   const previousState: SpecChangeBatchState = batch.state === 'revalidating'
     ? (batch.proposal ? 'frozen' : 'collecting')
     : batch.state;
-  beginSpecRevalidation({ collection: task.collection, batchId: requestId });
+  const lease = beginSpecRevalidationLease({ collection: task.collection, batchId: requestId });
   let clearHold = true;
   try {
     // The batch itself records the live state; the shared file below gives
@@ -323,7 +323,7 @@ async function revalidatePublishedRevision(
       ...options,
       resolvedRequestId: requestId,
       onRevalidationProgress: value => {
-        recordSpecRevalidationProgress(task.collection, requestId, value);
+        recordSpecRevalidationProgress(task.collection, requestId, value, lease.token);
         options.onRevalidationProgress?.(value);
       },
     });
@@ -345,7 +345,7 @@ async function revalidatePublishedRevision(
     }
     throw error;
   } finally {
-    if (clearHold) endSpecRevalidation(task.collection, requestId);
+    if (clearHold) endSpecRevalidation(task.collection, requestId, lease.token);
   }
 }
 

@@ -66,6 +66,7 @@ import {
 } from '@yapa/core';
 import { effectivePolicy } from './approval-gate.js';
 import { SPEC_APPROVAL_CHANNEL } from './spec-route.js';
+import type { SpecRecovery } from './spec-recovery.js';
 
 export const SPEC_PUBLISH_TOOL = 'yapa_spec_publish';
 export const SPEC_PROPOSE_TOOL = 'yapa_spec_propose';
@@ -77,6 +78,11 @@ const MAX_CONTENT_CHARS = 200_000;
 const MAX_EVIDENCE_CHARS = 2000;
 /** Proposals kept in this process; older ones are dropped and must be proposed again. */
 const MAX_PROPOSALS = 50;
+
+export interface SpecPublishRegistration {
+  /** Durable approval-job owner and agent notifier; production passes one, tests may omit it. */
+  recovery?: SpecRecovery;
+}
 
 const text = (t: string): ContentBlock[] => [{ type: 'text', text: t }];
 
@@ -408,7 +414,9 @@ export function registerSpecPublish(
   approvals: Set<string> = new Set(),
   proposals: SpecProposals = new Map(),
   decisions: SpecProposalDecisions = new Map(),
+  registration: SpecPublishRegistration = {},
 ): () => void {
+  const recovery = registration.recovery;
   const disposers: Array<() => void> = [];
   /** Live progress while a proposal's revision is being published and tasks revalidated. */
   const revalidationProgress: SpecRevalidationProgressMap = new Map();
@@ -538,6 +546,9 @@ export function registerSpecPublish(
       const described = await describeSpecPublish(args, proposals, decisions);
       if (!described.ok) throw new Error(`YAPA spec approval refused: ${described.reason}`);
       const p = described.proposal;
+      const sessionId = typeof (exec as { agent?: { id?: unknown } } | undefined)?.agent?.id === 'string'
+        ? String((exec as { agent: { id: string } }).agent.id)
+        : undefined;
       revalidationProgress.set(p.id, { completed: 0, total: 0 });
       try {
         const result = await publishHumanSpecChange(p.requestId, {
@@ -546,11 +557,19 @@ export function registerSpecPublish(
           approvedBy: getConfig().USERNAME,
           channel: SPEC_PUBLISH_CHANNEL,
         }, {
-          onRevalidationProgress: value => revalidationProgress.set(p.id, {
-            completed: value.completed,
-            total: value.total,
+          onRevalidationProgress: value => {
+            revalidationProgress.set(p.id, { completed: value.completed, total: value.total });
+            recovery?.recordProgress(p.id, value);
+          },
+          onApproved: published => recovery?.recordApproved({
+            proposal: { ...p, ...(p.sessionId ? {} : sessionId ? { sessionId } : {}) },
+            published,
+            approvedBy: getConfig().USERNAME,
+            channel: SPEC_PUBLISH_CHANNEL,
+            ...(p.sessionId ? {} : sessionId ? { sessionId } : {}),
           }),
         });
+        recovery?.discard(p.id);
         proposals.delete(p.id);
         const rechecked = Array.isArray(result.rechecked) ? result.rechecked.length : 0;
         return {
@@ -558,6 +577,9 @@ export function registerSpecPublish(
             + `${p.batch ? 'Batch' : 'Request'} completed: ${result.requestCompleted ? 'yes' : 'no'}; open tasks revalidated: ${rechecked}.`,
           revision: result.revision.id,
         };
+      } catch (error) {
+        recovery?.markFailed(p.id, error);
+        throw error;
       } finally {
         revalidationProgress.delete(p.id);
       }
@@ -706,7 +728,7 @@ export function registerSpecPublish(
   onRegister?.(withdraw.name);
   disposers.push(ctx.tools.register(withSyncOnWrite(withdraw)));
 
-  registerProposalsRoute(ctx, proposals, decisions, revalidationProgress);
+  registerProposalsRoute(ctx, proposals, decisions, revalidationProgress, recovery);
   registerSpecDiffRoute(ctx, proposals);
 
   return () => { for (const d of disposers.reverse()) d(); };
@@ -811,6 +833,7 @@ export async function decideSpecProposal(
   proposals: SpecProposals, decisions: SpecProposalDecisions,
   input: { session?: unknown; id?: unknown; action?: unknown },
   progress?: SpecRevalidationProgressMap,
+  recovery?: SpecRecovery,
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const id = typeof input.id === 'string' ? input.id : '';
   const session = typeof input.session === 'string' ? input.session : '';
@@ -888,6 +911,7 @@ export async function decideSpecProposal(
   }
   const onRevalidationProgress = (value: SpecRevalidationProgress): void => {
     progress?.set(p.id, { completed: value.completed, total: value.total });
+    recovery?.recordProgress(p.id, value);
   };
   let resolveApproval!: (approval: SpecProposalApproval) => void;
   let rejectApproval!: (error: unknown) => void;
@@ -911,6 +935,12 @@ export async function decideSpecProposal(
     };
     p.approval = approval;
     recordedByThisAttempt = true;
+    recovery?.recordApproved({
+      proposal: p,
+      published,
+      approvedBy,
+      channel: SPEC_APPROVAL_CHANNEL,
+    });
     resolveApproval(approval);
   };
   // Do not await this: the HTTP approval response must not stay open through
@@ -935,6 +965,7 @@ export async function decideSpecProposal(
           requestCompleted: result.requestCompleted,
           rechecked: result.rechecked.length,
         });
+        recovery?.discard(p.id);
       } else {
         const result = await publishHumanSpecChange(
           p.requestId,
@@ -953,8 +984,10 @@ export async function decideSpecProposal(
           requestCompleted: result.requestCompleted,
           rechecked: result.rechecked.length,
         });
+        recovery?.discard(p.id);
       }
     } catch (error) {
+      recovery?.markFailed(p.id, error);
       if ((recordedByThisAttempt || retry) && p.approval) {
         p.approval = {
           ...p.approval,
@@ -990,6 +1023,7 @@ function registerProposalsRoute(
   proposals: SpecProposals,
   decisions: SpecProposalDecisions,
   progress: SpecRevalidationProgressMap,
+  recovery?: SpecRecovery,
 ): void {
   const inject = (ctx as unknown as { inject?: (deps: string[], fn: (c: unknown) => void) => void }).inject;
   if (typeof inject !== 'function') return;
@@ -1006,7 +1040,7 @@ function registerProposalsRoute(
         if (request.method === 'POST') {
           let body: { session?: unknown; id?: unknown; action?: unknown } = {};
           try { body = await request.json() as typeof body; } catch { /* empty */ }
-          const decided = await decideSpecProposal(proposals, decisions, body, progress);
+          const decided = await decideSpecProposal(proposals, decisions, body, progress, recovery);
           return Response.json(decided.body, { status: decided.status, headers });
         }
         const params = new URL(request.url, 'http://localhost').searchParams;

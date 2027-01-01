@@ -553,17 +553,19 @@ export async function hookClaimGate(
   toolInput?: unknown,
 ): Promise<{ deny?: string }> {
   if (!isWorkToolCall(toolName, toolInput)) return {};
-  const hold = getSpecRevalidation(collection);
-  if (hold) {
-    return {
-      deny: specRevalidationHoldMessage(hold, 'file changes and state-changing git or gh commands'),
-    };
-  }
   const state = readSupervisorState(sessionId);
   state.cwd = cwd ?? state.cwd;
   state.collection = collection;
 
   if (state.gateHolding) {
+    // Already-holding sessions bypass claimBeforeWork below, so apply the
+    // revalidation hold here; non-holding sessions are checked there.
+    const hold = getSpecRevalidation(collection);
+    if (hold) {
+      return {
+        deny: specRevalidationHoldMessage(hold, 'file changes and state-changing git or gh commands'),
+      };
+    }
     const held = await getTask(state.gateHolding).catch(() => null);
     let claim = held?.metadata.claim as { session?: string } | string | undefined;
     if (typeof claim === 'string') { try { claim = JSON.parse(claim) as { session?: string }; } catch { claim = undefined; } }
