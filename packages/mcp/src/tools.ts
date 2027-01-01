@@ -1410,7 +1410,7 @@ export function registerTools(server: McpServer): void {
 
   server.tool(
     'act',
-    'List or invoke YAPA state-dependent actions. Omit action (or pass "list") for the actions valid for the current session or for `task`, with input schemas. plan.workstream creates a parented workstream from a plan. finish is the only path for integrating and completing code work; it runs the required checks, creates and requires the YAPA review task, integrates the session worktree, records evidence, and completes the task. Direct integration/completion of code work is refused with this required action.',
+    'List or invoke YAPA state-dependent actions. Omit action (or pass "list") for the actions valid for the current session or for `task`, with input schemas. plan.workstream creates a parented workstream from a plan. finish is the only path for integrating and completing code work; it runs the required checks, creates and requires the YAPA review task, integrates the session worktree, records evidence, and completes the task. When the task\'s stored integration is needs-human with a pull request that a person has merged, calling finish again with no extra input verifies and records that merge and completes the task. Direct integration/completion of code work is refused with this required action.',
     {
       action: z.string().optional().describe('Action name; omit or "list" to list valid actions.'),
       task: z.string().optional().describe('Task id whose current state selects the valid actions.'),

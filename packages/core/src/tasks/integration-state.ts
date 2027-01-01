@@ -1,5 +1,6 @@
 /** State recorded on a task once its code changes go through the integration lifecycle. */
 import type { ProjectRuleResult } from '../specs/rules.js';
+import type { LifecycleCategory } from '../specs/lifecycle.js';
 
 export type TaskIntegrationStatus = 'required' | 'merged' | 'needs-human' | 'blocked';
 
@@ -17,6 +18,8 @@ export interface TaskIntegrationState {
   reason?: string;
   /** Evaluated project-rule results for the change (passed, warn or block). */
   ruleResults?: ProjectRuleResult[];
+  /** Lifecycle categories observed when the change was evaluated. */
+  categories?: LifecycleCategory[];
   /** Epoch seconds when the state was recorded. */
   updatedAt?: number;
 }

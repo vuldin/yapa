@@ -1886,7 +1886,7 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
 
   registerTool(defineTool({
     name: 'yapa_act',
-    description: 'List or invoke YAPA\'s state-dependent actions for the current session or task. Omit `action` (or use "list") to see only the actions valid right now with their input schemas. `plan.workstream` creates a parented workstream from a plan; `finish` is the only path for completing or integrating code work (it runs the required checks, creates and requires the YAPA review task, integrates the session worktree, records evidence and completes the task). Direct completion or integration of code work is refused with this required action.',
+    description: 'List or invoke YAPA\'s state-dependent actions for the current session or task. Omit `action` (or use "list") to see only the actions valid right now with their input schemas. `plan.workstream` creates a parented workstream from a plan; `finish` is the only path for completing or integrating code work (it runs the required checks, creates and requires the YAPA review task, integrates the session worktree, records evidence and completes the task). When the task\'s stored integration is needs-human with a pull request that a person has merged, calling finish again with no extra input verifies and records that merge and completes the task. Direct completion or integration of code work is refused with this required action.',
     parameters: {
       action: { type: 'string', description: 'Action name; omit or "list" to list valid actions.' },
       task: { type: 'string', description: 'Task id whose current state selects the valid actions.' },

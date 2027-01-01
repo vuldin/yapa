@@ -188,7 +188,7 @@ complete it:
 1. \`yapa_task_update\` with \`status: "verifying"\` (this claims the task and
    counts it as WIP).
 2. \`yapa_task_complete\` with the acceptance check in \`evidence\`.
-   For code work, use \`yapa_act({action:"finish",task})\` instead of these two steps; it runs the required checks, integrates, records evidence and completes the task.
+   For code work, use \`yapa_act({action:"finish",task})\` instead of these two steps; it runs the required checks, integrates, records evidence and completes the task. If a previous finish opened a pull request that a person has since merged while the task was \`needs-human\`, call \`yapa_act({action:"finish",task})\` again with no extra input; it verifies the stored merge and continues completion.
 
 The task itself carries verification; create a separate review task only when
 a different owner must do the verification. Verification is strict by default:

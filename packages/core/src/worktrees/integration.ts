@@ -23,6 +23,7 @@ import {
   getProjectRules,
   projectRuleApplies,
   type ProjectCommandRule,
+  type ProjectRuleContext,
   type ProjectRuleResult,
   type ProjectRules,
 } from '../specs/rules.js';
@@ -82,6 +83,7 @@ export interface PullRequestState {
   state?: string;
   url?: string;
   headRefOid?: string;
+  baseRefName?: string;
 }
 
 export interface PullRequestService {
@@ -125,7 +127,7 @@ export function ghPullRequestService(run: IntegrationCommandRunner = defaultInte
       await command(args, input.cwd);
     },
     async view(input) {
-      const stdout = await command(['pr', 'view', refOf(input), '--json', 'state,mergeCommit,url,headRefOid'], input.cwd);
+      const stdout = await command(['pr', 'view', refOf(input), '--json', 'state,mergeCommit,url,headRefOid,baseRefName'], input.cwd);
       let parsed: Record<string, any>;
       try {
         parsed = JSON.parse(stdout) as Record<string, any>;
@@ -138,6 +140,7 @@ export function ghPullRequestService(run: IntegrationCommandRunner = defaultInte
         ...(typeof parsed.state === 'string' ? { state: parsed.state } : {}),
         ...(typeof parsed.url === 'string' ? { url: parsed.url } : {}),
         ...(typeof parsed.headRefOid === 'string' ? { headRefOid: parsed.headRefOid } : {}),
+        ...(typeof parsed.baseRefName === 'string' ? { baseRefName: parsed.baseRefName } : {}),
       };
     },
   };
@@ -265,6 +268,46 @@ export interface IntegrateWorktreeInput {
   body?: string;
 }
 
+export interface ReconcileRecordedPullRequestInput {
+  collection: string;
+  worktreePath: string;
+  repositoryRoot: string;
+  branch: string;
+  pullRequest: string;
+  commit?: string;
+  baseBranch?: string;
+  remote?: string;
+  taskTags?: string[];
+  categories?: LifecycleCategory[];
+  rules?: ProjectRules;
+  pullRequests?: PullRequestService;
+  run?: IntegrationCommandRunner;
+}
+
+export type ReconcileRecordedPullRequestOutcome =
+  | {
+      status: 'merged';
+      branch: string;
+      commit?: string;
+      baseBranch: string;
+      mergeCommit: string;
+      pullRequest: OpenedPullRequest;
+      postMergeRuleResults: ProjectRuleResult[];
+    }
+  | {
+      status: 'waiting';
+      branch: string;
+      pullRequest: OpenedPullRequest;
+      reason: string;
+    }
+  | {
+      status: 'blocked';
+      stage: IntegrationBlockedStage;
+      branch: string;
+      pullRequest: OpenedPullRequest;
+      reason: string;
+    };
+
 async function detectBaseBranch(run: IntegrationCommandRunner, repositoryRoot: string, remote: string): Promise<string> {
   const head = await run('git', ['symbolic-ref', '--short', `refs/remotes/${remote}/HEAD`], repositoryRoot);
   if (head.code === 0) {
@@ -336,6 +379,152 @@ async function verifyPrePushLocalBranch(input: {
     reason: `local-${branch} verification is required before push: ${issues.join('; ')}. `
       + `Commit the session branch, check out and advance the repository-root ${branch} checkout to that commit with a clean working tree, `
       + 'build and verify the change locally, then finish again.',
+  };
+}
+
+async function runProjectCommandRule(
+  rule: ProjectCommandRule,
+  run: IntegrationCommandRunner,
+  cwd: string,
+): Promise<ProjectRuleResult> {
+  let result: IntegrationCommandResult;
+  try {
+    result = await run(rule.command, rule.args, cwd, { timeoutMs: rule.timeoutMs });
+  } catch (e) {
+    result = { code: 1, stdout: '', stderr: e instanceof Error ? e.message : String(e) };
+  }
+  const passed = result.code === 0;
+  const output = [result.stdout.trim(), result.stderr.trim()].filter(Boolean).join('\n');
+  return {
+    id: rule.id, kind: rule.kind, mode: rule.mode, passed, trigger: rule.trigger,
+    ...(passed ? {} : { reason: `command exited with code ${result.code}` }),
+    ...(output ? { output: output.length > 2000 ? `${output.slice(0, 2000)}…` : output } : {}),
+  };
+}
+
+async function runPostMergeCommandRules(
+  rules: ProjectRules,
+  ruleContext: ProjectRuleContext,
+  run: IntegrationCommandRunner,
+  worktreePath: string,
+): Promise<ProjectRuleResult[]> {
+  const results: ProjectRuleResult[] = [];
+  for (const rule of rules.rules) {
+    if (rule.kind !== 'command' || rule.trigger !== 'post_merge') continue;
+    try {
+      if (!projectRuleApplies(rule, ruleContext)) continue;
+      results.push(await runProjectCommandRule(rule, run, worktreePath));
+    } catch (e) {
+      results.push({
+        id: rule.id, kind: 'command', mode: 'warn', passed: false, trigger: 'post_merge',
+        reason: `post-merge rule could not be run: ${e instanceof Error ? e.message : String(e)}`,
+      });
+    }
+  }
+  return results;
+}
+
+/**
+ * Verify and record a merge that a person performed outside YAPA's finish
+ * flow. The pull request must be merged, its head must still be the commit
+ * YAPA recorded (when both are known), and its merge commit must be on the
+ * remote base branch. Applicable post-merge command rules then run as
+ * warnings, matching the post-merge path of an agent merge.
+ */
+export async function reconcileRecordedPullRequestMerge(
+  input: ReconcileRecordedPullRequestInput,
+): Promise<ReconcileRecordedPullRequestOutcome> {
+  const run = input.run ?? defaultIntegrationCommandRunner;
+  const pullRequests = input.pullRequests ?? ghPullRequestService(run);
+  const remote = input.remote ?? 'origin';
+  const pullRequest: OpenedPullRequest = { url: input.pullRequest };
+
+  let state: PullRequestState;
+  try {
+    state = await pullRequests.view({ cwd: input.repositoryRoot, url: input.pullRequest });
+  } catch (e) {
+    return {
+      status: 'blocked', stage: 'verify-merged', branch: input.branch, pullRequest,
+      reason: `could not read the recorded pull request ${input.pullRequest}: ${e instanceof Error ? e.message : String(e)}`,
+    };
+  }
+  if (!state.merged) {
+    const closed = String(state.state ?? '').toUpperCase() === 'CLOSED';
+    return {
+      status: 'waiting', branch: input.branch, pullRequest,
+      reason: closed
+        ? `the recorded pull request ${input.pullRequest} was closed without being merged; reopen it or replace it before finish can record the merge`
+        : `the recorded pull request ${input.pullRequest} is not merged yet; merge it and call finish again`,
+    };
+  }
+  if (!state.mergeCommit) {
+    return {
+      status: 'blocked', stage: 'verify-merged', branch: input.branch, pullRequest,
+      reason: `the recorded pull request ${input.pullRequest} is merged but has no merge commit to verify`,
+    };
+  }
+  if (input.commit && state.headRefOid && input.commit !== state.headRefOid) {
+    return {
+      status: 'blocked', stage: 'verify-merged', branch: input.branch, pullRequest,
+      reason: `the pull request head ${state.headRefOid} does not match the commit ${input.commit} YAPA recorded for this task`,
+    };
+  }
+  if (state.baseRefName && input.baseBranch && state.baseRefName !== input.baseBranch) {
+    return {
+      status: 'blocked', stage: 'verify-merged', branch: input.branch, pullRequest,
+      reason: `the recorded pull request targets ${state.baseRefName}, not the requested base branch ${input.baseBranch}`,
+    };
+  }
+
+  const baseBranch = state.baseRefName ?? input.baseBranch ?? await detectBaseBranch(run, input.repositoryRoot, remote);
+  try {
+    await gitOk(run, ['fetch', remote, baseBranch], input.repositoryRoot);
+  } catch (e) {
+    return {
+      status: 'blocked', stage: 'fetch-base', branch: input.branch, pullRequest,
+      reason: `could not fetch ${remote}/${baseBranch}: ${e instanceof Error ? e.message : String(e)}`,
+    };
+  }
+  const baseRef = `${remote}/${baseBranch}`;
+  try {
+    const ancestor = await git(run, ['merge-base', '--is-ancestor', state.mergeCommit, baseRef], input.repositoryRoot);
+    if (ancestor.code !== 0) {
+      return {
+        status: 'blocked', stage: 'verify-merged', branch: input.branch, pullRequest,
+        reason: `merge commit ${state.mergeCommit} is not on ${baseRef}`,
+      };
+    }
+  } catch (e) {
+    return {
+      status: 'blocked', stage: 'verify-merged', branch: input.branch, pullRequest,
+      reason: `could not verify merge commit ${state.mergeCommit} on ${baseRef}: ${e instanceof Error ? e.message : String(e)}`,
+    };
+  }
+
+  let rules: ProjectRules;
+  try {
+    rules = input.rules ?? await getProjectRules(input.collection);
+  } catch (e) {
+    return {
+      status: 'blocked', stage: 'gates', branch: input.branch, pullRequest,
+      reason: `could not read project rules: ${e instanceof Error ? e.message : String(e)}`,
+    };
+  }
+  const categories = input.categories?.length ? input.categories : ['code'] as LifecycleCategory[];
+  const postMergeRuleResults = await runPostMergeCommandRules(
+    rules,
+    { tags: input.taskTags ?? [], categories },
+    run,
+    input.worktreePath,
+  );
+  return {
+    status: 'merged',
+    branch: input.branch,
+    ...(state.headRefOid ?? input.commit ? { commit: state.headRefOid ?? input.commit } : {}),
+    baseBranch,
+    mergeCommit: state.mergeCommit,
+    pullRequest: state.url ? { url: state.url } : pullRequest,
+    postMergeRuleResults,
   };
 }
 
@@ -458,21 +647,6 @@ export async function integrateWorktree(input: IntegrateWorktreeInput): Promise<
 
   const ruleContext = { tags: input.taskTags ?? [], categories };
   const ruleResults: ProjectRuleResult[] = [];
-  const runCommandRule = async (rule: ProjectCommandRule): Promise<ProjectRuleResult> => {
-    let result: IntegrationCommandResult;
-    try {
-      result = await run(rule.command, rule.args, input.worktreePath, { timeoutMs: rule.timeoutMs });
-    } catch (e) {
-      result = { code: 1, stdout: '', stderr: e instanceof Error ? e.message : String(e) };
-    }
-    const passed = result.code === 0;
-    const output = [result.stdout.trim(), result.stderr.trim()].filter(Boolean).join('\n');
-    return {
-      id: rule.id, kind: rule.kind, mode: rule.mode, passed, trigger: rule.trigger,
-      ...(passed ? {} : { reason: `command exited with code ${result.code}` }),
-      ...(output ? { output: output.length > 2000 ? `${output.slice(0, 2000)}…` : output } : {}),
-    };
-  };
   for (const rule of rules.rules) {
     if (!projectRuleApplies(rule, ruleContext)) continue;
     if (rule.kind === 'paths') {
@@ -490,7 +664,7 @@ export async function integrateWorktree(input: IntegrateWorktreeInput): Promise<
     } else if (rule.kind === 'command') {
       // Post-merge commands run only after the merge is verified on the base branch.
       if (rule.trigger === 'post_merge') continue;
-      ruleResults.push(await runCommandRule(rule));
+      ruleResults.push(await runProjectCommandRule(rule, run, input.worktreePath));
     }
   }
   const failures: string[] = ruleResults
@@ -553,18 +727,7 @@ export async function integrateWorktree(input: IntegrateWorktreeInput): Promise<
     }
     // Post-merge commands are warnings only: they run after the merge is
     // verified, and neither their failure nor a runner error unmerges or blocks.
-    for (const rule of rules.rules) {
-      if (rule.kind !== 'command' || rule.trigger !== 'post_merge') continue;
-      try {
-        if (!projectRuleApplies(rule, ruleContext)) continue;
-        ruleResults.push(await runCommandRule(rule));
-      } catch (e) {
-        ruleResults.push({
-          id: rule.id, kind: 'command', mode: 'warn', passed: false, trigger: 'post_merge',
-          reason: `post-merge rule could not be run: ${e instanceof Error ? e.message : String(e)}`,
-        });
-      }
-    }
+    ruleResults.push(...await runPostMergeCommandRules(rules, ruleContext, run, input.worktreePath));
     return {
       status: 'merged',
       commit: headCommit,
