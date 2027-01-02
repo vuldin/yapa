@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -59,6 +59,40 @@ function harness(
     credentials,
     secretChanges: () => changes,
   };
+}
+
+/** Event fields without the unix timestamp, which can contain the test's setting value. */
+function fieldsWithoutTimestamp(events: any[]): any[] {
+  return events.map(event => Object.fromEntries(Object.entries(event).filter(([key]) => key !== 'ts')));
+}
+
+function expectSettingChangeKeysOnly(events: any[]): void {
+  expect(events.map(e => e.key).sort()).toEqual(['captureMinChars']);
+  const raw = JSON.stringify(fieldsWithoutTimestamp(events));
+  expect(raw).not.toContain('postgres://user:secret');
+  expect(raw).not.toContain('500');
+}
+
+async function submitSettingChange(route: any, clock?: number): Promise<void> {
+  if (clock !== undefined) {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(clock * 1000);
+  }
+  try {
+    const response = await route.fetch(new Request(`http://localhost${SETTINGS_PATH}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        ops: [
+          { op: 'set', path: ['syncDatabaseUrl'], value: 'postgres://user:secret@host/db' },
+          { op: 'set', path: ['captureMinChars'], value: 500 },
+        ],
+      }),
+    }));
+    expect(response.status).toBe(200);
+  } finally {
+    if (clock !== undefined) vi.useRealTimers();
+  }
 }
 
 describe('YAPA settings route', () => {
@@ -199,22 +233,24 @@ describe('YAPA settings route', () => {
     setConfig(createConfig({ YAPA_IMPACT_ENABLED: 'true', YAPA_IMPACT_DIR: dir, YAPA_USERNAME: 'tester' }));
     try {
       const { route } = harness({ syncEnabled: true, captureMinChars: 400 });
-      const response = await route.fetch(new Request(`http://localhost${SETTINGS_PATH}`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          ops: [
-            { op: 'set', path: ['syncDatabaseUrl'], value: 'postgres://user:secret@host/db' },
-            { op: 'set', path: ['captureMinChars'], value: 500 },
-          ],
-        }),
-      }));
-      expect(response.status).toBe(200);
+      await submitSettingChange(route);
       const events = readImpactEvents({ dir }).filter(e => e.kind === 'settings.changed') as any[];
-      expect(events.map(e => e.key).sort()).toEqual(['captureMinChars']);
-      const raw = JSON.stringify(events);
-      expect(raw).not.toContain('postgres://user:secret');
-      expect(raw).not.toContain('500');
+      expectSettingChangeKeysOnly(events);
+    } finally {
+      resetConfig();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('records setting change keys only when the ledger timestamp contains the setting value', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'yapa-settings-impact-'));
+    setConfig(createConfig({ YAPA_IMPACT_ENABLED: 'true', YAPA_IMPACT_DIR: dir, YAPA_USERNAME: 'tester' }));
+    try {
+      const { route } = harness({ syncEnabled: true, captureMinChars: 400 });
+      await submitSettingChange(route, 1797550050);
+      const events = readImpactEvents({ dir }).filter(e => e.kind === 'settings.changed') as any[];
+      expect(events.map(e => e.ts)).toEqual([1797550050]);
+      expectSettingChangeKeysOnly(events);
     } finally {
       resetConfig();
       rmSync(dir, { recursive: true, force: true });
