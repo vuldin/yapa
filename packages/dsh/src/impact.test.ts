@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -53,6 +53,39 @@ afterAll(() => {
 
 type Listener = (...args: any[]) => void;
 
+const activeSettings = {
+  username: 'ada',
+  syncEnabled: false,
+  tasksEnabled: false,
+  captureMinChars: 500,
+  syncDatabaseUrl: 'postgres://user:secret@host/db',
+} as any;
+
+/** Event fields without the unix timestamp, which can contain the test's setting value. */
+function fieldsWithoutTimestamp(events: any[]): any[] {
+  return events.map(event => Object.fromEntries(Object.entries(event).filter(([key]) => key !== 'ts')));
+}
+
+function activeSettingEvents(clock?: number): any[] {
+  if (clock !== undefined) {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(clock * 1000);
+  }
+  try {
+    recordActiveSettings(activeSettings);
+  } finally {
+    if (clock !== undefined) vi.useRealTimers();
+  }
+  return readImpactEvents({ dir: impactDir }).filter(e => e.kind === 'settings.active') as any[];
+}
+
+function expectActiveSettingKeysOnly(events: any[]): void {
+  expect(events.map(e => e.key).sort()).toEqual(['captureMinChars', 'syncEnabled', 'tasksEnabled', 'username']);
+  const raw = JSON.stringify(fieldsWithoutTimestamp(events));
+  expect(raw).not.toContain('postgres://user:secret');
+  expect(raw).not.toContain('500');
+}
+
 describe('DSH impact measurement', () => {
   it('records measured token usage from each completed model step, with model and host', () => {
     const listeners = new Map<string, Listener>();
@@ -106,18 +139,14 @@ describe('DSH impact measurement', () => {
   });
 
   it('records active non-default settings keys without values', () => {
-    recordActiveSettings({
-      username: 'ada',
-      syncEnabled: false,
-      tasksEnabled: false,
-      captureMinChars: 500,
-      syncDatabaseUrl: 'postgres://user:secret@host/db',
-    } as any);
-    const events = readImpactEvents({ dir: impactDir }).filter(e => e.kind === 'settings.active') as any[];
-    expect(events.map(e => e.key).sort()).toEqual(['captureMinChars', 'syncEnabled', 'tasksEnabled', 'username']);
-    const raw = JSON.stringify(events);
-    expect(raw).not.toContain('postgres://user:secret');
-    expect(raw).not.toContain('500');
+    const events = activeSettingEvents();
+    expectActiveSettingKeysOnly(events);
+  });
+
+  it('records active non-default settings keys without values when the ledger timestamp contains the setting value', () => {
+    const events = activeSettingEvents(1797550050);
+    expect(events.map(e => e.ts)).toEqual([1797550050, 1797550050, 1797550050, 1797550050]);
+    expectActiveSettingKeysOnly(events);
   });
 
   it('records yapa tool calls by name', () => {
