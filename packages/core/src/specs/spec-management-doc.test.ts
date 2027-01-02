@@ -86,4 +86,32 @@ describe('spec management review documentation', () => {
     }
     expect(recommendation).toContain('wasm-spec');
   });
+
+  it('records the owner decision and its adopted scope', () => {
+    const normalized = recommendation.replace(/\s+/g, ' ');
+    expect(normalized).toContain('## 11. Key decisions and owner decision');
+    expect(normalized).toContain(
+      '**Status:** recommendation for workstream vuldin-1575 (implementation child vuldin-1581); adopted by the owner on 2027-01-02 (see section 11).',
+    );
+    expect(normalized).toContain('### Owner decision (2027-01-02)');
+    expect(normalized).toContain('The owner adopted the recommendation (decision task `vuldin-1685`):');
+    expect(normalized).toContain(
+      "Adopt requirement IDs and the normative grammar as the next governed spec revision, targeting both YAPA's project clause and the baseline template.",
+    );
+    expect(normalized).toContain(
+      'Keep the history/diff and coverage views read-only and generated under the existing spec scope.',
+    );
+    expect(normalized).toContain(
+      "Export project-yapa's approved spec read-only into the repository as a generated artifact; the store remains the operational source.",
+    );
+    expect(normalized).toContain(
+      'Publish and validate the current `yapa-rules`/`yapa-lifecycle` schemas first. Add `schema_version` only to future blocks.',
+    );
+    expect(normalized).toContain(
+      'Start with the P0 items in section 9: the style guide and warning-only linter (`vuldin-1211`), the published block schemas, and baseline version/history records.',
+    );
+    expect(normalized).toContain(
+      'Requirement IDs/EARS and the dependent changes proceed through the normal human-approved spec-change process.',
+    );
+  });
 });
