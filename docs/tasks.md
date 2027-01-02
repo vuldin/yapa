@@ -825,6 +825,17 @@ changed; verification (and an experiment's outcome) still apply. A task with
 a changed session worktree, an earlier-session start, or an integration record
 keeps the full step set, and completion still refuses unintegrated changes.
 
+Tasks that were created and already in the `verifying` lane before the
+completion checklist feature (commit c152c9f, Task vuldin-1301, 2026-12-20)
+are legacy. A legacy task that is completing from `verifying` with recorded
+acceptance or merge evidence and no unmerged integration does not replay the
+checklist: pending code lifecycle, review and project-rule steps are recorded
+as **waived** with a legacy note, while the recorded evidence satisfies
+verification. This also waives any pending review or rule step on a legacy
+task whose integration is already merged. The unintegrated-worktree guard
+above still applies, and a task that first reached `verifying` after that
+commit keeps the normal integration requirements.
+
 Step status is reconciled from recorded facts, not agent prose: verification
 becomes done from the verifying lane and evidence; lifecycle and rule steps
 become done from the task's merged `integration` state and its recorded rule

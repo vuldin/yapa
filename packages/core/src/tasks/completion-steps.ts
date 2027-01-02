@@ -193,6 +193,27 @@ export function incompleteRequiredSteps(steps: readonly CompletionStep[]): Compl
 export const NO_TRACKED_CHANGE_EVIDENCE =
   'No tracked repository files changed by this task; code lifecycle, review and project-rule steps do not apply.';
 
+/**
+ * Tasks already in the verifying lane before the completion-checklist
+ * feature (commit c152c9f, Task vuldin-1301, 2026-12-20) have no
+ * creation-time checklist. When such a task is verified with recorded
+ * evidence, that evidence satisfies its code steps instead of replaying the
+ * lifecycle. A task that first reached verifying after the feature keeps the
+ * normal integration requirements.
+ */
+export const COMPLETION_CHECKLIST_INTRODUCED_AT = 1797785609;
+
+export const LEGACY_COMPLETION_EVIDENCE =
+  'Task predates the completion checklist; its recorded merge or acceptance evidence satisfies the code lifecycle, review and project-rule steps.';
+
+/** Whether a task was created and already verifying before the checklist existed. */
+export function isLegacyChecklistTask(metadata: Record<string, any>): boolean {
+  const createdAt = Number(metadata.created_at);
+  const verifyingAt = Number(metadata.verifying_at);
+  return Number.isFinite(createdAt) && createdAt > 0 && createdAt < COMPLETION_CHECKLIST_INTRODUCED_AT
+    && Number.isFinite(verifyingAt) && verifyingAt > 0 && verifyingAt < COMPLETION_CHECKLIST_INTRODUCED_AT;
+}
+
 /** Steps that exist only for a tracked repository change. */
 function isCodeChangeStep(id: string): boolean {
   return id === 'review' || id.startsWith('lifecycle:') || id.startsWith('rule:');
@@ -200,8 +221,9 @@ function isCodeChangeStep(id: string): boolean {
 
 /**
  * Mark code lifecycle, review and project-rule steps not applicable for a task
- * that changed no tracked repository files. Verification (and the experiment
- * outcome) still apply, and steps already done or waived keep their state.
+ * that changed no tracked repository files, or whose legacy recorded evidence
+ * satisfies them. Verification (and the experiment outcome) still apply, and
+ * steps already done or waived keep their state.
  */
 export function waiveCodeCompletionSteps(
   steps: readonly CompletionStep[],

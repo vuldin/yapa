@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -8,8 +8,8 @@ import { createLocalStore, resetStore, setStore } from '../store/index.js';
 import { createTask } from './create.js';
 import { getTask, updateTask } from './update.js';
 import {
-  deriveRequiredSteps, incompleteRequiredSteps, NO_TRACKED_CHANGE_EVIDENCE, TaskCompletionStepsError,
-  waiveCodeCompletionSteps, type CompletionStep,
+  COMPLETION_CHECKLIST_INTRODUCED_AT, deriveRequiredSteps, incompleteRequiredSteps, LEGACY_COMPLETION_EVIDENCE,
+  NO_TRACKED_CHANGE_EVIDENCE, TaskCompletionStepsError, waiveCodeCompletionSteps, type CompletionStep,
 } from './completion-steps.js';
 import { TaskMergeRequiredError } from './status.js';
 import { ensureSessionWorktree } from '../worktrees/git.js';
@@ -70,6 +70,19 @@ async function dataOnlyWorktree(sessionId: string, createdAt = 1): Promise<strin
   });
   return worktree.path;
 }
+
+async function atChecklistTime<T>(offsetSeconds: number, fn: () => Promise<T>): Promise<T> {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date((COMPLETION_CHECKLIST_INTRODUCED_AT + offsetSeconds) * 1000));
+  try {
+    return await fn();
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
+const asPreChecklist = <T>(fn: () => Promise<T>): Promise<T> => atChecklistTime(-86_400, fn);
+const asPostChecklist = <T>(fn: () => Promise<T>): Promise<T> => atChecklistTime(86_400, fn);
 
 async function multiRepoWorktree(sessionId: string): Promise<string> {
   const a = await makeWorktree(sessionId, `repo-a-${sessionId}`);
@@ -361,6 +374,146 @@ describe('per-task required completion steps', () => {
     expect(steps.find(step => step.id === 'lifecycle:merge')?.status).toBe('waived');
     expect(steps.find(step => step.id === 'review')?.status).toBe('waived');
     expect(incompleteRequiredSteps(steps)).toEqual([]);
+  });
+
+  it('completes a task already verifying before the checklist from recorded evidence without a live worktree', async () => {
+    const project = 'private-completion-legacy-evidence';
+    await installBaselineProjectSpec(project);
+    let id = '';
+    await asPreChecklist(async () => {
+      id = await createTask('Already merged legacy fix', DOR, project, { specAssessmentCall: conform });
+      await updateTask(id, {
+        status: 'verifying',
+        evidence: 'PR #999 merged as abc123; the fix is on origin/main.',
+      }, { actor: 'agent' });
+    });
+
+    const before = await getTask(id);
+    const pending = before!.metadata.required_steps as CompletionStep[];
+    expect(pending.some(step => step.id.startsWith('lifecycle:') && step.status === 'pending')).toBe(true);
+    expect(incompleteRequiredSteps(pending)).not.toEqual([]);
+
+    await expect(updateTask(id, { status: 'complete' }, { actor: 'agent' })).resolves.toBeTruthy();
+    const done = await getTask(id);
+    const steps = done!.metadata.required_steps as CompletionStep[];
+    expect(done!.metadata.status).toBe('complete');
+    expect(steps.find(step => step.id === 'lifecycle:merge')).toMatchObject({
+      status: 'waived',
+      evidence: LEGACY_COMPLETION_EVIDENCE,
+    });
+    expect(steps.find(step => step.id === 'verification')?.status).toBe('done');
+    expect(incompleteRequiredSteps(steps)).toEqual([]);
+  });
+
+  it('completes a legacy presentation task from recorded evidence without a worktree', async () => {
+    const project = 'private-completion-legacy-presentation';
+    await installBaselineProjectSpec(project);
+    let id = '';
+    await asPreChecklist(async () => {
+      id = await createTask('Legacy presentation', DOR, project, { specAssessmentCall: conform });
+      await updateTask(id, {
+        status: 'verifying',
+        evidence: 'presentation.pptx delivered; the deck is outside the code change.',
+      }, { actor: 'agent' });
+    });
+
+    await expect(updateTask(id, { status: 'complete' }, { actor: 'agent' })).resolves.toBeTruthy();
+    const done = await getTask(id);
+    const steps = done!.metadata.required_steps as CompletionStep[];
+    expect(done!.metadata.status).toBe('complete');
+    expect(steps.find(step => step.id === 'lifecycle:merge')).toMatchObject({
+      status: 'waived',
+      evidence: LEGACY_COMPLETION_EVIDENCE,
+    });
+    expect(incompleteRequiredSteps(steps)).toEqual([]);
+  });
+
+  it('waives a pending rule for a legacy task whose integration is already merged', async () => {
+    const project = 'private-completion-legacy-merged';
+    await installWithCommandRule(project);
+    let id = '';
+    await asPreChecklist(async () => {
+      id = await createTask('Legacy merged change with a rule', DOR, project, { specAssessmentCall: conform });
+      await updateTask(id, {
+        status: 'verifying',
+        evidence: 'Merged as abc123 in PR #999.',
+      }, { actor: 'agent' });
+    });
+    await updateTask(id, {
+      integration: {
+        status: 'merged',
+        branch: 'legacy-branch',
+        commit: 'abc123',
+        mergeCommit: 'def456',
+        pullRequest: 'https://example.test/pr/999',
+        ruleResults: [],
+        updatedAt: 1,
+      },
+    }, { actor: 'agent' });
+    const before = await getTask(id);
+    expect((before!.metadata.required_steps as CompletionStep[]).some(
+      step => step.id === 'rule:test-command' && step.status === 'pending',
+    )).toBe(true);
+
+    await expect(updateTask(id, { status: 'complete' }, { actor: 'agent' })).resolves.toBeTruthy();
+    const done = await getTask(id);
+    const steps = done!.metadata.required_steps as CompletionStep[];
+    expect(done!.metadata.status).toBe('complete');
+    expect(steps.find(step => step.id === 'rule:test-command')).toMatchObject({
+      status: 'waived',
+      evidence: LEGACY_COMPLETION_EVIDENCE,
+    });
+    expect(steps.find(step => step.id === 'lifecycle:merge')?.status).toBe('done');
+    expect(incompleteRequiredSteps(steps)).toEqual([]);
+  });
+
+  it('does not treat a task first verified after the checklist as legacy', async () => {
+    const project = 'private-completion-created-before-verified-after';
+    await installBaselineProjectSpec(project);
+    let id = '';
+    await asPreChecklist(async () => {
+      id = await createTask('Created before, verified after', DOR, project, { specAssessmentCall: conform });
+    });
+    await asPostChecklist(async () => {
+      await updateTask(id, {
+        status: 'verifying',
+        evidence: 'The change is verified after the checklist.',
+      }, { actor: 'agent' });
+      await expect(updateTask(id, { status: 'complete' }, { actor: 'agent' }))
+        .rejects.toBeInstanceOf(TaskCompletionStepsError);
+    });
+    expect((await getTask(id))?.metadata.status).toBe('verifying');
+  });
+
+  it('still refuses a legacy task whose worktree has unintegrated changes', async () => {
+    const project = 'private-completion-legacy-dirty';
+    await installBaselineProjectSpec(project);
+    let id = '';
+    await asPreChecklist(async () => {
+      id = await createTask('Legacy task with a dirty worktree', DOR, project, { specAssessmentCall: conform });
+      await updateTask(id, { status: 'in_progress' }, { session: 'sess-legacy-dirty', actor: 'agent' });
+    });
+    const worktreePath = await dataOnlyWorktree('sess-legacy-dirty');
+    writeFileSync(join(worktreePath, 'README.md'), 'changed\n');
+    await asPreChecklist(async () => {
+      await updateTask(id, {
+        status: 'verifying',
+        evidence: 'PR #999 merged as abc123.',
+      }, { session: 'sess-legacy-dirty', actor: 'agent' });
+    });
+    await expect(updateTask(id, { status: 'complete' }, { session: 'sess-legacy-dirty', actor: 'agent' }))
+      .rejects.toBeInstanceOf(TaskMergeRequiredError);
+  });
+
+  it('does not waive code steps for a new task with no worktree even when verified', async () => {
+    const project = 'private-completion-new-no-worktree';
+    await installBaselineProjectSpec(project);
+    await asPostChecklist(async () => {
+      const id = await createTask('New code change', DOR, project, { specAssessmentCall: conform });
+      await updateTask(id, { status: 'verifying', evidence: 'The code change passed its checks.' }, { actor: 'agent' });
+      await expect(updateTask(id, { status: 'complete' }, { actor: 'agent' }))
+        .rejects.toBeInstanceOf(TaskCompletionStepsError);
+    });
   });
 
   it('waives only code-change steps and preserves verification, outcome and recorded completions', () => {
