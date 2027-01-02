@@ -812,7 +812,10 @@ first started or completed) from the active project spec:
 
 Collections without an active project spec still require verification (and
 an outcome for experiments). Program parents and spec-change requests keep
-their existing dedicated child/spec gates.
+their existing dedicated child/spec gates. Human-decision and independent-review
+tasks require only verification; a supervisor-completed ledger entry has no
+completion steps. These non-delivery tasks, and restart-verification tasks, do
+not require an integration record.
 
 The code lifecycle, review and project-rule steps apply to a task that changes
 tracked repository files. A task that changes none is recognised from its
@@ -824,6 +827,8 @@ recorded as **waived** with the evidence that no tracked repository files
 changed; verification (and an experiment's outcome) still apply. A task with
 a changed session worktree, an earlier-session start, or an integration record
 keeps the full step set, and completion still refuses unintegrated changes.
+That integration guard applies to ordinary delivery tasks; the non-delivery
+tasks above have no code to merge and complete from their dedicated gates.
 
 Tasks that were created and already in the `verifying` lane before the
 completion checklist feature (commit c152c9f, Task vuldin-1301, 2026-12-20)

@@ -67,7 +67,14 @@ function workNotes(item: ExtractedWork, sessionId: string, turn?: number): strin
 }
 
 function workTags(item: ExtractedWork): string[] {
-  return [...new Set(['supervisor', 'auto', ...(item.state === 'done' && item.certain ? ['ledger'] : []), ...item.tags])];
+  // These are internal markers; an item cannot claim them by tagging itself.
+  const reserved = new Set(['supervisor', 'auto', 'ledger']);
+  return [...new Set([
+    'supervisor',
+    'auto',
+    ...(item.state === 'done' && item.certain ? ['ledger'] : []),
+    ...item.tags.filter(tag => !reserved.has(tag)),
+  ])];
 }
 
 /**

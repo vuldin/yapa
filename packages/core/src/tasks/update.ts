@@ -37,7 +37,7 @@ import { restartVerificationMarker } from './restart-contract.js';
 import { recordImpact } from '../impact/ledger.js';
 import {
   assertTaskSpecAdmission, assertTaskSpecAdmissionForWork, evaluateTaskSpecAdmission, isSpecExemptTask,
-  isTaskSpecCheck, TaskSpecAdmissionError, validateTaskSpecCheck, type TaskAdmissionGate,
+  isSupervisorLedger, isTaskSpecCheck, TaskSpecAdmissionError, validateTaskSpecCheck, type TaskAdmissionGate,
 } from '../specs/admission.js';
 import { getActiveProjectSpec } from '../specs/store.js';
 import { getSpecRevalidation, specRevalidationHoldMessage, SpecRevalidationHoldError } from '../specs/revalidation.js';
@@ -889,6 +889,8 @@ async function updateTaskHere(
     }
     let noTrackedFilesChanged = false;
     let legacyCompletion = false;
+    const supervisorLedger = isSupervisorLedger(updatedMetadata);
+    const supervisorLedgerCompletion = supervisorLedger && ctx.verifiedBySupervisor === true;
     if (doneClose) {
       await assertSpecChangeRequestCompletionAllowed(t.collection, updatedMetadata);
       const integration = updatedMetadata.integration as TaskIntegrationState | undefined;
@@ -903,17 +905,22 @@ async function updateTaskHere(
       legacyCompletion = transitionFrom === 'verifying'
         && isLegacyChecklistTask(cur.metadata)
         && recordedEvidence.length > 0;
-      if (!integration) {
-        if (!updatedMetadata.review_of) {
-          const state = await sessionWorktreeState(ctx, cur.metadata.started_at);
-          if (state === 'dirty') {
-            throw new TaskMergeRequiredError(t.id, {
-              status: 'required',
-              reason: 'the session worktree has uncommitted or unintegrated changes',
-            });
-          }
-          noTrackedFilesChanged = state === 'clean';
+      // Non-delivery task kinds (decisions, flow parents, reviews, restart
+      // verification, spec-change requests and supervisor ledgers) have no
+      // code to integrate; they keep their dedicated completion gates. A
+      // ledger entry must be completed by the supervisor, not merely carry
+      // ledger metadata.
+      const nonDelivery = isSpecExemptTask(updatedMetadata)
+        && (!supervisorLedger || supervisorLedgerCompletion);
+      if (!integration && !nonDelivery) {
+        const state = await sessionWorktreeState(ctx, cur.metadata.started_at);
+        if (state === 'dirty') {
+          throw new TaskMergeRequiredError(t.id, {
+            status: 'required',
+            reason: 'the session worktree has uncommitted or unintegrated changes',
+          });
         }
+        noTrackedFilesChanged = state === 'clean';
       }
     } else if (transitionTo === 'verifying' && transitionFrom !== 'verifying'
         && !updatedMetadata.integration && !updatedMetadata.review_of) {
@@ -970,12 +977,15 @@ async function updateTaskHere(
       || transitionTo === 'verifying'
       || doneClose
     )) {
-      let steps = Array.isArray(updatedMetadata.required_steps)
-        ? reconcileCompletionSteps(updatedMetadata.required_steps, updatedMetadata)
-        : await ensureRequiredSteps(t.collection, doneClose ? { ...updatedMetadata, status: transitionFrom } : updatedMetadata);
+      let steps = supervisorLedgerCompletion
+        ? []
+        : Array.isArray(updatedMetadata.required_steps)
+          ? reconcileCompletionSteps(updatedMetadata.required_steps, updatedMetadata)
+          : await ensureRequiredSteps(t.collection, doneClose ? { ...updatedMetadata, status: transitionFrom } : updatedMetadata);
       if (legacyCompletion) steps = waiveCodeCompletionSteps(steps, LEGACY_COMPLETION_EVIDENCE);
       else if (noTrackedFilesChanged) steps = waiveCodeCompletionSteps(steps);
-      if (steps.length) updatedMetadata.required_steps = steps;
+      if (supervisorLedgerCompletion) updatedMetadata.required_steps = [];
+      else if (steps.length) updatedMetadata.required_steps = steps;
       if (doneClose && getConfig().TASK_VERIFICATION_STRICT) {
         const missing = incompleteRequiredSteps(steps);
         if (missing.length) throw new TaskCompletionStepsError(t.id, missing);
