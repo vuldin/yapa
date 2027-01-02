@@ -118,7 +118,7 @@ export function isTaskSpecCheck(value: unknown): value is TaskSpecCheck {
 }
 
 /** A completed session-work ledger entry records history, not work to admit. */
-function isSupervisorLedger(metadata: Record<string, any>): boolean {
+export function isSupervisorLedger(metadata: Record<string, any>): boolean {
   return metadata.created_by_actor === 'supervisor' && metadataList(metadata.tags).includes('ledger');
 }
 

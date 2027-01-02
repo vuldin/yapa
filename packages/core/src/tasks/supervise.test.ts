@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,6 +13,11 @@ import { claimsFor } from './claim.js';
 import { applyWorkItems } from './supervise.js';
 import type { ExtractedWork } from '../curation/extractor.js';
 import { ensureWorkstreamFlow, getWorkstreamFlow } from '../flows/workstream.js';
+import { ensureSessionWorktree } from '../worktrees/git.js';
+import { writeSessionWorktreeRecord } from '../worktrees/registry.js';
+import { installBaselineProjectSpec } from '../specs/store.js';
+import { metadataList } from '../metadata-adapter.js';
+import { isSpecExemptTask } from '../specs/admission.js';
 
 let dir: string;
 const C = 'private-supervise';
@@ -71,6 +78,53 @@ describe('applyWorkItems', () => {
     expect(String(t?.metadata.notes)).toContain('Evidence: curl returned 200');
     expect((await listTasks({ collection: C })).map(x => x.id)).not.toContain(r.created[0]);
     expect((await listTasks({ collection: C, includeComplete: true })).map(x => x.id)).toContain(r.created[0]);
+  });
+
+  it('auto-closes a completed ledger when the session worktree has advanced', async () => {
+    const project = 'private-supervise-ledger-worktree';
+    await installBaselineProjectSpec(project);
+    const session = 'session-super-ledger-worktree';
+    const repo = join(dir, 'repo-supervise-ledger');
+    mkdirSync(repo, { recursive: true });
+    const git = (args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+    git(['init', '-q', '-b', 'main']);
+    git(['config', 'user.email', 'test@example.com']);
+    git(['config', 'user.name', 'Test']);
+    writeFileSync(join(repo, 'README.md'), 'hello\n');
+    git(['add', 'README.md']);
+    git(['commit', '-q', '-m', 'initial']);
+    const worktree = await ensureSessionWorktree({ folder: repo, sessionId: session });
+    if (!worktree) throw new Error('expected a session worktree');
+    writeSessionWorktreeRecord({
+      sessionId: session,
+      path: worktree.path,
+      branch: worktree.branch,
+      repositoryRoot: repo,
+      baseCommit: worktree.baseCommit,
+      createdAt: 1,
+    });
+    writeFileSync(join(worktree.path, 'later.txt'), 'change\n');
+
+    const r = await applyWorkItems(project, session, [work('Complete the migration', {
+      state: 'done', certain: true, evidence: 'The migration is applied.',
+    })], { turn: 5 });
+    expect(r.created).toHaveLength(1);
+    expect(r.closed).toEqual(r.created);
+    const task = await getTask(r.created[0]);
+    expect(task?.metadata).toMatchObject({ status: 'complete', resolution: 'done' });
+    expect(task?.metadata.required_steps || []).toEqual([]);
+  });
+
+  it('does not let an extracted item tag itself as a supervisor ledger', async () => {
+    const project = 'private-supervise-reserved-tags';
+    const r = await applyWorkItems(project, S, [work('Plan actual code work', {
+      state: 'planned', tags: ['ledger', 'custom'],
+    })]);
+    expect(r.created).toHaveLength(1);
+    const task = await getTask(r.created[0]);
+    expect(metadataList(task?.metadata.tags)).not.toContain('ledger');
+    expect(metadataList(task?.metadata.tags)).toContain('custom');
+    expect(isSpecExemptTask(task?.metadata)).toBe(false);
   });
 
   it('fills planned proposed tasks from item fields or a deterministic fallback', async () => {

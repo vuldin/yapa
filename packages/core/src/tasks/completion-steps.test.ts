@@ -5,8 +5,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createConfig, resetConfig, setConfig } from '../config.js';
 import { createLocalStore, resetStore, setStore } from '../store/index.js';
-import { createTask } from './create.js';
+import { createTask, createTaskWithMetadata } from './create.js';
 import { getTask, updateTask } from './update.js';
+import { requestDecision } from './close.js';
+import { settleDecisionTask } from './decisions.js';
+import { completeSupervisedTask } from './supervise.js';
 import {
   COMPLETION_CHECKLIST_INTRODUCED_AT, deriveRequiredSteps, incompleteRequiredSteps, LEGACY_COMPLETION_EVIDENCE,
   NO_TRACKED_CHANGE_EVIDENCE, TaskCompletionStepsError, waiveCodeCompletionSteps, type CompletionStep,
@@ -68,6 +71,22 @@ async function dataOnlyWorktree(sessionId: string, createdAt = 1): Promise<strin
     baseCommit: worktree.baseCommit,
     createdAt,
   });
+  return worktree.path;
+}
+
+async function advancedSessionWorktree(sessionId: string): Promise<string> {
+  const { repo, worktree } = await makeWorktree(sessionId);
+  writeSessionWorktreeRecord({
+    sessionId,
+    path: worktree.path,
+    branch: worktree.branch,
+    repositoryRoot: repo,
+    baseCommit: worktree.baseCommit,
+    createdAt: 1,
+  });
+  writeFileSync(join(worktree.path, 'advanced.txt'), 'merged later\n');
+  git(['add', 'advanced.txt'], worktree.path);
+  git(['commit', '-q', '-m', 'advance session worktree'], worktree.path);
   return worktree.path;
 }
 
@@ -514,6 +533,117 @@ describe('per-task required completion steps', () => {
       await expect(updateTask(id, { status: 'complete' }, { actor: 'agent' }))
         .rejects.toBeInstanceOf(TaskCompletionStepsError);
     });
+  });
+
+  it('completes a decision task in an advanced session worktree', async () => {
+    const project = 'private-completion-decision-advanced';
+    await installBaselineProjectSpec(project);
+    const session = 'sess-decision-advanced';
+    await advancedSessionWorktree(session);
+    const holder = await createTask('Choose the rollout', DOR, project, { specAssessmentCall: conform });
+    const requested = await requestDecision(holder, {
+      question: 'Ship the rollout now?',
+      options: ['ship', 'wait'],
+      owner: 'tester',
+    }, { session, actor: 'agent' });
+    await expect(settleDecisionTask(requested.decision, 'Decision: ship.', { session })).resolves.toBe(true);
+    const decision = await getTask(requested.decision);
+    expect(decision?.metadata.status).toBe('complete');
+    expect(incompleteRequiredSteps((decision?.metadata.required_steps ?? []) as CompletionStep[])).toEqual([]);
+  });
+
+  it('completes a program parent in an advanced session worktree', async () => {
+    const project = 'private-completion-program-advanced';
+    await installBaselineProjectSpec(project);
+    const session = 'sess-program-advanced';
+    await advancedSessionWorktree(session);
+    const parent = await createTask('Flow parent', { ...DOR, program: true }, project);
+    await updateTask(parent, {
+      status: 'complete',
+      evidence: 'All children are closed.',
+    }, { session, actor: 'agent' });
+    expect((await getTask(parent))?.metadata.status).toBe('complete');
+  });
+
+  it('still refuses a program parent with an unmerged integration record', async () => {
+    const project = 'private-completion-program-unmerged';
+    await installBaselineProjectSpec(project);
+    const parent = await createTaskWithMetadata('Flow parent with integration', {
+      ...DOR,
+      program: true,
+      integration: {
+        status: 'required',
+        branch: 'b',
+        worktree: '/tmp/wt',
+        commit: 'c',
+        updatedAt: 1,
+      },
+    }, project);
+    await expect(updateTask(parent.id, {
+      status: 'complete',
+      evidence: 'All children are closed.',
+    }, { actor: 'agent' })).rejects.toBeInstanceOf(TaskMergeRequiredError);
+  });
+
+  it('still refuses an ordinary delivery task in an advanced session worktree', async () => {
+    const project = 'private-completion-ordinary-advanced';
+    await installBaselineProjectSpec(project);
+    const session = 'sess-ordinary-advanced';
+    await advancedSessionWorktree(session);
+    const id = await createTask('Change the code', DOR, project, { specAssessmentCall: conform });
+    await updateTask(id, {
+      status: 'verifying',
+      evidence: 'The code change is ready.',
+    }, { session, actor: 'agent' });
+    await expect(updateTask(id, { status: 'complete' }, { session, actor: 'agent' }))
+      .rejects.toBeInstanceOf(TaskMergeRequiredError);
+  });
+
+  it('completes a supervisor ledger with stale code steps in an advanced session worktree', async () => {
+    const project = 'private-completion-ledger-advanced';
+    await installBaselineProjectSpec(project);
+    const session = 'sess-ledger-advanced';
+    await advancedSessionWorktree(session);
+    const codeSteps = await deriveRequiredSteps(project, { ...DOR, status: 'pending', tags: [] });
+    expect(codeSteps.some(step => step.id.startsWith('lifecycle:'))).toBe(true);
+    const created = await createTaskWithMetadata('Completed supervisor ledger', {
+      ...DOR,
+      status: 'pending',
+      tags: ['supervisor', 'auto', 'ledger'],
+      created_by_actor: 'supervisor',
+      required_steps: codeSteps,
+    }, project);
+    await completeSupervisedTask(created.id, {
+      reason: 'The tracked work is complete.',
+      evidence: 'The tracked work is complete.',
+    }, { session, actor: 'supervisor' });
+    const done = await getTask(created.id);
+    expect(done?.metadata.status).toBe('complete');
+    expect(done?.metadata.required_steps || []).toEqual([]);
+  });
+
+  it('does not apply the supervisor-ledger exemption to a non-supervisor completion', async () => {
+    const project = 'private-completion-ledger-non-supervisor';
+    await installBaselineProjectSpec(project);
+    const session = 'sess-ledger-non-supervisor';
+    await advancedSessionWorktree(session);
+    const codeSteps = await deriveRequiredSteps(project, { ...DOR, status: 'pending', tags: [] });
+    expect(codeSteps.some(step => step.id.startsWith('lifecycle:'))).toBe(true);
+    const created = await createTaskWithMetadata('Ledger-tagged ordinary work', {
+      ...DOR,
+      status: 'pending',
+      tags: ['supervisor', 'auto', 'ledger'],
+      created_by_actor: 'supervisor',
+      required_steps: codeSteps,
+    }, project);
+    await updateTask(created.id, {
+      status: 'verifying',
+      evidence: 'The work is ready.',
+    }, { session, actor: 'agent' });
+    const stored = (await getTask(created.id))!.metadata.required_steps as CompletionStep[];
+    expect(stored.some(step => step.id.startsWith('lifecycle:') && step.status === 'pending')).toBe(true);
+    await expect(updateTask(created.id, { status: 'complete' }, { session, actor: 'agent' }))
+      .rejects.toBeInstanceOf(TaskMergeRequiredError);
   });
 
   it('waives only code-change steps and preserves verification, outcome and recorded completions', () => {
