@@ -44,7 +44,8 @@ import { getSpecRevalidation, specRevalidationHoldMessage, SpecRevalidationHoldE
 import { taskSpecSurfaceView } from '../specs/surface.js';
 import { assertSpecChangeRequestCompletionAllowed, assertSpecChangeRequestMutable } from '../specs/change-guard.js';
 import {
-  ensureRequiredSteps, incompleteRequiredSteps, reconcileCompletionSteps, TaskCompletionStepsError, waiveCodeCompletionSteps,
+  ensureRequiredSteps, incompleteRequiredSteps, isLegacyChecklistTask, LEGACY_COMPLETION_EVIDENCE,
+  reconcileCompletionSteps, TaskCompletionStepsError, waiveCodeCompletionSteps,
 } from './completion-steps.js';
 
 export interface TaskResult {
@@ -887,12 +888,21 @@ async function updateTaskHere(
       }
     }
     let noTrackedFilesChanged = false;
+    let legacyCompletion = false;
     if (doneClose) {
       await assertSpecChangeRequestCompletionAllowed(t.collection, updatedMetadata);
       const integration = updatedMetadata.integration as TaskIntegrationState | undefined;
       if (integration && integration.status !== 'merged') {
         throw new TaskMergeRequiredError(t.id, integration);
       }
+      // Tasks already verifying before the completion checklist existed may
+      // close from their recorded acceptance or merge evidence instead of
+      // replaying the lifecycle. Requiring evidence and the verifying lane
+      // keeps this to already-verified legacy work.
+      const recordedEvidence = typeof updatedMetadata.evidence === 'string' ? updatedMetadata.evidence.trim() : '';
+      legacyCompletion = transitionFrom === 'verifying'
+        && isLegacyChecklistTask(cur.metadata)
+        && recordedEvidence.length > 0;
       if (!integration) {
         if (!updatedMetadata.review_of) {
           const state = await sessionWorktreeState(ctx, cur.metadata.started_at);
@@ -963,7 +973,8 @@ async function updateTaskHere(
       let steps = Array.isArray(updatedMetadata.required_steps)
         ? reconcileCompletionSteps(updatedMetadata.required_steps, updatedMetadata)
         : await ensureRequiredSteps(t.collection, doneClose ? { ...updatedMetadata, status: transitionFrom } : updatedMetadata);
-      if (noTrackedFilesChanged) steps = waiveCodeCompletionSteps(steps);
+      if (legacyCompletion) steps = waiveCodeCompletionSteps(steps, LEGACY_COMPLETION_EVIDENCE);
+      else if (noTrackedFilesChanged) steps = waiveCodeCompletionSteps(steps);
       if (steps.length) updatedMetadata.required_steps = steps;
       if (doneClose && getConfig().TASK_VERIFICATION_STRICT) {
         const missing = incompleteRequiredSteps(steps);
