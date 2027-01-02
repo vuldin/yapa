@@ -1,6 +1,7 @@
 # What other spec systems do: research and transferable practice
 
-**Status:** research for workstream vuldin-1575 (implementation child vuldin-1580).
+**Status:** research for workstream vuldin-1575 (implementation child vuldin-1580);
+the owner adopted the recommendation on 2027-01-02 (decision task `vuldin-1685`).
 **Companions:** [the assessment of YAPA's current model](spec-management-assessment.md) and
 [the recommendations](spec-management-recommendation.md).
 

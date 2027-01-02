@@ -213,7 +213,7 @@ Folder rules aren't options: they're in the scope file above. Everything else, i
 - [Memory](docs/memory.md): salience, chunking, contradictions, journals, compaction, embeddings
 - [Tasks, claims, and what waits on people](docs/tasks.md): claims, ready-queue and spec admission, project specs, recurring tasks, local coordination, typed memories
 - [Local-main verification](docs/local-development.md): the project-yapa workflow that verifies changes from local main before pushing
-- [Spec management](docs/spec-management-assessment.md): the current spec model, its evolution, [external practice](docs/spec-management-research.md) and [recommendations](docs/spec-management-recommendation.md)
+- [Spec management](docs/spec-management-assessment.md): the current spec model, its evolution, [external practice](docs/spec-management-research.md) and [recommendations](docs/spec-management-recommendation.md). The owner adopted the recommendations on 2027-01-02 (decision task `vuldin-1685`).
 - [Functionality use cases](docs/use-cases.md): the canonical catalogue of YAPA use cases and the tests covering each one
 - [Sync](docs/sync.md): connecting, the status line, how a cycle works, deletes and purges, a direct database, testing
 - [Connecting to a remote database](docs/connecting-to-a-remote.md)

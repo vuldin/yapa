@@ -120,6 +120,7 @@ The current model, its evolution, external practice and recommendations for
 improving it are in [Spec management assessment](spec-management-assessment.md),
 [external practice](spec-management-research.md) and
 [recommendations](spec-management-recommendation.md).
+The owner adopted the recommendations on 2027-01-02 (decision task `vuldin-1685`).
 The baseline's `WORKTREE-1` clause requires concurrent sessions on a
 git-backed project to work in separate git worktrees and branches;
 `YAPA-WORKTREE-1` records YAPA's session-worktree behavior (see

@@ -9,6 +9,7 @@ The current state, its evolution, external practice and recommendations are in
 [Spec management assessment](spec-management-assessment.md),
 [external practice](spec-management-research.md) and
 [recommendations](spec-management-recommendation.md).
+The owner adopted the recommendations on 2027-01-02 (decision task `vuldin-1685`).
 
 YAPA deals with two kinds of spec. When it asks a person to change one, it has to
 say which. This page sets out the rule for choosing, and the changes to spec

@@ -24,6 +24,10 @@ describe('spec management review documentation', () => {
     expect(readme).toContain('docs/spec-management-research.md');
     expect(readme).toContain('docs/spec-management-recommendation.md');
     expect(specTargets).toContain('[Spec management assessment](spec-management-assessment.md)');
+    for (const doc of [tasksDoc, specTargets, readme]) {
+      expect(doc).toContain('The owner adopted the recommendations on 2027-01-02');
+      expect(doc).toContain('vuldin-1685');
+    }
   });
 
   it('keeps every relative document link in the three documents resolvable', () => {
