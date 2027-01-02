@@ -29,7 +29,6 @@ import {
   isWorkstreamFlowParent,
   isProgramTask,
   listTasks,
-  listSpecRevalidations,
   metadataList,
   taskStageOf,
   localClaimsFor,
@@ -250,10 +249,12 @@ export class TaskSupervisor {
     if (!sessionId) return undefined;
     const state = this.stateFor(sessionId, exec.agent?.session?.header?.cwd);
     if (state.disposed) return undefined;
-    // A collection that is revalidating an approved spec change holds every
-    // file or state-changing work call, even when this session already holds
-    // a claim for it. Checked before the cheap "still holding" path below.
-    if (listSpecRevalidations().length) {
+
+    // Cheap path: the claim we found last time is still ours.
+    if (state.gateHolding) {
+      // A revalidating collection holds every file or state-changing work call
+      // even while this session holds a claim. Claiming paths that are not
+      // already holding are checked centrally by claimBeforeWork.
       const { collection } = await this.collectionFor(state);
       const hold = getSpecRevalidation(collection);
       if (hold) {
@@ -262,10 +263,6 @@ export class TaskSupervisor {
           reason: specRevalidationHoldMessage(hold, 'file changes and state-changing git or gh commands'),
         };
       }
-    }
-
-    // Cheap path: the claim we found last time is still ours.
-    if (state.gateHolding) {
       const held = await getTask(state.gateHolding).catch(() => null);
       let claim = held?.metadata.claim as { session?: string } | string | undefined;
       if (typeof claim === 'string') { try { claim = JSON.parse(claim) as { session?: string }; } catch { claim = undefined; } }

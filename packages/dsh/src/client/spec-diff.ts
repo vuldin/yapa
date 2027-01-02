@@ -211,33 +211,4 @@ export interface PendingSpecProposal {
   approval?: SpecProposalApproval;
 }
 
-/** The message the card sends to the session's agent after the person decides, so it continues without being told. */
-export function specDecisionMessage(p: PendingSpecProposal, action: 'approve' | 'reject', body: any): string {
-  if (action === 'reject') {
-    return p.target === 'baseline'
-      ? `[YAPA spec card] I rejected baseline spec proposal ${p.id} for request ${p.requestId}. Nothing was approved or published.`
-      : `[YAPA spec card] I rejected spec proposal ${p.id} for request ${p.requestId} (${p.collection}'s own spec). Nothing was published.`;
-  }
-  const rechecked = typeof body?.rechecked === 'number'
-    ? (p.target === 'baseline' || body?.baseline === true
-      ? `; ${body.rechecked} waiting task${body.rechecked === 1 ? '' : 's'} re-checked`
-      : `; ${body.rechecked} open task${body.rechecked === 1 ? '' : 's'} revalidated`)
-    : '';
-  const completed = body?.requestCompleted === true
-    ? `; ${p.batch ? `batch ${p.requestId} closed` : `request ${p.requestId} completed`}`
-    : '';
-  const revalidating = body?.requestCompleted === false ? '; post-publication revalidation is still running' : '';
-  const proceed = body?.requestCompleted === true ? ' — proceed' : '';
-  if (p.target === 'baseline' || body?.baseline === true) {
-    return `[YAPA spec card] I approved baseline spec proposal ${p.id}: approval ${body?.approvalId ?? body?.revision ?? '?'} recorded for ${p.collection}'s baseline spec change${completed}${rechecked}${revalidating}${proceed}.`;
-  }
-  return `[YAPA spec card] I approved spec proposal ${p.id}: published revision ${body?.revision ?? '?'}`
-    + `${body?.sequence ? ` (sequence ${body.sequence})` : ''} of ${p.collection}'s own spec${completed}${rechecked}${revalidating}${proceed}.`;
-}
-
-/** The agent-targeted notice for a lost approval response that reconciled to a failed outcome. */
-export function specApprovalFailureMessage(p: PendingSpecProposal, detail?: string): string {
-  const explanation = typeof detail === 'string' && detail.trim() ? ` ${detail.trim()}` : '';
-  const proposalLabel = p.target === 'baseline' ? 'baseline spec proposal' : 'spec proposal';
-  return `[YAPA spec card] Approval of ${proposalLabel} ${p.id} for request ${p.requestId} did not complete; the request remains gated.${explanation}`;
-}
+export { specApprovalFailureMessage, specDecisionMessage } from '../spec-message.js';

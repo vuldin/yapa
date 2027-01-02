@@ -55,6 +55,7 @@ import { registerTaskReviewRoute } from './task-review-route.js';
 import { registerTaskSpecChangeRoute } from './task-spec-change-route.js';
 import { registerSpecRoute } from './spec-route.js';
 import { registerSpecPublish } from './spec-publish.js';
+import { SpecRecovery } from './spec-recovery.js';
 import { registerActionGate } from './action-gate.js';
 import { registerImpact } from './impact.js';
 import { verifyHostBuildOnStartup } from './host-verification.js';
@@ -199,7 +200,16 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     registerTaskReviewRoute(ctx);
     registerTaskSpecChangeRoute(ctx);
     registerSpecRoute(ctx);
-    registerSpecPublish(ctx, name => toolNames.add(name));
+    const log = (message: string) => {
+      const logger = (ctx as any).logger?.('yapa');
+      if (typeof logger?.warn === 'function') logger.warn(message);
+      else process.stderr.write(`[yapa-spec-recovery] ${message}\n`);
+    };
+    const specRecovery = new SpecRecovery(ctx, { log });
+    registerSpecPublish(ctx, name => toolNames.add(name), undefined, undefined, undefined, { recovery: specRecovery });
+    void specRecovery.resumeOnStartup().catch(error => {
+      log(`startup recovery failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
   }
   registerImpact(ctx);
   recordActiveSettings(config);

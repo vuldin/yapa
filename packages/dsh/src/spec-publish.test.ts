@@ -793,6 +793,7 @@ describe('baseline batches and change-item withdrawal through DSH tools', () => 
       body: { baseline: true, approvalId: (decided.body as any).approvalId, requestCompleted: false },
     });
     await waitFor(async () => (await getTask(created.batch_id))?.metadata.status === 'complete');
+    await waitFor(() => proposalsForRequest(h.proposals, created.batch_id).length === 0);
     expect(proposalsForRequest(h.proposals, created.batch_id)).toEqual([]);
   });
 

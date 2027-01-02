@@ -30,7 +30,6 @@ import {
   deleteTask,
   forgetMemory,
   getStore,
-  getSpecRevalidation,
   ensureProjectSpec,
   formatTaskDate,
   type RecurrencePattern,
@@ -61,8 +60,6 @@ import {
   describeProjectRule,
   recordedSpecChangeTarget,
   specChangeTargetPlainText,
-  specRevalidationHoldMessage,
-  SpecRevalidationHoldError,
   taskSpecSurfaceView,
   taskSpecOutcomeLabel,
   taskSpecClausesText,
@@ -1306,12 +1303,6 @@ export function registerTools(ctx: Context, tasksEnabled = true, onRegister?: (n
         chosen = route.collection;
       }
       const target = await writeTarget(chosen, exec);
-      if (createStage === 'ready') {
-        const hold = getSpecRevalidation(target.collection);
-        if (hold) {
-          throw new SpecRevalidationHoldError(hold, specRevalidationHoldMessage(hold, 'task admission and task claims'));
-        }
-      }
       const allowDuplicate = args.allow_duplicate === true;
       const liveGrants = liveWorkspaceGrants(exec?.agent?.id, sessionColl);
       const workspaceUnreadable = target.collection !== sessionColl

@@ -92,7 +92,7 @@ export * from './sync/backend.js';
 export * from './sync/remotes.js';
 export * from './sync/coordination.js';
 export { createLocalCoordination, LocalCoordinationError, TASK_COUNTER_COLLECTION } from './sync/local-coordination.js';
-export { LockTimeoutError, lockFileFor, sweepLockDebris, withFileLock, withFileLockSync, writeJsonAtomic, type LockHolder, type LockOptions } from './fs-lock.js';
+export { LOCK_HOST, LockTimeoutError, lockFileFor, sweepLockDebris, withFileLock, withFileLockSync, writeJsonAtomic, type LockHolder, type LockOptions } from './fs-lock.js';
 export * from './sync/shared-cycle.js';
 export { PostgresBackend } from './sync/postgres-backend.js';
 export * from './sync/pull.js';
