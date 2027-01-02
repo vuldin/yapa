@@ -1,6 +1,7 @@
 # YAPA spec management: current state and evolution
 
-**Status:** assessment for workstream vuldin-1575 (implementation child vuldin-1579).
+**Status:** assessment for workstream vuldin-1575 (implementation child vuldin-1579);
+the owner adopted the recommendation on 2027-01-02 (decision task `vuldin-1685`).
 **Evidence date:** 2026-12-31, measured against `project-yapa`'s active spec revision
 `spec-rev-9b2856f1bd1bb3fe6114fb6b49261e9d` (sequence 39). Counts come from the live
 `project-yapa` local store (`~/.local/share/yapa/store/project-yapa.json`); the

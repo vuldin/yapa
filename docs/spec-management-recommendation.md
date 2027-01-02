@@ -147,8 +147,8 @@ it) for:
   `protected_paths`, `pre_push_local_branch`; enum values for steps/categories;
   safe-path rule.
 
-Add a `schema_version` to each block (or to the schema file and the block, if
-the owner prefers versioned blocks) and make the schema files the reference
+Publish and validate the current blocks first. As decided in section 11, add a
+`schema_version` only to future blocks, and make the schema files the reference
 from `docs/tasks.md`. Keep the fail-safe TypeScript validation as the
 enforcement path; publishing and testing the schemas needs no new runtime
 dependency unless the project decides to validate through a schema library.
