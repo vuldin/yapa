@@ -1,6 +1,7 @@
 # Recommendations for YAPA's spec format and management
 
-**Status:** recommendation for workstream vuldin-1575 (implementation child vuldin-1581).
+**Status:** recommendation for workstream vuldin-1575 (implementation child vuldin-1581);
+adopted by the owner on 2027-01-02 (see section 11).
 **Inputs:** [the assessment](spec-management-assessment.md) and
 [the research](spec-management-research.md). This document proposes changes; it
 does not change the active spec. Any normative change still needs a
@@ -390,7 +391,7 @@ starting style guide.
   and schema files can be authored, tested and published with the existing
   toolchain; adding a JSON Schema runtime is a separate implementation choice.
 
-## 11. Key decisions to confirm before implementing
+## 11. Key decisions and owner decision
 
 1. Adopt requirement IDs and the normative grammar in the spec format? (The
    recommendation is yes; the target — project clause, baseline template, or
@@ -405,5 +406,23 @@ starting style guide.
    future blocks? (Either is compatible; publishing the schema and validating
    current blocks is the first step.)
 
-Until those decisions are recorded, the P0 items are the place to start; each
-still goes through the normal spec check.
+The owner's decision is recorded below. The P0 items remain the place to start;
+each still goes through the normal spec check.
+
+### Owner decision (2027-01-02)
+
+The owner adopted the recommendation (decision task `vuldin-1685`):
+
+1. Adopt requirement IDs and the normative grammar as the next governed spec
+   revision, targeting both YAPA's project clause and the baseline template.
+2. Keep the history/diff and coverage views read-only and generated under the
+   existing spec scope.
+3. Export project-yapa's approved spec read-only into the repository as a
+   generated artifact; the store remains the operational source.
+4. Publish and validate the current `yapa-rules`/`yapa-lifecycle` schemas
+   first. Add `schema_version` only to future blocks.
+
+Start with the P0 items in section 9: the style guide and warning-only linter
+(`vuldin-1211`), the published block schemas, and baseline version/history
+records. Requirement IDs/EARS and the dependent changes proceed through the
+normal human-approved spec-change process.
