@@ -108,7 +108,6 @@ interface AgentLookup {
 interface RecoveryContext {
   on?: (name: string, fn: (payload: any) => void) => unknown;
   inject?: (deps: string[], fn: (child: any) => void) => unknown;
-  agents?: AgentLookup;
 }
 
 export interface SpecRecoveryOptions {
@@ -179,7 +178,6 @@ export class SpecRecovery {
         this.log(`could not watch the host agent service: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
-    if (ctx.agents && typeof ctx.agents.get === 'function') this.agents = ctx.agents;
     if (typeof ctx.on === 'function') {
       try {
         ctx.on('agent/created', (payload: { agent?: { id?: unknown } }) => {

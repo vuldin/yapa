@@ -370,7 +370,7 @@ describe('DSH approval sweep restart recovery', () => {
     });
 
     // The session agent already exists at startup; no agent/created event.
-    const recovery = fakeRecovery();
+    const recovery = fakeRecovery(() => false);
     await recovery.recovery.resumeOnStartup();
     expect(recovery.followups).toHaveLength(1);
     expect(jobFiles()).toEqual([]);
@@ -419,26 +419,17 @@ describe('DSH approval sweep restart recovery', () => {
     expect(jobFiles()).toEqual([]);
   });
 
-  it('uses a directly exposed agent lookup for a completed job', async () => {
-    const closed = await createTaskWithMetadata('Closed batch direct agent', {
-      status: 'complete', spec_change_batch: { state: 'published' },
-    }, PROJECT);
-    writeJobFixture('job-direct-agent', closed.id, {
-      status: 'completed',
-      result: {
-        requestCompleted: true, revision: 'spec-rev-recovery', approvalId: 'approval-recovery', sequence: 2, rechecked: 1,
-      },
-    });
-    const followups: any[] = [];
-    const agent = { id: SESSION, followup: (message: any) => { followups.push(message); } };
+  it('does not read the optional agents service outside inject at startup', () => {
     const ctx = {
-      agents: { get: (id: string) => (id === SESSION ? agent : undefined) },
+      get agents(): never {
+        throw new Error('cannot get property "agents" without inject');
+      },
+      inject: (deps: string[], callback: (child: any) => void) => {
+        if (deps.includes('agents')) callback({ agents: { get: () => undefined } });
+      },
       on: () => () => undefined,
     };
-    const recovery = new SpecRecovery(ctx as any, { log: () => undefined, ownerAlive: () => false });
-    await recovery.resumeOnStartup();
-    expect(followups).toHaveLength(1);
-    expect(jobFiles()).toEqual([]);
+    expect(() => new SpecRecovery(ctx as any, { log: () => undefined })).not.toThrow();
   });
 
   it('delivers a completed job when the agent service appears after startup', async () => {
